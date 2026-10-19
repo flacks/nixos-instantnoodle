@@ -99,3 +99,4 @@ in
         touch "$out"
       '';
 }
+// import ./diagnostics.nix { inherit pkgs; }

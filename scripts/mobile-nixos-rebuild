@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Run standard Mobile NixOS rebuilds with the fleet's native ccache gate."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+
+class PreflightError(RuntimeError):
+    pass
+
+
+def capture(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def preflight(source, target):
+    source = Path(source).resolve(strict=True)
+    root = Path(capture("git", "-C", str(source), "rev-parse", "--show-toplevel"))
+    if source != root:
+        raise PreflightError("Use the canonical flake repository root.")
+    if capture("git", "-C", str(root), "status", "--porcelain"):
+        raise PreflightError("Commit and integrate changes before deployment.")
+    branch = capture("git", "-C", str(root), "branch", "--show-current")
+    if branch not in ("master", "main"):
+        raise PreflightError("Deploy from the canonical integration branch.")
+    revision = capture("git", "-C", str(root), "rev-parse", "HEAD")
+    published = capture("git", "-C", str(root), "rev-parse", "@{upstream}")
+    if revision != published:
+        raise PreflightError("Publish the integration commit before deployment.")
+    source_ref = f"git+file://{quote(str(root), safe='/')}?rev={revision}"
+    attribute = f"{source_ref}#nixosConfigurations.{target}.config"
+    details = json.loads(
+        capture(
+            "nix",
+            "eval",
+            "--json",
+            "--no-update-lock-file",
+            attribute,
+            "--apply",
+            "c: { kernelDrv = c.mobile.boot.stage-1.kernel.package.drvPath; "
+            "system = c.system.build.toplevel.outPath; "
+            "architecture = c.nixpkgs.hostPlatform.system; "
+            "installer = c.boot.loader.external.enable; }",
+        )
+    )
+    if details["architecture"] != "aarch64-linux" or not details["installer"]:
+        raise PreflightError("Expected a native ARM phone with a boot installer.")
+    derivations = json.loads(capture("nix", "derivation", "show", details["kernelDrv"]))
+    derivations = derivations.get("derivations", derivations)
+    flags = next(iter(derivations.values()))["env"].get("makeFlags", "")
+    if not re.search(
+        r"(?:^|\s)CC=/nix/store/[a-z0-9]{32}-ccache-links-wrapper[^/\s]*/bin/cc(?:\s|$)",
+        flags,
+    ):
+        raise PreflightError(
+            "The exact kernel derivation does not use persistent ccache."
+        )
+    return source_ref, revision, details
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=["build", "test", "boot", "switch", "dry-build", "dry-activate"],
+    )
+    parser.add_argument("target")
+    parser.add_argument("--flake", default=".", type=Path)
+    parser.add_argument(
+        "--target-host", help="SSH destination; defaults to the configuration name"
+    )
+    parser.add_argument("--rollback", action="store_true")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Evaluate gates without building or deploying",
+    )
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.target):
+        parser.error("Use a single configuration attribute name.")
+    if args.rollback and args.action not in ("boot", "switch"):
+        parser.error("Rollback requires boot or switch.")
+    source_ref, revision, details = preflight(args.flake, args.target)
+    print(
+        f"Source {revision}; persistent ccache verified for {details['kernelDrv']}.",
+        flush=True,
+    )
+    if args.check:
+        return 0
+    command = [
+        "nixos-rebuild",
+        args.action,
+        "--flake",
+        f"{source_ref}#{args.target}",
+        "--target-host",
+        args.target_host or args.target,
+        "--elevate",
+        "sudo",
+        "--no-reexec",
+        "--no-update-lock-file",
+        "--max-jobs",
+        "0",
+        "--builders",
+        "@/etc/nix/machines",
+        "--option",
+        "extra-platforms",
+        "i686-linux",
+    ]
+    if args.rollback:
+        command.append("--rollback")
+    # Rebuild owns build/test/boot/switch/profile semantics. It never reboots here.
+    return subprocess.call(command)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (PreflightError, OSError, subprocess.CalledProcessError) as error:
+        print(f"mobile-nixos-rebuild: {error}", file=sys.stderr)
+        sys.exit(1)

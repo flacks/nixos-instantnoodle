@@ -9,4 +9,9 @@ in
   '';
   oneplus8-fingerprint-client = pkgs.callPackage ./pkgs/oneplus8-fingerprint-client { };
   qsee-supplicant = pkgs.callPackage ./pkgs/qsee-supplicant { };
+  qseecom-firmware-inspect = pkgs.callPackage ./pkgs/qseecom-firmware-inspect { };
+  quic-teec = pkgs.callPackage ./pkgs/quic-teec { };
+  lpac-private-input = pkgs.callPackage ./pkgs/lpac-private-input { };
+  lpac-private-input-qrtr = pkgs.callPackage ./pkgs/lpac-private-input { enableQrtr = true; };
+  mobile-nixos-rebuild = pkgs.callPackage ./pkgs/mobile-nixos-rebuild { };
 }

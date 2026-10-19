@@ -27,6 +27,13 @@
       packages = inputs.nixpkgs.lib.genAttrs [ "aarch64-linux" "x86_64-linux" ] (
         system: import ./packages.nix { inherit inputs system; }
       );
+      apps = inputs.nixpkgs.lib.genAttrs [ "aarch64-linux" "x86_64-linux" ] (system: {
+        mobile-nixos-rebuild = {
+          type = "app";
+          program = "${self.packages.${system}.mobile-nixos-rebuild}/bin/mobile-nixos-rebuild";
+          meta.description = "Native ARM Mobile NixOS rebuilds with ccache preflight";
+        };
+      });
       checks.x86_64-linux = import ./tests { inherit inputs self; };
       lib = import ./lib { inherit inputs; };
       nixosModules = {

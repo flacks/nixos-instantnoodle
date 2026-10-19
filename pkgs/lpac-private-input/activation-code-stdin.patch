@@ -1,0 +1,31 @@
+--- a/src/applet/profile/download.c
++++ b/src/applet/profile/download.c
+@@ -100,7 +100,18 @@
+             confirmation_code = strdup(optarg);
+             break;
+         case 'a':
+-            activation_code = strdup(optarg);
++            if (strcmp(optarg, "-") == 0) {
++                char input[4096];
++                if (fgets(input, sizeof(input), stdin) == NULL || strchr(input, '\n') == NULL) {
++                    error_function_name = "activation_code";
++                    error_detail = strdup("expected a complete newline-terminated activation code on stdin");
++                    goto err;
++                }
++                input[strcspn(input, "\r\n")] = '\0';
++                activation_code = strdup(input);
++            } else {
++                activation_code = strdup(optarg);
++            }
+             if (strncmp(activation_code, "LPA:", 4) == 0) {
+                 activation_code += 4; // ignore uri scheme
+             }
+@@ -115,7 +126,7 @@
+             printf("\t -m Matching ID\n");
+             printf("\t -i IMEI\n");
+             printf("\t -c Confirmation Code (Password)\n");
+-            printf("\t -a Activation Code (e.g: 'LPA:***')\n");
++            printf("\t -a Activation Code (e.g: 'LPA:***'; '-' reads from stdin)\n");
+             printf("\t -p Interactive preview profile\n");
+             printf("\t -h This help info\n");
+             return -1;

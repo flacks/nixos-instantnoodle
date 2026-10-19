@@ -18,8 +18,12 @@ recovery access until the firmware and remaining hardware work is complete.
 - `profiles/`: optional daily applications, Android applications and terminal defaults.
 - `pkgs/`: maintained user-space packages, kernel module helpers and patches.
 - `firmware/`: allowlisted owner-firmware import, catalogue and package API.
-- `tests/`: configuration evaluation and public-source boundary checks.
+- `tests/`: configuration evaluation, offline diagnostics and public-source boundary checks.
 - `templates/phone/`: a small operator-owned consuming flake.
+
+The [portable diagnostics](docs/diagnostics.md) include recovery/boot fixtures,
+offline firmware inspection and the native rebuild helper. Their source belongs
+here; operator-specific test identities and storage transactions stay private.
 
 The default base includes Phosh and the hardware plumbing. Daily applications,
 Waydroid and the personal terminal profile are opt-in. Adding a flake input does
@@ -151,8 +155,8 @@ Review licensing/provenance before a general public release; no new blanket
 license is asserted over third-party code or extracted tuning facts.
 
 Reusable phone packages, modules and diagnostics now belong here; the consuming
-private tree retains operator configuration and historical storage-migration
-fixtures that still require parameterization. Remaining release work includes
+private tree retains operator configuration, historical recovery/signer inputs
+and storage-migration transactions that still require parameterization. Remaining release work includes
 fresh vendor/ODM runtime extraction, clean-machine build/closure qualification,
 deployment acceptance on both phones, and published install/recovery documentation.
 
