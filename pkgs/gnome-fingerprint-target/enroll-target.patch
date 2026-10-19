@@ -1,0 +1,220 @@
+--- a/panels/system/users/cc-fingerprint-dialog.c
++++ b/panels/system/users/cc-fingerprint-dialog.c
+@@ -27,6 +27,7 @@
+ #include "cc-fingerprint-dialog.h"
+ 
+ #include "cc-fingerprint-manager.h"
++#include "cc-fingerprint-target.h"
+ #include "cc-fprintd-generated.h"
+ #include "cc-list-row.h"
+ 
+@@ -92,6 +93,9 @@
+   guint                 enroll_stages_passed;
+   guint                 enroll_stage_passed_id;
+   gdouble               enroll_progress;
++  CcFingerprintTarget  *target;
++  char                 *pending_finger;
++  gboolean              enroll_submitted;
+ };
+ 
+ /* TODO - fprintd and API changes required:
+@@ -148,6 +152,17 @@
+ };
+ 
+ static GParamSpec *properties[N_PROPS];
++
++static void cancel_button_clicked_cb (CcFingerprintDialog *self);
++
++static void
++clear_target (CcFingerprintDialog *self)
++{
++  if (self->target)
++    cc_fingerprint_target_close (self->target);
++  g_clear_object (&self->target);
++  g_clear_pointer (&self->pending_finger, g_free);
++}
+ 
+ CcFingerprintDialog *
+ cc_fingerprint_dialog_new (CcFingerprintManager *manager)
+@@ -752,6 +767,7 @@
+ 
+   if (done)
+     {
++      clear_target (self);
+       if (completed)
+         {
+           /* TRANSLATORS: This is the message shown when the fingerprint
+@@ -811,6 +827,7 @@
+     {
+       g_autofree char *error_message = NULL;
+ 
++      clear_target (self);
+       remove_dialog_state (self, DIALOG_STATE_DEVICE_ENROLLING);
+ 
+       error_message = g_strdup_printf (_("Failed to start enrollment: %s"),
+@@ -869,6 +886,7 @@
+ {
+   g_return_if_fail (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING);
+ 
++  clear_target (self);
+   if (!add_dialog_state (self, DIALOG_STATE_DEVICE_ENROLL_STOPPING))
+     return;
+ 
+@@ -902,12 +920,62 @@
+ }
+ 
+ static void
++start_enrollment (CcFingerprintDialog *self,
++                  const char          *finger_id)
++{
++  self->enroll_submitted = TRUE;
++  cc_fprintd_device_call_enroll_start (self->device, finger_id, self->cancellable,
++                                       enroll_start_cb, self);
++}
++
++static void
++target_failed (CcFingerprintDialog *self,
++               GError              *error)
++{
++  clear_target (self);
++  remove_dialog_state (self, DIALOG_STATE_DEVICE_ENROLLING |
++                             DIALOG_STATE_DEVICE_ENROLL_STARTING);
++  gtk_stack_set_visible_child (self->stack, self->prints_manager);
++  notify_error (self, error->message);
++}
++
++static void
++target_prepared (GObject      *object,
++                 GAsyncResult *result,
++                 gpointer      data)
++{
++  g_autoptr (CcFingerprintDialog) self = data;
++  g_autoptr (GError) error = NULL;
++  gboolean ready;
++
++  ready = cc_fingerprint_target_prepare_finish (CC_FINGERPRINT_TARGET (object), result, &error);
++  if (self->target != CC_FINGERPRINT_TARGET (object) || !self->device)
++    return;
++  if (!ready)
++    {
++      target_failed (self, error);
++      return;
++    }
++  start_enrollment (self, self->pending_finger);
++  g_clear_pointer (&self->pending_finger, g_free);
++}
++
++static void
++target_cancelled (CcFingerprintDialog *self)
++{
++  if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING)
++    cancel_button_clicked_cb (self);
++}
++
++static void
+ enroll_finger (CcFingerprintDialog *self,
+                const char          *finger_id)
+ {
+   g_auto(GStrv) tmp_finger_name = NULL;
+   g_autofree char *finger_name = NULL;
+   g_autofree char *enroll_message = NULL;
++  g_autoptr(GError) error = NULL;
++  GtkRoot *root;
+ 
+   g_return_if_fail (finger_id);
+ 
+@@ -917,6 +985,7 @@
+ 
+   self->enroll_progress = 0;
+   self->enroll_stages_passed = 0;
++  self->enroll_submitted = FALSE;
+ 
+   g_debug ("Enrolling finger %s", finger_id);
+ 
+@@ -929,8 +998,27 @@
+   gtk_label_set_label (self->enroll_message, enroll_message);
+   gtk_editable_set_text (GTK_EDITABLE (self->enroll_print_entry), finger_name);
+ 
+-  cc_fprintd_device_call_enroll_start (self->device, finger_id, self->cancellable,
+-                                       enroll_start_cb, self);
++  root = gtk_widget_get_root (GTK_WIDGET (self));
++
++  self->target = cc_fingerprint_target_new (GTK_WINDOW (root),
++                                             cc_fprintd_device_get_name (self->device),
++                                             &error);
++  if (error)
++    {
++      target_failed (self, error);
++      return;
++    }
++  if (!self->target)
++    {
++      start_enrollment (self, finger_id);
++      return;
++    }
++  self->pending_finger = g_strdup (finger_id);
++  g_signal_connect_object (self->target, "cancelled", G_CALLBACK (target_cancelled),
++                           self, G_CONNECT_SWAPPED);
++  cc_fingerprint_target_prepare (self->target,
++                                 g_dbus_proxy_get_connection (G_DBUS_PROXY (self->device)),
++                                 self->cancellable, target_prepared, g_object_ref (self));
+ }
+ 
+ static void
+@@ -985,7 +1073,7 @@
+       gtk_box_append (GTK_BOX (self->add_print_popover_box), finger_item);
+ 
+       g_signal_connect_object (finger_item, "clicked", G_CALLBACK (on_enroll_cb),
+-                               self, G_CONNECT_SWAPPED);
++                             self, G_CONNECT_SWAPPED);
+     }
+ }
+ 
+@@ -1130,6 +1218,7 @@
+     {
+       if (self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED)
+         {
++          clear_target (self);
+           disconnect_device_signals (self);
+ 
+           if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING)
+@@ -1186,7 +1275,7 @@
+   gtk_widget_set_sensitive (self->prints_manager, TRUE);
+   self->device_signal_id = g_signal_connect_object (self->device, "g-signal",
+                                                     G_CALLBACK (on_device_signal),
+-                                                    self, G_CONNECT_SWAPPED);
++                                                  self, G_CONNECT_SWAPPED);
+   self->device_name_owner_id = g_signal_connect_object (self->device, "notify::g-name-owner",
+                                                         G_CALLBACK (on_device_owner_changed),
+                                                         self, 0);
+@@ -1418,6 +1507,14 @@
+       g_cancellable_cancel (self->cancellable);
+       g_set_object (&self->cancellable, g_cancellable_new ());
+ 
++      clear_target (self);
++      if (!self->enroll_submitted)
++        {
++          remove_dialog_state (self, DIALOG_STATE_DEVICE_ENROLLING |
++                                     DIALOG_STATE_DEVICE_ENROLL_STARTING);
++          gtk_stack_set_visible_child (self->stack, self->prints_manager);
++          return;
++        }
+       g_debug ("Cancelling enroll operation");
+       enroll_stop (self);
+     }
+@@ -1443,13 +1540,14 @@
+ 
+   cc_fingerprint_manager_update_state (self->manager, NULL, NULL);
+ 
++  clear_target (self);
+   g_clear_handle_id (&self->enroll_stage_passed_id, g_source_remove);
+ 
+   if (self->device && (self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED))
+     {
+       disconnect_device_signals (self);
+ 
+-      if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING)
++      if ((self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING) && self->enroll_submitted)
+         cc_fprintd_device_call_enroll_stop_sync (self->device, NULL, NULL);
+       cc_fprintd_device_call_release (self->device, NULL, NULL, NULL);
+     }

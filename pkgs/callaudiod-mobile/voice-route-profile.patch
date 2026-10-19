@@ -1,0 +1,342 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] pulse: switch exclusive voice routes through card profiles
+
+ACP exposes mutually exclusive UCM speaker and earpiece devices on the
+same PCM as separate profiles. Select an available profile associated with
+the requested output instead of requiring both ports on the current sink.
+Preserve port switching for mixed-port and non-voice configurations.
+
+Choose the receiver profile when starting a call and avoid racing a second
+profile request against the transition back to HiFi. Infer call mode from
+the active profile, rather than the first voice profile in the card list.
+
+---
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -46,13 +46,17 @@
+     int source_id;
+ 
+     gboolean has_voice_profile;
++    gboolean has_exclusive_voice_routes;
+     gchar *speaker_port;
+     gchar *earpiece_port;
+ 
+     GHashTable *sink_ports;
+     GHashTable *source_ports;
+ 
++    guint route_generation;
++    guint speaker_generation;
+     CallAudioMode audio_mode;
++    CallAudioMode requested_mode;
+     CallAudioSpeakerState speaker_state;
+     CallAudioMicState mic_state;
+ };
+@@ -63,12 +67,16 @@
+     CadPulse *pulse;
+     CadOperation *op;
+     guint value;
++    guint route_generation;
++    guint speaker_generation;
+ } CadPulseOperation;
+ 
+ static void pulseaudio_cleanup(CadPulse *self);
+ static gboolean pulseaudio_connect(CadPulse *self);
+ static gboolean init_pulseaudio_objects(gpointer data);
+ static void operation_complete_cb(pa_context *ctx, int success, void *data);
++static const pa_card_profile_info2 *voice_route_profile(const pa_card_info *card,
++                                                       gboolean speaker);
+ 
+ /******************************************************************************
+  * Source management
+@@ -535,13 +543,17 @@
+ 
+         if (g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL)) {
+             self->has_voice_profile = TRUE;
+-            if (info->active_profile2 == profile)
+-                self->audio_mode = CALL_AUDIO_MODE_CALL;
+-            else
+-                self->audio_mode = CALL_AUDIO_MODE_DEFAULT;
++            self->audio_mode = info->active_profile2 &&
++                g_str_has_prefix(info->active_profile2->name, SND_USE_CASE_VERB_VOICECALL)
++                ? CALL_AUDIO_MODE_CALL : CALL_AUDIO_MODE_DEFAULT;
+             break;
+         }
+     }
++
++    self->has_exclusive_voice_routes = voice_route_profile(info, TRUE) &&
++        voice_route_profile(info, FALSE);
++    if (self->requested_mode == CALL_AUDIO_MODE_UNKNOWN)
++        self->requested_mode = self->audio_mode;
+ 
+     // We were able determine the current mode, set the corresponding D-Bus property
+     if (self->audio_mode != CALL_AUDIO_MODE_UNKNOWN)
+@@ -725,6 +737,8 @@
+     }
+     self->card_id = self->sink_id = self->source_id = -1;
+     self->has_voice_profile = FALSE;
++    self->has_exclusive_voice_routes = FALSE;
++    self->requested_mode = CALL_AUDIO_MODE_UNKNOWN;
+     g_clear_pointer(&self->sink_ports, g_hash_table_unref);
+     g_clear_pointer(&self->source_ports, g_hash_table_unref);
+     g_clear_pointer(&self->speaker_port, g_free);
+@@ -813,6 +827,7 @@
+     self->manager = G_OBJECT(cad_manager_get_default());
+     self->card_id = self->sink_id = self->source_id = -1;
+     self->audio_mode = CALL_AUDIO_MODE_UNKNOWN;
++    self->requested_mode = CALL_AUDIO_MODE_UNKNOWN;
+     self->speaker_state = CALL_AUDIO_SPEAKER_UNKNOWN;
+     self->mic_state = CALL_AUDIO_MIC_UNKNOWN;
+ }
+@@ -844,6 +859,13 @@
+     g_debug("operation returned %d", success);
+ 
+     if (operation) {
++        if (operation->op &&
++            (operation->op->type == CAD_OPERATION_SELECT_MODE ||
++             operation->op->type == CAD_OPERATION_ENABLE_SPEAKER) &&
++            (operation->route_generation != operation->pulse->route_generation ||
++             (operation->op->type == CAD_OPERATION_ENABLE_SPEAKER &&
++              operation->speaker_generation != operation->pulse->speaker_generation)))
++            success = 0;
+         operation->pulse->operations = g_list_remove(operation->pulse->operations, operation);
+         if (operation->op) {
+             operation->op->success = (gboolean)!!success;
+@@ -889,6 +911,61 @@
+     }
+ }
+ 
++/* ACP may expose mutually exclusive UCM devices as separate profiles.
++ * Only pick an unambiguous voice profile: one output type, with capture.
++ * Mixed-port profiles keep the existing sink-port switching path.
++ */
++static const pa_card_profile_info2 *voice_route_profile(const pa_card_info *card,
++                                                       gboolean speaker)
++{
++    const pa_card_profile_info2 *best = NULL;
++
++    for (guint i = 0; i < card->n_profiles; i++) {
++        const pa_card_profile_info2 *profile = card->profiles2[i];
++        gboolean matches = FALSE;
++        gboolean other = FALSE;
++        gboolean capture = FALSE;
++
++        if (!profile->available || profile->n_sinks != 1 || profile->n_sources < 1 ||
++            !g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL))
++            continue;
++        for (guint j = 0; j < card->n_ports; j++) {
++            const pa_card_port_info *port = card->ports[j];
++            gboolean member = FALSE;
++            gboolean requested;
++
++            for (guint k = 0; k < port->n_profiles; k++) {
++                if (port->profiles2 && port->profiles2[k] &&
++                    g_strcmp0(port->profiles2[k]->name, profile->name) == 0) {
++                    member = TRUE;
++                    break;
++                }
++            }
++            if (!member)
++                continue;
++            if ((port->direction & PA_DIRECTION_INPUT) && port->available != PA_PORT_AVAILABLE_NO)
++                capture = TRUE;
++            if (!(port->direction & PA_DIRECTION_OUTPUT))
++                continue;
++            requested = speaker ? port->type == PA_DEVICE_PORT_TYPE_SPEAKER :
++                (port->type == PA_DEVICE_PORT_TYPE_EARPIECE ||
++                 port->type == PA_DEVICE_PORT_TYPE_HANDSET ||
++                 port->type == PA_DEVICE_PORT_TYPE_HEADPHONES);
++            if (!requested)
++                other = TRUE;
++            else if (port->available != PA_PORT_AVAILABLE_NO)
++                matches = TRUE;
++        }
++        if (matches && capture && !other) {
++            if (card->active_profile2 == profile)
++                return profile;
++            if (!best || profile->priority > best->priority)
++                best = profile;
++        }
++    }
++    return best;
++}
++
+ static void set_card_profile(pa_context *ctx, const pa_card_info *info, int eol, void *data)
+ {
+     CadPulseOperation *operation = data;
+@@ -902,12 +979,18 @@
+         return;
+     }
+ 
++    if (operation->route_generation != operation->pulse->route_generation) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++
+     if (!info) {
+         g_critical("PA returned no card info (eol=%d)", eol);
+         return;
+     }
+ 
+-    if (info->index != operation->pulse->card_id) {
++    if (operation->pulse->card_id < 0 ||
++        info->index != (uint32_t)operation->pulse->card_id) {
+         operation_complete_cb(ctx, 0, operation);
+         return;
+     }
+@@ -930,7 +1013,7 @@
+         uint32_t target_priority = 0;
+         const char *target_profile = NULL;
+ 
+-        for (int i = 0; i < info->n_profiles; i++) {
++        for (guint i = 0; i < info->n_profiles; i++) {
+             profile = info->profiles2[i];
+ 
+             if (profile->available &&
+@@ -941,6 +1024,13 @@
+             }
+         }
+ 
++        if (operation->value == CALL_AUDIO_MODE_CALL &&
++            operation->pulse->has_exclusive_voice_routes) {
++            const pa_card_profile_info2 *receiver = voice_route_profile(info, FALSE);
++
++            if (receiver)
++                target_profile = receiver->name;
++        }
+         if (!target_profile) {
+             operation_complete_cb(ctx, 0, operation);
+             return;
+@@ -970,6 +1060,13 @@
+     if (eol != 0) {
+         if (eol < 0)
+             operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++
++    if (operation->route_generation != operation->pulse->route_generation ||
++        (operation->op && operation->op->type == CAD_OPERATION_ENABLE_SPEAKER &&
++         operation->speaker_generation != operation->pulse->speaker_generation)) {
++        operation_complete_cb(ctx, 0, operation);
+         return;
+     }
+ 
+@@ -1030,6 +1127,53 @@
+     }
+ }
+ 
++static void set_speaker_profile(pa_context *ctx, const pa_card_info *info, int eol,
++                                void *data)
++{
++    CadPulseOperation *operation = data;
++    const pa_card_profile_info2 *profile = NULL;
++    pa_operation *op;
++
++    if (eol != 0) {
++        if (eol < 0)
++            operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++    if (operation->pulse->requested_mode != CALL_AUDIO_MODE_CALL ||
++        operation->route_generation != operation->pulse->route_generation ||
++        operation->speaker_generation != operation->pulse->speaker_generation) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++
++    if (!info || operation->pulse->card_id < 0 ||
++        info->index != (uint32_t)operation->pulse->card_id) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++    if (info->active_profile2 &&
++        g_str_has_prefix(info->active_profile2->name, SND_USE_CASE_VERB_VOICECALL))
++        profile = voice_route_profile(info, operation->value);
++
++    if (profile && g_strcmp0(profile->name, info->active_profile2->name) != 0) {
++        op = pa_context_set_card_profile_by_index(ctx, info->index, profile->name,
++                                                  operation_complete_cb, operation);
++    } else if (profile) {
++        operation_complete_cb(ctx, 1, operation);
++        return;
++    } else if (operation->pulse->sink_id >= 0) {
++        op = pa_context_get_sink_info_by_index(ctx, operation->pulse->sink_id,
++                                               set_output_port, operation);
++    } else {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++    if (op)
++        pa_operation_unref(op);
++    else
++        operation_complete_cb(ctx, 0, operation);
++}
++
+ /**
+  * cad_pulse_select_mode:
+  * @mode:
+@@ -1054,6 +1198,9 @@
+     operation = g_new0(CadPulseOperation, 1);
+     operation->pulse = cad_pulse_get_default();
+     operation->op = cad_op;
++    operation->route_generation = ++operation->pulse->route_generation;
++    ++operation->pulse->speaker_generation;
++    operation->pulse->requested_mode = mode;
+     operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
+     if (!operation->pulse->ctx ||
+         pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
+@@ -1069,14 +1216,15 @@
+ 
+         cad_pulse_mute_mic(FALSE, unmute_op);
+ 
+-        /*
+-         * If the card has a dedicated voice profile, disable speaker so it
+-         * doesn't get automatically enabled for next call.
++        /* Exclusive route profiles choose the receiver at the next call.
++         * Preserve the existing port-only reset for mixed-port cards; it
++         * cannot select a voice profile after the transition back to HiFi.
+          */
+-        if (operation->pulse->has_voice_profile && operation->pulse->earpiece_port) {
++        if (operation->pulse->has_voice_profile &&
++            !operation->pulse->has_exclusive_voice_routes &&
++            operation->pulse->earpiece_port) {
+             CadOperation *disable_speaker_op = g_new0(CadOperation, 1);
+             disable_speaker_op->type = CAD_OPERATION_ENABLE_SPEAKER;
+-
+             cad_pulse_enable_speaker(FALSE, disable_speaker_op);
+         }
+     }
+@@ -1136,21 +1284,29 @@
+     operation = g_new0(CadPulseOperation, 1);
+     operation->pulse = cad_pulse_get_default();
+     operation->op = cad_op;
++    operation->route_generation = operation->pulse->route_generation;
++    operation->speaker_generation = ++operation->pulse->speaker_generation;
+     operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
+     if (!operation->pulse->ctx ||
+         pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
+         goto error;
+ 
+-    if (operation->pulse->sink_id < 0) {
+-        g_warning("card has no usable sink");
++    if (operation->pulse->card_id < 0 ||
++        (!operation->pulse->has_exclusive_voice_routes && operation->pulse->sink_id < 0)) {
++        g_warning("card has no usable output");
+         goto error;
+     }
+ 
+     operation->value = (guint)enable;
+ 
+-    op = pa_context_get_sink_info_by_index(operation->pulse->ctx,
+-                                           operation->pulse->sink_id,
+-                                           set_output_port, operation);
++    if (operation->pulse->has_exclusive_voice_routes)
++        op = pa_context_get_card_info_by_index(operation->pulse->ctx,
++                                               operation->pulse->card_id,
++                                               set_speaker_profile, operation);
++    else
++        op = pa_context_get_sink_info_by_index(operation->pulse->ctx,
++                                               operation->pulse->sink_id,
++                                               set_output_port, operation);
+     if (!op)
+         goto error;
+     pa_operation_unref(op);

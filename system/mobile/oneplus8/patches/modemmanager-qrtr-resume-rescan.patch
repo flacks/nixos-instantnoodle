@@ -1,0 +1,62 @@
+--- a/src/mm-qrtr-bus-watcher.h
++++ b/src/mm-qrtr-bus-watcher.h
+@@ -61,6 +61,8 @@
+                                            GAsyncResult        *res,
+                                            GError             **error);
+ 
++void mm_qrtr_bus_watcher_rescan (MMQrtrBusWatcher *self);
++
+ QrtrNode *mm_qrtr_bus_watcher_peek_node (MMQrtrBusWatcher *self,
+                                          guint32           node_id);
+ 
+--- a/src/mm-qrtr-bus-watcher.c
++++ b/src/mm-qrtr-bus-watcher.c
+@@ -158,6 +158,34 @@
+ }
+ 
+ /*****************************************************************************/
++
++/* Full resume removes manager devices without removing surviving QRTR nodes.
++ * Replay only nodes that still expose all required modem control services.
++ * Pending nodes retain their normal asynchronous discovery path.
++ */
++void
++mm_qrtr_bus_watcher_rescan (MMQrtrBusWatcher *self)
++{
++    g_autoptr(GList) ids = NULL;
++    GList *l;
++
++    g_return_if_fail (MM_IS_QRTR_BUS_WATCHER (self));
++
++    ids = g_hash_table_get_keys (self->priv->nodes);
++    for (l = ids; l; l = g_list_next (l)) {
++        QrtrNode *node;
++
++        node = g_hash_table_lookup (self->priv->nodes, l->data);
++        if (!node ||
++            qrtr_node_lookup_port (node, QMI_SERVICE_WDS) < 0 ||
++            qrtr_node_lookup_port (node, QMI_SERVICE_NAS) < 0 ||
++            qrtr_node_lookup_port (node, QMI_SERVICE_DMS) < 0)
++            continue;
++
++        g_signal_emit (self, signals[QRTR_DEVICE_ADDED], 0,
++                       GPOINTER_TO_UINT (l->data));
++    }
++}
+ 
+ QrtrNode *
+ mm_qrtr_bus_watcher_peek_node (MMQrtrBusWatcher *self,
+--- a/src/mm-base-manager.c
++++ b/src/mm-base-manager.c
+@@ -859,6 +859,11 @@
+         return;
+     }
+ 
++#if defined WITH_QRTR
++    if (self->priv->qrtr_bus_watcher)
++        mm_qrtr_bus_watcher_rescan (self->priv->qrtr_bus_watcher);
++#endif
++
+ #if defined WITH_UDEV
+     if (!mm_context_get_test_no_udev ()) {
+         mm_obj_dbg (self, "starting %s device scan...", manual_scan ? "manual" : "automatic");

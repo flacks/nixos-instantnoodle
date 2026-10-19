@@ -1,0 +1,208 @@
+diff --git a/data/org.mobian_project.CallAudio.xml b/data/org.mobian_project.CallAudio.xml
+index a15dbc8..7941544 100644
+--- a/data/org.mobian_project.CallAudio.xml
++++ b/data/org.mobian_project.CallAudio.xml
+@@ -55,5 +55,20 @@
+         all other values should be considered the same as 'unknown'
+     -->
+     <property name="MicState" type="u" access="read"/>
++    <!--
++        AvailableRoutes: current selectable route IDs and display labels.
++        IDs are valid only for the current daemon/audio-server lifetime.
++        An empty list means that permanent modem route control is unavailable.
++        SelectedRoute: confirmed route ID, or empty while switching/unavailable.
++    -->
++    <property name="AvailableRoutes" type="a(ss)" access="read"/>
++    <property name="SelectedRoute" type="s" access="read"/>
++
++    <!-- Selection is complete only after endpoint readiness and mute apply.
++         The service owns it independently of a dialer window's lifetime. -->
++    <method name="SelectRoute">
++      <arg direction="in" name="route" type="s"/>
++      <arg direction="out" name="success" type="b"/>
++    </method>
+   </interface>
+ </node>
+diff --git a/src/cad-manager.c b/src/cad-manager.c
+index 29c3c65..eb38bb4 100644
+--- a/src/cad-manager.c
++++ b/src/cad-manager.c
+@@ -154,8 +154,26 @@ cad_manager_get_mic_state(CallAudioDbusCallAudio *object)
+     return cad_pulse_get_mic_state();
+ }
+ 
++static void selected_route(GObject *object, GAsyncResult *result, gpointer data)
++{
++    GDBusMethodInvocation *invocation = data;
++    gboolean success = cad_route_owner_select_finish(CAD_ROUTE_OWNER(object), result, NULL);
++    g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", success));
++    g_object_unref(invocation);
++}
++
++static gboolean cad_manager_handle_select_route(CallAudioDbusCallAudio *object,
++                                                GDBusMethodInvocation *invocation,
++                                                const char *route)
++{
++    cad_route_owner_select_async(CAD_MANAGER(object)->routes, route, selected_route,
++                                 g_object_ref(invocation));
++    return TRUE;
++}
++
+ static void cad_manager_call_audio_iface_init(CallAudioDbusCallAudioIface *iface)
+ {
++    iface->handle_select_route = cad_manager_handle_select_route;
+     iface->handle_select_mode = cad_manager_handle_select_mode;
+     iface->get_audio_mode = cad_manager_get_audio_mode;
+     iface->handle_enable_speaker = cad_manager_handle_enable_speaker;
+@@ -166,9 +184,11 @@ static void cad_manager_call_audio_iface_init(CallAudioDbusCallAudioIface *iface
+ 
+ static void routes_changed(CadRouteOwner *owner, CadManager *self)
+ {
+-    g_object_set(self,
+-                 "speaker-state", cad_manager_get_speaker_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)),
+-                 "mic-state", cad_manager_get_mic_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)), NULL);
++    g_autoptr(GVariant) routes = cad_route_owner_get_routes(owner);
++    g_autofree char *selected = cad_route_owner_get_route_id(owner);
++    g_object_set(self, "available-routes", routes, "selected-route", selected, "speaker-state",
++                 cad_manager_get_speaker_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)), "mic-state",
++                 cad_manager_get_mic_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)), NULL);
+ }
+ 
+ static void system_bus_ready(GObject *object, GAsyncResult *result, gpointer data)
+@@ -180,6 +200,7 @@ static void system_bus_ready(GObject *object, GAsyncResult *result, gpointer dat
+         g_autoptr(CadCallWatch) watch = cad_call_watch_new(connection);
+         self->routes = cad_route_owner_new(watch, g_getenv("CALLAUDIO_ROUTE_EXECUTOR"), 0);
+         g_signal_connect_object(self->routes, "changed", G_CALLBACK(routes_changed), self, 0);
++        routes_changed(self->routes, self);
+     } else {
+         g_warning("Call route owner has no system bus");
+     }
+@@ -201,6 +222,10 @@ static void cad_manager_class_init(CadManagerClass *klass)
+ static void cad_manager_init(CadManager *self)
+ {
+     const char *path = g_getenv("CALLAUDIO_ROUTE_EXECUTOR");
++    /* Pulse constructs this manager. Do not call back into its singleton
++     * getters until construction has returned. */
++    g_autoptr(GVariant) routes = cad_route_owner_get_routes(NULL);
++    g_object_set(self, "available-routes", routes, "selected-route", "", NULL);
+     if (path && g_path_is_absolute(path))
+         g_bus_get(G_BUS_TYPE_SYSTEM, NULL, system_bus_ready, g_object_ref(self));
+ }
+@@ -215,6 +240,22 @@ void cad_manager_native_changed(void)
+     cad_route_owner_native_changed(cad_manager_get_default()->routes);
+ }
+ 
++void cad_manager_headsets_changed(void)
++{
++    cad_route_owner_refresh_headsets(cad_manager_get_default()->routes);
++}
++
++void cad_manager_endpoint_removed(gboolean source, guint32 index)
++{
++    cad_route_owner_endpoint_removed(cad_manager_get_default()->routes, source, index);
++}
++
++gboolean cad_manager_source_selected(guint32 index)
++{
++    CadRouteOwner *owner = cad_manager_get_default()->routes;
++    return cad_route_owner_is_engaged(owner) && cad_route_owner_get_source(owner) == index;
++}
++
+ gpointer cad_manager_observe_mute_begin(guint32 source)
+ {
+     return cad_route_owner_observe_begin(cad_manager_get_default()->routes, source);
+diff --git a/src/cad-manager.h b/src/cad-manager.h
+index f30c284..dd7d953 100644
+--- a/src/cad-manager.h
++++ b/src/cad-manager.h
+@@ -22,6 +22,9 @@ CadManager *cad_manager_get_default(void);
+ 
+ gboolean cad_manager_owns_route(void);
+ void cad_manager_native_changed(void);
++void cad_manager_headsets_changed(void);
++void cad_manager_endpoint_removed(gboolean source, guint32 index);
++gboolean cad_manager_source_selected(guint32 index);
+ gpointer cad_manager_observe_mute_begin(guint32 source);
+ void cad_manager_observe_mute_end(gpointer token, guint32 source, gboolean muted);
+ 
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+index 8214614..3a7b500 100644
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -696,6 +696,8 @@ static void changed_cb(pa_context *ctx, pa_subscription_event_type_t type, uint3
+ 
+     switch (type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) {
+     case PA_SUBSCRIPTION_EVENT_SINK:
++        if (kind == PA_SUBSCRIPTION_EVENT_REMOVE)
++            cad_manager_endpoint_removed(FALSE, idx);
+         if (idx == self->sink_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+             g_debug("sink %u removed", idx);
+             self->sink_id = -1;
+@@ -709,8 +711,11 @@ static void changed_cb(pa_context *ctx, pa_subscription_event_type_t type, uint3
+         }
+         break;
+     case PA_SUBSCRIPTION_EVENT_SOURCE:
+-        if (self->source_id >= 0 && idx == (uint32_t)self->source_id &&
+-            kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
++        if (kind == PA_SUBSCRIPTION_EVENT_REMOVE)
++            cad_manager_endpoint_removed(TRUE, idx);
++        if (kind == PA_SUBSCRIPTION_EVENT_CHANGE &&
++            ((self->source_id >= 0 && idx == (uint32_t)self->source_id) ||
++             cad_manager_source_selected(idx))) {
+             query_source(self, idx);
+         } else if (idx == self->source_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+             g_debug("source %u removed", idx);
+@@ -725,6 +730,7 @@ static void changed_cb(pa_context *ctx, pa_subscription_event_type_t type, uint3
+         }
+         break;
+     case PA_SUBSCRIPTION_EVENT_CARD:
++        cad_manager_headsets_changed();
+         if (idx == self->card_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+             self->card_id = self->sink_id = self->source_id = -1;
+             self->has_voice_profile = FALSE;
+@@ -776,6 +782,7 @@ static void pulse_state_cb(pa_context *ctx, void *data)
+         pulseaudio_schedule_reconnect(self);
+         break;
+     case PA_CONTEXT_READY:
++        cad_manager_headsets_changed();
+         pa_context_set_subscribe_callback(ctx, changed_cb, self);
+         pa_context_subscribe(ctx,
+                              PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_CARD,
+@@ -818,6 +825,7 @@ static void pulseaudio_cleanup(CadPulse *self)
+     while (self->operations)
+         operation_complete_cb(NULL, 0, self->operations->data);
+     cad_manager_native_changed();
++    cad_manager_headsets_changed();
+ }
+ 
+ static gboolean pulseaudio_connect(CadPulse *self)
+@@ -1577,3 +1585,9 @@ gboolean cad_pulse_is_idle(void)
+     CadPulse *self = cad_pulse_get_default();
+     return self->operations == NULL && self->source_queries == NULL;
+ }
++
++pa_context *cad_pulse_get_context(void)
++{
++    pa_context *context = cad_pulse_get_default()->ctx;
++    return context && pa_context_get_state(context) == PA_CONTEXT_READY ? context : NULL;
++}
+diff --git a/src/cad-pulse.h b/src/cad-pulse.h
+index 7c23b80..205ef71 100644
+--- a/src/cad-pulse.h
++++ b/src/cad-pulse.h
+@@ -9,6 +9,7 @@
+ 
+ #include "libcallaudio.h"
+ #include "cad-operation.h"
++#include <pulse/pulseaudio.h>
+ 
+ #include <glib-object.h>
+ 
+@@ -24,6 +25,7 @@ void cad_pulse_enable_speaker(gboolean enable, CadOperation *op);
+ void cad_pulse_confirm_speaker(gboolean enable, CadOperation *op);
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *op);
+ 
++pa_context *cad_pulse_get_context(void);
+ guint32 cad_pulse_get_source_id(void);
+ gboolean cad_pulse_is_idle(void);
+ CallAudioMode cad_pulse_get_audio_mode(void);

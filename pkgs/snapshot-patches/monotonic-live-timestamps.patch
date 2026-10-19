@@ -1,0 +1,276 @@
+From 67033d858e13531f7fd5689632fdadbc581b9962 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 13:09:32 -0400
+Subject: [PATCH] camera: Drop stale live frames before native zoom and
+ encoding
+
+Non-increasing camera timestamps can reach the H.264 parser, which removes their PTS and causes MP4 muxing to fail. Reject these frames before cropping while preserving valid timestamps and accepting new stream segments and restarts. Cover format renegotiation, missing timestamps, restart behavior and real OpenH264/MP4 finalization.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ aperture/src/native_zoom_source.rs | 212 ++++++++++++++++++++++++++++-
+ 1 file changed, 209 insertions(+), 3 deletions(-)
+
+diff --git a/aperture/src/native_zoom_source.rs b/aperture/src/native_zoom_source.rs
+index b012a16..2e2dd68 100644
+--- a/aperture/src/native_zoom_source.rs
++++ b/aperture/src/native_zoom_source.rs
+@@ -14,6 +14,7 @@ mod imp {
+     #[derive(Debug)]
+     pub struct NativeZoomSource {
+         zoom: Mutex<f32>,
++        last_pts: Mutex<Option<gst::ClockTime>>,
+         pub crop: OnceLock<gst::Element>,
+     }
+ 
+@@ -21,6 +22,7 @@ mod imp {
+         fn default() -> Self {
+             Self {
+                 zoom: Mutex::new(1.0),
++                last_pts: Mutex::new(None),
+                 crop: OnceLock::new(),
+             }
+         }
+@@ -80,6 +82,7 @@ mod imp {
+         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+             let result = self.parent_change_state(transition)?;
+             if transition == gst::StateChange::PausedToReady {
++                self.reset_timestamps();
+                 // A subsequent input can be smaller than the previous crop.
+                 // Start negotiation uncropped, then restore zoom from new caps.
+                 if let Some(crop) = self.crop.get() {
+@@ -97,6 +100,27 @@ mod imp {
+     impl BinImpl for NativeZoomSource {}
+ 
+     impl NativeZoomSource {
++        pub fn reset_timestamps(&self) {
++            *self.last_pts.lock().unwrap() = None;
++        }
++
++        pub fn accept_timestamp(&self, pts: Option<gst::ClockTime>) -> bool {
++            let Some(pts) = pts else {
++                // Do not invent timestamps for sources that omit them.
++                return true;
++            };
++            let mut last = self.last_pts.lock().unwrap();
++            if last.is_some_and(|last| pts <= last) {
++                // A live source can deliver a stale frame during renegotiation.
++                // Passing it to an encoder can make the parser remove its PTS,
++                // which breaks MP4 muxing. Retain the newest accepted timestamp
++                // and drop the old frame before crop/scale can alter it.
++                return false;
++            }
++            *last = Some(pts);
++            true
++        }
++
+         pub fn update_crop(&self) {
+             let Some(crop) = self.crop.get() else {
+                 return;
+@@ -139,14 +163,32 @@ impl NativeZoomSource {
+         self.imp().crop.set(crop.clone()).unwrap();
+         let sink = crop.static_pad("sink").unwrap();
+         sink.add_probe(
+-            gst::PadProbeType::BUFFER,
++            gst::PadProbeType::BUFFER
++                | gst::PadProbeType::EVENT_DOWNSTREAM
++                | gst::PadProbeType::EVENT_FLUSH,
+             glib::clone!(
+                 #[weak(rename_to = source)]
+                 self,
+                 #[upgrade_or]
+                 gst::PadProbeReturn::Ok,
+-                move |_, _| {
+-                    source.imp().update_crop();
++                move |_, info| {
++                    if let Some(buffer) = info.buffer() {
++                        if !source.imp().accept_timestamp(buffer.pts()) {
++                            return gst::PadProbeReturn::Drop;
++                        }
++                        source.imp().update_crop();
++                    } else if let Some(event) = info.event() {
++                        if matches!(
++                            event.view(),
++                            gst::EventView::StreamStart(_)
++                                | gst::EventView::Segment(_)
++                                | gst::EventView::FlushStop(_)
++                        ) {
++                            // A new stream/timeline can legitimately restart at
++                            // zero. CAPS changes during zoom cannot.
++                            source.imp().reset_timestamps();
++                        }
++                    }
+                     gst::PadProbeReturn::Ok
+                 },
+             ),
+@@ -162,3 +204,167 @@ impl NativeZoomSource {
+         self.imp().update_crop();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn live_frames_keep_increasing_timestamps_across_restarts() {
++        gst::init().unwrap();
++        let pipeline = gst::Pipeline::new();
++        let native = NativeZoomSource::new();
++        let source = gst::ElementFactory::make("appsrc")
++            .property("format", gst::Format::Time)
++            .property("is-live", true)
++            .property("handle-segment-change", true)
++            .build()
++            .unwrap();
++        let crop = gst::ElementFactory::make("videocrop").build().unwrap();
++        native.add_many([&source, &crop]).unwrap();
++        source.link(&crop).unwrap();
++        native.attach_crop(&crop);
++        native
++            .add_pad(&gst::GhostPad::with_target(&crop.static_pad("src").unwrap()).unwrap())
++            .unwrap();
++        let sink = gst::ElementFactory::make("appsink")
++            .property("sync", false)
++            .build()
++            .unwrap();
++        pipeline.add_many([native.upcast_ref(), &sink]).unwrap();
++        native.link(&sink).unwrap();
++        for _ in 0..2 {
++            pipeline.set_state(gst::State::Playing).unwrap();
++            for base in [0, 1_000] {
++                let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
++                segment.set_base(gst::ClockTime::from_mseconds(base));
++                // Changing CAPS must not admit an old frame. A new segment or
++                // pipeline restart must admit timestamps starting at zero.
++                for (index, ms) in [
++                    Some(0),
++                    Some(100),
++                    None,
++                    Some(200),
++                    Some(100),
++                    Some(200),
++                    Some(300),
++                ]
++                .into_iter()
++                .enumerate()
++                {
++                    let width = if index % 2 == 0 { 64 } else { 80 };
++                    let caps = gst::Caps::builder("video/x-raw")
++                        .field("format", "RGB")
++                        .field("width", width as i32)
++                        .field("height", 48_i32)
++                        .field("framerate", gst::Fraction::new(0, 1))
++                        .build();
++                    let mut buffer = gst::Buffer::with_size(width * 48 * 3).unwrap();
++                    buffer
++                        .get_mut()
++                        .unwrap()
++                        .set_pts(ms.map(gst::ClockTime::from_mseconds));
++                    let sample = gst::Sample::builder()
++                        .buffer(&buffer)
++                        .caps(&caps)
++                        .segment(&segment)
++                        .build();
++                    assert_eq!(
++                        source.emit_by_name::<gst::FlowReturn>("push-sample", &[&sample]),
++                        gst::FlowReturn::Ok
++                    );
++                }
++            }
++            source.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
++            let mut timestamps = Vec::new();
++            while let Some(sample) =
++                sink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&2_000_000_000_u64])
++            {
++                timestamps.push(sample.buffer().unwrap().pts().map(|pts| pts.mseconds()));
++            }
++            let eos = sink.property::<bool>("eos");
++            pipeline.set_state(gst::State::Null).unwrap();
++            assert!(pipeline.state(Some(gst::ClockTime::SECOND)).0.is_ok());
++            assert!(eos);
++            assert_eq!(
++                timestamps,
++                [Some(0), Some(100), None, Some(200), Some(300)].repeat(2)
++            );
++        }
++    }
++
++    #[test]
++    fn stale_camera_frames_do_not_break_mp4_recording() {
++        gst::init().unwrap();
++        let pipeline = gst::Pipeline::new();
++        let native = NativeZoomSource::new();
++        let source = gst::ElementFactory::make("appsrc")
++            .property("format", gst::Format::Time)
++            .property("is-live", true)
++            .property(
++                "caps",
++                "video/x-raw,format=I420,width=64,height=48,framerate=10/1"
++                    .parse::<gst::Caps>()
++                    .unwrap(),
++            )
++            .build()
++            .unwrap();
++        let crop = gst::ElementFactory::make("videocrop").build().unwrap();
++        native.add_many([&source, &crop]).unwrap();
++        source.link(&crop).unwrap();
++        native.attach_crop(&crop);
++        native
++            .add_pad(&gst::GhostPad::with_target(&crop.static_pad("src").unwrap()).unwrap())
++            .unwrap();
++        let recording = gst::parse::bin_from_description(
++            "openh264enc name=encoder ! h264parse ! mp4mux ! fakesink sync=false",
++            true,
++        )
++        .unwrap();
++        let encoded = std::sync::Arc::new(Mutex::new(Vec::new()));
++        let received = encoded.clone();
++        recording
++            .by_name("encoder")
++            .unwrap()
++            .static_pad("src")
++            .unwrap()
++            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
++                received.lock().unwrap().push(info.buffer().unwrap().pts());
++                gst::PadProbeReturn::Ok
++            });
++        pipeline
++            .add_many([native.upcast_ref::<gst::Element>(), recording.upcast_ref()])
++            .unwrap();
++        native.link(&recording).unwrap();
++        pipeline.set_state(gst::State::Playing).unwrap();
++        for ms in [0, 100, 200, 100, 200, 300] {
++            let mut buffer = gst::Buffer::with_size(64 * 48 * 3 / 2).unwrap();
++            let data = buffer.get_mut().unwrap();
++            data.set_pts(gst::ClockTime::from_mseconds(ms));
++            data.set_duration(gst::ClockTime::from_mseconds(100));
++            data.map_writable().unwrap().as_mut_slice().fill(128);
++            assert_eq!(
++                source.emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer]),
++                gst::FlowReturn::Ok
++            );
++        }
++        source.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
++        let result = pipeline.bus().unwrap().timed_pop_filtered(
++            gst::ClockTime::from_seconds(5),
++            &[gst::MessageType::Error, gst::MessageType::Eos],
++        );
++        pipeline.set_state(gst::State::Null).unwrap();
++        assert!(pipeline.state(Some(gst::ClockTime::SECOND)).0.is_ok());
++        assert!(
++            matches!(
++                result.as_ref().map(|message| message.view()),
++                Some(gst::MessageView::Eos(_))
++            ),
++            "{result:?}"
++        );
++        assert_eq!(
++            *encoded.lock().unwrap(),
++            [0, 100, 200, 300].map(|ms| Some(gst::ClockTime::from_mseconds(ms)))
++        );
++    }
++}
+-- 
+2.55.0
+

@@ -1,0 +1,81 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] lockscreen: expose optional touch wake and pocket policy
+
+Offer the gesture choice when the supporting service schema is installed.
+Keep this device capability optional on other mobile platforms.
+
+--- a/src/ms-lockscreen-panel.c
++++ b/src/ms-lockscreen-panel.c
+@@ -39,6 +39,10 @@
+   AdwSwitchRow    *require_unlock_switch;
+   AdwSwitchRow    *wallpaper_switch;
+   GtkWidget       *lock_delay_adjustment;
++
++  GtkWidget       *touch_wake_group;
++  AdwComboRow     *touch_wake_mode;
++  AdwSwitchRow    *pocket_detection;
+ 
+   AdwToastOverlay *toast_overlay;
+   AdwToast        *toast;
+@@ -120,6 +124,9 @@
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, shuffle_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, toast_overlay);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, wallpaper_switch);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, touch_wake_group);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, touch_wake_mode);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, pocket_detection);
+ 
+   gtk_widget_class_bind_template_callback (widget_class, on_select_wallpaper_clicked);
+ }
+@@ -139,6 +146,15 @@
+                                    G_OBJECT (self->require_unlock_switch), "active",
+                                    G_SETTINGS_BIND_DEFAULT);
+   gtk_widget_set_visible (GTK_WIDGET (self->require_unlock_switch), found);
++
++  found = ms_schema_bind_property ("mobi.phosh.touch-wake", "mode",
++                                   G_OBJECT (self->touch_wake_mode), "selected",
++                                   G_SETTINGS_BIND_DEFAULT);
++  if (found)
++    found = ms_schema_bind_property ("mobi.phosh.touch-wake", "pocket-detection",
++                                     G_OBJECT (self->pocket_detection), "active",
++                                     G_SETTINGS_BIND_DEFAULT);
++  gtk_widget_set_visible (self->touch_wake_group, found);
+ 
+   self->screensaver_settings = g_settings_new (SCREENSAVER_SCHEMA_ID);
+   g_settings_bind_with_mapping (self->screensaver_settings,
+--- a/src/ui/ms-lockscreen-panel.ui
++++ b/src/ui/ms-lockscreen-panel.ui
+@@ -44,6 +44,33 @@
+                       </object>
+                     </child>
+ 
++                  </object>
++                </child>
++
++                <child>
++                  <object class="AdwPreferencesGroup" id="touch_wake_group">
++                    <property name="title" translatable="yes">Waking the screen</property>
++                    <property name="visible">False</property>
++                    <child>
++                      <object class="AdwComboRow" id="touch_wake_mode">
++                        <property name="title" translatable="yes">Wake on touch</property>
++                        <property name="model">
++                          <object class="GtkStringList">
++                            <items>
++                              <item translatable="yes">Off</item>
++                              <item translatable="yes">Single tap</item>
++                              <item translatable="yes">Double tap</item>
++                            </items>
++                          </object>
++                        </property>
++                      </object>
++                    </child>
++                    <child>
++                      <object class="AdwSwitchRow" id="pocket_detection">
++                        <property name="title" translatable="yes">Pocket detection</property>
++                        <property name="subtitle" translatable="yes">Ignore taps while the top of the phone is covered</property>
++                      </object>
++                    </child>
+                   </object>
+                 </child>
+ 

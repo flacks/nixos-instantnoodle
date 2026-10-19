@@ -1,0 +1,153 @@
+From: Jean <jean@4ray.co>
+Subject: [PATCH] hexagonrpcd: support file positions for AudioPD configuration
+
+AudioPD queries its file position while parsing adsp_avs_config.acdb.
+Implement apps_std method 8 using a non-mutating mapped-file position
+query, rejecting offsets outside the signed 32-bit wire ABI.
+
+Keep fseek offsets signed and validate whence before indexing its table.
+Use off_t for the host seek result to avoid truncating large positions.
+
+--- a/hexagonrpcd/interfaces/apps_std.def
++++ b/hexagonrpcd/interfaces/apps_std.def
+@@ -28,6 +28,7 @@
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(2, apps_std_fflush, 8, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(3, apps_std_fclose, 1, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(4, apps_std_fread, 1, 0, 2, 1)
++HEXAGONRPC_DEFINE_REMOTE_METHOD(8, apps_std_ftell, 1, 0, 1, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(9, apps_std_fseek, 3, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(19, apps_std_fopen_with_env, 0, 4, 1, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(26, apps_std_opendir, 0, 1, 2, 0)
+--- a/hexagonrpcd/hexagonfs.h
++++ b/hexagonrpcd/hexagonfs.h
+@@ -42,6 +42,7 @@
+ 	ssize_t (*read)(struct hexagonfs_fd *fd, size_t size, void *ptr);
+ 	int (*stat)(struct hexagonfs_fd *fd, struct stat *stats);
+ 	int (*seek)(struct hexagonfs_fd *fd, off_t off, int whence);
++	off_t (*tell)(struct hexagonfs_fd *fd);
+ };
+ 
+ struct hexagonfs_dirent {
+@@ -74,6 +75,7 @@
+ int hexagonfs_close(struct hexagonfs_fd **fds, int fileno);
+ 
+ int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats);
++off_t hexagonfs_tell(struct hexagonfs_fd **fds, int fileno);
+ int hexagonfs_lseek(struct hexagonfs_fd **fds, int fileno, off_t pos, int whence);
+ int hexagonfs_readdir(struct hexagonfs_fd **fds, int fileno, size_t size, char *name);
+ ssize_t hexagonfs_read(struct hexagonfs_fd **fds, int fileno, size_t size, void *ptr);
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -210,6 +210,22 @@
+ 	return 0;
+ }
+ 
++off_t hexagonfs_tell(struct hexagonfs_fd **fds, int fileno)
++{
++	struct hexagonfs_fd *fd;
++
++	if (fileno < 0 || fileno >= HEXAGONFS_MAX_FD)
++		return -EBADF;
++
++	fd = fds[fileno];
++	if (fd == NULL)
++		return -EBADF;
++	if (fd->ops->tell == NULL)
++		return -ENOSYS;
++
++	return fd->ops->tell(fd);
++}
++
+ int hexagonfs_lseek(struct hexagonfs_fd **fds, int fileno, off_t off, int whence)
+ {
+ 	struct hexagonfs_fd *fd;
+--- a/hexagonrpcd/hexagonfs_mapped.c
++++ b/hexagonrpcd/hexagonfs_mapped.c
+@@ -167,10 +167,18 @@
+ 	return 0;
+ }
+ 
++static off_t mapped_tell(struct hexagonfs_fd *fd)
++{
++	struct mapped_ctx *ctx = fd->data;
++	off_t pos = lseek(ctx->fd, 0, SEEK_CUR);
++
++	return pos == (off_t)-1 ? -errno : pos;
++}
++
+ static int mapped_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+ {
+ 	struct mapped_ctx *ctx = fd->data;
+-	int ret;
++	off_t ret;
+ 
+ 	ret = lseek(ctx->fd, off, whence);
+ 	if (ret == -1)
+@@ -329,6 +337,7 @@
+ 	.read = mapped_read,
+ 	.readdir = mapped_readdir,
+ 	.seek = mapped_seek,
++	.tell = mapped_tell,
+ 	.stat = mapped_stat,
+ };
+ 
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -120,6 +120,27 @@
+ 	return 0;
+ }
+ 
++static uint32_t apps_std_ftell(void *data,
++			       const struct fastrpc_io_buffer *inbufs,
++			       struct fastrpc_io_buffer *outbufs)
++{
++	struct apps_std_ctx *ctx = data;
++	const uint32_t *fd = inbufs[0].p;
++	int32_t *out = outbufs[0].p;
++	off_t pos;
++
++	*out = 0;
++	if (*fd >= HEXAGONFS_MAX_FD)
++		return AEE_EBADPARM;
++
++	pos = hexagonfs_tell(ctx->fds, *fd);
++	if (pos < 0 || pos > INT32_MAX)
++		return AEE_EFAILED;
++
++	*out = pos;
++	return 0;
++}
++
+ static uint32_t apps_std_fseek(void *data,
+ 			       const struct fastrpc_io_buffer *inbufs,
+ 			       struct fastrpc_io_buffer *outbufs)
+@@ -127,11 +148,16 @@
+ 	struct apps_std_ctx *ctx = data;
+ 	const struct {
+ 		uint32_t fd;
+-		uint32_t pos;
++		int32_t pos;
+ 		uint32_t whence;
+ 	} *first_in = inbufs[0].p;
+ 	int ret;
+ 	int whence;
++
++	if (first_in->fd >= HEXAGONFS_MAX_FD ||
++	    first_in->whence >= sizeof(apps_std_whence_table) /
++				 sizeof(apps_std_whence_table[0]))
++		return AEE_EBADPARM;
+ 
+ 	whence = apps_std_whence_table[first_in->whence];
+ 
+@@ -423,7 +449,10 @@
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+-	{ .def = NULL, .impl = NULL, },
++	{
++		.def = &apps_std_ftell_def,
++		.impl = apps_std_ftell,
++	},
+ 	{
+ 		.def = &apps_std_fseek_def,
+ 		.impl = apps_std_fseek,

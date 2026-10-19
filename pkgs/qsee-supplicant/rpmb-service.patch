@@ -1,0 +1,376 @@
+--- a/Makefile
++++ b/Makefile
+@@ -3,7 +3,7 @@
+ CFLAGS ?= -O2 -g
+ CFLAGS += -std=c11 -Wall -Wextra -Werror
+ 
+-COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c
++COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c src/rpmb.c
+ NOTIFY = src/notify.c
+ APP_ACQUIRE = src/app_acquire.c
+ THREAD_LIBS = -pthread
+@@ -16,7 +16,7 @@
+ DESTDIR ?=
+ 
+ .PHONY: all check clean install install-bin install-doc install-openrc install-systemd
+-all: qsee-supplicant qsee-app-loader
++all: qsee-supplicant qsee-app-loader qsee-rpmb-check
+ 
+ qsee-supplicant: src/main.c src/transport_qseecom.c $(COMMON) $(NOTIFY)
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(THREAD_LIBS) $(LDLIBS)
+@@ -33,21 +33,29 @@
+ test-app-acquire: tests/test_app_acquire.c $(APP_ACQUIRE)
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+ 
++qsee-rpmb-check: src/rpmb-check.c src/rpmb.c
++	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
++
++test-rpmb: tests/test_rpmb.c
++	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -fsanitize=undefined -fno-sanitize-recover=all $(LDFLAGS) -o $@ $^ $(LDLIBS)
++
+ test-main: tests/test_main.c
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+ 
+-check: test-protocol test-notify test-app-acquire test-main
++check: test-protocol test-notify test-app-acquire test-main test-rpmb
+ 	./test-protocol
+ 	./test-notify
+ 	./test-app-acquire
+ 	./test-main
++	./test-rpmb
+ 
+ install: install-bin install-systemd install-openrc install-doc
+ 
+-install-bin: qsee-supplicant qsee-app-loader
++install-bin: qsee-supplicant qsee-app-loader qsee-rpmb-check
+ 	install -d $(DESTDIR)$(SBINDIR)
+ 	install -m 0755 qsee-supplicant $(DESTDIR)$(SBINDIR)/qsee-supplicant
+ 	install -m 0755 qsee-app-loader $(DESTDIR)$(SBINDIR)/qsee-app-loader
++	install -m 0755 qsee-rpmb-check $(DESTDIR)$(SBINDIR)/qsee-rpmb-check
+ 
+ install-systemd:
+ 	install -d $(DESTDIR)$(UNITDIR)
+--- a/tests/test_main.c
++++ b/tests/test_main.c
+@@ -13,39 +13,130 @@
+ #undef main
+ static unsigned attempts, sleeps, closes, opens;
+ static int mode;
++static unsigned int rpmb_opens, rpmb_closes;
++const struct qs_service qs_rpmb_service = { .id = QS_RPMB_SERVICE_ID };
++int qs_rpmb_open(struct qs_rpmb *r, const char *path)
++{
++	assert(!strcmp(path, "/dev/test-rpmb"));
++	rpmb_opens++;
++	if (mode == 4)
++		return -ENODEV;
++	r->fd = 9;
++	return 0;
++}
++void qs_rpmb_close(struct qs_rpmb *r)
++{
++	if (r->fd >= 0) {
++		assert(r->fd == 9);
++		rpmb_closes++;
++		r->fd = -1;
++	}
++}
++
+ const struct qs_service qs_builtin_services[] = { { .id = 10 } };
+ const size_t qs_builtin_service_count = 1;
+ int qs_store_open(struct qs_store *s, const char *path, uint32_t fm, uint32_t dm)
+ {
+- assert(!strcmp(path,"/isolated") && fm==0600 && dm==0700);s->root_fd=7;opens++;return 0;
++	assert(!strcmp(path, "/isolated") && fm == 0600 && dm == 0700);
++	s->root_fd = 7;
++	opens++;
++	return 0;
+ }
+-void qs_store_close(struct qs_store *s) { assert(s->root_fd==7);closes++; }
+-int qs_notify(const char *state) { assert(strstr(state,"READY=1"));return 0; }
+-unsigned test_sleep(unsigned seconds) { assert(seconds==1);sleeps++;return 0; }
+-static int serve(struct qs_store *s,const struct qs_service *services,size_t count,
+- volatile sig_atomic_t *stop,void (*ready)(void *),void *data)
++void qs_store_close(struct qs_store *s)
+ {
+- assert(s->root_fd==7 && services==qs_builtin_services && count==1);attempts++;
+- if(mode==1) {ready(data);return 0;}
+- if(mode==2 && attempts==2) return 0;
+- if(mode==3) {*stop=1;return 0;}
+- errno=EIO;return -1;
++	assert(s->root_fd == 7);
++	closes++;
+ }
+-const struct qs_transport qs_qseecom_transport={.name="fake",.serve=serve};
+-static void reset(void) {attempts=sleeps=closes=opens=0;stopping=0;mode=0;}
++int qs_notify(const char *state)
++{
++	assert(strstr(state, "READY=1"));
++	return 0;
++}
++unsigned test_sleep(unsigned seconds)
++{
++	assert(seconds == 1);
++	sleeps++;
++	return 0;
++}
++static int serve(struct qs_store *s, const struct qs_service *services, size_t count,
++		 volatile sig_atomic_t *stop, void (*ready)(void *), void *data)
++{
++	assert(s->root_fd == 7);
++	if (rpmb_opens)
++		assert(count == 2 && services[1].id == QS_RPMB_SERVICE_ID && s->rpmb->fd == 9);
++	else
++		assert(services == qs_builtin_services && count == 1);
++	attempts++;
++	if (mode == 1) {
++		ready(data);
++		return 0;
++	}
++	if (mode == 2 && attempts == 2)
++		return 0;
++	if (mode == 3) {
++		*stop = 1;
++		return 0;
++	}
++	errno = EIO;
++	return -1;
++}
++const struct qs_transport qs_qseecom_transport = { .name = "fake", .serve = serve };
++static void reset(void)
++{
++	rpmb_opens = rpmb_closes = attempts = sleeps = closes = opens = 0;
++	stopping = 0;
++	mode = 0;
++}
+ int main(void)
+ {
+- char *once[]={"qsee","--once","--state-dir","/isolated",NULL};
+- char *order[]={"qsee","--state-dir","/isolated","--once",NULL};
+- char *normal[]={"qsee","--state-dir","/isolated",NULL};
+- char *invalid[]={"qsee","--unknown",NULL};
+- char *missing[]={"qsee","--state-dir",NULL};
+- reset();assert(supplicant_main(4,once)==1);assert(attempts==1 && !sleeps && opens==1 && closes==1);
+- reset();assert(supplicant_main(4,order)==1);assert(attempts==1 && !sleeps && closes==1);
+- reset();mode=1;assert(!supplicant_main(4,once));assert(attempts==1 && !sleeps && closes==1);
+- reset();mode=2;assert(!supplicant_main(3,normal));assert(attempts==2 && sleeps==1 && closes==1);
+- reset();mode=3;assert(!supplicant_main(4,once));assert(attempts==1 && !sleeps && closes==1);
+- reset();assert(supplicant_main(2,invalid)==2 && !opens && !attempts);
+- reset();assert(supplicant_main(2,missing)==2 && !opens && !attempts);
+- puts("single-attempt transport and unchanged retry behavior: passed");return 0;
++	char *once[] = { "qsee", "--once", "--state-dir", "/isolated", NULL };
++	char *order[] = { "qsee", "--state-dir", "/isolated", "--once", NULL };
++	char *normal[] = { "qsee", "--state-dir", "/isolated", NULL };
++	char *invalid[] = { "qsee", "--unknown", NULL };
++	char *missing[] = { "qsee", "--state-dir", NULL };
++	reset();
++	assert(supplicant_main(4, once) == 1);
++	assert(attempts == 1 && !sleeps && opens == 1 && closes == 1);
++	reset();
++	assert(supplicant_main(4, order) == 1);
++	assert(attempts == 1 && !sleeps && closes == 1);
++	reset();
++	mode = 1;
++	assert(!supplicant_main(4, once));
++	assert(attempts == 1 && !sleeps && closes == 1);
++	reset();
++	mode = 2;
++	assert(!supplicant_main(3, normal));
++	assert(attempts == 2 && sleeps == 1 && closes == 1);
++	reset();
++	mode = 3;
++	assert(!supplicant_main(4, once));
++	assert(attempts == 1 && !sleeps && closes == 1);
++	reset();
++	assert(supplicant_main(2, invalid) == 2 && !opens && !attempts);
++	reset();
++	assert(supplicant_main(2, missing) == 2 && !opens && !attempts);
++	char *rpmb[] = {
++		"qsee", "--state-dir", "/isolated", "--rpmb-device", "/dev/test-rpmb", NULL
++	};
++	char *duplicate[] = { "qsee",	       "--rpmb-device",	 "/dev/test-rpmb",
++			      "--rpmb-device", "/dev/test-rpmb", NULL };
++	char *no_device[] = { "qsee", "--rpmb-device", NULL };
++	reset();
++	assert(supplicant_main(5, rpmb) == 1);
++	assert(attempts == 1 && !sleeps && rpmb_opens == 1 && rpmb_closes == 1);
++	reset();
++	mode = 1;
++	assert(!supplicant_main(5, rpmb));
++	assert(attempts == 1 && rpmb_closes == 1);
++	reset();
++	mode = 4;
++	assert(supplicant_main(5, rpmb) == 1);
++	assert(!opens && !attempts && !rpmb_closes);
++	reset();
++	assert(supplicant_main(5, duplicate) == 2 && !rpmb_opens && !opens);
++	reset();
++	assert(supplicant_main(2, no_device) == 2 && !rpmb_opens && !opens);
++	puts("single-attempt transport and unchanged retry behavior: passed");
++	return 0;
+ }
+--- a/include/qsee_supplicant.h
++++ b/include/qsee_supplicant.h
+@@ -11,7 +11,10 @@
+ #define QS_FS_BUFFER_SIZE (20u * 1024u)
+ #define QS_GPFS_BUFFER_SIZE (504u * 1024u)
+ 
++struct qs_rpmb;
++
+ struct qs_store {
++	struct qs_rpmb *rpmb;
+ 	int root_fd;
+ 	uint32_t file_mode;
+ 	uint32_t dir_mode;
+@@ -38,6 +41,7 @@
+ void qs_fs_reset(void);
+ int qs_gpfs_dispatch(struct qs_store *store, void *buffer, size_t size);
+ 
++extern const struct qs_service qs_rpmb_service;
+ extern const struct qs_service qs_builtin_services[];
+ extern const size_t qs_builtin_service_count;
+ 
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause
+ #include "qsee_supplicant.h"
+ #include "notify.h"
++#include "rpmb.h"
+ 
+ #include <errno.h>
+ #include <signal.h>
+@@ -10,33 +11,68 @@
+ #include <unistd.h>
+ 
+ static volatile sig_atomic_t stopping;
+-static void stop_handler(int signal_number) { (void)signal_number; stopping = 1; }
++static void stop_handler(int signal_number)
++{
++	(void)signal_number;
++	stopping = 1;
++}
+ static void ready_handler(void *data)
+ {
+ 	unsigned int *delay = data;
+ 
+ 	*delay = 1;
+ 	if (qs_notify("READY=1\nSTATUS=Listener services registered") < 0)
+-		fprintf(stderr, "event=notify_error errno=%d message=\"%s\"\n",
+-			errno, strerror(errno));
++		fprintf(stderr, "event=notify_error errno=%d message=\"%s\"\n", errno,
++			strerror(errno));
+ }
+ 
+ int main(int argc, char **argv)
+ {
+-	const char *state = "/var/lib/qsee-supplicant"; struct qs_store store = { .root_fd = -1 };
++	const char *state = "/var/lib/qsee-supplicant";
++	struct qs_store store = { .root_fd = -1 };
+ 	unsigned int delay = 1;
++	const char *rpmb_path = NULL;
++	struct qs_rpmb rpmb = { .fd = -1 };
++	struct qs_service combined[16];
++	const struct qs_service *services = qs_builtin_services;
++	size_t service_count = qs_builtin_service_count;
+ 	bool once = false;
+ 	int result = 0;
+ 	for (int i = 1; i < argc; i++) {
+-		if (!strcmp(argv[i], "--once")) once = true;
+-		else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) state = argv[++i];
++		if (!strcmp(argv[i], "--once"))
++			once = true;
++		else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc)
++			state = argv[++i];
++		else if (!strcmp(argv[i], "--rpmb-device") && i + 1 < argc && !rpmb_path)
++			rpmb_path = argv[++i];
+ 		else {
+-			fprintf(stderr, "usage: %s [--state-dir PATH] [--once]\n", argv[0]);
++			fprintf(stderr,
++				"usage: %s [--state-dir PATH] [--once] [--rpmb-device DEVICE]\n",
++				argv[0]);
+ 			return 2;
+ 		}
+ 	}
++	if (rpmb_path) {
++		if (service_count >= sizeof(combined) / sizeof(combined[0]))
++			return 2;
++		int ret = qs_rpmb_open(&rpmb, rpmb_path);
++		if (ret) {
++			fprintf(stderr, "event=rpmb_open_error status=%d\n", ret);
++			return 1;
++		}
++		store.rpmb = &rpmb;
++		memcpy(combined, services, service_count * sizeof(combined[0]));
++		combined[service_count++] = qs_rpmb_service;
++		services = combined;
++		/* Transport failure cannot safely replay an authenticated write. */
++		once = true;
++	}
+ 	umask(0077);
+-	if (qs_store_open(&store, state, 0600, 0700)) { perror("state directory"); return 1; }
++	if (qs_store_open(&store, state, 0600, 0700)) {
++		perror("state directory");
++		qs_rpmb_close(&rpmb);
++		return 1;
++	}
+ 	{
+ 		struct sigaction action = { .sa_handler = stop_handler };
+ 		sigemptyset(&action.sa_mask);
+@@ -45,16 +81,25 @@
+ 		sigaction(SIGTERM, &action, NULL);
+ 	}
+ 	while (!stopping) {
+-		fprintf(stderr, "event=transport_start transport=%s state=%s\n", qs_qseecom_transport.name, state);
+-		if (!qs_qseecom_transport.serve(&store, qs_builtin_services,
+-					 qs_builtin_service_count, &stopping,
+-					 ready_handler, &delay)) break;
+-		fprintf(stderr, "event=transport_error transport=%s errno=%d message=\"%s\" retry=%u\n",
++		fprintf(stderr, "event=transport_start transport=%s state=%s\n",
++			qs_qseecom_transport.name, state);
++		if (!qs_qseecom_transport.serve(&store, services, service_count, &stopping,
++						ready_handler, &delay))
++			break;
++		fprintf(stderr,
++			"event=transport_error transport=%s errno=%d message=\"%s\" retry=%u\n",
+ 			qs_qseecom_transport.name, errno, strerror(errno), once ? 0 : delay);
+-		if (once) { result = 1; break; }
+-		for (unsigned int i = 0; i < delay && !stopping; i++) sleep(1);
+-		if (delay < 30) delay *= 2;
++		if (once) {
++			result = 1;
++			break;
++		}
++		for (unsigned int i = 0; i < delay && !stopping; i++)
++			sleep(1);
++		if (delay < 30)
++			delay *= 2;
+ 	}
+ 	qs_store_close(&store);
+-	fprintf(stderr, "event=shutdown\n"); return result;
++	qs_rpmb_close(&rpmb);
++	fprintf(stderr, "event=shutdown\n");
++	return result;
+ }
+--- a/src/services.c
++++ b/src/services.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause
+ #include "qsee_supplicant.h"
++#include "rpmb.h"
+ 
+ const struct qs_service qs_builtin_services[] = {
+ 	{ QS_FS_SERVICE_ID, QS_FS_BUFFER_SIZE, qs_fs_dispatch, qs_fs_reset },
+@@ -8,3 +9,12 @@
+ 
+ const size_t qs_builtin_service_count =
+ 	sizeof(qs_builtin_services) / sizeof(qs_builtin_services[0]);
++
++static int rpmb_dispatch(struct qs_store *store, void *buffer, size_t size)
++{
++	return qs_rpmb_dispatch(store->rpmb, buffer, size);
++}
++
++const struct qs_service qs_rpmb_service = {
++	QS_RPMB_SERVICE_ID, QS_RPMB_BUFFER_SIZE, rpmb_dispatch, NULL,
++};

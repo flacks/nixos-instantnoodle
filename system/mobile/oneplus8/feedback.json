@@ -1,0 +1,47 @@
+{
+  "name": "oneplus8",
+  "parent-name": "default",
+  "profiles": [
+    {
+      "name": "quiet",
+      "feedbacks": [
+        {
+          "event-name": "key-pressed",
+          "type": "VibraPattern",
+          "magnitudes": [1.0],
+          "durations": [35]
+        },
+        {
+          "event-name": "phone-incoming-call",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0, 0.0],
+          "durations": [250, 250, 250, 1000]
+        },
+        {
+          "event-name": "notification-new-generic",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0],
+          "durations": [150, 200, 150]
+        },
+        {
+          "event-name": "message-new-instant",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0],
+          "durations": [150, 200, 150]
+        },
+        {
+          "event-name": "message-new-sms",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0],
+          "durations": [200, 150, 200]
+        },
+        {
+          "event-name": "message-new-email",
+          "type": "VibraPattern",
+          "magnitudes": [1.0, 0.0, 1.0],
+          "durations": [150, 200, 150]
+        }
+      ]
+    }
+  ]
+}

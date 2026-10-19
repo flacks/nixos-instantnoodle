@@ -1,0 +1,80 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] base-manager: discard vanished or reused udev ports before probing
+
+GUdev events retain their properties after a short-lived RMNET link is
+removed. Reading its lower_* sysfs links then yields no lower device, so
+the queued add is mistaken for a new physical port and tears down the
+working modem. A reused interface name can likewise refer to a different
+link by the time the old event is handled.
+
+Validate existence and net interface identity after wrapping the kernel
+device, before publishing live events or idle scan results. Keep remove
+events unconditional so existing ports can still be released.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/src/mm-base-manager.c
++++ b/src/mm-base-manager.c
+@@ -34,6 +34,7 @@
+ # include "mm-qrtr-bus-watcher.h"
+ #endif
+ #if defined WITH_UDEV
++# include <net/if.h>
+ # include "mm-kernel-device-udev.h"
+ #endif
+ #include "mm-kernel-device-generic.h"
+@@ -703,6 +704,31 @@
+ 
+ #if defined WITH_UDEV
+ 
++static gboolean
++udev_device_is_current (GUdevDevice *device)
++{
++    const gchar *sysfs_path;
++
++    /* GUdev retains the event's properties after sysfs has disappeared. A
++     * short-lived net link can then lose its lower device and incorrectly
++     * enter physical port probing. Check after constructing the kernel device,
++     * which reads the live lower_* links, before publishing it to the manager. */
++    sysfs_path = g_udev_device_get_sysfs_path (device);
++    if (!sysfs_path || !g_file_test (sysfs_path, G_FILE_TEST_IS_DIR))
++        return FALSE;
++
++    /* RMNET names may also be reused before a queued event is dispatched. */
++    if (g_strcmp0 (g_udev_device_get_subsystem (device), "net") == 0) {
++        guint64 event_index;
++
++        event_index = g_udev_device_get_property_as_uint64 (device, "IFINDEX");
++        if (event_index && event_index != if_nametoindex (g_udev_device_get_name (device)))
++            return FALSE;
++    }
++
++    return TRUE;
++}
++
+ static void
+ handle_uevent (MMBaseManager *self,
+                const gchar   *action,
+@@ -723,6 +749,10 @@
+         g_autoptr(MMKernelDevice) kernel_device = NULL;
+ 
+         kernel_device = mm_kernel_device_udev_new (self->priv->udev, device);
++        if (!udev_device_is_current (device)) {
++            mm_obj_dbg (self, "ignoring stale %s event for %s/%s", action, subsystem, name);
++            return;
++        }
+         device_added (self, kernel_device, TRUE, FALSE);
+         return;
+     }
+@@ -754,7 +784,10 @@
+         g_autoptr(MMKernelDevice) kernel_device = NULL;
+ 
+         kernel_device = mm_kernel_device_udev_new (ctx->self->priv->udev, ctx->device);
+-        device_added (ctx->self, kernel_device, FALSE, ctx->manual_scan);
++        if (udev_device_is_current (ctx->device))
++            device_added (ctx->self, kernel_device, FALSE, ctx->manual_scan);
++        else
++            mm_obj_dbg (ctx->self, "ignoring stale scan for %s/%s", subsystem, name);
+     }
+ 
+     g_object_unref (ctx->self);

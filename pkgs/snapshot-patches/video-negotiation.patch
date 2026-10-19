@@ -1,0 +1,62 @@
+From f1cd9c8a3c0ad8daef8c25bd42d683cd6b32a4e8 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 09:21:31 -0400
+Subject: [PATCH] aperture: retain the negotiated camera format while recording
+
+Limit the source caps to the current preview format before starting video.
+Querying every advertised still mode through the video converters stalls
+frame delivery after the first encoded frame on cameras with many modes.
+
+Restore the advertised modes before taking a still so full-resolution
+photos continue to work. Camera switching also resets the source caps.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ aperture/src/viewfinder.rs | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 709eeeb..a70b7c8 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -607,6 +607,14 @@ impl Viewfinder {
+ 
+         self.set_tags();
+ 
++        // A recording fixes the source to its negotiated preview format.
++        // Restore the advertised modes so a still can request its full size.
++        if let Some(camera) = self.camera()
++            && let Some(capsfilter) = imp.capsfilter.borrow().as_ref()
++        {
++            capsfilter.set_property("caps", camera.best_caps());
++        }
++
+         let camerabin = imp.camerabin();
+         camerabin.set_property_from_str("mode", "mode-image");
+         camerabin.set_property("location", location.as_ref().display().to_string());
+@@ -646,6 +654,22 @@ impl Viewfinder {
+             self.notify_is_recording();
+         };
+ 
++        // Recording uses the preview format already selected by negotiation.
++        // Querying all still modes through the recording converters can stall
++        // frame delivery for several seconds after the first encoded frame.
++        if let Some(capsfilter) = imp.capsfilter.borrow().as_ref()
++            && let Some(caps) = imp
++                .camera_element
++                .borrow()
++                .as_ref()
++                .and_then(|source| source.static_pad("src"))
++                .and_then(|pad| pad.current_caps())
++                .filter(|caps| caps.is_fixed())
++        {
++            log::debug!("Recording with negotiated camera caps: {caps}");
++            capsfilter.set_property("caps", caps);
++        }
++
+         let camerabin = imp.camerabin();
+         camerabin.set_property_from_str("mode", "mode-video");
+         camerabin.set_property("location", location.as_ref().display().to_string());
+-- 
+2.55.0
+

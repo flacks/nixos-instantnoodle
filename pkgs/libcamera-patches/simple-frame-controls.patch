@@ -1,0 +1,125 @@
+From d3095d84295b64a1579e260409cbc27468631cc8 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 08:36:29 -0400
+Subject: [PATCH] pipeline: simple: preserve sensor controls with each captured
+ frame
+
+Do not index delayed controls with a request sequence after software ISP
+processing. The request and hardware sequences can diverge, and
+asynchronous processing can outlive the history. Save the controls when
+the raw buffer arrives.
+
+On pipelines without frame-start events, the delayed history is never
+advanced by applyControls(). Read the directly applied sensor controls
+instead; timing remains approximate, as in the existing fallback. This
+avoids uninitialised control values when stopping a full-resolution
+stream drains multiple pending statistics callbacks.
+
+Validate control types before IPA access and complete requests without
+fabricated metadata if sensor control retrieval fails.
+
+Reproduced on SM8250 CAMSS / IMX586: 320x240 preview to 3992x3000 still
+capture aborts WirePlumber in ControlValue::get<int32_t>().
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ src/ipa/simple/soft_simple.cpp           | 16 ++++++-----
+ src/libcamera/pipeline/simple/simple.cpp | 34 ++++++++++++++++++++++--
+ 2 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 6bef597..970a56c 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -299,6 +299,15 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 				 [[maybe_unused]] const uint32_t bufferId,
+ 				 const ControlList &sensorControls)
+ {
++	/* Validate controls before reading them, including uninitialised values. */
++	if (sensorControls.get(V4L2_CID_EXPOSURE).type() != ControlTypeInteger32 ||
++	    sensorControls.get(V4L2_CID_ANALOGUE_GAIN).type() != ControlTypeInteger32) {
++		LOG(IPASoft, Error) << "Invalid sensor controls for frame " << frame;
++		/* Complete the request without inventing exposure metadata. */
++		metadataReady.emit(frame, ControlList(controls::controls));
++		return;
++	}
++
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+ 
+ 	frameContext.sensor.exposure =
+@@ -311,13 +320,6 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 	metadataReady.emit(frame, metadata);
+ 
+-	/* Sanity check */
+-	if (!sensorControls.contains(V4L2_CID_EXPOSURE) ||
+-	    !sensorControls.contains(V4L2_CID_ANALOGUE_GAIN)) {
+-		LOG(IPASoft, Error) << "Control(s) missing";
+-		return;
+-	}
+-
+ 	ControlList ctrls(sensorInfoMap_);
+ 
+ 	auto &againNew = frameContext.sensor.gain;
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4a0b9f5..efe2961 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -198,6 +198,7 @@ struct SimpleFrameInfo {
+ 	Request *request;
+ 	bool metadataRequired;
+ 	bool metadataProcessed;
++	ControlList sensorControls;
+ };
+ 
+ class SimpleFrames
+@@ -943,6 +944,32 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 		request->_d()->metadata().set(controls::SensorTimestamp,
+ 					      buffer->metadata().timestamp);
+ 
++	if (request && useConversion_ && swIsp_) {
++		SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++		ASSERT(info);
++
++		/*
++		 * Preserve controls with the captured frame, before asynchronous
++		 * processing can outlive the delayed-control history. Hardware
++		 * frame sequences and request sequences need not match.
++		 */
++		if (frameStartEmitter_) {
++			info->sensorControls =
++				delayedCtrls_->get(buffer->metadata().sequence);
++		} else {
++			/*
++			 * Without frame-start events the history is not advanced.
++			 * Read back the directly applied controls instead. Their
++			 * association with this frame remains approximate.
++			 */
++			constexpr uint32_t ids[] = {
++				V4L2_CID_EXPOSURE,
++				V4L2_CID_ANALOGUE_GAIN,
++			};
++			info->sensorControls = sensor_->getControls(ids);
++		}
++	}
++
+ 	/*
+ 	 * Queue the captured and the request buffer to the converter or Software
+ 	 * ISP if format conversion is needed. If there's no queued request, just
+@@ -1026,8 +1053,11 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ {
+-	swIsp_->processStats(frame, bufferId,
+-			     delayedCtrls_->get(frame));
++	SimpleFrameInfo *info = frameInfo_.find(frame);
++	if (!info)
++		return;
++
++	swIsp_->processStats(frame, bufferId, info->sensorControls);
+ }
+ 
+ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata)
+-- 
+2.55.0
+

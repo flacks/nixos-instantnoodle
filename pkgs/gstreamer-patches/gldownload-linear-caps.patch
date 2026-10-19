@@ -1,0 +1,126 @@
+From 8b3fc6a6579c2e29642d00cb89c95ef90ad32fae Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 16:28:45 -0400
+Subject: [PATCH] gldownload: query fixed linear DMA formats before context
+ creation
+
+A downstream DMA consumer can be queried while its source bin is being constructed. Returning empty caps without a GL context prevents camerabin from linking its internal crop. Translate known fixed linear layouts before READY, and retain renderer validation after context creation. Reject unknown and tiled formats.
+
+Add a NULL-state query regression for RGBA/BGRA and unsupported layouts.
+---
+ ext/gl/gstgldownloadelement.c   | 28 +++++++++++++++---
+ tests/check/elements/glfilter.c | 52 +++++++++++++++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/ext/gl/gstgldownloadelement.c b/ext/gl/gstgldownloadelement.c
+index f11c66e..1dec327 100644
+--- a/ext/gl/gstgldownloadelement.c
++++ b/ext/gl/gstgldownloadelement.c
+@@ -959,10 +959,30 @@ _convert_dma_drm (GstGLContext * context, GstStructure * s)
+     const GValue *drmval = gst_structure_get_value (s, "drm-format");
+     GValue newfmtval = G_VALUE_INIT;
+ 
+-    if (context && gst_gl_dma_buf_transform_drm_formats_to_gst_formats (context,
+-            drmval,
+-            GST_GL_DRM_FORMAT_INCLUDE_EMULATED |
+-            GST_GL_DRM_FORMAT_DIRECT_IMPORT, &newfmtval)) {
++    gboolean transformed = FALSE;
++
++    if (context) {
++      transformed = gst_gl_dma_buf_transform_drm_formats_to_gst_formats (context,
++          drmval, GST_GL_DRM_FORMAT_INCLUDE_EMULATED |
++          GST_GL_DRM_FORMAT_DIRECT_IMPORT, &newfmtval);
++    } else if (drmval && G_VALUE_HOLDS_STRING (drmval)) {
++      guint64 modifier = G_MAXUINT64;
++      guint32 fourcc = gst_video_dma_drm_fourcc_from_string (
++          g_value_get_string (drmval), &modifier);
++      GstVideoFormat format = fourcc ?
++          gst_video_dma_drm_fourcc_to_format (fourcc) : GST_VIDEO_FORMAT_UNKNOWN;
++
++      /* A fixed linear format has a known byte layout even before READY.
++       * Querying a downstream DMA consumer must not prevent the surrounding
++       * source bin from being linked. Once a context exists, validate against
++       * the renderer as usual. Do not guess about tiled or unknown layouts. */
++      if (modifier == 0 && format != GST_VIDEO_FORMAT_UNKNOWN) {
++        g_value_init (&newfmtval, G_TYPE_STRING);
++        g_value_set_string (&newfmtval, gst_video_format_to_string (format));
++        transformed = TRUE;
++      }
++    }
++    if (transformed) {
+       gst_structure_set_value (s, "format", &newfmtval);
+       gst_structure_remove_field (s, "drm-format");
+       g_value_unset (&newfmtval);
+diff --git a/tests/check/elements/glfilter.c b/tests/check/elements/glfilter.c
+index 8c5d801..25eaeb2 100644
+--- a/tests/check/elements/glfilter.c
++++ b/tests/check/elements/glfilter.c
+@@ -200,6 +200,55 @@ GST_START_TEST (test_glfilter_sync_meta)
+ 
+ GST_END_TEST;
+ 
++#if GST_GL_HAVE_PLATFORM_EGL && GST_GL_HAVE_DMABUF
++GST_START_TEST (test_gldownload_linear_caps_without_context)
++{
++  GstElement *bin = gst_bin_new (NULL);
++  GstElement *download = gst_element_factory_make ("gldownload", NULL);
++  GstElement *filter = gst_element_factory_make ("capsfilter", NULL);
++  fail_unless (download != NULL);
++  fail_unless (filter != NULL);
++  gst_bin_add_many (GST_BIN (bin), download, filter, NULL);
++  fail_unless (gst_element_link (download, filter));
++  GstPad *sink = gst_element_get_static_pad (download, "sink");
++  const char *drm_formats[]
++      = { "AB24", "AR24", "AB24:0x0100000000000002", "ZZZZ" };
++  const char *formats[] = { "RGBA", "BGRA", NULL, NULL };
++  for (guint i = 0; i < G_N_ELEMENTS (drm_formats); ++i)
++    {
++      GstCaps *caps = gst_caps_new_simple (
++          "video/x-raw", "format", G_TYPE_STRING, "DMA_DRM", "drm-format",
++          G_TYPE_STRING, drm_formats[i], "width", G_TYPE_INT, 640, "height",
++          G_TYPE_INT, 480, NULL);
++      gst_caps_set_features (caps, 0,
++                             gst_caps_features_new ("memory:DMABuf", NULL));
++      g_object_set (filter, "caps", caps, NULL);
++      gst_caps_unref (caps);
++      GstCaps *result = gst_pad_query_caps (sink, NULL);
++      gboolean matched = gst_caps_is_empty (result);
++      if (formats[i])
++        {
++          GstCaps *expected = gst_caps_new_simple (
++              "video/x-raw", "format", G_TYPE_STRING, formats[i], "width",
++              G_TYPE_INT, 640, "height", G_TYPE_INT, 480, NULL);
++          gst_caps_set_features (
++              expected, 0, gst_caps_features_new ("memory:GLMemory", NULL));
++          matched = gst_caps_can_intersect (result, expected);
++          gst_caps_unref (expected);
++        }
++      gst_caps_unref (result);
++      fail_unless (matched, "Unexpected context-free format query for %s",
++                   drm_formats[i]);
++    }
++  GstState state;
++  gst_element_get_state (download, &state, NULL, 0);
++  fail_unless_equals_int (state, GST_STATE_NULL);
++  gst_object_unref (sink);
++  gst_object_unref (bin);
++}
++GST_END_TEST;
++#endif
++
+ static Suite *
+ glfilter_suite (void)
+ {
+@@ -210,6 +259,9 @@ glfilter_suite (void)
+   tcase_add_test (tc, test_glcolorconvert_display_replace);
+   tcase_add_test (tc, test_glcolorconvert_meta_copy);
+   tcase_add_test (tc, test_glfilter_sync_meta);
++#if GST_GL_HAVE_PLATFORM_EGL && GST_GL_HAVE_DMABUF
++  tcase_add_test (tc, test_gldownload_linear_caps_without_context);
++#endif
+   suite_add_tcase (s, tc);
+ 
+   return s;
+-- 
+2.55.0
+

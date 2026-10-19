@@ -1,0 +1,34 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] media: venus: Reject CABAC with H.264 Baseline profiles
+
+Userspace can select H.264 Baseline while retaining CABAC entropy coding.
+This combination is prohibited by H.264 and triggers an encoder firmware
+assertion on SM8250 with VIDEO.VPU.1.0-00103-PROD-1.
+
+Reject the final combination before programming encoder properties. Keep
+individual control writes independent so userspace can set profile and
+entropy mode in either order. The shared property setup covers both buffer
+requirement queries and stream startup.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/platform/qcom/venus/venc.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -676,6 +676,13 @@
+ 	u32 profile, level;
+ 	int ret;
+ 
++	/* Baseline profiles do not permit CABAC entropy coding. */
++	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 &&
++	    ctr->h264_entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC &&
++	    (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE ||
++	     ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE))
++		return -EINVAL;
++
+ 	ret = venus_helper_set_work_mode(inst);
+ 	if (ret)
+ 		return ret;

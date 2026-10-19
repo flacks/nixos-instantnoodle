@@ -1,0 +1,391 @@
+Subject: [PATCH] aperture: exercise repeated Venus captures in one session
+
+Keep the camera, encoder and audio pipeline alive across successive captures.
+One-shot pipelines do not cover the application's capture restart lifecycle.
+The ignored device fixture accepts one to three captures and decodes each
+completed clip. An external deadline bounds a blocked driver or source.
+
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -2686,9 +2686,12 @@
+         } else {
+             vec![15, 30]
+         };
++        let cycles = std::env::var("SNAPSHOT_TEST_RECORDING_CYCLES")
++            .unwrap_or_else(|_| "1".to_owned())
++            .parse::<u32>()
++            .unwrap();
++        assert!((1..=3).contains(&cycles));
+         for rate in rates {
+-            let output = directory.join(format!("venus-gpu-{rate}.mp4"));
+-            assert!(!output.exists(), "Do not overwrite existing media");
+             let view = Viewfinder::new();
+             view.set_enable_hw_encoding(true);
+             view.set_disable_audio_recording(false);
+@@ -2786,185 +2789,194 @@
+                     window.renderer().unwrap().type_().name()
+                 );
+             }
+-            bin.set_property_from_str("mode", "mode-video");
+-            bin.set_property("location", output.to_str().unwrap());
+-            bin.emit_by_name::<()>("start-capture", &[]);
+-            sample(&sink);
+-            let encoder = bin
+-                .clone()
+-                .downcast::<gst::Bin>()
+-                .unwrap()
+-                .iterate_recurse()
+-                .into_iter()
+-                .map(Result::unwrap)
+-                .find(|element| {
+-                    element
+-                        .factory()
+-                        .is_some_and(|factory| factory.name() == "v4l2h264enc")
+-                })
+-                .expect("The app must select Venus, not silently use software");
+-            assert_eq!(encoder.property::<String>("device"), device);
+-            let controls = encoder.property::<gst::Structure>("extra-controls");
+-            assert_eq!(controls.get::<i32>("video_bitrate").unwrap(), 6_000_000);
+-            assert_eq!(controls.get::<i32>("h264_entropy_mode").unwrap(), 1);
+-            // Preview and encoding negotiate independently. A preview sample
+-            // is not evidence that the encoder has received its first frame.
+-            let encoded_pad = encoder.static_pad("src").unwrap();
+-            let input_pad = encoder.static_pad("sink").unwrap();
+-            let ready_deadline = Instant::now() + Duration::from_secs(5);
+-            let (encoded_caps, input_caps) = loop {
+-                if let (Some(encoded), Some(input)) =
+-                    (encoded_pad.current_caps(), input_pad.current_caps())
+-                {
+-                    break (encoded, input);
+-                }
+-                assert!(Instant::now() < ready_deadline, "Encoder did not negotiate");
++            // Reuse the same source, encoder and audio session after video-done.
++            // Separate one-shot pipelines cannot catch capture restart failures.
++            for cycle in 1..=cycles {
++                let output = directory.join(format!("venus-gpu-{rate}-{cycle}.mp4"));
++                assert!(!output.exists(), "Do not overwrite existing media");
++                eprintln!("VENUS capture cycle={cycle} rate={rate} starting");
++                bin.set_property_from_str("mode", "mode-video");
++                bin.set_property("location", output.to_str().unwrap());
++                bin.emit_by_name::<()>("start-capture", &[]);
+                 sample(&sink);
+-            };
+-            let encoded = encoded_caps.structure(0).unwrap();
+-            assert_eq!(encoded.get::<&str>("profile").unwrap(), "high");
+-            assert_eq!(encoded.get::<&str>("level").unwrap(), "4");
+-            assert_eq!(
+-                input_caps
++                let encoder = bin
++                    .clone()
++                    .downcast::<gst::Bin>()
++                    .unwrap()
++                    .iterate_recurse()
++                    .into_iter()
++                    .map(Result::unwrap)
++                    .find(|element| {
++                        element
++                            .factory()
++                            .is_some_and(|factory| factory.name() == "v4l2h264enc")
++                    })
++                    .expect("The app must select Venus, not silently use software");
++                assert_eq!(encoder.property::<String>("device"), device);
++                let controls = encoder.property::<gst::Structure>("extra-controls");
++                assert_eq!(controls.get::<i32>("video_bitrate").unwrap(), 6_000_000);
++                assert_eq!(controls.get::<i32>("h264_entropy_mode").unwrap(), 1);
++                // Preview and encoding negotiate independently. A preview sample
++                // is not evidence that the encoder has received its first frame.
++                let encoded_pad = encoder.static_pad("src").unwrap();
++                let input_pad = encoder.static_pad("sink").unwrap();
++                let ready_deadline = Instant::now() + Duration::from_secs(5);
++                let (encoded_caps, input_caps) = loop {
++                    if let (Some(encoded), Some(input)) =
++                        (encoded_pad.current_caps(), input_pad.current_caps())
++                    {
++                        break (encoded, input);
++                    }
++                    assert!(Instant::now() < ready_deadline, "Encoder did not negotiate");
++                    sample(&sink);
++                };
++                let encoded = encoded_caps.structure(0).unwrap();
++                assert_eq!(encoded.get::<&str>("profile").unwrap(), "high");
++                assert_eq!(encoded.get::<&str>("level").unwrap(), "4");
++                assert_eq!(
++                    input_caps
++                        .structure(0)
++                        .unwrap()
++                        .get::<&str>("format")
++                        .unwrap(),
++                    "NV12"
++                );
++                let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
++                assert_eq!(input_info.fps(), gst::Fraction::new(rate as i32, 1));
++                let raw_source = wrapper.property::<gst::Element>("video-source");
++                let source_caps = raw_source
++                    .static_pad("src")
++                    .unwrap()
++                    .current_caps()
++                    .unwrap();
++                let source_info = gst_video::VideoInfo::from_caps(&source_caps).unwrap();
++                assert_eq!(source_info.format(), crate::gpu_crop::yuv_format());
++                assert_eq!(
++                    (source_info.width(), source_info.height()),
++                    (preview_width, preview_height)
++                );
++                assert_eq!(
++                    input_info.colorimetry().transfer(),
++                    gst_video::VideoTransferFunction::Srgb
++                );
++                assert_eq!(
++                    input_info.colorimetry().matrix(),
++                    gst_video::VideoColorMatrix::Bt709
++                );
++                eprintln!(
++                    "VENUS rate={rate} controls={controls} source={source_caps} input={input_caps} output={encoded_caps}"
++                );
++                for zoom in [1.0, 1.13, 3.13, 1.53, 2.05, 1.0] {
++                    view.set_zoom(zoom);
++                    let until = Instant::now() + Duration::from_millis(1500);
++                    while Instant::now() < until {
++                        sample(&sink);
++                    }
++                }
++                bin.emit_by_name::<()>("stop-capture", &[]);
++                wait_for(bin, "video-done");
++                let info = discoverer
++                    .discover_uri(&gio::File::for_path(&output).uri())
++                    .unwrap();
++                assert_eq!(info.audio_streams().len(), 1);
++                let streams = info.video_streams();
++                assert_eq!(streams.len(), 1);
++                assert_eq!((streams[0].width(), streams[0].height()), (width, height));
++                // qtdemux estimates the rate from sample durations. Live drop-only
++                // recording preserves capture times, so its estimate need not be
++                // the configured encoder rate. Check real decoded timing below.
++                eprintln!("VENUS MP4 estimated-rate={}", streams[0].framerate());
++                let saved_caps = streams[0].caps().unwrap();
++                let saved_color: gst_video::VideoColorimetry = saved_caps
+                     .structure(0)
+                     .unwrap()
+-                    .get::<&str>("format")
+-                    .unwrap(),
+-                "NV12"
+-            );
+-            let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
+-            assert_eq!(input_info.fps(), gst::Fraction::new(rate as i32, 1));
+-            let raw_source = wrapper.property::<gst::Element>("video-source");
+-            let source_caps = raw_source
+-                .static_pad("src")
+-                .unwrap()
+-                .current_caps()
+-                .unwrap();
+-            let source_info = gst_video::VideoInfo::from_caps(&source_caps).unwrap();
+-            assert_eq!(source_info.format(), crate::gpu_crop::yuv_format());
+-            assert_eq!(
+-                (source_info.width(), source_info.height()),
+-                (preview_width, preview_height)
+-            );
+-            assert_eq!(
+-                input_info.colorimetry().transfer(),
+-                gst_video::VideoTransferFunction::Srgb
+-            );
+-            assert_eq!(
+-                input_info.colorimetry().matrix(),
+-                gst_video::VideoColorMatrix::Bt709
+-            );
+-            eprintln!(
+-                "VENUS rate={rate} controls={controls} source={source_caps} input={input_caps} output={encoded_caps}"
+-            );
+-            for zoom in [1.0, 1.13, 3.13, 1.53, 2.05, 1.0] {
+-                view.set_zoom(zoom);
+-                let until = Instant::now() + Duration::from_millis(1500);
+-                while Instant::now() < until {
+-                    sample(&sink);
+-                }
+-            }
+-            bin.emit_by_name::<()>("stop-capture", &[]);
+-            wait_for(bin, "video-done");
++                    .get::<&str>("colorimetry")
++                    .unwrap()
++                    .parse()
++                    .unwrap();
++                assert_eq!(
++                    saved_color.transfer(),
++                    gst_video::VideoTransferFunction::Srgb
++                );
++                assert_eq!(saved_color.matrix(), gst_video::VideoColorMatrix::Bt709);
++                assert!(
++                    (8_000_000_000..13_000_000_000).contains(&info.duration().unwrap().nseconds())
++                );
++                let decode = gst::parse::launch(&format!(
++                    "filesrc location={} ! qtdemux ! h264parse name=parsed ! openh264dec ! appsink name=decoded sync=false",
++                    output.display()
++                )).unwrap().downcast::<gst::Pipeline>().unwrap();
++                let _decode_cleanup = StopPipeline(decode.clone().upcast());
++                let decoded = decode.by_name("decoded").unwrap();
++                let packets = Arc::new(AtomicU64::new(0));
++                let observed = packets.clone();
++                decode
++                    .by_name("parsed")
++                    .unwrap()
++                    .static_pad("src")
++                    .unwrap()
++                    .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
++                        observed.fetch_add(1, Ordering::Relaxed);
++                        gst::PadProbeReturn::Ok
++                    });
++                decode.set_state(gst::State::Playing).unwrap();
++                let mut count = 0;
++                let mut previous: Option<gst::ClockTime> = None;
++                let mut largest_gap = 0;
++                while let Some(frame) = decoded.emit_by_name::<Option<gst::Sample>>(
++                    "try-pull-sample",
++                    &[&gst::ClockTime::from_seconds(5)],
++                ) {
++                    let buffer = frame.buffer().unwrap();
++                    assert!(!buffer.flags().contains(gst::BufferFlags::CORRUPTED));
++                    let pts = buffer.pts().unwrap();
++                    assert!(previous.is_none_or(|last| pts > last));
++                    if let Some(last) = previous {
++                        largest_gap = largest_gap.max((pts - last).nseconds());
++                    }
++                    previous = Some(pts);
++                    count += 1;
++                }
++                assert!(decoded.property::<bool>("eos"));
++                let message = decode
++                    .bus()
++                    .unwrap()
++                    .timed_pop_filtered(
++                        gst::ClockTime::from_seconds(5),
++                        &[gst::MessageType::Eos, gst::MessageType::Error],
++                    )
++                    .unwrap();
++                decode.set_state(gst::State::Null).unwrap();
++                assert!(
++                    matches!(message.view(), gst::MessageView::Eos(_)),
++                    "{message:?}"
++                );
++                assert!(count >= rate * 8, "Only {count} frames at {rate} fps");
++                // A live source that falls behind can stamp nominal-rate video
++                // shorter than its real-time audio. Require the streams to finish
++                // together so successful decoding cannot hide a frozen tail.
++                let video_end = previous.unwrap().nseconds() + 1_000_000_000 / u64::from(rate);
++                let duration = info.duration().unwrap().nseconds();
++                assert!(
++                    video_end.abs_diff(duration) <= 500_000_000,
++                    "Video ends at {video_end} ns but the recording lasts {duration} ns"
++                );
++                assert_eq!(
++                    u64::from(count),
++                    packets.load(Ordering::Relaxed),
++                    "Every encoded MP4 video frame must decode"
++                );
++                eprintln!(
++                    "VENUS MP4 PASS rate={rate} decoded={count} largest-gap-ns={largest_gap} duration={:?} bytes={} cycle={cycle}",
++                    info.duration(),
++                    std::fs::metadata(&output).unwrap().len()
++                );
++                std::fs::remove_file(output).unwrap();
++            }
+             bin.set_state(gst::State::Null).unwrap();
+             let (result, current, _) = bin.state(gst::ClockTime::from_seconds(5));
+             result.unwrap();
+             assert_eq!(current, gst::State::Null);
+-            let info = discoverer
+-                .discover_uri(&gio::File::for_path(&output).uri())
+-                .unwrap();
+-            assert_eq!(info.audio_streams().len(), 1);
+-            let streams = info.video_streams();
+-            assert_eq!(streams.len(), 1);
+-            assert_eq!((streams[0].width(), streams[0].height()), (width, height));
+-            // qtdemux estimates the rate from sample durations. Live drop-only
+-            // recording preserves capture times, so its estimate need not be
+-            // the configured encoder rate. Check real decoded timing below.
+-            eprintln!("VENUS MP4 estimated-rate={}", streams[0].framerate());
+-            let saved_caps = streams[0].caps().unwrap();
+-            let saved_color: gst_video::VideoColorimetry = saved_caps
+-                .structure(0)
+-                .unwrap()
+-                .get::<&str>("colorimetry")
+-                .unwrap()
+-                .parse()
+-                .unwrap();
+-            assert_eq!(
+-                saved_color.transfer(),
+-                gst_video::VideoTransferFunction::Srgb
+-            );
+-            assert_eq!(saved_color.matrix(), gst_video::VideoColorMatrix::Bt709);
+-            assert!((8_000_000_000..13_000_000_000).contains(&info.duration().unwrap().nseconds()));
+-            let decode = gst::parse::launch(&format!(
+-                "filesrc location={} ! qtdemux ! h264parse name=parsed ! openh264dec ! appsink name=decoded sync=false",
+-                output.display()
+-            )).unwrap().downcast::<gst::Pipeline>().unwrap();
+-            let _decode_cleanup = StopPipeline(decode.clone().upcast());
+-            let decoded = decode.by_name("decoded").unwrap();
+-            let packets = Arc::new(AtomicU64::new(0));
+-            let observed = packets.clone();
+-            decode
+-                .by_name("parsed")
+-                .unwrap()
+-                .static_pad("src")
+-                .unwrap()
+-                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+-                    observed.fetch_add(1, Ordering::Relaxed);
+-                    gst::PadProbeReturn::Ok
+-                });
+-            decode.set_state(gst::State::Playing).unwrap();
+-            let mut count = 0;
+-            let mut previous: Option<gst::ClockTime> = None;
+-            let mut largest_gap = 0;
+-            while let Some(frame) = decoded.emit_by_name::<Option<gst::Sample>>(
+-                "try-pull-sample",
+-                &[&gst::ClockTime::from_seconds(5)],
+-            ) {
+-                let buffer = frame.buffer().unwrap();
+-                assert!(!buffer.flags().contains(gst::BufferFlags::CORRUPTED));
+-                let pts = buffer.pts().unwrap();
+-                assert!(previous.is_none_or(|last| pts > last));
+-                if let Some(last) = previous {
+-                    largest_gap = largest_gap.max((pts - last).nseconds());
+-                }
+-                previous = Some(pts);
+-                count += 1;
+-            }
+-            assert!(decoded.property::<bool>("eos"));
+-            let message = decode
+-                .bus()
+-                .unwrap()
+-                .timed_pop_filtered(
+-                    gst::ClockTime::from_seconds(5),
+-                    &[gst::MessageType::Eos, gst::MessageType::Error],
+-                )
+-                .unwrap();
+-            decode.set_state(gst::State::Null).unwrap();
+-            assert!(
+-                matches!(message.view(), gst::MessageView::Eos(_)),
+-                "{message:?}"
+-            );
+-            assert!(count >= rate * 8, "Only {count} frames at {rate} fps");
+-            // A live source that falls behind can stamp nominal-rate video
+-            // shorter than its real-time audio. Require the streams to finish
+-            // together so successful decoding cannot hide a frozen tail.
+-            let video_end = previous.unwrap().nseconds() + 1_000_000_000 / u64::from(rate);
+-            let duration = info.duration().unwrap().nseconds();
+-            assert!(
+-                video_end.abs_diff(duration) <= 500_000_000,
+-                "Video ends at {video_end} ns but the recording lasts {duration} ns"
+-            );
+-            assert_eq!(
+-                u64::from(count),
+-                packets.load(Ordering::Relaxed),
+-                "Every encoded MP4 video frame must decode"
+-            );
+-            eprintln!(
+-                "VENUS MP4 PASS rate={rate} decoded={count} largest-gap-ns={largest_gap} duration={:?} bytes={}",
+-                info.duration(),
+-                std::fs::metadata(&output).unwrap().len()
+-            );
+-            std::fs::remove_file(output).unwrap();
+         }
+     }
+ 

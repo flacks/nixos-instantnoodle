@@ -1,0 +1,631 @@
+From ef6cae458d53d0392cb6afa06ce2d304a2b7ff93 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 14:26:48 -0400
+Subject: [PATCH] aperture: compose camera orientation with the applied display
+ rotation
+
+Track the window monitor through DisplayConfig so Phosh rotation lock and manual rotation are respected. Rotate the paintable without restarting the stream; freeze JPEG and MP4 orientation at capture start. Test monitor selection, quarter turns, actual paintable geometry and saved capture tags.
+---
+ aperture/src/lib.rs         |   1 +
+ aperture/src/orientation.rs |  81 ++++++++++++++++
+ aperture/src/viewfinder.rs  | 189 +++++++++++++++++++++++++++++++++++-
+ src/display_orientation.rs  |  63 ++++++++++++
+ src/main.rs                 |   1 +
+ src/widgets/camera.rs       | 120 ++++++++++++++++++++++-
+ 6 files changed, 453 insertions(+), 2 deletions(-)
+ create mode 100644 aperture/src/orientation.rs
+ create mode 100644 src/display_orientation.rs
+
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index cb57112..39b8749 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -23,6 +23,7 @@ mod code_detector;
+ mod device_provider;
+ mod enums;
+ mod error;
++mod orientation;
+ mod pipeline_tee;
+ mod utils;
+ mod viewfinder;
+diff --git a/aperture/src/orientation.rs b/aperture/src/orientation.rs
+new file mode 100644
+index 0000000..ef19130
+--- /dev/null
++++ b/aperture/src/orientation.rs
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++/// GStreamer image orientation: a horizontal reflection followed by rotation.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Orientation {
++    turns: u32,
++    reflected: bool,
++}
++
++impl Orientation {
++    pub fn parse(tag: &str) -> Option<Self> {
++        let (reflected, rotation) = match tag.strip_prefix("flip-") {
++            Some(rotation) => (true, rotation),
++            None => (false, tag),
++        };
++        let turns = match rotation {
++            "rotate-0" => 0,
++            "rotate-90" => 1,
++            "rotate-180" => 2,
++            "rotate-270" => 3,
++            _ => return None,
++        };
++        Some(Self { turns, reflected })
++    }
++
++    // Wayland/DisplayConfig turns are counter-clockwise; image tags describe
++    // clockwise corrections. Compensating the display therefore adds turns.
++    pub fn for_display(self, display_turns: u32) -> Self {
++        Self {
++            turns: (self.turns + display_turns % 4) % 4,
++            ..self
++        }
++    }
++
++    pub fn tag(self) -> &'static str {
++        match (self.reflected, self.turns) {
++            (false, 0) => "rotate-0",
++            (false, 1) => "rotate-90",
++            (false, 2) => "rotate-180",
++            (false, _) => "rotate-270",
++            (true, 0) => "flip-rotate-0",
++            (true, 1) => "flip-rotate-90",
++            (true, 2) => "flip-rotate-180",
++            (true, _) => "flip-rotate-270",
++        }
++    }
++
++    pub fn paintable(self) -> String {
++        self.tag().replace("rotate-", "rotate")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn mounted_camera_tracks_all_display_rotations() {
++        let mounted = Orientation::parse("rotate-270").unwrap();
++        for (turns, expected) in ["rotate-270", "rotate-0", "rotate-90", "rotate-180"]
++            .iter()
++            .enumerate()
++        {
++            assert_eq!(mounted.for_display(turns as u32).tag(), *expected);
++        }
++    }
++
++    #[test]
++    fn reflection_and_round_trips_are_preserved() {
++        for rotation in ["rotate-0", "rotate-90", "rotate-180", "rotate-270"] {
++            for prefix in ["", "flip-"] {
++                let tag = format!("{prefix}{rotation}");
++                let orientation = Orientation::parse(&tag).unwrap();
++                assert_eq!(orientation.tag(), tag);
++                assert_eq!(orientation.for_display(1).for_display(3), orientation);
++                assert_eq!(orientation.for_display(4), orientation);
++            }
++        }
++        assert!(Orientation::parse("rotate-45").is_none());
++    }
++}
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 3dae47d..e04f302 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
++use crate::orientation::Orientation;
+ use std::path::Path;
+ use std::path::PathBuf;
+-use std::sync::LazyLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, LazyLock};
+ 
+ use gst::prelude::*;
+ use gtk::prelude::*;
+@@ -59,6 +61,13 @@ mod imp {
+         video_quality: Cell<u32>,
+         pub encoding_update_pending: Cell<bool>,
+ 
++        /// Applied compositor rotation, in counter-clockwise quarter turns.
++        #[property(get, set = Self::set_display_rotation, explicit_notify, maximum = 3)]
++        display_rotation: Cell<u32>,
++        pub(super) input_orientation: Cell<Option<Orientation>>,
++        pub rotate_with_display: Cell<bool>,
++        pub orientation_generation: Arc<AtomicU64>,
++
+         pub qrcode_branch: RefCell<Option<gst::Element>>,
+         pub devices: OnceCell<crate::DeviceProvider>,
+         pub camera_src: RefCell<Option<gst::Element>>,
+@@ -220,6 +229,13 @@ mod imp {
+             obj.notify_camera();
+         }
+ 
++        fn set_display_rotation(&self, rotation: u32) {
++            if rotation != self.display_rotation.replace(rotation) {
++                self.obj().update_preview_orientation();
++                self.obj().notify_display_rotation();
++            }
++        }
++
+         fn set_disable_audio_recording(&self, value: bool) {
+             let obj = self.obj();
+ 
+@@ -946,6 +962,30 @@ impl Viewfinder {
+         self.emit_by_name::<()>("code-detected", &[&data]);
+     }
+ 
++    fn capture_orientation(&self) -> Option<Orientation> {
++        let imp = self.imp();
++        imp.rotate_with_display
++            .get()
++            .then(|| {
++                imp.input_orientation
++                    .get()
++                    .map(|orientation| orientation.for_display(self.display_rotation()))
++            })
++            .flatten()
++    }
++
++    fn update_preview_orientation(&self) {
++        let Some(sink) = self.imp().sink_paintable.get() else {
++            return;
++        };
++        let paintable = sink.property::<gdk::Paintable>("paintable");
++        let orientation = self
++            .capture_orientation()
++            .map(|value| value.paintable())
++            .unwrap_or_else(|| "auto".into());
++        paintable.set_property_from_str("orientation", &orientation);
++    }
++
+     fn set_tags(&self) {
+         let imp = self.imp();
+ 
+@@ -953,6 +993,15 @@ impl Viewfinder {
+             .camerabin()
+             .dynamic_cast_ref::<gst::TagSetter>()
+             .unwrap();
++        // A camera switch must not carry an internal camera's orientation into
++        // an external camera. Capture tags are frozen when capture starts.
++        tagsetter.reset_tags();
++        if let Some(orientation) = self.capture_orientation() {
++            tagsetter.add_tag::<gst::tags::ImageOrientation>(
++                &orientation.tag(),
++                gst::TagMergeMode::Replace,
++            );
++        }
+         tagsetter.add_tag::<gst::tags::ApplicationName>(
+             crate::APP_ID.get().unwrap(),
+             gst::TagMergeMode::Replace,
+@@ -1276,6 +1325,27 @@ impl Viewfinder {
+         }
+ 
+         let pad = capsfilter_post_decode.static_pad("src").unwrap();
++        let weak: glib::SendWeakRef<Self> = self.downgrade().into();
++        let generation = self.imp().orientation_generation.clone();
++        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
++            if let Some(event) = info.event()
++                && let gst::EventView::Tag(tag) = event.view()
++                && let Some(tag) = tag.tag().get::<gst::tags::ImageOrientation>()
++                && let Some(orientation) = Orientation::parse(tag.get())
++            {
++                let weak = weak.clone();
++                let serial = generation.load(Ordering::Relaxed);
++                glib::idle_add_once(move || {
++                    if let Some(view) = weak.upgrade()
++                        && serial == view.imp().orientation_generation.load(Ordering::Relaxed)
++                    {
++                        view.imp().input_orientation.set(Some(orientation));
++                        view.update_preview_orientation();
++                    }
++                });
++            }
++            gst::PadProbeReturn::Ok
++        });
+         let ghost_pad = gst::GhostPad::with_target(&pad)?;
+         ghost_pad.set_active(true)?;
+ 
+@@ -1292,6 +1362,14 @@ impl Viewfinder {
+     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+ 
++        imp.orientation_generation.fetch_add(1, Ordering::Relaxed);
++        imp.input_orientation.set(None);
++        imp.rotate_with_display.set(matches!(
++            camera.location(),
++            crate::CameraLocation::Front | crate::CameraLocation::Back
++        ));
++        self.update_preview_orientation();
++
+         // A newly selected camera starts at its uncropped 1x view.
+         self.set_zoom(1.0);
+         imp.camerabin().set_property("zoom", 1.0_f32);
+@@ -1427,6 +1505,7 @@ fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use gst_pbutils::prelude::DiscovererStreamInfoExt;
+     use std::time::{Duration, Instant};
+ 
+     fn sample(sink: &gst::Element) -> gst::Sample {
+@@ -1471,10 +1550,45 @@ mod tests {
+         panic!("Timed out waiting for {name}");
+     }
+ 
++    fn paintable_orientation_preserves_frame_shape() {
++        let pipeline = gst::parse::launch(
++            "videotestsrc num-buffers=1 ! video/x-raw,width=320,height=240 ! \
++             taginject tags=image-orientation=rotate-270 ! gtk4paintablesink name=display",
++        )
++        .unwrap()
++        .downcast::<gst::Pipeline>()
++        .unwrap();
++        let paintable = pipeline
++            .by_name("display")
++            .unwrap()
++            .property::<gdk::Paintable>("paintable");
++        pipeline.set_state(gst::State::Playing).unwrap();
++        let context = glib::MainContext::default();
++        let deadline = Instant::now() + Duration::from_secs(5);
++        while paintable.intrinsic_width() == 0 && Instant::now() < deadline {
++            while context.pending() {
++                context.iteration(false);
++            }
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        assert_eq!(
++            (paintable.intrinsic_width(), paintable.intrinsic_height()),
++            (240, 320)
++        );
++        paintable.set_property_from_str("orientation", "rotate180");
++        assert_eq!(
++            (paintable.intrinsic_width(), paintable.intrinsic_height()),
++            (320, 240)
++        );
++        pipeline.set_state(gst::State::Null).unwrap();
++    }
++
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
++        paintable_orientation_preserves_frame_shape();
+         let view = Viewfinder::new();
++        view.imp().rotate_with_display.set(true);
+         view.set_disable_audio_recording(true);
+         view.set_video_format(VideoFormat::Vp8Webm);
+         let source = gst::ElementFactory::make("videotestsrc")
+@@ -1517,6 +1631,37 @@ mod tests {
+         bin.set_state(gst::State::Playing).unwrap();
+         let original = pixels(&sample(&sink));
+         assert_eq!(original.len(), 320 * 240 * 3);
++        let mut tags = gst::TagList::new();
++        tags.get_mut()
++            .unwrap()
++            .add::<gst::tags::ImageOrientation>(&"rotate-270", gst::TagMergeMode::Replace);
++        assert!(
++            source
++                .static_pad("src")
++                .unwrap()
++                .push_event(gst::event::Tag::new(tags))
++        );
++        let context = glib::MainContext::default();
++        while context.pending() {
++            context.iteration(false);
++        }
++        let paintable = view
++            .imp()
++            .sink_paintable
++            .get()
++            .unwrap()
++            .property::<gdk::Paintable>("paintable");
++        let orientation = || {
++            paintable
++                .property_value("orientation")
++                .get::<&glib::EnumValue>()
++                .unwrap()
++                .nick()
++                .to_owned()
++        };
++        // The display rotates to landscape without changing camera source caps.
++        view.set_property("display-rotation", 3_u32);
++        assert_eq!(orientation(), "rotate180");
+         let input = source.static_pad("src").unwrap().current_caps().unwrap();
+         assert_eq!(
+             input.structure(0).unwrap().get::<i32>("width").unwrap(),
+@@ -1547,6 +1692,15 @@ mod tests {
+         bin.set_property("location", photo.to_str().unwrap());
+         bin.emit_by_name::<()>("start-capture", &[]);
+         wait_for(bin, "image-done");
++        let discoverer = gst_pbutils::Discoverer::new(gst::ClockTime::from_seconds(5)).unwrap();
++        let info = discoverer
++            .discover_uri(&gio::File::for_path(&photo).uri())
++            .unwrap();
++        let tags = info.tags().unwrap();
++        assert_eq!(
++            tags.get::<gst::tags::ImageOrientation>().unwrap().get(),
++            "rotate-180"
++        );
+         // Decode the saved image at the preview size; it must show the same crop.
+         let decode = gst::parse::launch(&format!(
+             "filesrc location={} ! jpegparse ! jpegdec ! videoscale ! videoconvert ! video/x-raw,format=RGB,width=320,height=240 ! appsink name=decoded", photo.display()
+@@ -1620,6 +1774,39 @@ mod tests {
+             }
+         }
+         assert_eq!(&reset[..count], &original[..count]);
++        // MP4 keeps the orientation at Record, even if the display turns
++        // during the clip. Pixel geometry and encoder caps remain unchanged.
++        view.set_video_format(VideoFormat::H264Mp4);
++        view.set_display_rotation(3);
++        view.set_tags();
++        let mp4 = PathBuf::from(&directory).join("synthetic-orientation.mp4");
++        bin.set_state(gst::State::Playing).unwrap();
++        sample(&sink);
++        bin.set_property_from_str("mode", "mode-video");
++        bin.set_property("location", mp4.to_str().unwrap());
++        bin.emit_by_name::<()>("start-capture", &[]);
++        for _ in 0..5 {
++            sample(&sink);
++        }
++        view.set_display_rotation(2);
++        for _ in 0..10 {
++            sample(&sink);
++        }
++        bin.emit_by_name::<()>("stop-capture", &[]);
++        wait_for(bin, "video-done");
++        bin.set_state(gst::State::Null).unwrap();
++        let info = discoverer
++            .discover_uri(&gio::File::for_path(&mp4).uri())
++            .unwrap();
++        let video_tags = info.video_streams()[0].tags().unwrap();
++        assert_eq!(
++            video_tags
++                .get::<gst::tags::ImageOrientation>()
++                .unwrap()
++                .get(),
++            "rotate-180"
++        );
++        std::fs::remove_file(mp4).unwrap();
+         std::fs::remove_file(photo).unwrap();
+         std::fs::remove_file(video).unwrap();
+     }
+diff --git a/src/display_orientation.rs b/src/display_orientation.rs
+new file mode 100644
+index 0000000..51b90ea
+--- /dev/null
++++ b/src/display_orientation.rs
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use gtk::glib;
++
++/// Select the logical monitor containing this window, not the primary output.
++/// Unknown/reflected output transforms retain the camera's native orientation.
++pub fn rotation_for_connector(state: &glib::Variant, connector: &str) -> Option<u32> {
++    let logical = state.try_child_value(2)?;
++    if !logical.is_container() {
++        return None;
++    }
++    for output in logical.iter() {
++        let monitors = output.try_child_value(5)?;
++        if !monitors.is_container() {
++            continue;
++        }
++        let matches = monitors.iter().any(|monitor| {
++            monitor
++                .try_child_value(0)
++                .and_then(|v| v.get::<String>())
++                .is_some_and(|name| name == connector)
++        });
++        if matches {
++            return output.try_child_value(3)?.get::<u32>().filter(|v| *v < 4);
++        }
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gtk::prelude::*;
++
++    #[test]
++    fn display_rotation_uses_the_windows_monitor() {
++        let empty = std::collections::HashMap::<String, glib::Variant>::new();
++        let outputs = vec![
++            (
++                0_i32,
++                0_i32,
++                2_f64,
++                3_u32,
++                false,
++                vec![("DSI-1", "", "", "")],
++                empty.clone(),
++            ),
++            (
++                1200_i32,
++                0_i32,
++                1_f64,
++                0_u32,
++                true,
++                vec![("HDMI-1", "", "", "")],
++                empty.clone(),
++            ),
++        ];
++        let state = (42_u32, Vec::<String>::new(), outputs, empty).to_variant();
++        assert_eq!(rotation_for_connector(&state, "DSI-1"), Some(3));
++        assert_eq!(rotation_for_connector(&state, "HDMI-1"), Some(0));
++        assert_eq!(rotation_for_connector(&state, "missing"), None);
++        assert_eq!(rotation_for_connector(&().to_variant(), "DSI-1"), None);
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 302bb1d..4a437f0 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,6 +2,7 @@
+ #[rustfmt::skip]
+ mod config;
+ mod application;
++mod display_orientation;
+ mod enums;
+ mod utils;
+ mod widgets;
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 22e528a..f42ccaf 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -32,6 +32,8 @@ mod imp {
+         settings: OnceCell<gio::Settings>,
+         pub permission_denied: Cell<bool>,
+         pub gesture_zoom_start: Cell<f64>,
++        pub display_proxy: RefCell<Option<gio::DBusProxy>>,
++        pub display_request: Cell<u64>,
+ 
+         #[template_child]
+         pub zoom_reset: TemplateChild<gtk::Button>,
+@@ -139,6 +141,7 @@ mod imp {
+             self.parent_constructed();
+ 
+             let obj = self.obj();
++            obj.watch_display_orientation();
+ 
+             let provider = aperture::DeviceProvider::instance();
+             self.provider.set(provider.clone()).unwrap();
+@@ -366,7 +369,25 @@ mod imp {
+         }
+     }
+ 
+-    impl WidgetImpl for Camera {}
++    impl WidgetImpl for Camera {
++        fn map(&self) {
++            self.parent_map();
++            self.obj().refresh_display_orientation();
++        }
++
++        fn realize(&self) {
++            self.parent_realize();
++            if let Some(surface) = self.obj().native().and_then(|native| native.surface()) {
++                surface.connect_enter_monitor(glib::clone!(
++                    #[weak(rename_to = camera)]
++                    self.obj(),
++                    move |_, _| {
++                        camera.refresh_display_orientation();
++                    }
++                ));
++            }
++        }
++    }
+     impl BreakpointBinImpl for Camera {}
+ }
+ 
+@@ -387,6 +408,103 @@ impl Camera {
+         Self::default()
+     }
+ 
++    fn watch_display_orientation(&self) {
++        glib::spawn_future_local(glib::clone!(
++            #[weak(rename_to = camera)]
++            self,
++            async move {
++                let proxy = gio::DBusProxy::for_bus_future(
++                    gio::BusType::Session,
++                    gio::DBusProxyFlags::DO_NOT_AUTO_START,
++                    None,
++                    "org.gnome.Mutter.DisplayConfig",
++                    "/org/gnome/Mutter/DisplayConfig",
++                    "org.gnome.Mutter.DisplayConfig",
++                )
++                .await;
++                let Ok(proxy) = proxy else {
++                    return;
++                };
++                proxy.connect_local(
++                    "g-signal",
++                    false,
++                    glib::clone!(
++                        #[weak]
++                        camera,
++                        #[upgrade_or]
++                        None,
++                        move |args| {
++                            if args[2]
++                                .get::<String>()
++                                .is_ok_and(|name| name == "MonitorsChanged")
++                            {
++                                camera.refresh_display_orientation();
++                            }
++                            None
++                        }
++                    ),
++                );
++                proxy.connect_notify_local(
++                    Some("g-name-owner"),
++                    glib::clone!(
++                        #[weak]
++                        camera,
++                        move |_, _| {
++                            camera.refresh_display_orientation();
++                        }
++                    ),
++                );
++                camera.imp().display_proxy.replace(Some(proxy));
++                camera.refresh_display_orientation();
++            }
++        ));
++    }
++
++    fn refresh_display_orientation(&self) {
++        let imp = self.imp();
++        let serial = imp.display_request.get().wrapping_add(1);
++        imp.display_request.set(serial);
++        let Some(proxy) = imp.display_proxy.borrow().clone() else {
++            return;
++        };
++        let connector = self
++            .native()
++            .and_then(|native| native.surface())
++            .and_then(|surface| self.display().monitor_at_surface(&surface))
++            .and_then(|monitor| monitor.connector());
++        let Some(connector) = connector else {
++            return;
++        };
++        if proxy.name_owner().is_none() {
++            imp.viewfinder.set_display_rotation(0);
++            return;
++        }
++        glib::spawn_future_local(glib::clone!(
++            #[weak(rename_to = camera)]
++            self,
++            async move {
++                let reply = proxy
++                    .call_future(
++                        "GetCurrentState",
++                        None,
++                        gio::DBusCallFlags::NO_AUTO_START,
++                        2000,
++                    )
++                    .await;
++                if camera.imp().display_request.get() != serial {
++                    return;
++                }
++                let rotation = reply
++                    .ok()
++                    .and_then(|state| {
++                        crate::display_orientation::rotation_for_connector(&state, &connector)
++                    })
++                    .unwrap_or(0);
++                camera.imp().viewfinder.set_display_rotation(rotation);
++            }
++        ));
++    }
++
+     fn on_portal_not_allowed(&self) {
+         // We don't start the device provider if we are not
+         // allowed to use cameras.

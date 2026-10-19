@@ -1,0 +1,73 @@
+--- a/daemon/src/bluez.rs
++++ b/daemon/src/bluez.rs
+@@ -1,6 +1,6 @@
+ use bluer::{AdapterEvent, Address, Device, Session};
+-use futures::StreamExt;
+-use std::collections::HashSet;
++use futures::{stream::{BoxStream, SelectAll}, StreamExt};
++use std::collections::{HashSet, VecDeque};
+ use tokio::sync::mpsc;
+ use tracing::{info, warn};
+ 
+@@ -37,24 +37,37 @@
+ 
+     let mut known_connected: HashSet<Address> = HashSet::new();
+ 
+-    // Check already-connected devices on startup
+-    let addrs = adapter.device_addresses().await?;
+-    for addr in addrs {
+-        if let Ok(device) = adapter.device(addr)
+-            && device.is_connected().await.unwrap_or(false) && is_airpods(&device).await {
+-                info!("found already-connected AirPods: {addr}");
+-                known_connected.insert(addr);
+-                let _ = tx.send(BlueZEvent::AirPodsConnected(addr)).await;
+-            }
+-    }
+-
+-    // Watch for device events (DeviceAdded fires on property changes too with discover_devices_with_changes)
+-    let mut events = adapter.discover_devices_with_changes().await?;
+-
+-    while let Some(event) = events.next().await {
++    // Subscribe before enumerating so connections racing startup are retained.
++    // Discovery actively scans the radio; observing paired devices needs only
++    // adapter add/remove signals and each device's property-change stream.
++    let mut events = adapter.events().await?;
++    let mut pending: VecDeque<_> = adapter.device_addresses().await?.into_iter()
++        .map(AdapterEvent::DeviceAdded).collect();
++    let mut watched = HashSet::new();
++    let mut changes: SelectAll<BoxStream<'static, Address>> = SelectAll::new();
++
++    loop {
++        let event = if let Some(event) = pending.pop_front() {
++            event
++        } else {
++            tokio::select! {
++                event = events.next() => match event {
++                    Some(event) => event,
++                    None => break,
++                },
++                Some(addr) = changes.next(), if !changes.is_empty() =>
++                    AdapterEvent::DeviceAdded(addr),
++                () = tx.closed() => break,
++            }
++        };
+         match event {
+             AdapterEvent::DeviceAdded(addr) => {
+                 if let Ok(device) = adapter.device(addr) {
++                    if watched.insert(addr) {
++                        // Subscribe before reading Connected; property events
++                        // then close the snapshot-to-subscription race.
++                        changes.push(device.events().await?.map(move |_| addr).boxed());
++                    }
+                     let connected = device.is_connected().await.unwrap_or(false);
+                     let was_known = known_connected.contains(&addr);
+ 
+@@ -70,6 +83,8 @@
+                 }
+             }
+             AdapterEvent::DeviceRemoved(addr) => {
++                // bluer ends the corresponding property stream on removal.
++                watched.remove(&addr);
+                 if known_connected.remove(&addr) {
+                     info!("AirPods removed: {addr}");
+                     let _ = tx.send(BlueZEvent::AirPodsDisconnected(addr)).await;

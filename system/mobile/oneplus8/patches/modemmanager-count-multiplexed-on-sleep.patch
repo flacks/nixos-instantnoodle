@@ -1,0 +1,25 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] iface-modem: avoid ordinary bearer limit assertion for total counts
+
+Sleep cleanup counts all active bearers, including multiplexed ones. A modem
+with one ordinary bearer slot can legitimately have several active multiplexed
+bearers, so comparing that total with max_active aborts ModemManager before
+suspend. An unfiltered count can also include disconnected bearer objects.
+
+Keep counting and advertised limits unchanged, but assert the capacity only
+for an explicitly multiplexed count, where the count and limit describe the
+same population. Connection admission continues to use its existing limits.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/src/mm-iface-modem.c
++++ b/src/mm-iface-modem.c
+@@ -6778 +6778,7 @@ mm_iface_modem_count_bearers (MMIfaceModem *self,
+-    g_assert (max >= ctx.count);
++    /* Active/connected counts include multiplexed bearers, whereas max_active
++     * limits non-multiplexed bearers. An unfiltered count also includes
++     * disconnected bearer objects, so neither may be bounded by max_active.
++     * Only the explicitly multiplexed count uses the matching capacity.
++     */
++    if (flags & MM_IFACE_MODEM_COUNT_BEARERS_FLAG_MULTIPLEXED)
++        g_assert (max >= ctx.count);

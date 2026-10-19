@@ -1,0 +1,242 @@
+diff --git a/aperture/src/orientation.rs b/aperture/src/orientation.rs
+index e415223..c23acf0 100644
+--- a/aperture/src/orientation.rs
++++ b/aperture/src/orientation.rs
+@@ -38,6 +38,14 @@ impl Orientation {
+         }
+     }
+ 
++    /// Reflect the displayed image, after its mounting and device rotation.
++    pub fn mirrored_horizontally(self) -> Self {
++        Self {
++            turns: (4 - self.turns) % 4,
++            reflected: !self.reflected,
++        }
++    }
++
+     pub fn forward_point(self, x: f64, y: f64) -> (f64, f64) {
+         let x = if self.reflected { 1.0 - x } else { x };
+         match self.turns {
+@@ -81,6 +89,23 @@ impl Orientation {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn selfie_mirror_is_horizontal_after_every_rotation() {
++        for turns in 0..4 {
++            for reflected in [false, true] {
++                let original = Orientation { turns, reflected };
++                let mirrored = original.mirrored_horizontally();
++                for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.23, 0.71)] {
++                    let (ox, oy) = original.forward_point(x, y);
++                    let (mx, my) = mirrored.forward_point(x, y);
++                    assert!((mx - (1.0 - ox)).abs() < 1e-12);
++                    assert!((my - oy).abs() < 1e-12);
++                }
++                assert_eq!(mirrored.mirrored_horizontally(), original);
++            }
++        }
++    }
++
+     #[test]
+     fn mounted_camera_tracks_all_display_rotations() {
+         let mounted = Orientation::parse("rotate-270").unwrap();
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index e799561..cf12675 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -98,6 +98,8 @@ mod imp {
+         pub is_stopping_recording: Cell<bool>,
+         pub is_taking_picture: Cell<bool>,
+         pub is_front_camera: Cell<bool>,
++        #[property(get, set = Self::set_mirror_selfies, explicit_notify, construct, default = true)]
++        mirror_selfies: Cell<bool>,
+ 
+         pub timeout_handler: RefCell<Option<glib::SourceId>>,
+ 
+@@ -275,6 +277,13 @@ mod imp {
+             }
+         }
+ 
++        fn set_mirror_selfies(&self, mirror: bool) {
++            if mirror != self.mirror_selfies.replace(mirror) {
++                self.obj().queue_draw();
++                self.obj().notify_mirror_selfies();
++            }
++        }
++
+         fn set_disable_audio_recording(&self, value: bool) {
+             let obj = self.obj();
+ 
+@@ -544,7 +553,7 @@ mod imp {
+         }
+ 
+         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+-            if self.is_front_camera.get() {
++            if self.obj().preview_mirrored() {
+                 let w = self.obj().width() as f32;
+                 snapshot.save();
+                 snapshot.translate(&graphene::Point::new(w, 0.0));
+@@ -690,15 +699,15 @@ impl Viewfinder {
+         let width = f64::from(bounds.width()).min(f64::from(bounds.height()) * aspect);
+         let height = width / aspect;
+         let mut x = f64::from(bounds.x()) + (f64::from(bounds.width()) - width) / 2.0;
+-        if imp.is_front_camera.get() {
++        if self.preview_mirrored() {
+             x = f64::from(self.width()) - x - width;
+         }
+         Some(Mapping {
+             sensor: state.crop,
+             steps,
+             frame,
+-            orientation: self.capture_orientation().or(imp.input_orientation.get())?,
+-            mirrored: imp.is_front_camera.get(),
++            orientation: self.preview_orientation().or(imp.input_orientation.get())?,
++            mirrored: self.preview_mirrored(),
+             display: Rect {
+                 x,
+                 y: f64::from(bounds.y()) + (f64::from(bounds.height()) - height) / 2.0,
+@@ -1281,7 +1290,21 @@ impl Viewfinder {
+         self.emit_by_name::<()>("code-detected", &[&data]);
+     }
+ 
++    fn preview_mirrored(&self) -> bool {
++        self.imp().is_front_camera.get() && self.mirror_selfies()
++    }
++
+     fn capture_orientation(&self) -> Option<Orientation> {
++        self.preview_orientation().map(|orientation| {
++            if self.preview_mirrored() {
++                orientation.mirrored_horizontally()
++            } else {
++                orientation
++            }
++        })
++    }
++
++    fn preview_orientation(&self) -> Option<Orientation> {
+         let imp = self.imp();
+         imp.rotate_with_display
+             .get()
+@@ -1299,7 +1322,7 @@ impl Viewfinder {
+         };
+         let paintable = sink.property::<gdk::Paintable>("paintable");
+         let orientation = self
+-            .capture_orientation()
++            .preview_orientation()
+             .map(|value| value.paintable())
+             .unwrap_or_else(|| "auto".into());
+         paintable.set_property_from_str("orientation", &orientation);
+@@ -2678,13 +2701,20 @@ mod tests {
+         // Front sensors face along the display normal; their device rotation
+         // correction has the opposite sign from rear-facing sensors.
+         view.imp().is_front_camera.set(true);
++        assert!(view.preview_mirrored());
+         view.update_preview_orientation();
+         assert_eq!(orientation(), "rotate0");
++        assert_eq!(view.capture_orientation().unwrap().tag(), "flip-rotate-0");
++        view.set_mirror_selfies(false);
++        assert!(!view.preview_mirrored());
++        assert_eq!(view.capture_orientation().unwrap().tag(), "rotate-0");
++        view.set_mirror_selfies(true);
+         view.set_display_rotation(1);
+         assert_eq!(orientation(), "rotate180");
+         view.set_display_rotation(0);
+         assert_eq!(orientation(), "rotate270");
+         view.imp().is_front_camera.set(false);
++        assert!(!view.preview_mirrored());
+         view.set_display_rotation(3);
+         assert_eq!(orientation(), "rotate180");
+ 
+@@ -2830,7 +2860,7 @@ mod tests {
+                 if requested == "auto" {
+                     "rotate-180"
+                 } else {
+-                    "rotate-0"
++                    "flip-rotate-0"
+                 }
+             );
+             let stream = &info.video_streams()[0];
+@@ -2918,6 +2948,7 @@ mod tests {
+         // during the clip. Fractional native crops must not change pixel
+         // aspect ratio: MP4 rejects caps changes once recording has started.
+         view.set_video_format(VideoFormat::H264Mp4);
++        view.imp().is_front_camera.set(true);
+         view.set_display_rotation(3);
+         view.set_tags();
+         let mp4 = PathBuf::from(&directory).join("synthetic-orientation.mp4");
+@@ -2951,8 +2982,9 @@ mod tests {
+                 .get::<gst::tags::ImageOrientation>()
+                 .unwrap()
+                 .get(),
+-            "rotate-180"
++            "flip-rotate-0"
+         );
++        view.imp().is_front_camera.set(false);
+         // Exercise selection through the real capture branch and inspect the
+         // saved file, with live zoom and a settings change during recording.
+         view.set_video_resolution("320x240");
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index e9949e7..a753ce7 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -39,6 +39,11 @@
+       <summary>Enable audio recording</summary>
+       <description>Whether to record audio when recording video</description>
+     </key>
++    <key name="mirror-selfies" type="b">
++      <default>true</default>
++      <summary>Mirror selfies</summary>
++      <description>Mirror the front-camera preview and saved photos and videos horizontally.</description>
++    </key>
+     <key name="enable-hardware-encoding" type="b">
+       <default>false</default>
+       <summary>Enable hardware recording</summary>
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index c6db4e6..969bb79 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -24,6 +24,14 @@
+                 </property>
+               </object>
+             </child>
++            <child>
++              <object class="AdwSwitchRow">
++                <property name="title" translatable="yes">_Mirror Selfies</property>
++                <property name="subtitle" translatable="yes">Mirror the front-camera preview, photos and videos.</property>
++                <property name="action-name">preferences-window.mirror-selfies</property>
++                <property name="use-underline">True</property>
++              </object>
++            </child>
+             <child>
+               <object class="AdwSwitchRow">
+                 <property name="title" translatable="yes">_Shutter Sound</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 5458a4f..64451e8 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -372,6 +372,11 @@ mod imp {
+                 .bind("capture-mode", &*obj, "capture-mode")
+                 .build();
+ 
++            self.settings()
++                .bind("mirror-selfies", &*self.viewfinder, "mirror-selfies")
++                .get_only()
++                .build();
++
+             self.settings()
+                 .bind("photo-resolution", &*self.viewfinder, "photo-resolution")
+                 .build();
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 12aee2c..7227664 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -72,6 +72,8 @@ mod imp {
+             let show_composition_guidelines = settings.create_action("show-composition-guidelines");
+             action_group.add_action(&show_composition_guidelines);
+             if !self.obj().is_app_recording() {
++                let mirror_selfies = settings.create_action("mirror-selfies");
++                action_group.add_action(&mirror_selfies);
+                 let enable_audio_recording = settings.create_action("enable-audio-recording");
+                 action_group.add_action(&enable_audio_recording);
+                 let enable_hw_encoder = settings.create_action("enable-hardware-encoding");

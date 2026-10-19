@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="mobi.phosh.touch-wake" path="/mobi/phosh/touch-wake/">
+    <key name="mode" type="u">
+      <range min="0" max="2"/>
+      <default>1</default>
+      <summary>Wake on touch</summary>
+      <description>0 disables tap wake, 1 selects single tap, and 2 selects double tap.</description>
+    </key>
+    <key name="pocket-detection" type="b">
+      <default>true</default>
+      <summary>Pocket detection</summary>
+      <description>Keep the display off when the proximity sensor is covered or unavailable.</description>
+    </key>
+  </schema>
+</schemalist>

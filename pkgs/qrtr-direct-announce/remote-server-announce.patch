@@ -1,0 +1,77 @@
+From 0c8fd1d1b411676d31a9ed0851f0a517277c94af Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 4 Oct 2026 14:35:57 -0400
+Subject: [PATCH] net: qrtr: allow privileged direct server announcements
+
+A userspace service cannot advertise only to a particular remote router:
+sendmsg marks its packet as DATA, even when addressed to the control port.
+The local nameserver instead broadcasts its registration to every peer.
+
+Allow a CAP_NET_ADMIN sender to announce or withdraw its own socket at a
+remote control port. Validate the exact control packet size, command and
+socket address. Keep local nameserver registration and broadcast behavior
+unchanged. This supports an isolated service relay without replacing the
+same service instance used by local clients.
+
+This is a diagnostic building block for external-modem audio PDR testing,
+not a replacement for inter-endpoint QRTR routing.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ net/qrtr/af_qrtr.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 7482a09..0c77331 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -892,6 +892,32 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
+ 	return 0;
+ }
+ 
++/* A direct announcement must describe the sending socket, not another peer. */
++static int qrtr_remote_server_type(struct sk_buff *skb,
++				   const struct sockaddr_qrtr *from)
++{
++	const struct qrtr_ctrl_pkt *pkt;
++	u32 type;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
++	if (skb->len != sizeof(*pkt))
++		return -EINVAL;
++
++	pkt = (const struct qrtr_ctrl_pkt *)skb->data;
++	type = le32_to_cpu(pkt->cmd);
++	if (type != QRTR_TYPE_NEW_SERVER && type != QRTR_TYPE_DEL_SERVER)
++		return -EINVAL;
++
++	if (le32_to_cpu(pkt->server.node) != from->sq_node ||
++	    le32_to_cpu(pkt->server.port) != from->sq_port ||
++	    !pkt->server.service)
++		return -EINVAL;
++
++	return type;
++}
++
+ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
+ {
+ 	DECLARE_SOCKADDR(struct sockaddr_qrtr *, addr, msg->msg_name);
+@@ -981,6 +1007,13 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
+ 
+ 		/* control messages already require the type as 'command' */
+ 		skb_copy_bits(skb, 0, &qrtr_type, 4);
++	} else if (node && addr->sq_port == QRTR_PORT_CTRL) {
++		rc = qrtr_remote_server_type(skb, &ipc->us);
++		if (rc < 0) {
++			kfree_skb(skb);
++			goto out_node;
++		}
++		qrtr_type = cpu_to_le32(rc);
+ 	}
+ 
+ 	type = le32_to_cpu(qrtr_type);
+-- 
+2.55.0
+

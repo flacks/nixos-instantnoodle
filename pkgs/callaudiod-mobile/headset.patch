@@ -1,0 +1,21 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] build the asynchronous duplex headset adapter
+
+Discover connected Bluetooth cards from their available duplex profiles,
+use the server's codec priorities and validate replacement endpoints before
+returning them to the route owner. Keep profile restoration conditional on
+the selected card identity and profile.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -28,6 +28,7 @@
+         'route-client.c', 'route-client.h',
+         'call-watch.c', 'call-watch.h',
+         'route-owner.c', 'route-owner.h',
++        'headset.c', 'headset.h',
+     ],
+     dependencies : cad_deps,
+     include_directories : include_directories('..', '../libcallaudio'),

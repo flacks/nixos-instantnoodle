@@ -1,0 +1,594 @@
+From: Jean <jean@4ray.co>
+Subject: [PATCH] pulse: support explicit speaker-only voice profiles and reconnect
+
+Allow cards with a microphone and dedicated Voice Call profile even when
+an earpiece route is not available yet. Do not misreport successful speaker
+disabling when no alternate output exists.
+
+Keep one reconnect timer, clear stale objects and cancel pending methods
+on server loss. Detach callbacks before disconnecting, keep TERMINATED out
+of the READY path, and return failure when a request cannot be queued.
+This avoids recursive cleanup, fatal reconnect attempts and hanging calls
+when PipeWire restarts.
+
+---
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -36,6 +36,10 @@
+ 
+     pa_glib_mainloop  *loop;
+     pa_context        *ctx;
++    guint reconnect_id;
++    guint init_id;
++    gboolean disposing;
++    GList *operations;
+ 
+     int card_id;
+     int sink_id;
+@@ -64,6 +68,7 @@
+ static void pulseaudio_cleanup(CadPulse *self);
+ static gboolean pulseaudio_connect(CadPulse *self);
+ static gboolean init_pulseaudio_objects(gpointer data);
++static void operation_complete_cb(pa_context *ctx, int success, void *data);
+ 
+ /******************************************************************************
+  * Source management
+@@ -198,7 +203,7 @@
+     if (op)
+         pa_operation_unref(op);
+ 
+-    if (self->mic_state == CALL_AUDIO_MIC_UNKNOWN) {
++    {
+         if (info->mute)
+             self->mic_state = CALL_AUDIO_MIC_OFF;
+         else
+@@ -307,6 +312,8 @@
+         return;
+ 
+     self->sink_id = info->index;
++    g_clear_pointer(&self->speaker_port, g_free);
++    g_clear_pointer(&self->earpiece_port, g_free);
+     if (self->sink_ports)
+         g_hash_table_destroy(self->sink_ports);
+     self->sink_ports = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+@@ -375,6 +382,13 @@
+     op = pa_context_set_default_sink(ctx, info->name, NULL, NULL);
+     if (op)
+         pa_operation_unref(op);
++
++    if (self->has_voice_profile && info->active_port) {
++        self->speaker_state = g_strcmp0(info->active_port->name, self->speaker_port) == 0
++            ? CALL_AUDIO_SPEAKER_ON : CALL_AUDIO_SPEAKER_OFF;
++        g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
++        return;
++    }
+ 
+     if (self->speaker_state == CALL_AUDIO_SPEAKER_UNKNOWN) {
+         self->speaker_state = CALL_AUDIO_SPEAKER_OFF;
+@@ -442,6 +456,12 @@
+  * sound card
+  ******************************************************************************/
+ 
++static gboolean card_supports_calls(gboolean speaker, gboolean earpiece,
++                                     gboolean capture, gboolean voice_profile)
++{
++    return speaker && (earpiece || (capture && voice_profile));
++}
++
+ static void init_card_info(pa_context *ctx, const pa_card_info *info, int eol, void *data)
+ {
+     CadPulse *self = data;
+@@ -449,6 +469,8 @@
+     const gchar *prop;
+     gboolean has_speaker = FALSE;
+     gboolean has_earpiece = FALSE;
++    gboolean has_capture = FALSE;
++    gboolean has_voice_profile = FALSE;
+     guint i;
+ 
+     if (eol != 0) {
+@@ -475,6 +497,8 @@
+     for (i = 0; i < info->n_ports; i++) {
+         pa_card_port_info *port = info->ports[i];
+         g_debug("CARD: port %d/%d, name=%s", i, info->n_ports-1, port->name);
++        if (port->direction & PA_DIRECTION_INPUT)
++            has_capture = TRUE;
+ 
+         switch (port->type) {
+           case PA_DEVICE_PORT_TYPE_SPEAKER:
+@@ -490,9 +514,15 @@
+         }
+     }
+ 
+-    if (!has_speaker || !has_earpiece) {
+-        g_message("Card '%s' lacks speaker and/or earpiece port, skipping...",
+-                  info->name);
++    for (i = 0; i < info->n_profiles; i++) {
++        if (g_str_has_prefix(info->profiles2[i]->name, SND_USE_CASE_VERB_VOICECALL)) {
++            has_voice_profile = TRUE;
++            break;
++        }
++    }
++
++    if (!card_supports_calls(has_speaker, has_earpiece, has_capture, has_voice_profile)) {
++        g_message("Card '%s' lacks a usable call route, skipping...", info->name);
+         return;
+     }
+ 
+@@ -562,8 +592,15 @@
+     CadPulse *self = data;
+     pa_operation *op;
+ 
++    self->init_id = 0;
++    if (!self->ctx || pa_context_get_state(self->ctx) != PA_CONTEXT_READY)
++        return G_SOURCE_REMOVE;
+     self->card_id = self->sink_id = self->source_id = -1;
+-    self->sink_ports = self->source_ports = NULL;
++    g_clear_pointer(&self->sink_ports, g_hash_table_unref);
++    g_clear_pointer(&self->source_ports, g_hash_table_unref);
++    g_clear_pointer(&self->speaker_port, g_free);
++    g_clear_pointer(&self->earpiece_port, g_free);
++    self->has_voice_profile = FALSE;
+ 
+     op = pa_context_get_card_info_list(self->ctx, init_card_info, self);
+     if (op)
+@@ -609,9 +646,13 @@
+         }
+         break;
+     case PA_SUBSCRIPTION_EVENT_CARD:
+-        if (self->card_id < 0 && kind == PA_SUBSCRIPTION_EVENT_NEW) {
+-            g_debug("card %u added, but no valid card detected yet, retrying...", idx);
+-            g_idle_add(init_pulseaudio_objects, self);
++        if (idx == self->card_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
++            self->card_id = self->sink_id = self->source_id = -1;
++            self->has_voice_profile = FALSE;
++        } else if (self->card_id < 0 && kind != PA_SUBSCRIPTION_EVENT_REMOVE) {
++            g_debug("card %u available, retrying discovery", idx);
++            if (!self->init_id)
++                self->init_id = g_idle_add(init_pulseaudio_objects, self);
+         } else if (idx == self->card_id && kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+             g_debug("card %u changed", idx);
+             if (self->sink_id != -1) {
+@@ -633,32 +674,38 @@
+     }
+ }
+ 
++static void pulseaudio_schedule_reconnect(CadPulse *self)
++{
++    pulseaudio_cleanup(self);
++    if (!self->disposing && !self->reconnect_id)
++        self->reconnect_id = g_timeout_add_seconds(1, G_SOURCE_FUNC(pulseaudio_connect), self);
++}
++
+ static void pulse_state_cb(pa_context *ctx, void *data)
+ {
+     CadPulse *self = data;
+-    pa_context_state_t state;
+-
+-    state = pa_context_get_state(ctx);
+-    switch (state) {
++
++    if (ctx != self->ctx || self->disposing)
++        return;
++
++    switch (pa_context_get_state(ctx)) {
+     case PA_CONTEXT_UNCONNECTED:
+     case PA_CONTEXT_CONNECTING:
+     case PA_CONTEXT_AUTHORIZING:
+     case PA_CONTEXT_SETTING_NAME:
+-        g_debug("PA not ready");
+         break;
+     case PA_CONTEXT_FAILED:
+-        g_critical("Error in PulseAudio context: %s", pa_strerror(pa_context_errno(ctx)));
+-        pulseaudio_cleanup(self);
+-        g_idle_add(G_SOURCE_FUNC(pulseaudio_connect), self);
++    case PA_CONTEXT_TERMINATED:
++        g_warning("PulseAudio disconnected: %s", pa_strerror(pa_context_errno(ctx)));
++        pulseaudio_schedule_reconnect(self);
+         break;
+-    case PA_CONTEXT_TERMINATED:
+     case PA_CONTEXT_READY:
+         pa_context_set_subscribe_callback(ctx, changed_cb, self);
+         pa_context_subscribe(ctx,
+-                             PA_SUBSCRIPTION_MASK_SINK  | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_CARD,
++                             PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_CARD,
+                              NULL, self);
+-        g_debug("PA is ready, initializing cards list");
+-        g_idle_add(init_pulseaudio_objects, self);
++        if (!self->init_id)
++            self->init_id = g_idle_add(init_pulseaudio_objects, self);
+         break;
+     default:
+         g_return_if_reached();
+@@ -667,39 +714,56 @@
+ 
+ static void pulseaudio_cleanup(CadPulse *self)
+ {
++    g_clear_handle_id(&self->init_id, g_source_remove);
+     if (self->ctx) {
+-        pa_context_disconnect(self->ctx);
+-        pa_context_unref(self->ctx);
++        pa_context *ctx = self->ctx;
+         self->ctx = NULL;
+-    }
++        pa_context_set_state_callback(ctx, NULL, NULL);
++        pa_context_set_subscribe_callback(ctx, NULL, NULL);
++        pa_context_disconnect(ctx);
++        pa_context_unref(ctx);
++    }
++    self->card_id = self->sink_id = self->source_id = -1;
++    self->has_voice_profile = FALSE;
++    g_clear_pointer(&self->sink_ports, g_hash_table_unref);
++    g_clear_pointer(&self->source_ports, g_hash_table_unref);
++    g_clear_pointer(&self->speaker_port, g_free);
++    g_clear_pointer(&self->earpiece_port, g_free);
++    self->audio_mode = CALL_AUDIO_MODE_UNKNOWN;
++    self->speaker_state = CALL_AUDIO_SPEAKER_UNKNOWN;
++    self->mic_state = CALL_AUDIO_MIC_UNKNOWN;
++    if (!self->disposing)
++        g_object_set(self->manager, "audio-mode", self->audio_mode,
++                     "speaker-state", self->speaker_state, "mic-state", self->mic_state, NULL);
++    while (self->operations)
++        operation_complete_cb(NULL, 0, self->operations->data);
+ }
+ 
+ static gboolean pulseaudio_connect(CadPulse *self)
+ {
+-    pa_proplist *props;
+     int err;
+ 
+-    /* Meta data */
+-    props = pa_proplist_new();
+-    g_assert(props != NULL);
+-
+-    err = pa_proplist_sets(props, PA_PROP_APPLICATION_NAME, APPLICATION_NAME);
+-    err = pa_proplist_sets(props, PA_PROP_APPLICATION_ID, APPLICATION_ID);
++    self->reconnect_id = 0;
++    if (self->disposing || self->ctx)
++        return G_SOURCE_REMOVE;
+ 
+     if (!self->loop)
+         self->loop = pa_glib_mainloop_new(NULL);
+     if (!self->loop)
+-        g_error ("Error creating PulseAudio main loop");
+-
++        g_error("Error creating PulseAudio main loop");
++
++    self->ctx = pa_context_new(pa_glib_mainloop_get_api(self->loop), APPLICATION_NAME);
+     if (!self->ctx)
+-        self->ctx = pa_context_new(pa_glib_mainloop_get_api(self->loop), APPLICATION_NAME);
+-    if (!self->ctx)
+-        g_error ("Error creating PulseAudio context");
+-
+-    pa_context_set_state_callback(self->ctx, (pa_context_notify_cb_t)pulse_state_cb, self);
+-    err = pa_context_connect(self->ctx, NULL, PA_CONTEXT_NOFAIL, 0);
+-    if (err < 0)
+-        g_error ("Error connecting to PulseAudio context: %s", pa_strerror(err));
++        g_error("Error creating PulseAudio context");
++
++    err = pa_context_connect(self->ctx, NULL, PA_CONTEXT_NOFAIL | PA_CONTEXT_NOAUTOSPAWN, NULL);
++    if (err < 0) {
++        g_warning("Error connecting to PulseAudio: %s", pa_strerror(pa_context_errno(self->ctx)));
++        pulseaudio_schedule_reconnect(self);
++    } else {
++        pa_context_set_state_callback(self->ctx, pulse_state_cb, self);
++        pulse_state_cb(self->ctx, self);
++    }
+ 
+     return G_SOURCE_REMOVE;
+ }
+@@ -724,11 +788,8 @@
+     GObjectClass *parent_class = g_type_class_peek(G_TYPE_OBJECT);
+     CadPulse *self = CAD_PULSE(object);
+ 
+-    if (self->speaker_port)
+-        g_free(self->speaker_port);
+-    if (self->earpiece_port)
+-        g_free(self->earpiece_port);
+-
++    self->disposing = TRUE;
++    g_clear_handle_id(&self->reconnect_id, g_source_remove);
+     pulseaudio_cleanup(self);
+ 
+     if (self->loop) {
+@@ -750,6 +811,7 @@
+ static void cad_pulse_init(CadPulse *self)
+ {
+     self->manager = G_OBJECT(cad_manager_get_default());
++    self->card_id = self->sink_id = self->source_id = -1;
+     self->audio_mode = CALL_AUDIO_MODE_UNKNOWN;
+     self->speaker_state = CALL_AUDIO_SPEAKER_UNKNOWN;
+     self->mic_state = CALL_AUDIO_MIC_UNKNOWN;
+@@ -782,6 +844,7 @@
+     g_debug("operation returned %d", success);
+ 
+     if (operation) {
++        operation->pulse->operations = g_list_remove(operation->pulse->operations, operation);
+         if (operation->op) {
+             operation->op->success = (gboolean)!!success;
+             if (operation->op->callback)
+@@ -833,18 +896,27 @@
+     pa_operation *op = NULL;
+     const char *target_verb = NULL;
+ 
+-    if (eol != 0)
+-        return;
++    if (eol != 0) {
++        if (eol < 0)
++            operation_complete_cb(ctx, 0, operation);
++        return;
++    }
+ 
+     if (!info) {
+         g_critical("PA returned no card info (eol=%d)", eol);
+         return;
+     }
+ 
+-    if (info->index != operation->pulse->card_id)
+-        return;
++    if (info->index != operation->pulse->card_id) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
+ 
+     profile = info->active_profile2;
++    if (!profile) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
+ 
+     if (g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL) && operation->value == 0) {
+         g_debug("switching to default profile");
+@@ -869,6 +941,10 @@
+             }
+         }
+ 
++        if (!target_profile) {
++            operation_complete_cb(ctx, 0, operation);
++            return;
++        }
+         if (target_profile) {
+             g_debug("target profile: '%s'", target_profile);
+             op = pa_context_set_card_profile_by_index(ctx, operation->pulse->card_id,
+@@ -881,7 +957,7 @@
+         pa_operation_unref(op);
+     } else {
+         g_debug("%s: nothing to be done", __func__);
+-        operation_complete_cb(ctx, 1, operation);
++        operation_complete_cb(ctx, target_verb == NULL, operation);
+     }
+ }
+ 
+@@ -891,16 +967,21 @@
+     pa_operation *op = NULL;
+     const gchar *target_port;
+ 
+-    if (eol != 0)
+-        return;
++    if (eol != 0) {
++        if (eol < 0)
++            operation_complete_cb(ctx, 0, operation);
++        return;
++    }
+ 
+     if (!info) {
+         g_critical("PA returned no sink info (eol=%d)", eol);
+         return;
+     }
+ 
+-    if (info->card != operation->pulse->card_id || info->index != operation->pulse->sink_id)
+-        return;
++    if (info->card != operation->pulse->card_id || info->index != operation->pulse->sink_id) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
+ 
+     if (operation->op && operation->op->type == CAD_OPERATION_SELECT_MODE) {
+         /*
+@@ -927,9 +1008,14 @@
+             target_port = get_available_sink_port(info, operation->pulse->speaker_port);
+     }
+ 
++    if (!target_port || !info->active_port) {
++        operation_complete_cb(ctx, 0, operation);
++        return;
++    }
++
+     g_debug("active port is '%s', target port is '%s'", info->active_port->name, target_port);
+ 
+-    if (target_port && g_strcmp0(info->active_port->name, target_port) != 0) {
++    if (g_strcmp0(info->active_port->name, target_port) != 0) {
+         g_debug("switching to target port '%s'", target_port);
+         op = pa_context_set_sink_port_by_index(ctx, operation->pulse->sink_id,
+                                                target_port,
+@@ -940,7 +1026,7 @@
+         pa_operation_unref(op);
+     } else {
+         g_debug("%s: nothing to be done", __func__);
+-        operation_complete_cb(ctx, 1, operation);
++        operation_complete_cb(ctx, g_strcmp0(info->active_port->name, target_port) == 0, operation);
+     }
+ }
+ 
+@@ -952,7 +1038,7 @@
+  */
+ void cad_pulse_select_mode(CallAudioMode mode, CadOperation *cad_op)
+ {
+-    CadPulseOperation *operation = g_new(CadPulseOperation, 1);
++    CadPulseOperation *operation = NULL;
+     pa_operation *op = NULL;
+ 
+     if (!cad_op) {
+@@ -965,8 +1051,13 @@
+      */
+     g_assert(cad_op->type == CAD_OPERATION_SELECT_MODE);
+ 
++    operation = g_new0(CadPulseOperation, 1);
+     operation->pulse = cad_pulse_get_default();
+     operation->op = cad_op;
++    operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
++    if (!operation->pulse->ctx ||
++        pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
++        goto error;
+     operation->value = mode;
+ 
+     if (mode != CALL_AUDIO_MODE_CALL) {
+@@ -982,7 +1073,7 @@
+          * If the card has a dedicated voice profile, disable speaker so it
+          * doesn't get automatically enabled for next call.
+          */
+-        if (operation->pulse->has_voice_profile) {
++        if (operation->pulse->has_voice_profile && operation->pulse->earpiece_port) {
+             CadOperation *disable_speaker_op = g_new0(CadOperation, 1);
+             disable_speaker_op->type = CAD_OPERATION_ENABLE_SPEAKER;
+ 
+@@ -1010,24 +1101,26 @@
+                                                set_output_port, operation);
+     }
+ 
+-    if (op)
+-        pa_operation_unref(op);
++    if (!op)
++        goto error;
++    pa_operation_unref(op);
+ 
+     return;
+ 
+ error:
+-    if (cad_op) {
++    if (operation) {
++        operation_complete_cb(NULL, 0, operation);
++    } else if (cad_op) {
+         cad_op->success = FALSE;
+         if (cad_op->callback)
+             cad_op->callback(cad_op);
+-    }
+-    if (operation)
+-        free(operation);
++        g_free(cad_op);
++    }
+ }
+ 
+ void cad_pulse_enable_speaker(gboolean enable, CadOperation *cad_op)
+ {
+-    CadPulseOperation *operation = g_new(CadPulseOperation, 1);
++    CadPulseOperation *operation = NULL;
+     pa_operation *op = NULL;
+ 
+     if (!cad_op) {
+@@ -1040,37 +1133,44 @@
+      */
+     g_assert(cad_op->type == CAD_OPERATION_ENABLE_SPEAKER);
+ 
++    operation = g_new0(CadPulseOperation, 1);
+     operation->pulse = cad_pulse_get_default();
++    operation->op = cad_op;
++    operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
++    if (!operation->pulse->ctx ||
++        pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
++        goto error;
+ 
+     if (operation->pulse->sink_id < 0) {
+         g_warning("card has no usable sink");
+         goto error;
+     }
+ 
+-    operation->op = cad_op;
+     operation->value = (guint)enable;
+ 
+     op = pa_context_get_sink_info_by_index(operation->pulse->ctx,
+                                            operation->pulse->sink_id,
+                                            set_output_port, operation);
+-    if (op)
+-        pa_operation_unref(op);
++    if (!op)
++        goto error;
++    pa_operation_unref(op);
+ 
+     return;
+ 
+ error:
+-    if (cad_op) {
++    if (operation) {
++        operation_complete_cb(NULL, 0, operation);
++    } else if (cad_op) {
+         cad_op->success = FALSE;
+         if (cad_op->callback)
+             cad_op->callback(cad_op);
+-    }
+-    if (operation)
+-        free(operation);
++        g_free(cad_op);
++    }
+ }
+ 
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *cad_op)
+ {
+-    CadPulseOperation *operation = g_new(CadPulseOperation, 1);
++    CadPulseOperation *operation = NULL;
+     pa_operation *op = NULL;
+ 
+     if (!cad_op) {
+@@ -1083,45 +1183,39 @@
+      */
+     g_assert(cad_op->type == CAD_OPERATION_MUTE_MIC);
+ 
++    operation = g_new0(CadPulseOperation, 1);
+     operation->pulse = cad_pulse_get_default();
++    operation->op = cad_op;
++    operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
++    if (!operation->pulse->ctx ||
++        pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
++        goto error;
+ 
+     if (operation->pulse->source_id < 0) {
+         g_warning("card has no usable source");
+         goto error;
+     }
+ 
+-    operation->op = cad_op;
+     operation->value = (guint)mute;
+ 
+-    if (operation->pulse->mic_state == CALL_AUDIO_MIC_OFF && !operation->value) {
+-        g_debug("mic is muted, unmuting...");
+-        op = pa_context_set_source_mute_by_index(operation->pulse->ctx,
+-                                                 operation->pulse->source_id, 0,
+-                                                 operation_complete_cb, operation);
+-    } else if (operation->pulse->mic_state == CALL_AUDIO_MIC_ON && operation->value) {
+-        g_debug("mic is active, muting...");
+-        op = pa_context_set_source_mute_by_index(operation->pulse->ctx,
+-                                                 operation->pulse->source_id, 1,
+-                                                 operation_complete_cb, operation);
+-    }
+-
+-    if (op) {
+-        pa_operation_unref(op);
+-    } else {
+-        g_debug("%s: nothing to be done", __func__);
+-        operation_complete_cb(operation->pulse->ctx, 1, operation);
+-    }
++    op = pa_context_set_source_mute_by_index(operation->pulse->ctx,
++                                             operation->pulse->source_id, mute,
++                                             operation_complete_cb, operation);
++    if (!op)
++        goto error;
++    pa_operation_unref(op);
+ 
+     return;
+ 
+ error:
+-    if (cad_op) {
++    if (operation) {
++        operation_complete_cb(NULL, 0, operation);
++    } else if (cad_op) {
+         cad_op->success = FALSE;
+         if (cad_op->callback)
+             cad_op->callback(cad_op);
+-    }
+-    if (operation)
+-        free(operation);
++        g_free(cad_op);
++    }
+ }
+ 
+ CallAudioMode cad_pulse_get_audio_mode(void)

@@ -1,0 +1,63 @@
+diff --git a/aperture/src/gpu_crop.rs b/aperture/src/gpu_crop.rs
+index 46de694..89ba50f 100644
+--- a/aperture/src/gpu_crop.rs
++++ b/aperture/src/gpu_crop.rs
+@@ -89,7 +89,10 @@ impl GpuCrop {
+                 gst::ElementFactory::make("capsfilter")
+                     .property(
+                         "caps",
+-                        "video/x-raw(memory:GLMemory),format=I420,colorimetry=bt709"
++                        // BT.709 luma/chroma matrix and limited range, preserving
++                        // the software ISP's sRGB transfer function. glcolorconvert
++                        // changes the matrix, not the RGB tone response.
++                        "video/x-raw(memory:GLMemory),format=I420,colorimetry=2:3:7:1"
+                             .parse::<gst::Caps>()
+                             .unwrap(),
+                     )
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index cf12675..d3f804e 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -2108,7 +2108,7 @@ mod tests {
+             return rgb;
+         }
+         use gst_video::{VideoColorimetry, VideoConverter, VideoFormat, VideoFrameRef, VideoInfo};
+-        let yuv_color: VideoColorimetry = "bt709".parse().unwrap();
++        let yuv_color: VideoColorimetry = "2:3:7:1".parse().unwrap();
+         let input = VideoInfo::builder(VideoFormat::Rgb, 2, 2)
+             .colorimetry(&"sRGB".parse().unwrap())
+             .build()
+@@ -2631,6 +2631,11 @@ mod tests {
+             for element in [adapter, raw_source.upcast::<gst::Element>()] {
+                 let caps = element.static_pad("src").unwrap().current_caps().unwrap();
+                 let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
++                assert_eq!(
++                    info.colorimetry().transfer(),
++                    gst_video::VideoTransferFunction::Srgb,
++                    "GPU conversion must preserve the camera's sRGB tone response"
++                );
+                 if info.format() != gst_video::VideoFormat::I420 {
+                     bin.set_state(gst::State::Null).unwrap();
+                     panic!("GPU YUV must reach the capture source without CPU conversion: {caps}");
+@@ -2976,6 +2981,21 @@ mod tests {
+         let streams = info.video_streams();
+         assert_eq!(streams.len(), 1);
+         assert_eq!(streams[0].par(), gst::Fraction::new(1, 1));
++        if std::env::var_os("APERTURE_GL_YUV").is_some() {
++            let caps = streams[0].caps().unwrap();
++            let color: gst_video::VideoColorimetry = caps
++                .structure(0)
++                .unwrap()
++                .get::<&str>("colorimetry")
++                .unwrap()
++                .parse()
++                .unwrap();
++            assert_eq!(
++                color.transfer(),
++                gst_video::VideoTransferFunction::Srgb,
++                "Saved H.264 video must retain the source transfer function"
++            );
++        }
+         let video_tags = streams[0].tags().unwrap();
+         assert_eq!(
+             video_tags

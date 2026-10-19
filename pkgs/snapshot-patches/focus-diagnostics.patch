@@ -1,0 +1,51 @@
+From 10c6b73faa88c801f7a707fda6e60924f717790e Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 10:20:14 -0400
+Subject: [PATCH] viewfinder: explain unavailable tap focus in debug logs
+
+---
+ aperture/src/viewfinder.rs | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 4bea362..2d061be 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -713,22 +713,34 @@ impl Viewfinder {
+             || imp.is_taking_picture.get()
+             || imp.camerabin().current_state() != gst::State::Playing
+         {
++            log::debug!("Tap focus ignored: preview is not ready or a photo is pending");
+             return false;
+         }
+         let Some(source) = imp.camera_element.borrow().clone() else {
++            log::debug!("Tap focus ignored: no camera source");
+             return false;
+         };
+         let Some(state) = Readback::read(&source) else {
++            if crate::focus::supported(&source) {
++                log::debug!(
++                    "Tap focus ignored: camera controls unavailable: {}",
++                    source.property::<gst::Structure>("camera-state")
++                );
++            } else {
++                log::debug!("Tap focus ignored: source has no camera controls");
++            }
+             return false;
+         };
+         let Some(region) = self
+             .focus_mapping(&state)
+             .and_then(|m| m.region(Point { x, y }, 24.0))
+         else {
++            log::debug!("Tap focus ignored: no valid image mapping at ({x}, {y})");
+             return false;
+         };
+         let cookie = self.next_focus_cookie();
+         if !state.start(&source, cookie, region) {
++            log::debug!("Tap focus ignored: camera rejected controls");
+             return false;
+         }
+         log::debug!(
+-- 
+2.55.0
+

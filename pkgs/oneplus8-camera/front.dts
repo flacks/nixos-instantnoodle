@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* External labels are resolved against the selected OnePlus 8 DTB. */
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			camera_front_vana: regulator-camera-front-vana {
+				compatible = "regulator-fixed";
+				regulator-name = "camera_front_vana";
+				vin-supply = <&camera_base_bob>;
+				gpio = <&camera_base_tlmm 24 0>;
+				enable-active-high;
+				startup-delay-us = <1000>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&camera_front_vana_default>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc@0/pinctrl@f100000";
+		__overlay__ {
+			camera_front_default: camera-front-default-state {
+				clock-pins {
+					pins = "gpio96";
+					function = "cam_mclk";
+					drive-strength = <2>;
+					bias-disable;
+				};
+
+				reset-pins {
+					pins = "gpio90";
+					function = "gpio";
+					drive-strength = <2>;
+					bias-disable;
+				};
+			};
+
+			camera_front_vana_default: camera-front-vana-default-state {
+				pins = "gpio24";
+				function = "gpio";
+				drive-strength = <2>;
+				bias-disable;
+			};
+		};
+	};
+
+	fragment@2 {
+		target-path = "/soc@0/cci@ac50000";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			i2c-bus@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				camera@10 {
+					compatible = "sony,imx471";
+					reg = <0x10>;
+					clocks = <&camera_base_camcc 77>;
+					assigned-clocks = <&camera_base_camcc 77>;
+					assigned-clock-rates = <19200000>;
+					reset-gpios = <&camera_base_tlmm 90 1>;
+					vana-supply = <&camera_front_vana>;
+					vdig-supply = <&camera_base_vdig>;
+					vio-supply = <&camera_base_vio>;
+					pinctrl-names = "default";
+					pinctrl-0 = <&camera_front_default>;
+					orientation = <0>;
+					rotation = <270>;
+
+					port {
+						camera_front_ep: endpoint {
+							remote-endpoint = <&csiphy2_ep>;
+							clock-lanes = <0>;
+							data-lanes = <1 2 3 4>;
+							link-frequencies = /bits/ 64 <200000000 250000000>;
+						};
+					};
+				};
+			};
+		};
+	};
+
+	fragment@3 {
+		target-path = "/soc@0/camss@ac6a000";
+		__overlay__ {
+			vdda-phy-supply = <&camera_base_phy>;
+			vdda-pll-supply = <&camera_base_pll>;
+			status = "okay";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@2 {
+					reg = <2>;
+					csiphy2_ep: endpoint {
+						remote-endpoint = <&camera_front_ep>;
+						clock-lanes = <7>;
+						data-lanes = <0 1 2 3>;
+					};
+				};
+			};
+		};
+	};
+};

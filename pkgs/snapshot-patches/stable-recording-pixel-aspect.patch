@@ -1,0 +1,74 @@
+From 822fa460fbeffc662ddaaaddfd638419ae617f6d Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 09:21:23 -0400
+Subject: [PATCH] viewfinder: Keep square pixels while zooming raw video
+
+Integer native crop dimensions vary slightly in aspect as zoom changes.
+Without a fixed output pixel aspect ratio, videoscale compensates by
+changing PAR, which qtmux rejects once MP4 recording has started.
+
+Keep raw output pixels square and let videoscale add small borders.
+Exercise fractional zoom changes during MP4 recording and check the
+saved pixel aspect ratio as well as rotation metadata.
+---
+ aperture/src/viewfinder.rs | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index eeba7f9..ef742f2 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1559,8 +1559,15 @@ impl Viewfinder {
+ 
+         let capsfilter = gst::ElementFactory::make("capsfilter").build()?;
+         let capsfilter_post_decode = gst::ElementFactory::make("capsfilter").build()?;
+-        let caps_post_decode = gst::Caps::builder("video/x-raw").build();
+-        capsfilter_post_decode.set_property("caps", &caps_post_decode);
++        let mut caps_post_decode = gst::Caps::builder("video/x-raw");
++        if raw_only {
++            // Rounding a native crop changes its exact aspect ratio. Keep
++            // square output pixels and let videoscale add the small borders;
++            // changing pixel aspect during recording is rejected by MP4 muxers.
++            caps_post_decode =
++                caps_post_decode.field("pixel-aspect-ratio", gst::Fraction::new(1, 1));
++        }
++        capsfilter_post_decode.set_property("caps", caps_post_decode.build());
+ 
+         bin.add_many([device_src, &capsfilter, &capsfilter_post_decode])?;
+         gst::Element::link_many([device_src, &capsfilter])?;
+@@ -2574,7 +2581,8 @@ mod tests {
+         }
+         assert_eq!(&reset[..count], &original[..count]);
+         // MP4 keeps the orientation at Record, even if the display turns
+-        // during the clip. Pixel geometry and encoder caps remain unchanged.
++        // during the clip. Fractional native crops must not change pixel
++        // aspect ratio: MP4 rejects caps changes once recording has started.
+         view.set_video_format(VideoFormat::H264Mp4);
+         view.set_display_rotation(3);
+         view.set_tags();
+@@ -2588,8 +2596,11 @@ mod tests {
+             sample(&sink);
+         }
+         view.set_display_rotation(2);
+-        for _ in 0..10 {
+-            sample(&sink);
++        for zoom in [1.01, 1.13, 1.53, 2.01, 3.13, 2.05, 1.0] {
++            view.set_zoom(zoom);
++            for _ in 0..3 {
++                sample(&sink);
++            }
+         }
+         bin.emit_by_name::<()>("stop-capture", &[]);
+         wait_for(bin, "video-done");
+@@ -2597,7 +2608,10 @@ mod tests {
+         let info = discoverer
+             .discover_uri(&gio::File::for_path(&mp4).uri())
+             .unwrap();
+-        let video_tags = info.video_streams()[0].tags().unwrap();
++        let streams = info.video_streams();
++        assert_eq!(streams.len(), 1);
++        assert_eq!(streams[0].par(), gst::Fraction::new(1, 1));
++        let video_tags = streams[0].tags().unwrap();
+         assert_eq!(
+             video_tags
+                 .get::<gst::tags::ImageOrientation>()

@@ -1,0 +1,46 @@
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -85,6 +85,33 @@
+ }
+ 
+ static MMPortQmi *
++peek_port_qmi_for_data_mhi (MMBroadbandModemQmi  *self,
++                            MMPort               *data,
++                            MMQmiDataEndpoint    *out_endpoint,
++                            GError              **error)
++{
++    MMPortQmi *found;
++
++    /* The control endpoint is QRTR, so it cannot describe the PCIe data
++     * endpoint itself. SDX55 MHI data uses Qualcomm's PCIe endpoint 4. */
++    found = mm_broadband_modem_qmi_peek_port_qmi (self);
++
++    if (!found)
++        g_set_error (error,
++                     MM_CORE_ERROR,
++                     MM_CORE_ERROR_NOT_FOUND,
++                     "Couldn't find any QMI port for 'net/%s'",
++                     mm_port_get_device (data));
++    else if (out_endpoint) {
++        out_endpoint->type = QMI_DATA_ENDPOINT_TYPE_PCIE;
++        out_endpoint->interface_number = 4;
++        out_endpoint->sio_port = QMI_SIO_PORT_NONE;
++    }
++
++    return found;
++}
++
++static MMPortQmi *
+ peek_port_qmi_for_data_ipa (MMBroadbandModemQmi  *self,
+                             MMPort               *data,
+                             MMQmiDataEndpoint    *out_endpoint,
+@@ -124,6 +151,9 @@
+ 
+     net_port = mm_port_peek_kernel_device (data);
+     net_port_driver = mm_kernel_device_get_driver (net_port);
++
++    if (g_strcmp0 (net_port_driver, "mhi_net") == 0)
++        return peek_port_qmi_for_data_mhi (self, data, out_endpoint, error);
+ 
+     if (g_strcmp0 (net_port_driver, "ipa") == 0)
+         return peek_port_qmi_for_data_ipa (self, data, out_endpoint, error);

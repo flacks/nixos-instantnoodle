@@ -1,0 +1,197 @@
+Subject: [PATCH] Discover existing ModemManager calls and handle CallDeleted
+
+A restarted helper must reopen audio for calls that already exist. Read the
+Voice Calls paths from ObjectManager and query their states from the selected
+unique owner. Repeat discovery after owner acquisition or object publication.
+Ignore unrelated properties and do not log remote numbers.
+
+Drain signals queued during synchronous discovery before waiting for new
+traffic, so a call arriving during discovery does not wait for another event.
+
+Use ModemManager's actual CallDeleted signal; CallRemoved belongs to oFono.
+
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -24,6 +24,7 @@
+ };
+ 
+ struct q6voiced {
++	bool scan_mm;
+ 	struct voice_call *calls;
+ 	char *owner[BACKEND_COUNT];
+ 	DBusConnection *conn;
+@@ -189,6 +190,8 @@
+ 	}
+ 	free(v->owner[backend]);
+ 	v->owner[backend] = *owner ? strdup(owner) : NULL;
++	if (backend == MODEMMANAGER)
++		v->scan_mm = v->owner[backend] != NULL;
+ 	sync_calls(v);
+ }
+ 
+@@ -279,18 +282,13 @@
+ }
+ 
+ /* Incoming calls are already ringing when ModemManager exports them. */
+-static void handle_mm_call_added(struct q6voiced *v, DBusMessage *msg,
+-				 DBusError *err)
+-{
+-	const char *path, *interface = "org.freedesktop.ModemManager1.Call";
++static void read_mm_call(struct q6voiced *v, const char *path, DBusError *err)
++{
++	const char *interface = "org.freedesktop.ModemManager1.Call";
+ 	const char *property = "State";
+ 	DBusMessage *request, *reply;
+ 	DBusMessageIter iter, value;
+ 	dbus_int32_t state;
+-
+-	if (!dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
+-				   DBUS_TYPE_INVALID))
+-		return;
+ 
+ 	request = dbus_message_new_method_call(v->owner[MODEMMANAGER],
+ 		path, "org.freedesktop.DBus.Properties", "Get");
+@@ -322,6 +320,94 @@
+ 	dbus_message_unref(reply);
+ }
+ 
++/* Read only call state; subscriber numbers and message data are not queried. */
++static void read_mm_paths(struct q6voiced *v, DBusMessageIter *properties)
++{
++	DBusMessageIter entries, entry, array, paths;
++	DBusError err;
++	const char *name, *path;
++
++	dbus_message_iter_recurse(properties, &entries);
++	while (dbus_message_iter_get_arg_type(&entries) != DBUS_TYPE_INVALID) {
++		dbus_message_iter_recurse(&entries, &entry);
++		dbus_message_iter_get_basic(&entry, &name);
++		if (strcmp(name, "Calls"))
++			goto next;
++		dbus_message_iter_next(&entry);
++		dbus_message_iter_recurse(&entry, &array);
++		if (dbus_message_iter_get_arg_type(&array) != DBUS_TYPE_ARRAY ||
++		    dbus_message_iter_get_element_type(&array) != DBUS_TYPE_OBJECT_PATH)
++			goto next;
++		dbus_message_iter_recurse(&array, &paths);
++		while (dbus_message_iter_get_arg_type(&paths) == DBUS_TYPE_OBJECT_PATH) {
++			dbus_message_iter_get_basic(&paths, &path);
++			dbus_error_init(&err);
++			read_mm_call(v, path, &err);
++			if (dbus_error_is_set(&err))
++				dbus_error_free(&err);
++			dbus_message_iter_next(&paths);
++		}
++next:
++		dbus_message_iter_next(&entries);
++	}
++}
++
++static void scan_mm_calls(struct q6voiced *v)
++{
++	DBusMessage *request, *reply;
++	DBusMessageIter root, objects, object, interfaces, interface;
++	DBusError err;
++	const char *name;
++
++	v->scan_mm = false;
++	if (!v->owner[MODEMMANAGER])
++		return;
++	request = dbus_message_new_method_call(v->owner[MODEMMANAGER],
++		"/org/freedesktop/ModemManager1", "org.freedesktop.DBus.ObjectManager",
++		"GetManagedObjects");
++	if (!request)
++		return;
++	dbus_error_init(&err);
++	reply = dbus_connection_send_with_reply_and_block(v->conn, request, 1000, &err);
++	dbus_message_unref(request);
++	if (!reply)
++		goto done;
++	if (!owns_signal(v, reply, MODEMMANAGER) ||
++	    !dbus_message_has_signature(reply, "a{oa{sa{sv}}}"))
++		goto done;
++	dbus_message_iter_init(reply, &root);
++	dbus_message_iter_recurse(&root, &objects);
++	while (dbus_message_iter_get_arg_type(&objects) != DBUS_TYPE_INVALID) {
++		dbus_message_iter_recurse(&objects, &object);
++		dbus_message_iter_next(&object); /* Skip the modem's object path. */
++		dbus_message_iter_recurse(&object, &interfaces);
++		while (dbus_message_iter_get_arg_type(&interfaces) != DBUS_TYPE_INVALID) {
++			dbus_message_iter_recurse(&interfaces, &interface);
++			dbus_message_iter_get_basic(&interface, &name);
++			if (!strcmp(name, "org.freedesktop.ModemManager1.Modem.Voice")) {
++				dbus_message_iter_next(&interface);
++				read_mm_paths(v, &interface);
++			}
++			dbus_message_iter_next(&interfaces);
++		}
++		dbus_message_iter_next(&objects);
++	}
++done:
++	if (reply)
++		dbus_message_unref(reply);
++	if (dbus_error_is_set(&err))
++		dbus_error_free(&err);
++}
++
++static void handle_mm_call_added(struct q6voiced *v, DBusMessage *msg, DBusError *err)
++{
++	const char *path;
++
++	if (dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
++				 DBUS_TYPE_INVALID))
++		read_mm_call(v, path, err);
++}
++
+ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+ {
+ 	const char *path;
+@@ -344,11 +430,14 @@
+ 	}
+ 	if (!owns_signal(v, msg, MODEMMANAGER))
+ 		return;
+-	if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice",
++	if (dbus_message_is_signal(msg, "org.freedesktop.DBus.ObjectManager",
++				   "InterfacesAdded")) {
++		v->scan_mm = true;
++	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice",
+ 				   "CallAdded")) {
+ 		handle_mm_call_added(v, msg, err);
+ 	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice",
+-					"CallRemoved")) {
++					"CallDeleted")) {
+ 		if (dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
+ 					 DBUS_TYPE_INVALID))
+ 			update_call(v, MODEMMANAGER, path, false);
+@@ -397,6 +486,7 @@
+ 	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Modem.Voice'", &err);
+ 	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.ModemManager1'", &err);
+ 	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.ofono'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded',path='/org/freedesktop/ModemManager1'", &err);
+ 	dbus_connection_flush(conn);
+ 	if (dbus_error_is_set(&err)) {
+ 		fprintf(stderr, "Match error: %s\n", err.message);
+@@ -407,8 +497,13 @@
+ 	for (enum backend b = 0; b < BACKEND_COUNT; b++)
+ 		resolve_owner(&v, b);
+ 
++	/* Discover calls before blocking for the first signal. */
++	scan_mm_calls(&v);
++
+ 	// Loop listening for signals being emitted
+-	while (dbus_connection_read_write(conn, q6voiced_retry_timeout(&v))) {
++	while (dbus_connection_read_write(conn,
++		dbus_connection_get_dispatch_status(conn) == DBUS_DISPATCH_DATA_REMAINS ?
++		0 : q6voiced_retry_timeout(&v))) {
+ 		// We need to process all received messages
+ 		while ((msg = dbus_connection_pop_message(conn))) {
+ 			handle_signal(&v, msg, &err);
+@@ -419,6 +514,8 @@
+ 
+ 			dbus_message_unref(msg);
+ 		}
++		if (v.scan_mm)
++			scan_mm_calls(&v);
+ 		q6voiced_retry(&v);
+ 	}
+ 	for (enum backend b = 0; b < BACKEND_COUNT; b++)

@@ -1,0 +1,640 @@
+From 2e2b820c14120350836f6769a9cb0ca0c125e746 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 16:16:45 -0400
+Subject: [PATCH] ipa: simple: accept native-coordinate autofocus windows
+
+Expose AfMetering and AfWindows with deterministic first-usable-window
+metering and a full-frame fallback. Refresh sensor geometry at configure,
+publish ScalerCropMaximum, and map sensor windows through the analog crop
+and current binning scale before measuring contrast.
+
+Snapshot the target per request. Reject statistics from a different frame
+or an older target generation before pairing them with lens position.
+Reset search state on target changes, preserve explicit Auto triggers,
+and restore the previous lens position when cancelling a scan.
+
+Exercise the real AF algorithm with queued requests, clipped windows,
+changed sensor modes, stale measurements and cancellation.
+---
+ .../internal/software_isp/swisp_stats.h       |   4 +
+ include/libcamera/ipa/soft.mojom              |   1 +
+ src/ipa/simple/algorithms/af.cpp              | 152 +++++++++++++--
+ src/ipa/simple/algorithms/af.h                |   6 +
+ src/ipa/simple/ipa_context.h                  |   5 +
+ src/ipa/simple/soft_simple.cpp                |   1 +
+ src/libcamera/pipeline/simple/simple.cpp      |   9 +
+ src/libcamera/software_isp/swstats_cpu.cpp    |   1 +
+ test/ipa/meson.build                          |  10 +
+ test/ipa/simple-af.cpp                        | 184 ++++++++++++++++++
+ test/swfocusstats.cpp                         |   3 +
+ 11 files changed, 356 insertions(+), 20 deletions(-)
+ create mode 100644 test/ipa/simple-af.cpp
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index b994bbd..15ea906 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -22,6 +22,10 @@ namespace libcamera {
+  * wrap around.
+  */
+ struct SwIspStats {
++	/**
++	 * \brief Frame which produced this shared statistics snapshot
++	 */
++	uint32_t frame;
+ 	/**
+ 	 * \brief True if the statistics buffer contains valid data, false if
+ 	 *        no statistics were generated for this frame
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index cd0b606..e70ce62 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -9,6 +9,7 @@ module ipa.soft;
+ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
++	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
+ 	libcamera.ControlInfoMap lensControls;
+ 	int32 lensPosition;
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index da19681..f4c4049 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -3,10 +3,13 @@
+ #include "af.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <errno.h>
++
+ #include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/log.h>
++
+ #include "control_ids.h"
+ 
+ namespace libcamera {
+@@ -15,6 +18,38 @@ LOG_DEFINE_CATEGORY(IPASoftAf)
+ 
+ namespace ipa::soft::algorithms {
+ 
++namespace {
++
++Rectangle clipWindow(const Rectangle &window, const Rectangle &crop)
++{
++	const int64_t left = std::max<int64_t>(window.x, crop.x);
++	const int64_t top = std::max<int64_t>(window.y, crop.y);
++	const int64_t right = std::min(int64_t(window.x) + window.width,
++				       int64_t(crop.x) + crop.width);
++	const int64_t bottom = std::min(int64_t(window.y) + window.height,
++					int64_t(crop.y) + crop.height);
++	if (right <= left || bottom <= top)
++		return {};
++	return { int(left), int(top), unsigned(right - left), unsigned(bottom - top) };
++}
++
++Rectangle inputWindow(const Rectangle &window, const IPACameraSensorInfo &sensor)
++{
++	const Rectangle &crop = sensor.analogCrop;
++	const Size &size = sensor.outputSize;
++	const uint64_t left = uint64_t(window.x - crop.x) * size.width / crop.width;
++	const uint64_t top = uint64_t(window.y - crop.y) * size.height / crop.height;
++	const uint64_t right = (uint64_t(window.x - crop.x + window.width) * size.width +
++				crop.width - 1) /
++			       crop.width;
++	const uint64_t bottom = (uint64_t(window.y - crop.y + window.height) * size.height +
++				 crop.height - 1) /
++				crop.height;
++	return { int(left), int(top), unsigned(right - left), unsigned(bottom - top) };
++}
++
++} /* namespace */
++
+ int Af::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	const auto minimum = tuningData["minimum"].get<int32_t>();
+@@ -27,6 +62,12 @@ int Af::init(IPAContext &context, const YamlObject &tuningData)
+ 	context.ctrlMap[&controls::AfMode] =
+ 		ControlInfo(controls::AfModeValues, controls::AfModeContinuous);
+ 	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::AfMetering] =
++		ControlInfo(controls::AfMeteringValues, controls::AfMeteringAuto);
++	const Size &size = context.sensorInfo.activeAreaSize;
++	context.ctrlMap[&controls::AfWindows] = ControlInfo(
++		Rectangle{}, Rectangle(size.width, size.height, size.width, size.height),
++		Span<const Rectangle, 1>{ { Rectangle{} } });
+ 	/* DAC codes are not dioptres. Do not advertise an uncalibrated LensPosition. */
+ 	return 0;
+ }
+@@ -35,7 +76,16 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ {
+ 	const auto inactiveFor = std::chrono::duration_cast<std::chrono::milliseconds>(
+ 		std::chrono::steady_clock::now() - lastFrame_);
+-	const bool resume = search_.canResume(configInfo.lensPosition, inactiveFor);
++	const auto &sensor = context.sensorInfo;
++	if (!sensor.analogCrop.width || !sensor.analogCrop.height ||
++	    !sensor.outputSize.width || !sensor.outputSize.height)
++		return -EINVAL;
++	const bool resume = search_.canResume(configInfo.lensPosition, inactiveFor) &&
++			    !lastWindowed_ && previousCrop_ == sensor.analogCrop &&
++			    previousSize_ == sensor.outputSize;
++	previousCrop_ = sensor.analogCrop;
++	previousSize_ = sensor.outputSize;
++	lastWindowed_ = false;
+ 	if (!resume)
+ 		search_.cancel();
+ 	monitor_ = {};
+@@ -50,9 +100,13 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	focus.available = true;
+ 	auto &af = context.activeState.af;
+ 	const int32_t position = configInfo.lensPosition >= 0
+-		? configInfo.lensPosition : lens->second.def().get<int32_t>();
++					 ? configInfo.lensPosition
++					 : lens->second.def().get<int32_t>();
+ 	af.position = std::clamp(position, focus.min, focus.max);
+ 	af.mode = controls::AfModeContinuous;
++	af.metering = controls::AfMeteringAuto;
++	af.window = {};
++	af.region = { {}, ++regionSequence_, false };
+ 	af.state = resume ? controls::AfStateFocused : controls::AfStateScanning;
+ 	af.pendingScan = !resume;
+ 	if (resume) {
+@@ -65,38 +119,80 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ }
+ 
+ void Af::queueRequest(IPAContext &context, [[maybe_unused]] uint32_t frame,
+-		     [[maybe_unused]] IPAFrameContext &frameContext,
+-		     const ControlList &requestControls)
++		      IPAFrameContext &frameContext, const ControlList &requestControls)
+ {
+ 	if (!context.configuration.focus.available)
+ 		return;
+ 	auto &af = context.activeState.af;
+-	if (const auto mode = requestControls.get(controls::AfMode)) {
+-		if (*mode != af.mode) {
+-			if (search_.state() == ContrastAf::State::Scanning) {
+-				search_.cancel();
+-				af.position = search_.position();
+-			}
++	const int32_t previousMode = af.mode;
++	const bool scanning = af.pendingScan || search_.state() == ContrastAf::State::Scanning;
++	bool invalidate = false;
++	auto cancelSearch = [&]() {
++		if (search_.state() == ContrastAf::State::Scanning) {
+ 			search_.cancel();
++			af.position = search_.position();
++		}
++		search_.cancel();
++		monitor_ = {};
++	};
++
++	if (const auto mode = requestControls.get(controls::AfMode)) {
++		if (*mode != af.mode && *mode >= controls::AfModeManual &&
++		    *mode <= controls::AfModeContinuous) {
++			cancelSearch();
+ 			af.mode = *mode;
+ 			af.pendingScan = *mode == controls::AfModeContinuous;
+ 			af.state = af.pendingScan ? controls::AfStateScanning : controls::AfStateIdle;
++			invalidate = true;
+ 		}
+ 	}
+-	if (af.mode != controls::AfModeAuto)
+-		return;
+-	if (const auto trigger = requestControls.get(controls::AfTrigger)) {
+-		if (search_.state() == ContrastAf::State::Scanning) {
+-			search_.cancel();
+-			af.position = search_.position();
++	if (const auto metering = requestControls.get(controls::AfMetering)) {
++		if (*metering == controls::AfMeteringAuto || *metering == controls::AfMeteringWindows)
++			af.metering = *metering;
++	}
++	if (const auto windows = requestControls.get(controls::AfWindows)) {
++		/* Meter the first usable window; an empty list selects the full frame. */
++		af.window = {};
++		for (const Rectangle &window : *windows) {
++			af.window = clipWindow(window, context.sensorInfo.analogCrop);
++			if (af.window.width && af.window.height)
++				break;
+ 		}
+-		search_.cancel();
+-		af.pendingScan = *trigger == controls::AfTriggerStart;
++	}
++	const bool useWindow = af.metering == controls::AfMeteringWindows &&
++			       af.window.width && af.window.height;
++	const Rectangle window = useWindow ? inputWindow(af.window, context.sensorInfo) : Rectangle{};
++	if (useWindow != af.region.useWindow || window != af.region.window) {
++		cancelSearch();
++		af.region.useWindow = useWindow;
++		af.region.window = window;
++		af.pendingScan = af.mode == controls::AfModeContinuous ||
++				 (af.mode == controls::AfModeAuto && previousMode == af.mode && scanning);
+ 		af.state = af.pendingScan ? controls::AfStateScanning : controls::AfStateIdle;
++		invalidate = true;
++	}
++	if (af.mode == controls::AfModeAuto) {
++		if (const auto trigger = requestControls.get(controls::AfTrigger)) {
++			if (*trigger == controls::AfTriggerStart || *trigger == controls::AfTriggerCancel) {
++				cancelSearch();
++				af.pendingScan = *trigger == controls::AfTriggerStart;
++				af.state = af.pendingScan ? controls::AfStateScanning : controls::AfStateIdle;
++				invalidate = true;
++			}
++		}
+ 	}
++	if (invalidate)
++		af.region.generation = ++regionSequence_;
++	frameContext.focus = af.region;
+ }
+ 
+-void Af::process(IPAContext &context, [[maybe_unused]] uint32_t frame,
++void Af::prepare([[maybe_unused]] IPAContext &context, [[maybe_unused]] uint32_t frame,
++		 IPAFrameContext &frameContext, DebayerParams *params)
++{
++	params->focus = frameContext.focus;
++}
++
++void Af::process(IPAContext &context, uint32_t frame,
+ 		 IPAFrameContext &frameContext, const SwIspStats *stats,
+ 		 ControlList &metadata)
+ {
+@@ -105,7 +201,18 @@ void Af::process(IPAContext &context, [[maybe_unused]] uint32_t frame,
+ 	lastFrame_ = std::chrono::steady_clock::now();
+ 	auto &af = context.activeState.af;
+ 	const auto &focus = context.configuration.focus;
+-	if (stats->focusValid) {
++	const bool current = stats->frame == frame &&
++			     stats->focusGeneration == af.region.generation;
++	if (current && !stats->focusValid && af.state == controls::AfStateScanning) {
++		if (search_.state() == ContrastAf::State::Scanning) {
++			search_.cancel();
++			af.position = search_.position();
++		}
++		af.pendingScan = false;
++		af.state = controls::AfStateFailed;
++	}
++	if (current && stats->focusValid) {
++		lastWindowed_ = af.region.useWindow;
+ 		if (af.pendingScan && context.activeState.agc.stableSamples >= 3) {
+ 			af.pendingScan = false;
+ 			search_.start(focus.min, focus.max, af.position);
+@@ -136,6 +243,11 @@ void Af::process(IPAContext &context, [[maybe_unused]] uint32_t frame,
+ 	frameContext.lens.position = af.position;
+ 	metadata.set(controls::AfMode, af.mode);
+ 	metadata.set(controls::AfState, af.state);
++	metadata.set(controls::AfMetering, af.metering);
++	const std::array<Rectangle, 1> windows = { af.window };
++	metadata.set(controls::AfWindows, af.window.width && af.window.height
++						  ? Span<const Rectangle>(windows)
++						  : Span<const Rectangle>{});
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index ff883fb..08d4a79 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -13,6 +13,8 @@ public:
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, uint32_t frame,
+ 			  IPAFrameContext &frameContext, const ControlList &controls) override;
++	void prepare(IPAContext &context, uint32_t frame,
++		     IPAFrameContext &frameContext, DebayerParams *params) override;
+ 	void process(IPAContext &context, uint32_t frame, IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats, ControlList &metadata) override;
+ 
+@@ -22,6 +24,10 @@ private:
+ 	int32_t maximum_ = 0;
+ 	ContrastAfMonitor monitor_;
+ 	std::chrono::steady_clock::time_point lastFrame_{};
++	uint64_t regionSequence_ = 0;
++	bool lastWindowed_ = false;
++	Rectangle previousCrop_;
++	Size previousSize_;
+ };
+ 
+ } /* namespace libcamera::ipa::soft::algorithms */
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index bfbc6af..86ffcb6 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -14,6 +14,7 @@
+ #include <libcamera/controls.h>
+ 
+ #include "libcamera/internal/matrix.h"
++#include "libcamera/internal/software_isp/swfocusstats.h"
+ #include "libcamera/internal/vector.h"
+ 
+ #include <libipa/fc_queue.h>
+@@ -73,11 +74,15 @@ struct IPAActiveState {
+ 		int32_t state;
+ 		int32_t position;
+ 		bool pendingScan;
++		int32_t metering;
++		Rectangle window;
++		SwIspFocusRegion region;
+ 	} af;
+ };
+ 
+ struct IPAFrameContext : public FrameContext {
+ 	Matrix<float, 3, 3> ccm;
++	SwIspFocusRegion focus;
+ 
+ 	struct {
+ 		int32_t exposure;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index d19d608..7c05983 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -202,6 +202,7 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 
+ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ {
++	context_.sensorInfo = configInfo.sensorInfo;
+ 	sensorInfoMap_ = configInfo.sensorControls;
+ 	lensInfoMap_ = configInfo.lensControls;
+ 
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index f446223..516e0be 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -30,6 +30,7 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
+@@ -669,6 +670,8 @@ int SimpleCameraData::init()
+ 	}
+ 
+ 	properties_ = sensor_->properties();
++	if (controlInfo_.find(controls::AfWindows.id()) != controlInfo_.end())
++		properties_.set(properties::ScalerCropMaximum, Rectangle{});
+ 
+ 	/* Find the first subdev that can generate a frame start signal, if any. */
+ 	frameStartEmitter_ = nullptr;
+@@ -1644,6 +1647,12 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		return data->converter_->configure(inputCfg, outputCfgs);
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
++		ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
++		if (ret)
++			return ret;
++		if (data->controlInfo_.find(controls::AfWindows.id()) != data->controlInfo_.end())
++			data->properties_.set(properties::ScalerCropMaximum,
++					      configInfo.sensorInfo.analogCrop);
+ 		configInfo.sensorControls = data->sensor_->controls();
+ 		configInfo.lensPosition = data->appliedFocus_;
+ 		CameraLens *focusLens = data->sensor_->focusLens();
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index c84a138..a140f3e 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -352,6 +352,7 @@ void SwStatsCpu::startFrame(uint32_t frame, const SwIspFocusRegion &focus,
+  */
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
++	stats_.frame = frame;
+ 	stats_.valid = frame % kStatPerNumFrames == 0;
+ 	stats_.focusValid = (focusStatistics_ || stats_.valid) && focusStats_.valid();
+ 	stats_.sharpness = stats_.focusValid ? focusStats_.sharpness() : 0;
+diff --git a/test/ipa/meson.build b/test/ipa/meson.build
+index ceed15b..17ce429 100644
+--- a/test/ipa/meson.build
++++ b/test/ipa/meson.build
+@@ -2,6 +2,16 @@
+ 
+ subdir('libipa')
+ 
++if softisp_enabled
++    exe = executable('simple-af',
++                     ['simple-af.cpp', '../../src/ipa/simple/algorithms/af.cpp'],
++                     dependencies : [libcamera_private, libipa_dep],
++                     link_with : [test_libraries],
++                     include_directories : [test_includes_internal, '../../src/ipa',
++                                            '../../src/ipa/simple'])
++    test('simple-af', exe, suite : 'ipa')
++endif
++
+ ipa_test = [
+     {'name': 'ipa_module_test', 'sources': ['ipa_module_test.cpp']},
+     {'name': 'ipa_interface_test', 'sources': ['ipa_interface_test.cpp']},
+diff --git a/test/ipa/simple-af.cpp b/test/ipa/simple-af.cpp
+new file mode 100644
+index 0000000..9b6d51f
+--- /dev/null
++++ b/test/ipa/simple-af.cpp
+@@ -0,0 +1,184 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Standard focus windows, asynchronous parameters and stale statistics. */
++
++#include <array>
++#include <iostream>
++#include <string>
++#include <unistd.h>
++
++#include <linux/v4l2-controls.h>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/memfd.h>
++
++#include <libcamera/control_ids.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "simple/algorithms/af.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::soft;
++
++#define CHECK(condition)                                                  \
++	if (!(condition)) {                                               \
++		std::cerr << __LINE__ << ": " << #condition << std::endl; \
++		return TestFail;                                          \
++	}
++
++class SimpleAfTest : public Test
++{
++protected:
++	int run() override
++	{
++		const std::string yaml = "minimum: 200\nmaximum: 900\n";
++		UniqueFD fd = MemFd::create("af-tuning-test", yaml.size());
++		CHECK(fd.isValid());
++		CHECK(write(fd.get(), yaml.data(), yaml.size()) == ssize_t(yaml.size()));
++		File file("/proc/self/fd/" + std::to_string(fd.get()));
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		auto tuning = YamlParser::parse(file);
++		CHECK(tuning);
++
++		IPAContext context(16);
++		context.sensorInfo.activeAreaSize = { 8000, 6000 };
++		context.sensorInfo.analogCrop = { 100, 50, 7800, 5900 };
++		context.sensorInfo.outputSize = { 3900, 2950 };
++		algorithms::Af af;
++		CHECK(af.init(context, *tuning) == 0);
++		CHECK(context.ctrlMap.count(&controls::AfMetering));
++		CHECK(context.ctrlMap.count(&controls::AfWindows));
++
++		const Control<int32_t> focusControl(V4L2_CID_FOCUS_ABSOLUTE,
++						    "Focus", "test", ControlId::Direction::In);
++		const ControlIdMap lensIds{ { focusControl.id(), &focusControl } };
++		IPAConfigInfo configInfo;
++		configInfo.sensorInfo = context.sensorInfo;
++		configInfo.lensControls = ControlInfoMap({
++								 { &focusControl, ControlInfo(int32_t(0), int32_t(1023), int32_t(500)) },
++							 },
++							 lensIds);
++		configInfo.lensPosition = 500;
++		CHECK(af.configure(context, configInfo) == 0);
++		context.activeState.agc.stableSamples = 3;
++
++		ControlList request(controls::controls);
++		request.set(controls::AfMode, controls::AfModeAuto);
++		request.set(controls::AfMetering, controls::AfMeteringWindows);
++		const std::array<Rectangle, 1> firstWindow = { { { 2100, 1050, 800, 400 } } };
++		request.set(controls::AfWindows, Span<const Rectangle>(firstWindow));
++		IPAFrameContext idle{};
++		af.queueRequest(context, 9, idle, request);
++		CHECK(!context.activeState.af.pendingScan);
++		CHECK(context.activeState.af.state == controls::AfStateIdle);
++		request.set(controls::AfTrigger, controls::AfTriggerStart);
++		IPAFrameContext first{};
++		af.queueRequest(context, 10, first, request);
++		DebayerParams firstParams{};
++		af.prepare(context, 10, first, &firstParams);
++		CHECK(firstParams.focus.useWindow);
++		CHECK(firstParams.focus.window == Rectangle(1000, 500, 400, 200));
++		CHECK(firstParams.focus.generation != 0);
++
++		/* A later queued request must not rewrite the older frame's target. */
++		const std::array<Rectangle, 1> secondWindow = { { { 4100, 2050, 800, 400 } } };
++		request.set(controls::AfWindows, Span<const Rectangle>(secondWindow));
++		IPAFrameContext second{};
++		af.queueRequest(context, 11, second, request);
++		DebayerParams secondParams{};
++		af.prepare(context, 11, second, &secondParams);
++		CHECK(secondParams.focus.window == Rectangle(2000, 1000, 400, 200));
++		CHECK(secondParams.focus.generation != firstParams.focus.generation);
++		DebayerParams delayedParams{};
++		af.prepare(context, 10, first, &delayedParams);
++		CHECK(delayedParams.focus.window == firstParams.focus.window);
++		CHECK(delayedParams.focus.generation == firstParams.focus.generation);
++
++		SwIspStats stats{};
++		stats.frame = 10;
++		stats.focusValid = true;
++		stats.sharpness = 400000;
++		stats.focusGeneration = firstParams.focus.generation;
++		first.lens.applied = 500;
++		ControlList metadata(controls::controls);
++		af.process(context, 10, first, &stats, metadata);
++		CHECK(context.activeState.af.pendingScan);
++		CHECK(first.lens.position == 500);
++
++		stats.focusGeneration = secondParams.focus.generation;
++		second.lens.applied = 500;
++		/* Shared-memory replacement must not pair a score with another lens frame. */
++		af.process(context, 11, second, &stats, metadata);
++		CHECK(context.activeState.af.pendingScan);
++		CHECK(second.lens.position == 500);
++		stats.frame = 11;
++		af.process(context, 11, second, &stats, metadata);
++		CHECK(!context.activeState.af.pendingScan);
++		CHECK(second.lens.position == 200);
++		CHECK(metadata.get(controls::AfState) == controls::AfStateScanning);
++		CHECK(metadata.get(controls::AfMetering) == controls::AfMeteringWindows);
++		const auto reported = metadata.get(controls::AfWindows);
++		CHECK(reported && reported->size() == 1 && (*reported)[0] == secondWindow[0]);
++
++		ControlList cancel(controls::controls);
++		cancel.set(controls::AfTrigger, controls::AfTriggerCancel);
++		IPAFrameContext third{};
++		af.queueRequest(context, 12, third, cancel);
++		CHECK(!context.activeState.af.pendingScan);
++		CHECK(context.activeState.af.position == 500);
++		CHECK(context.activeState.af.state == controls::AfStateIdle);
++
++		ControlList automatic(controls::controls);
++		automatic.set(controls::AfMetering, controls::AfMeteringAuto);
++		IPAFrameContext fullFrame{};
++		af.queueRequest(context, 13, fullFrame, automatic);
++		DebayerParams fullParams{};
++		af.prepare(context, 13, fullFrame, &fullParams);
++		CHECK(!fullParams.focus.useWindow);
++		CHECK(!context.activeState.af.pendingScan);
++
++		/* Ignore empty/outside windows and clip the first usable one. */
++		ControlList clipped(controls::controls);
++		clipped.set(controls::AfMode, controls::AfModeContinuous);
++		clipped.set(controls::AfMetering, controls::AfMeteringWindows);
++		const std::array<Rectangle, 3> windows = { {
++			{},
++			{ 10000, 10000, 10, 10 },
++			{ -100, -100, 1000, 1000 },
++		} };
++		clipped.set(controls::AfWindows, Span<const Rectangle>(windows));
++		IPAFrameContext edge{};
++		af.queueRequest(context, 14, edge, clipped);
++		DebayerParams edgeParams{};
++		af.prepare(context, 14, edge, &edgeParams);
++		CHECK(context.activeState.af.pendingScan);
++		CHECK(edgeParams.focus.useWindow);
++		CHECK(edgeParams.focus.window == Rectangle(0, 0, 400, 425));
++		CHECK(context.activeState.af.window == Rectangle(100, 50, 800, 850));
++
++		IPAFrameContext repeat{};
++		af.queueRequest(context, 15, repeat, clipped);
++		DebayerParams repeatParams{};
++		af.prepare(context, 15, repeat, &repeatParams);
++		CHECK(repeatParams.focus.generation == edgeParams.focus.generation);
++		clipped.set(controls::AfWindows, Span<const Rectangle>{});
++		af.queueRequest(context, 16, repeat, clipped);
++		af.prepare(context, 16, repeat, &repeatParams);
++		CHECK(!repeatParams.focus.useWindow);
++		CHECK(repeatParams.focus.generation != edgeParams.focus.generation);
++
++		/* A new binned mode must use its current sensor geometry. */
++		context.sensorInfo.outputSize = { 1950, 1475 };
++		configInfo.sensorInfo = context.sensorInfo;
++		CHECK(af.configure(context, configInfo) == 0);
++		af.queueRequest(context, 17, repeat, request);
++		af.prepare(context, 17, repeat, &repeatParams);
++		CHECK(repeatParams.focus.window == Rectangle(1000, 500, 200, 100));
++		CHECK(repeatParams.focus.generation != secondParams.focus.generation);
++		return TestPass;
++	}
++};
++
++TEST_REGISTER(SimpleAfTest)
+diff --git a/test/swfocusstats.cpp b/test/swfocusstats.cpp
+index 5990b80..5201c15 100644
+--- a/test/swfocusstats.cpp
++++ b/test/swfocusstats.cpp
+@@ -84,12 +84,14 @@ protected:
+ 			stats.processFrame(0, 0, &buffer, {});
+ 			const SwIspStats baseline = *result;
+ 			CHECK(baseline.valid && baseline.focusValid);
++			CHECK(baseline.frame == 0);
+ 			CHECK(baseline.sharpness == 226562);
+ 
+ 			SwIspFocusRegion region{ { 0, 0, 32, 16 }, 41, true };
+ 			stats.processFrame(4, 0, &buffer, region);
+ 			CHECK(result->focusValid && result->sharpness > 100000);
+ 			CHECK(result->focusGeneration == 41);
++			CHECK(result->frame == 4);
+ 			CHECK(result->sum_ == baseline.sum_);
+ 			CHECK(result->yHistogram == baseline.yHistogram);
+ 
+@@ -150,6 +152,7 @@ protected:
+ 			}
+ 			stats.finishFrame(32, 0);
+ 			CHECK(result->focusGeneration == 44);
++			CHECK(result->frame == 32);
+ 			CHECK(result->focusValid);
+ 			CHECK(result->sharpness == cropped.sharpness);
+ 			CHECK(result->sum_ == cropped.sum_);

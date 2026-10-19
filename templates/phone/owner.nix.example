@@ -1,0 +1,10 @@
+{ pkgs, ... }: {
+  mobile.chimera.rootfs = {
+    label = "PHONE_ROOT";
+    partitionID = "REPLACE-WITH-YOUR-BACKING-EXT4-UUID";
+  };
+  mobile.oneplus8.operator.user = "mobile";
+  # Set users.users.mobile.hashedPassword privately before installation.
+  # Import packages produced from your own firmware extraction:
+  mobile.oneplus8.firmware = import ./firmware.nix { inherit pkgs; };
+}

@@ -1,0 +1,167 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] drm/msm/dpu: propagate writeback preparation errors
+
+A writeback preparation failure is currently swallowed by the physical
+encoder's void callback and the connector always reports success. DRM
+then marks the job prepared and later cleans up a framebuffer it did not
+pin. With correct framebuffer failure unwinding, that cleanup underflows
+the pin count and a later prepare can return success without an IOVA.
+
+Return errors through the physical encoder and connector to DRM. Release
+a successful pin if layout setup fails, publish the encoder's job only
+after setup succeeds, and unwind previously prepared physical encoders
+if a later encoder rejects the job.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -89,8 +89,8 @@
+ 
+ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_state *state);
+ 
+-void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
+-		struct drm_writeback_job *job);
++int dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
++			       struct drm_writeback_job *job);
+ 
+ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
+ 		struct drm_writeback_job *job);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -113,8 +113,8 @@
+ 	void (*restore)(struct dpu_encoder_phys *phys);
+ 	int (*get_line_count)(struct dpu_encoder_phys *phys);
+ 	int (*get_frame_count)(struct dpu_encoder_phys *phys);
+-	void (*prepare_wb_job)(struct dpu_encoder_phys *phys_enc,
+-			struct drm_writeback_job *job);
++	int (*prepare_wb_job)(struct dpu_encoder_phys *phys_enc,
++			      struct drm_writeback_job *job);
+ 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
+ 			struct drm_writeback_job *job);
+ 	bool (*is_valid_for_commit)(struct dpu_encoder_phys *phys_enc);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
+@@ -97,9 +97,7 @@
+ 	if (!job->fb)
+ 		return 0;
+ 
+-	dpu_encoder_prepare_wb_job(dpu_wb_conn->wb_enc, job);
+-
+-	return 0;
++	return dpu_encoder_prepare_wb_job(dpu_wb_conn->wb_enc, job);
+ }
+ 
+ static void dpu_wb_conn_cleanup_job(struct drm_writeback_connector *connector,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1110,21 +1110,34 @@
+  * @drm_enc:    Pointer to previously created drm encoder structure
+  * @job:        Pointer to the current drm writeback job
+  */
+-void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
+-		struct drm_writeback_job *job)
+-{
+-	struct dpu_encoder_virt *dpu_enc;
+-	int i;
+-
+-	dpu_enc = to_dpu_encoder_virt(drm_enc);
++int dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
++			       struct drm_writeback_job *job)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	int i, ret;
+ 
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+ 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+ 
+-		if (phys->ops.prepare_wb_job)
+-			phys->ops.prepare_wb_job(phys, job);
+-
+-	}
++		if (!phys->ops.prepare_wb_job)
++			continue;
++
++		ret = phys->ops.prepare_wb_job(phys, job);
++		if (ret)
++			goto cleanup;
++	}
++
++	return 0;
++
++cleanup:
++	while (i--) {
++		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
++
++		if (phys->ops.prepare_wb_job && phys->ops.cleanup_wb_job)
++			phys->ops.cleanup_wb_job(phys, job);
++	}
++
++	return ret;
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_wb.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_wb.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_wb.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_wb.c
+@@ -556,8 +556,8 @@
+ 	phys_enc->enable_state = DPU_ENC_DISABLED;
+ }
+ 
+-static void dpu_encoder_phys_wb_prepare_wb_job(struct dpu_encoder_phys *phys_enc,
+-		struct drm_writeback_job *job)
++static int dpu_encoder_phys_wb_prepare_wb_job(struct dpu_encoder_phys *phys_enc,
++					      struct drm_writeback_job *job)
+ {
+ 	const struct msm_format *format;
+ 	struct dpu_hw_wb_cfg *wb_cfg;
+@@ -565,10 +565,7 @@
+ 	struct dpu_encoder_phys_wb *wb_enc = to_dpu_encoder_phys_wb(phys_enc);
+ 
+ 	if (!job->fb)
+-		return;
+-
+-	wb_enc->wb_job = job;
+-	wb_enc->wb_conn = job->connector;
++		return 0;
+ 
+ 	wb_cfg = &wb_enc->wb_cfg;
+ 
+@@ -577,7 +574,7 @@
+ 	ret = msm_framebuffer_prepare(job->fb, false);
+ 	if (ret) {
+ 		DPU_ERROR("prep fb failed, %d\n", ret);
+-		return;
++		return ret;
+ 	}
+ 
+ 	format = msm_framebuffer_format(job->fb);
+@@ -585,7 +582,7 @@
+ 	ret = dpu_format_populate_plane_sizes(job->fb, &wb_cfg->dest);
+ 	if (ret) {
+ 		DPU_DEBUG("failed to populate plane sizes%d\n", ret);
+-		return;
++		goto cleanup;
+ 	}
+ 
+ 	dpu_format_populate_addrs(job->fb, &wb_cfg->dest);
+@@ -605,6 +602,15 @@
+ 	DPU_DEBUG("[fb_stride:%8.8x,%8.8x,%8.8x,%8.8x]\n",
+ 			wb_cfg->dest.plane_pitch[0], wb_cfg->dest.plane_pitch[1],
+ 			wb_cfg->dest.plane_pitch[2], wb_cfg->dest.plane_pitch[3]);
++
++	wb_enc->wb_job = job;
++	wb_enc->wb_conn = job->connector;
++
++	return 0;
++
++cleanup:
++	msm_framebuffer_cleanup(job->fb, false);
++	return ret;
+ }
+ 
+ static void dpu_encoder_phys_wb_cleanup_wb_job(struct dpu_encoder_phys *phys_enc,

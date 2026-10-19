@@ -1,0 +1,111 @@
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -27,6 +27,7 @@
+ #include <unistd.h>
+ #include <signal.h>
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -135,12 +136,26 @@
+ 	printf("Usage: %s [options] -f DEVICE\n\n", argv0);
+ 	printf("Server for FastRPC remote procedure calls from Qualcomm DSPs\n\n"
+ 	       "Options:\n"
++	       "\t-a\t\tCreate or attach to the static audio PD\n"
+ 	       "\t-c SHELL\t\tCreate a new pd running the specified ELF\n"
+ 	       "\t-d DSP\t\tDSP name (default: "")\n"
+ 	       "\t-f DEVICE\tFastRPC device node to attach to\n"
+ 	       "\t-p PROGRAM\tRun client program with shared file descriptor\n"
+ 	       "\t-R DIR\t\tRoot directory of served files (default: /usr/share/qcom/)\n"
+ 	       "\t-s\t\tAttach to sensorspd\n");
++}
++
++/* Match the stock AudioPD host: a NUL-terminated name and 3 MiB heap. */
++static int create_audio_pd(int fd)
++{
++	static const char name[] = "audiopd";
++	struct fastrpc_init_create_static init = {
++		.namelen = sizeof(name),
++		.memlen = 3 * 1024 * 1024,
++		.name = (uintptr_t)name,
++	};
++
++	return ioctl(fd, FASTRPC_IOCTL_INIT_CREATE_STATIC, &init);
+ }
+ 
+ static int create_shell_pd(int fd, const char *create_shell)
+@@ -418,6 +433,7 @@
+ 	size_t n_progs = 0;
+ 	int fd, ret, opt;
+ 	bool attach_sns = false;
++	bool attach_audio = false;
+ 
+ 	progs = malloc(sizeof(const char *) * argc);
+ 	if (progs == NULL) {
+@@ -435,8 +451,11 @@
+ 	if (guessed_device_dir != NULL)
+ 		device_dir = guessed_device_dir;
+ 
+-	while ((opt = getopt(argc, argv, "c:d:f:p:R:s")) != -1) {
++	while ((opt = getopt(argc, argv, "ac:d:f:p:R:s")) != -1) {
+ 		switch (opt) {
++			case 'a':
++				attach_audio = true;
++				break;
+ 			case 'c':
+ 				create_shell = optarg;
+ 				break;
+@@ -462,12 +481,26 @@
+ 		}
+ 	}
+ 
++	if ((attach_audio + attach_sns + (create_shell != NULL)) > 1) {
++		fprintf(stderr, "Choose only one of -a, -s or -c\n");
++		goto err_free_pids;
++	}
++	if (attach_audio) {
++		if (*dsp && strcmp(dsp, "adsp")) {
++			fprintf(stderr, "AudioPD requires the adsp domain\n");
++			goto err_free_pids;
++		}
++		dsp = "adsp";
++	}
++
+ 	if (!fastrpc_node) {
+ 		print_usage(argv[0]);
+ 		goto err_free_pids;
+ 	}
+ 
+-	printf("Starting %s (%s) on %s\n", argv[0], attach_sns? "INIT_ATTACH_SNS": "INIT_ATTACH", fastrpc_node);
++	printf("Starting %s (%s) on %s\n", argv[0],
++	       attach_audio ? "INIT_CREATE_STATIC audiopd" :
++	       attach_sns ? "INIT_ATTACH_SNS" : "INIT_ATTACH", fastrpc_node);
+ 
+ 	fd = open(fastrpc_node, O_RDWR);
+ 	if (fd < 0) {
+@@ -475,7 +508,9 @@
+ 		goto err_free_pids;
+ 	}
+ 
+-	if (attach_sns)
++	if (attach_audio)
++		ret = create_audio_pd(fd);
++	else if (attach_sns)
+ 		ret = ioctl(fd, FASTRPC_IOCTL_INIT_ATTACH_SNS, NULL);
+ 	else if (create_shell != NULL)
+ 		ret = create_shell_pd(fd, create_shell);
+--- a/hexagonrpcd/hexagonrpcd.1
++++ b/hexagonrpcd/hexagonrpcd.1
+@@ -8,6 +8,11 @@
+ Server for FastRPC remote procedure calls from Qualcomm DSPs\&.
+ .PP
+ .SH OPTIONS
++.TP
++\fB\-a\fP
++Create or attach to the static audio PD on ADSP, with a 3 MiB remote heap.
++Requires kernel memory-region and ownership configuration for AudioPD.
++Cannot be combined with \fB\-c\fP or \fB\-s\fP.
+ .TP
+ \fB\-c \fISHELL\fP
+ Create a new pd running the specified ELF

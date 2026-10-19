@@ -1,0 +1,53 @@
+# OnePlus 8 camera development
+
+The first target is the Truly IMX471 front module on `instantnoodle`, using
+CCI1 bus 0 at Linux I2C address `0x10` and CSIPHY2. This package does not enable
+the IMX586 rear, IMX481 ultrawide or GC2375 macro modules.
+
+The driver comes from upstream Linux commit
+`b272a1780e8515617fed2564edccb8da8431d707`, including the control-error fix after
+the initial IMX471 addition. The local patch adds OF enumeration and the
+separate analog, digital and I/O supplies. It retains the ACPI supply contract.
+The proposed binding accompanies the patch. Sensor detection and initial
+RAW10 capture are observed on Chimera; upstream review remains pending.
+
+Stock evidence comes from the preserved OnePlus 8 Android B boot image,
+19855 overlay and `com.qti.sensormodule.truly_imx471.bin` in the ODM image.
+The stock sequence enables VANA, VDIG, VIO, the 19.2 MHz clock, then releases
+reset, with 1 ms between steps. Shutdown reverses it. GPIO24 gates analog
+power, GPIO90 is reset and GPIO96 supplies MCLK2. PM8009 L3 supplies 1.056 V
+core power and L7 supplies 1.8 V I/O. The external analog regulator is modeled
+as an enable gate fed by the existing BOB supply; its output voltage has not
+been measured and is not invented here.
+
+`dtb.py` layers this wiring over the selected DTB, including existing haptics
+and slider changes. It verifies exact device compatibility, supply identity
+and voltage, disabled camera controllers and unused sensor topology. It
+rejects unrelated property changes and checks reciprocal media links.
+Camera PHY/PLL supplies and CSI lane numbering follow the stock topology
+and upstream SM8250 RB5 camera overlay.
+
+The initial mode is upstream's 1928 by 1088 RAW10, four-lane, 200 MHz mode.
+Its initialization table differs from the stock phone table. Chimera identified
+the sensor and captured four complete, sequential frames through CSIPHY2,
+CSID0 and VFE0 RDI0. Image quality, native phone modes, orientation, exposure
+and camera-application integration remain unqualified.
+
+The first requested color-bar capture produced a real scene. The upstream
+test-pattern control writes only register 0x0600; the stock solid-color
+sequence writes 0 to 0x0600 and 1 to 0x0601. The separate register-width patch
+uses a 16-bit CCI write. Qualify the resulting pattern from frame content,
+not just the cached V4L2 control value.
+
+The initial CCI probe also missed its CAMCC power-domain provider after the
+deferred-probe deadline. A targeted reprobe bound the sensor without rebooting.
+Load CAMCC in stage 1 so the provider is present before stage-2 coldplug; this
+boot-order correction still needs a fresh boot check. After initial capture,
+the sensor, CCI and CAMSS all returned to runtime suspend.
+
+Build the module against the exact running kernel with the persistent ccache
+overlay on a native ARM builder. The baseline CCI helper is rebuilt only to
+provide its real module exports to modpost; only IMX471 is installed. Do not
+replace the phone's existing CCI or media core modules. The first DT change
+requires a reboot, while subsequent leaf-driver iterations can use the same
+kernel. Preserve Android B and handset calibration.

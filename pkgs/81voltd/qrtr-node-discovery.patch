@@ -1,0 +1,27 @@
+Subject: [PATCH] modem: discover QMI ports on any QRTR node
+
+ModemManager names a QRTR port after its node ID. The OnePlus 8 modem
+appears as qrtr3, so restricting discovery to qrtr0 leaves connection
+requests queued indefinitely. Match the QRTR prefix for QMI ports both
+at startup and when a modem is added.
+
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -206,7 +206,7 @@
+ 
+ 	for (i = 0; i < n_ports; i++) {
+ 		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
++		 && g_str_has_prefix(ports[i].name, "qrtr")) {
+ 			is_qrtr = TRUE;
+ 			break;
+ 		}
+@@ -278,7 +278,7 @@
+ 
+ 	for (i = 0; i < n_ports; i++) {
+ 		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
++		 && g_str_has_prefix(ports[i].name, "qrtr")) {
+ 			is_qrtr = TRUE;
+ 			break;
+ 		}

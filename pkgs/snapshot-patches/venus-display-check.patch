@@ -1,0 +1,288 @@
+Subject: [PATCH] aperture: exercise displayed preview during Venus recording
+
+The off-screen fixture did not exercise GTK preview import alongside the
+encoder. Add a separately invoked device check with rear-camera output
+dimensions, the production preview branch and continuous GTK rendering.
+Keep the existing isolated encoding check and its frame thresholds.
+Add a separately ignored real-camera diagnostic requiring an explicit
+PipeWire serial and recording rate, with transient capture storage.
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 86aca17..55204ad 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -2602,6 +2602,31 @@ mod tests {
+     #[test]
+     #[ignore = "requires a qualified Venus device and an external shutdown deadline"]
+     fn venus_gpu_recording() {
++        check_venus_recording(false);
++    }
++
++    /// Keep the real preview branch active while exercising encoder and zoom.
++    #[test]
++    #[ignore = "requires a qualified Venus device, visible display and external deadline"]
++    fn venus_display_recording() {
++        check_venus_recording(true);
++    }
++
++    /// Exercise the session's explicitly selected rear camera, not a generator.
++    #[test]
++    #[ignore = "requires an explicitly selected real camera, Venus and an external deadline"]
++    fn venus_camera_recording() {
++        let serial = std::env::var("SNAPSHOT_TEST_CAMERA_SERIAL").unwrap();
++        assert!(serial.parse::<u64>().is_ok(), "Invalid PipeWire serial");
++        let display = std::env::var("SNAPSHOT_TEST_CAMERA_DISPLAY").as_deref() == Ok("1");
++        check_venus_source(display, Some(serial));
++    }
++
++    fn check_venus_recording(display: bool) {
++        check_venus_source(display, None);
++    }
++
++    fn check_venus_source(display: bool, camera_serial: Option<String>) {
+         assert_eq!(std::env::var("APERTURE_VENUS_ENCODING").as_deref(), Ok("1"));
+         for flag in [
+             "APERTURE_GL_CROP",
+@@ -2624,7 +2649,44 @@ mod tests {
+                 let _ = self.0.state(gst::ClockTime::from_seconds(5));
+             }
+         }
+-        for rate in [15, 30] {
++        // Match the rear camera's 1436x1080 recording and 1400x1050 preview.
++        // Use a smaller generated source to isolate the display/encoder boundary
++        // from the separate cost of producing full-resolution sensor frames.
++        let (width, height, preview_width, preview_height) = if display || camera_serial.is_some() {
++            (1436, 1080, 1400, 1050)
++        } else {
++            (1920, 1080, 1920, 1080)
++        };
++        let native_geometry = camera_serial.is_some()
++            || (display && std::env::var("SNAPSHOT_TEST_NATIVE_GEOMETRY").as_deref() == Ok("1"));
++        let (source_width, source_height) = if native_geometry {
++            (3992, 3000)
++        } else {
++            (width, height)
++        };
++        eprintln!(
++            "VENUS source={} size={source_width}x{source_height} display={display}",
++            camera_serial.as_deref().unwrap_or("generated")
++        );
++        struct CloseWindow(Option<gtk::Window>);
++        impl Drop for CloseWindow {
++            fn drop(&mut self) {
++                if let Some(window) = self.0.take() {
++                    window.destroy();
++                }
++            }
++        }
++        let rates = if camera_serial.is_some() {
++            let rate = std::env::var("SNAPSHOT_TEST_RECORDING_RATE")
++                .unwrap()
++                .parse::<u32>()
++                .unwrap();
++            assert!([15, 30].contains(&rate));
++            vec![rate]
++        } else {
++            vec![15, 30]
++        };
++        for rate in rates {
+             let output = directory.join(format!("venus-gpu-{rate}.mp4"));
+             assert!(!output.exists(), "Do not overwrite existing media");
+             let view = Viewfinder::new();
+@@ -2632,18 +2694,29 @@ mod tests {
+             view.set_disable_audio_recording(false);
+             view.set_video_format(VideoFormat::H264Mp4);
+             view.set_video_frame_rate(rate);
+-            let source = gst::ElementFactory::make("videotestsrc")
+-                .property("is-live", true)
+-                // The ball generator blends every pixel on the CPU and can
+-                // fall behind before frames reach the GPU. Moving color bars
+-                // retain spatial detail and changing noise with lower cost.
+-                .property_from_str("pattern", "smpte")
+-                .property("horizontal-speed", 8_i32)
+-                .build()
+-                .unwrap();
++            let source = if let Some(serial) = &camera_serial {
++                gst::ElementFactory::make("pipewiresrc")
++                    .property("target-object", serial)
++                    .property("client-name", "Camera hardware diagnostic")
++                    .build()
++                    .unwrap()
++            } else {
++                gst::ElementFactory::make("videotestsrc")
++                    .property("is-live", true)
++                    // The ball generator blends every pixel on the CPU and can
++                    // fall behind before frames reach the GPU. Moving color bars
++                    // retain spatial detail and changing noise with lower cost.
++                    .property_from_str("pattern", "smpte")
++                    .property("horizontal-speed", 8_i32)
++                    .build()
++                    .unwrap()
++            };
+             let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++            // Match the real application's full-rate camera input, even when
++            // the recording filter selects 15 fps. Do not retime sensor frames.
++            let source_rate = if camera_serial.is_some() { 30 } else { rate };
+             let caps = format!(
+-                "video/x-raw,format=BGRx,width=1920,height=1080,framerate={rate}/1,colorimetry=sRGB,interlace-mode=progressive"
++                "video/x-raw,format=BGRx,width={source_width},height={source_height},framerate={source_rate}/1,colorimetry=sRGB,interlace-mode=progressive"
+             ).parse::<gst::Caps>().unwrap();
+             filter.set_property("caps", &caps);
+             let sink = gst::ElementFactory::make("appsink")
+@@ -2656,13 +2729,50 @@ mod tests {
+                 .build()
+                 .unwrap();
+             let bin = view.imp().camerabin();
+-            let _cleanup = StopPipeline(bin.clone());
+             bin.set_property("camera-source", &wrapper);
+             bin.set_property("audio-source", &audio);
+-            bin.set_property("viewfinder-sink", &sink);
++            let window = if display {
++                // This is the sink constructed by production Viewfinder,
++                // including NV12 plane import, GL conversion and GTK delivery.
++                // Use the real widget too, retaining GraphicsOffload and its
++                // realization, sizing and snapshot behavior. No device provider
++                // is started, so realizing it cannot open a physical camera.
++                view.imp().tee.get().unwrap().add_branch(&sink);
++                let window = gtk::Window::builder()
++                    .title("Camera display and encoder diagnostic")
++                    .default_width(360)
++                    .default_height(640)
++                    .child(&view)
++                    .build();
++                window.present();
++                Some(window)
++            } else {
++                bin.set_property("viewfinder-sink", &sink);
++                None
++            };
++            let window = CloseWindow(window);
++            let _cleanup = StopPipeline(bin.clone());
++            let sample = |sink: &gst::Element| {
++                let deadline = Instant::now() + Duration::from_secs(5);
++                loop {
++                    if display {
++                        let context = glib::MainContext::default();
++                        while context.pending() {
++                            context.iteration(false);
++                        }
++                    }
++                    if let Some(frame) = sink.emit_by_name::<Option<gst::Sample>>(
++                        "try-pull-sample",
++                        &[&gst::ClockTime::from_mseconds(5)],
++                    ) {
++                        break frame;
++                    }
++                    assert!(Instant::now() < deadline, "Timed out waiting for preview");
++                }
++            };
+             bin.set_property(
+                 "viewfinder-caps",
+-                "video/x-raw,width=1920,height=1080"
++                format!("video/x-raw,width={preview_width},height={preview_height}")
+                     .parse::<gst::Caps>()
+                     .unwrap(),
+             );
+@@ -2670,6 +2780,12 @@ mod tests {
+             view.setup_recording();
+             bin.set_state(gst::State::Playing).unwrap();
+             sample(&sink);
++            if let Some(window) = &window.0 {
++                eprintln!(
++                    "VENUS displayed renderer={}",
++                    window.renderer().unwrap().type_().name()
++                );
++            }
+             bin.set_property_from_str("mode", "mode-video");
+             bin.set_property("location", output.to_str().unwrap());
+             bin.emit_by_name::<()>("start-capture", &[]);
+@@ -2694,17 +2810,20 @@ mod tests {
+             // Preview and encoding negotiate independently. A preview sample
+             // is not evidence that the encoder has received its first frame.
+             let encoded_pad = encoder.static_pad("src").unwrap();
++            let input_pad = encoder.static_pad("sink").unwrap();
+             let ready_deadline = Instant::now() + Duration::from_secs(5);
+-            while encoded_pad.current_caps().is_none() && Instant::now() < ready_deadline {
++            let (encoded_caps, input_caps) = loop {
++                if let (Some(encoded), Some(input)) =
++                    (encoded_pad.current_caps(), input_pad.current_caps())
++                {
++                    break (encoded, input);
++                }
++                assert!(Instant::now() < ready_deadline, "Encoder did not negotiate");
+                 sample(&sink);
+-            }
+-            let encoded_caps = encoded_pad
+-                .current_caps()
+-                .expect("Encoder did not negotiate");
++            };
+             let encoded = encoded_caps.structure(0).unwrap();
+             assert_eq!(encoded.get::<&str>("profile").unwrap(), "high");
+             assert_eq!(encoded.get::<&str>("level").unwrap(), "4");
+-            let input_caps = encoder.static_pad("sink").unwrap().current_caps().unwrap();
+             assert_eq!(
+                 input_caps
+                     .structure(0)
+@@ -2714,6 +2833,7 @@ mod tests {
+                 "NV12"
+             );
+             let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
++            assert_eq!(input_info.fps(), gst::Fraction::new(rate as i32, 1));
+             let raw_source = wrapper.property::<gst::Element>("video-source");
+             let source_caps = raw_source
+                 .static_pad("src")
+@@ -2722,7 +2842,10 @@ mod tests {
+                 .unwrap();
+             let source_info = gst_video::VideoInfo::from_caps(&source_caps).unwrap();
+             assert_eq!(source_info.format(), crate::gpu_crop::yuv_format());
+-            assert_eq!((source_info.width(), source_info.height()), (1920, 1080));
++            assert_eq!(
++                (source_info.width(), source_info.height()),
++                (preview_width, preview_height)
++            );
+             assert_eq!(
+                 input_info.colorimetry().transfer(),
+                 gst_video::VideoTransferFunction::Srgb
+@@ -2753,8 +2876,11 @@ mod tests {
+             assert_eq!(info.audio_streams().len(), 1);
+             let streams = info.video_streams();
+             assert_eq!(streams.len(), 1);
+-            assert_eq!((streams[0].width(), streams[0].height()), (1920, 1080));
+-            assert_eq!(streams[0].framerate(), gst::Fraction::new(rate as i32, 1));
++            assert_eq!((streams[0].width(), streams[0].height()), (width, height));
++            // qtdemux estimates the rate from sample durations. Live drop-only
++            // recording preserves capture times, so its estimate need not be
++            // the configured encoder rate. Check real decoded timing below.
++            eprintln!("VENUS MP4 estimated-rate={}", streams[0].framerate());
+             let saved_caps = streams[0].caps().unwrap();
+             let saved_color: gst_video::VideoColorimetry = saved_caps
+                 .structure(0)
+@@ -2788,7 +2914,8 @@ mod tests {
+                 });
+             decode.set_state(gst::State::Playing).unwrap();
+             let mut count = 0;
+-            let mut previous = None;
++            let mut previous: Option<gst::ClockTime> = None;
++            let mut largest_gap = 0;
+             while let Some(frame) = decoded.emit_by_name::<Option<gst::Sample>>(
+                 "try-pull-sample",
+                 &[&gst::ClockTime::from_seconds(5)],
+@@ -2797,6 +2924,9 @@ mod tests {
+                 assert!(!buffer.flags().contains(gst::BufferFlags::CORRUPTED));
+                 let pts = buffer.pts().unwrap();
+                 assert!(previous.is_none_or(|last| pts > last));
++                if let Some(last) = previous {
++                    largest_gap = largest_gap.max((pts - last).nseconds());
++                }
+                 previous = Some(pts);
+                 count += 1;
+             }
+@@ -2830,7 +2960,7 @@ mod tests {
+                 "Every encoded MP4 video frame must decode"
+             );
+             eprintln!(
+-                "VENUS MP4 PASS rate={rate} decoded={count} duration={:?} bytes={}",
++                "VENUS MP4 PASS rate={rate} decoded={count} largest-gap-ns={largest_gap} duration={:?} bytes={}",
+                 info.duration(),
+                 std::fs::metadata(&output).unwrap().len()
+             );

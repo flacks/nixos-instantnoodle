@@ -1,0 +1,165 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Keep the optional modem wake lease scoped to live calls
+
+Renew the phone mailbox wake lease before PCM setup and while calls remain
+active. Drop it after the last call closes. The kernel expires the lease
+if the daemon crashes, avoiding a permanent idle modem wake vote.
+
+Handle normal service termination by closing the voice sessions before
+returning. A rejected lease fails the process for its supervisor to report.
+The optional path leaves other platforms unchanged.
+
+---
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -6,6 +6,9 @@
+ #include <alsa/asoundlib.h>
+ #include <time.h>
+ #include <stdint.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <unistd.h>
+ 
+ #define PCM_RETRY_LIMIT 100
+ #define PCM_RETRY_WINDOW_MS 10000
+@@ -25,6 +28,9 @@
+ 
+ struct q6voiced {
+ 	bool scan_mm;
++	const char *wake_lease;
++	int64_t renew_at;
++	bool lease_failed;
+ 	struct voice_call *calls;
+ 	char *owner[BACKEND_COUNT];
+ 	DBusConnection *conn;
+@@ -44,6 +50,38 @@
+ 		exit(EXIT_FAILURE);
+ 	}
+ 	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static volatile sig_atomic_t stopping;
++
++static void stop_service(int signum)
++{
++	stopping = 1;
++}
++
++static bool renew_lease(struct q6voiced *v, bool active)
++{
++	const char *value = active ? "30\n" : "1\n";
++	ssize_t length = strlen(value), written;
++	int fd;
++
++	if (!v->wake_lease)
++		return true;
++	fd = open(v->wake_lease, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
++	if (fd < 0)
++		goto error;
++	do {
++		written = write(fd, value, length);
++	} while (written < 0 && errno == EINTR);
++	close(fd);
++	if (written != length)
++		goto error;
++	v->renew_at = monotonic_ms() + 10000;
++	return true;
++error:
++	fprintf(stderr, "Voice mailbox wake lease failed\n");
++	v->lease_failed = true;
++	return false;
+ }
+ 
+ static int prepare_pcm(struct q6voiced *v, snd_pcm_t **pcm,
+@@ -100,21 +138,25 @@
+ {
+ 	int64_t remaining;
+ 
++	/* Bound the wait for termination and lease renewal, also on a quiet bus. */
+ 	if (!q6voiced_needs_retry(v))
+-		return -1;
++		return 1000;
+ 	remaining = v->retry_at - monotonic_ms();
+-	return remaining > 0 ? remaining : 0;
++	return remaining > 1000 ? 1000 : remaining > 0 ? remaining : 0;
+ }
+ 
+ static void q6voiced_retry(struct q6voiced *v)
+ {
++	if (v->want_audio && monotonic_ms() >= v->renew_at &&
++	    !renew_lease(v, true))
++		return;
+ 	if (q6voiced_needs_retry(v) && monotonic_ms() >= v->retry_at)
+ 		q6voiced_open(v);
+ }
+ 
+ static void q6voiced_request_open(struct q6voiced *v)
+ {
+-	if (v->want_audio)
++	if (v->want_audio || v->lease_failed || !renew_lease(v, true))
+ 		return;
+ 	v->want_audio = true;
+ 	v->open_attempts = 0;
+@@ -124,15 +166,23 @@
+ 
+ static void q6voiced_close(struct q6voiced *v)
+ {
++	bool had_audio = v->want_audio;
++
+ 	v->want_audio = false;
+ 	v->open_attempts = 0;
+-	if (!v->tx)
+-		return; /* Not active */
++	if (!v->tx) {
++		if (had_audio)
++			renew_lease(v, false);
++		return;
++	}
+ 
+ 	snd_pcm_close(v->tx);
+ 	snd_pcm_close(v->rx);
+ 	v->rx = v->tx = NULL;
+ 
++	/* Release after the DSP sessions, with a one-second kernel grace period. */
++	if (had_audio)
++		renew_lease(v, false);
+ 	printf("PCM devices were closed.\n");
+ }
+ 
+@@ -458,11 +508,17 @@
+ 	DBusConnection *conn;
+ 	DBusError err;
+ 
+-	if (argc != 2) {
+-		fprintf(stderr, "Usage: q6voiced hw:<card>,<device>\n");
++	if (argc != 2 && (argc != 4 || strcmp(argv[2], "--wake-lease"))) {
++		fprintf(stderr, "Usage: q6voiced hw:<card>,<device> [--wake-lease PATH]\n");
+ 		return 1;
+ 	}
+ 
++	if (argc == 4)
++		v.wake_lease = argv[3];
++	struct sigaction action = { .sa_handler = stop_service };
++	sigemptyset(&action.sa_mask);
++	sigaction(SIGTERM, &action, NULL);
++	sigaction(SIGINT, &action, NULL);
+ 	strlcpy(v.card, argv[1], sizeof(v.card) - 1);
+ 
+ 	// See: http://web.archive.org/web/20100309103206/http://dbus.freedesktop.org/doc/dbus/libdbus-tutorial.html
+@@ -501,7 +557,7 @@
+ 	scan_mm_calls(&v);
+ 
+ 	// Loop listening for signals being emitted
+-	while (dbus_connection_read_write(conn,
++	while (!stopping && !v.lease_failed && dbus_connection_read_write(conn,
+ 		dbus_connection_get_dispatch_status(conn) == DBUS_DISPATCH_DATA_REMAINS ?
+ 		0 : q6voiced_retry_timeout(&v))) {
+ 		// We need to process all received messages
+@@ -522,5 +578,5 @@
+ 		replace_owner(&v, b, "");
+ 	dbus_connection_unref(conn);
+ 
+-	return 0;
+-}
++	return v.lease_failed ? 1 : 0;
++}

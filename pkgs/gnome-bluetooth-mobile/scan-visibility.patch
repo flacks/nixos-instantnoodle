@@ -1,0 +1,310 @@
+--- a/lib/bluetooth-settings-widget.c
++++ b/lib/bluetooth-settings-widget.c
+@@ -44,6 +44,8 @@
+ 
+ 	GtkBuilder          *builder;
+ 	BluetoothClient     *client;
++	GtkWindow           *window; /* Borrowed while rooted. */
++	gboolean             setup_mode_requested;
+ 	gboolean             debug;
+ 	GCancellable        *cancellable;
+ 
+@@ -84,6 +86,86 @@
+ };
+ 
+ static guint signals[LAST_SIGNAL] = { 0 };
++
++
++/* Keep this widget's discovery request only while it is interactive. Pairing
++ * callbacks retain their requested mode; visibility must gate every re-enable. */
++static void
++update_setup_mode (BluetoothSettingsWidget *self)
++{
++	if (self->client)
++		g_object_set (self->client, "default-adapter-setup-mode",
++			      self->setup_mode_requested && self->window &&
++			      gtk_widget_get_mapped (GTK_WIDGET (self)) &&
++			      gtk_window_is_active (self->window), NULL);
++}
++
++static void
++request_setup_mode (BluetoothSettingsWidget *self, gboolean requested)
++{
++	self->setup_mode_requested = requested;
++	update_setup_mode (self);
++}
++
++static void
++detach_window (BluetoothSettingsWidget *self)
++{
++	if (self->window)
++		g_signal_handlers_disconnect_by_func (self->window, update_setup_mode, self);
++	self->window = NULL;
++	update_setup_mode (self);
++}
++
++static void
++bluetooth_settings_widget_root (GtkWidget *widget)
++{
++	BluetoothSettingsWidget *self = BLUETOOTH_SETTINGS_WIDGET (widget);
++	GtkRoot *root;
++
++	GTK_WIDGET_CLASS (bluetooth_settings_widget_parent_class)->root (widget);
++	root = gtk_widget_get_root (widget);
++	if (GTK_IS_WINDOW (root)) {
++		self->window = GTK_WINDOW (root);
++		g_signal_connect_object (self->window, "notify::is-active",
++					 G_CALLBACK (update_setup_mode), self, G_CONNECT_SWAPPED);
++	}
++	update_setup_mode (self);
++}
++
++static void
++bluetooth_settings_widget_unroot (GtkWidget *widget)
++{
++	detach_window (BLUETOOTH_SETTINGS_WIDGET (widget));
++	GTK_WIDGET_CLASS (bluetooth_settings_widget_parent_class)->unroot (widget);
++}
++
++static void
++bluetooth_settings_widget_map (GtkWidget *widget)
++{
++	GTK_WIDGET_CLASS (bluetooth_settings_widget_parent_class)->map (widget);
++	update_setup_mode (BLUETOOTH_SETTINGS_WIDGET (widget));
++}
++
++static void
++bluetooth_settings_widget_unmap (GtkWidget *widget)
++{
++	GTK_WIDGET_CLASS (bluetooth_settings_widget_parent_class)->unmap (widget);
++	update_setup_mode (BLUETOOTH_SETTINGS_WIDGET (widget));
++}
++
++static void
++bluetooth_settings_widget_dispose (GObject *object)
++{
++	BluetoothSettingsWidget *self = BLUETOOTH_SETTINGS_WIDGET (object);
++
++	detach_window (self);
++	/* Pending discovery can keep the client alive after this widget. */
++	if (self->client)
++		g_signal_handlers_disconnect_by_data (self->client, self);
++	if (self->session_proxy)
++		g_signal_handlers_disconnect_by_data (self->session_proxy, self);
++	G_OBJECT_CLASS (bluetooth_settings_widget_parent_class)->dispose (object);
++}
+ 
+ #define WID(s) GTK_WIDGET (gtk_builder_get_object (self->builder, s))
+ 
+@@ -199,9 +281,7 @@
+ 	remove_connecting (self, data->bdaddr);
+ 
+ 	//FIXME show an error if it failed?
+-	g_object_set (G_OBJECT (self->client),
+-		      "default-adapter-setup-mode", has_default_adapter (self),
+-		      NULL);
++	request_setup_mode (self, has_default_adapter (self));
+ 
+ out:
+ 	g_free (data->bdaddr);
+@@ -886,9 +966,7 @@
+ 
+ 	turn_off_pairing (data->self, data->device);
+ 
+-	g_object_set (G_OBJECT (data->self->client),
+-		      "default-adapter-setup-mode", has_default_adapter (data->self),
+-		      NULL);
++	request_setup_mode (data->self, has_default_adapter (data->self));
+ 
+ bail:
+ 	if (data->timeout_id > 0)
+@@ -944,9 +1022,7 @@
+ 			//g_free (text);
+ 		}
+ 
+-		g_object_set (G_OBJECT (self->client),
+-			      "default-adapter-setup-mode", has_default_adapter (self),
+-			      NULL);
++		request_setup_mode (self, has_default_adapter (self));
+ 		return;
+ 	}
+ 
+@@ -1036,7 +1112,7 @@
+ 			     g_strdup (g_dbus_proxy_get_object_path (proxy)),
+ 			     GINT_TO_POINTER (1));
+ 
+-	g_object_set (G_OBJECT (self->client), "default-adapter-setup-mode", FALSE, NULL);
++	request_setup_mode (self, FALSE);
+ 	bluetooth_client_setup_device (self->client,
+ 				       g_dbus_proxy_get_object_path (proxy),
+ 				       pair,
+@@ -1064,9 +1140,7 @@
+ 	data->state = state;
+ 
+ 	if (gtk_switch_get_active (button))
+-		g_object_set (G_OBJECT (self->client),
+-			      "default-adapter-setup-mode", FALSE,
+-			      NULL);
++		request_setup_mode (self, FALSE);
+ 	bluetooth_client_connect_service (self->client,
+ 					  self->selected_object_path,
+ 					  gtk_switch_get_active (button),
+@@ -1344,7 +1418,7 @@
+ 			gtk_list_box_remove (GTK_LIST_BOX (self->device_list), child);
+ 	}
+ 
+-	g_object_set (G_OBJECT (client), "default-adapter-setup-mode", default_adapter != NULL, NULL);
++	request_setup_mode (self, default_adapter != NULL);
+ 
+ 	g_signal_emit (G_OBJECT (self), signals[ADAPTER_STATUS_CHANGED], 0);
+ }
+@@ -1764,7 +1838,7 @@
+ 	obex_agent_down ();
+ 
+ 	if (self->client)
+-		g_object_set (G_OBJECT (self->client), "default-adapter-setup-mode", FALSE, NULL);
++		request_setup_mode (self, FALSE);
+ 
+ 	g_cancellable_cancel (self->cancellable);
+ 	g_clear_object (&self->cancellable);
+@@ -1788,7 +1862,12 @@
+ 	bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
+ 	bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR);
+ 
++	G_OBJECT_CLASS (klass)->dispose = bluetooth_settings_widget_dispose;
+ 	G_OBJECT_CLASS (klass)->finalize = bluetooth_settings_widget_finalize;
++	GTK_WIDGET_CLASS (klass)->root = bluetooth_settings_widget_root;
++	GTK_WIDGET_CLASS (klass)->unroot = bluetooth_settings_widget_unroot;
++	GTK_WIDGET_CLASS (klass)->map = bluetooth_settings_widget_map;
++	GTK_WIDGET_CLASS (klass)->unmap = bluetooth_settings_widget_unmap;
+ 
+ 	/**
+ 	 * BluetoothSettingsWidget::panel-changed:
+--- a/lib/bluetooth-client.c
++++ b/lib/bluetooth-client.c
+@@ -66,6 +66,7 @@
+ 	guint num_adapters;
+ 	/* Prevent concurrent enabling or disabling discoveries */
+ 	gboolean discovery_started;
++	guint64 discovery_generation;
+ 	UpClient *up_client;
+ 	gboolean bluez_devices_coldplugged;
+ 	GList *removed_devices_queue;
+@@ -1154,24 +1155,45 @@
+ 	}
+ }
+ 
++typedef struct {
++	BluetoothClient *client;
++	guint64 generation;
++} DiscoveryRequest;
++
++static void
++discovery_request_free (DiscoveryRequest *request)
++{
++	g_object_unref (request->client);
++	g_free (request);
++}
++
++static gboolean
++discovery_request_current (DiscoveryRequest *request, Adapter1 *adapter)
++{
++	return request->generation == request->client->discovery_generation &&
++	       request->client->default_adapter == adapter;
++}
++
+ static void
+ start_discovery_cb (Adapter1     *adapter,
+ 		    GAsyncResult *res,
+ 		    gpointer      user_data)
+ {
++	DiscoveryRequest *request = user_data;
++	BluetoothClient *client = request->client;
+ 	g_autoptr(GError) error = NULL;
+-	gboolean ret;
+-
+-	ret = adapter1_call_start_discovery_finish (adapter, res, &error);
+-	if (!ret) {
+-		g_debug ("Error calling StartDiscovery() on %s org.bluez.Adapter1: %s (%s, %d)",
+-			 g_dbus_proxy_get_object_path (G_DBUS_PROXY (adapter)),
+-			 error->message, g_quark_to_string (error->domain), error->code);
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+-			BluetoothClient *client = user_data;
++
++	if (!adapter1_call_start_discovery_finish (adapter, res, &error)) {
++		if (discovery_request_current (request, adapter) &&
++		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+ 			client->discovery_started = FALSE;
+-		}
+-	}
++	} else if (!client->discovery_started || client->default_adapter != adapter) {
++		/* A late accepted start still owns a discovery session. Release only
++		 * if it cannot belong to a newer request on this same adapter. */
++		adapter1_call_stop_discovery (adapter, NULL,
++					      (GAsyncReadyCallback) stop_discovery_cb, NULL);
++	}
++	discovery_request_free (request);
+ }
+ 
+ static void
+@@ -1179,26 +1201,20 @@
+ 			 GAsyncResult *res,
+ 			 gpointer      user_data)
+ {
++	DiscoveryRequest *request = user_data;
++	BluetoothClient *client = request->client;
+ 	g_autoptr(GError) error = NULL;
+-	gboolean ret;
+-
+-	ret = adapter1_call_set_discovery_filter_finish (adapter, res, &error);
+-	if (!ret) {
+-		g_debug ("Error calling SetDiscoveryFilter() on interface org.bluez.Adapter1: %s (%s, %d)",
+-			 error->message, g_quark_to_string (error->domain), error->code);
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+-			BluetoothClient *client = user_data;
++
++	if (!adapter1_call_set_discovery_filter_finish (adapter, res, &error)) {
++		if (discovery_request_current (request, adapter) &&
++		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+ 			client->discovery_started = FALSE;
+-		}
+-	} else {
+-		BluetoothClient *client = user_data;
+-
+-		g_debug ("Starting discovery on %s", g_dbus_proxy_get_object_path (G_DBUS_PROXY (adapter)));
+-		adapter1_call_start_discovery (ADAPTER1 (adapter),
+-					       client->cancellable,
+-					       (GAsyncReadyCallback) start_discovery_cb,
+-					       client);
+-	}
++	} else if (discovery_request_current (request, adapter) && client->discovery_started) {
++		adapter1_call_start_discovery (adapter, client->cancellable,
++					       (GAsyncReadyCallback) start_discovery_cb, request);
++		return; /* Completion now owns the request. */
++	}
++	discovery_request_free (request);
+ }
+ 
+ static void
+@@ -1226,8 +1242,12 @@
+ 		return;
+ 
+ 	client->discovery_started = discovering;
++	client->discovery_generation++;
+ 
+ 	if (discovering) {
++		DiscoveryRequest *request = g_new0 (DiscoveryRequest, 1);
++		request->client = g_object_ref (client);
++		request->generation = client->discovery_generation;
+ 		g_variant_builder_init (&builder, G_VARIANT_TYPE_VARDICT);
+ 		g_variant_builder_add (&builder, "{sv}",
+ 				       "Discoverable", g_variant_new_boolean (TRUE));
+@@ -1235,7 +1255,7 @@
+ 						    g_variant_builder_end (&builder),
+ 						    client->cancellable,
+ 						    (GAsyncReadyCallback) set_discovery_filter_cb,
+-						    client);
++						    request);
+ 	} else {
+ 		/* Don't cancel a discovery stop when the BluetoothClient
+ 		 * is finalised, so don't pass a cancellable */

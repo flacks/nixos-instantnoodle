@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.mobilelinux.cameraprobe" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <application android:label="Camera diagnostic" android:allowBackup="false">
+        <activity android:name=".CameraProbe" android:exported="true" />
+    </application>
+</manifest>

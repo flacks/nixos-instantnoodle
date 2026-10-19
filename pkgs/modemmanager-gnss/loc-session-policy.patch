@@ -1,0 +1,1023 @@
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -86,6 +86,13 @@
+     QmiClient                      *pds_client;
+     gulong                          pds_location_event_report_indication_id;
+     gboolean                        loc_application_client;
++    gboolean                        loc_session_active;
++    gboolean                        loc_afw_restore;
++    gboolean                        loc_policy_uncertain;
++    gboolean                        loc_tearing_down;
++    guint                           loc_operations;
++    GTask                          *loc_teardown_task;
++    QmiClientLoc                   *loc_policy_client;
+     QmiClient                      *loc_client;
+     gulong                          loc_location_nmea_indication_id;
+     gchar                         **loc_assistance_data_servers;
+@@ -134,6 +141,7 @@
+         g_source_remove (priv->uim_refresh_start_timeout_id);
+     if (priv->feature_nas_ssp_acquisition_order_preference_array)
+         g_array_unref (priv->feature_nas_ssp_acquisition_order_preference_array);
++    g_clear_object (&priv->loc_policy_client);
+     g_strfreev (priv->loc_assistance_data_servers);
+     g_slice_free (Private, priv);
+ }
+@@ -5043,6 +5051,260 @@
+     g_object_unref (task);
+ }
+ 
++/* LOC engine lock transactions */
++/* LOC lock commands have both a QMI response and an indication. Subscribe
++ * before submitting the command and require both to succeed, in either order. */
++typedef struct {
++    guint64  clients;
++    gboolean extended;
++} LocEngineLock;
++
++typedef struct {
++    LocEngineLock lock;
++    gboolean      response_received;
++    gboolean      indication_received;
++    gboolean      completed;
++    gulong        indication_id;
++    guint         timeout_id;
++    GError       *error;
++} LocEngineLockContext;
++
++static void
++loc_engine_lock_context_free (LocEngineLockContext *ctx)
++{
++    g_assert (!ctx->indication_id);
++    g_assert (!ctx->timeout_id);
++    g_clear_error (&ctx->error);
++    g_free (ctx);
++}
++
++static void
++loc_engine_lock_complete (GTask *task)
++{
++    LocEngineLockContext *ctx = g_task_get_task_data (task);
++
++    if (ctx->completed)
++        return;
++    ctx->completed = TRUE;
++    if (ctx->indication_id) {
++        g_signal_handler_disconnect (g_task_get_source_object (task), ctx->indication_id);
++        ctx->indication_id = 0;
++    }
++    if (ctx->timeout_id) {
++        g_source_remove (ctx->timeout_id);
++        ctx->timeout_id = 0;
++    }
++    if (ctx->error)
++        g_task_return_error (task, g_steal_pointer (&ctx->error));
++    else {
++        LocEngineLock *lock = g_new (LocEngineLock, 1);
++
++        *lock = ctx->lock;
++        g_task_return_pointer (task, lock, g_free);
++    }
++    /* The initial reference belongs to the signal/timeout pair. The QMI
++     * response has its own reference and may arrive after a timeout. */
++    g_object_unref (task);
++}
++
++static gboolean
++loc_engine_lock_timeout (GTask *task)
++{
++    LocEngineLockContext *ctx = g_task_get_task_data (task);
++
++    ctx->timeout_id = 0;
++    if (!ctx->error)
++        g_set_error_literal (&ctx->error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                             "Timed out waiting for LOC engine lock completion");
++    loc_engine_lock_complete (task);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++loc_engine_lock_indication_received (GTask *task, GError *error)
++{
++    LocEngineLockContext *ctx = g_task_get_task_data (task);
++
++    ctx->indication_received = TRUE;
++    ctx->error = error;
++    /* Ignore duplicate indications while waiting for the response. */
++    g_signal_handler_disconnect (g_task_get_source_object (task), ctx->indication_id);
++    ctx->indication_id = 0;
++    if (ctx->response_received)
++        loc_engine_lock_complete (task);
++}
++
++static void
++loc_engine_lock_get_indication (QmiClientLoc                        *client,
++                                QmiIndicationLocGetEngineLockOutput *output,
++                                GTask                               *task)
++{
++    LocEngineLockContext  *ctx = g_task_get_task_data (task);
++    QmiLocIndicationStatus status;
++    QmiLocLockType         legacy;
++    GError                *error = NULL;
++
++    if (!qmi_indication_loc_get_engine_lock_output_get_indication_status (output, &status, &error) ||
++        !mm_error_from_qmi_loc_indication_status (status, &error)) {
++        loc_engine_lock_indication_received (task, error);
++        return;
++    }
++    ctx->lock.extended = qmi_indication_loc_get_engine_lock_output_get_lock_clients (
++        output, &ctx->lock.clients, &error);
++    if (!ctx->lock.extended) {
++        /* Only absence permits the legacy fallback. A malformed modern field
++         * must not silently reduce a 64-bit policy to the legacy two bits. */
++        if (!g_error_matches (error, QMI_CORE_ERROR, QMI_CORE_ERROR_TLV_NOT_FOUND)) {
++            loc_engine_lock_indication_received (task, error);
++            return;
++        }
++        g_clear_error (&error);
++        if (!qmi_indication_loc_get_engine_lock_output_get_lock_type (output, &legacy, &error)) {
++            loc_engine_lock_indication_received (task, error);
++            return;
++        }
++        switch (legacy) {
++        case QMI_LOC_LOCK_TYPE_NONE: ctx->lock.clients = 0; break;
++        case QMI_LOC_LOCK_TYPE_MI:   ctx->lock.clients = QMI_LOC_LOCK_CLIENT_AFW; break;
++        case QMI_LOC_LOCK_TYPE_MT:   ctx->lock.clients = QMI_LOC_LOCK_CLIENT_NFW; break;
++        case QMI_LOC_LOCK_TYPE_ALL:  ctx->lock.clients = QMI_LOC_LOCK_CLIENT_AFW | QMI_LOC_LOCK_CLIENT_NFW; break;
++        default:
++            g_set_error (&error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                         "Unknown legacy LOC engine lock: %u", legacy);
++            break;
++        }
++    }
++    loc_engine_lock_indication_received (task, error);
++}
++
++static void
++loc_engine_lock_set_indication (QmiClientLoc                        *client,
++                                QmiIndicationLocSetEngineLockOutput *output,
++                                GTask                               *task)
++{
++    QmiLocIndicationStatus status;
++    GError                *error = NULL;
++
++    if (qmi_indication_loc_set_engine_lock_output_get_indication_status (output, &status, &error))
++        mm_error_from_qmi_loc_indication_status (status, &error);
++    loc_engine_lock_indication_received (task, error);
++}
++
++static void
++loc_engine_lock_response_received (GTask *task, GError *error)
++{
++    LocEngineLockContext *ctx = g_task_get_task_data (task);
++
++    if (ctx->completed) {
++        g_clear_error (&error);
++        g_object_unref (task);
++        return;
++    }
++    ctx->response_received = TRUE;
++    if (error) {
++        g_clear_error (&ctx->error);
++        ctx->error = error;
++        loc_engine_lock_complete (task);
++    } else if (ctx->indication_received)
++        loc_engine_lock_complete (task);
++    g_object_unref (task);
++}
++
++static void
++loc_engine_lock_get_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    QmiMessageLocGetEngineLockOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_get_engine_lock_finish (client, res, &error);
++    if (output) {
++        qmi_message_loc_get_engine_lock_output_get_result (output, &error);
++        qmi_message_loc_get_engine_lock_output_unref (output);
++    }
++    loc_engine_lock_response_received (task, error);
++}
++
++static void
++loc_engine_lock_set_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    QmiMessageLocSetEngineLockOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_set_engine_lock_finish (client, res, &error);
++    if (output) {
++        qmi_message_loc_set_engine_lock_output_get_result (output, &error);
++        qmi_message_loc_set_engine_lock_output_unref (output);
++    }
++    loc_engine_lock_response_received (task, error);
++}
++
++static LocEngineLock *
++loc_engine_lock_finish (QmiClientLoc *client, GAsyncResult *res, GError **error)
++{
++    return g_task_propagate_pointer (G_TASK (res), error);
++}
++
++static GTask *
++loc_engine_lock_task_new (QmiClientLoc *client, gboolean set,
++                          GAsyncReadyCallback callback, gpointer user_data)
++{
++    GTask *task = g_task_new (client, NULL, callback, user_data);
++    LocEngineLockContext *ctx = g_new0 (LocEngineLockContext, 1);
++
++    g_task_set_task_data (task, ctx, (GDestroyNotify) loc_engine_lock_context_free);
++    ctx->indication_id = g_signal_connect (
++        client, set ? "set-engine-lock" : "get-engine-lock",
++        set ? G_CALLBACK (loc_engine_lock_set_indication) : G_CALLBACK (loc_engine_lock_get_indication), task);
++    /* Bound the whole transaction, including a missing indication. The QMI
++     * response timeout is shorter so normal timeout completion drains it. */
++    ctx->timeout_id = g_timeout_add_seconds (6, (GSourceFunc) loc_engine_lock_timeout, task);
++    return task;
++}
++
++static void
++loc_engine_lock_get (QmiClientLoc *client, GAsyncReadyCallback callback, gpointer user_data)
++{
++    GTask *task = loc_engine_lock_task_new (client, FALSE, callback, user_data);
++
++    qmi_client_loc_get_engine_lock (client, NULL, 5, NULL,
++                                    (GAsyncReadyCallback) loc_engine_lock_get_ready, g_object_ref (task));
++}
++
++static void
++loc_engine_lock_set (QmiClientLoc *client, const LocEngineLock *lock,
++                     GAsyncReadyCallback callback, gpointer user_data)
++{
++    QmiMessageLocSetEngineLockInput *input;
++    QmiLocLockType legacy;
++    GTask *task = loc_engine_lock_task_new (client, TRUE, callback, user_data);
++    LocEngineLockContext *ctx = g_task_get_task_data (task);
++
++    ctx->lock = *lock;
++    if (!lock->extended && (lock->clients & ~(guint64) (QMI_LOC_LOCK_CLIENT_AFW | QMI_LOC_LOCK_CLIENT_NFW))) {
++        g_set_error_literal (&ctx->error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                             "LOC legacy engine lock cannot represent this client mask");
++        loc_engine_lock_complete (task);
++        return;
++    }
++    switch (lock->clients & (QMI_LOC_LOCK_CLIENT_AFW | QMI_LOC_LOCK_CLIENT_NFW)) {
++    case 0: legacy = QMI_LOC_LOCK_TYPE_NONE; break;
++    case QMI_LOC_LOCK_CLIENT_AFW: legacy = QMI_LOC_LOCK_TYPE_MI; break;
++    case QMI_LOC_LOCK_CLIENT_NFW: legacy = QMI_LOC_LOCK_TYPE_MT; break;
++    default: legacy = QMI_LOC_LOCK_TYPE_ALL; break;
++    }
++    input = qmi_message_loc_set_engine_lock_input_new ();
++    qmi_message_loc_set_engine_lock_input_set_lock_type (input, legacy, NULL);
++    /* SDX55 acknowledges the modern AFW unlock without applying it. Prefer
++     * the legacy encoding when it represents the entire mask; otherwise keep
++     * the full modern value. Both paths still require modern-mask readback. */
++    if (lock->clients & ~(guint64) (QMI_LOC_LOCK_CLIENT_AFW | QMI_LOC_LOCK_CLIENT_NFW))
++        qmi_message_loc_set_engine_lock_input_set_lock_clients (input, lock->clients, NULL);
++    qmi_client_loc_set_engine_lock (client, input, 5, NULL,
++                                    (GAsyncReadyCallback) loc_engine_lock_set_ready, g_object_ref (task));
++    qmi_message_loc_set_engine_lock_input_unref (input);
++}
++/* End LOC engine lock transactions */
++
+ /*****************************************************************************/
+ /* Location: internal helper: stop gps engine */
+ 
+@@ -5145,7 +5407,7 @@
+ }
+ 
+ static void
+-stop_gps_engine (MMSharedQmi         *self,
++stop_gps_engine_raw (MMSharedQmi         *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+ {
+@@ -5851,7 +6113,7 @@
+ }
+ 
+ static void
+-start_gps_engine (MMSharedQmi         *self,
++start_gps_engine_raw (MMSharedQmi         *self,
+                   GAsyncReadyCallback  callback,
+                   gpointer             user_data)
+ {
+@@ -5911,6 +6173,347 @@
+                              "Couldn't find any PDS/LOC client");
+     g_object_unref (task);
+ }
++
++/* LOC session policy */
++/* Own only the AFW bit we clear. Every restoration reads the current mask, so
++ * changes to NFW, privileged, or unknown client bits are preserved. */
++static void
++loc_policy_verify_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    Private *priv = get_private (g_task_get_source_object (task));
++    gboolean acquire = GPOINTER_TO_INT (g_task_get_task_data (task));
++    GError *error = NULL;
++    LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
++
++    if (!lock) {
++        /* LOC indications carry no transaction token. Do not issue another
++         * Get on this client after an ambiguous failed Get: its late reply
++         * could otherwise be mistaken for a fresh mask. */
++        priv->loc_policy_uncertain = TRUE;
++        g_task_return_error (task, error);
++    } else if (!lock->extended || (!!(lock->clients & QMI_LOC_LOCK_CLIENT_AFW) == acquire))
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "LOC application lock readback did not confirm the requested policy "
++                                 "(extended: %u, mask: 0x%016" G_GINT64_MODIFIER "x)",
++                                 !!lock->extended, lock->clients);
++    else {
++        if (!acquire) {
++            priv->loc_afw_restore = FALSE;
++            g_clear_object (&priv->loc_policy_client);
++        }
++        g_task_return_boolean (task, TRUE);
++    }
++    g_free (lock);
++    g_object_unref (task);
++}
++
++static void
++loc_policy_set_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    GError *error = NULL;
++    LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
++
++    if (!lock) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    g_free (lock);
++    /* A late Set indication has no transaction token either. Read back the
++     * AFW bit before allowing Start or releasing restoration ownership. */
++    loc_engine_lock_get (client, (GAsyncReadyCallback) loc_policy_verify_ready, task);
++}
++
++static void
++loc_policy_get_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    Private *priv = get_private (g_task_get_source_object (task));
++    gboolean acquire = GPOINTER_TO_INT (g_task_get_task_data (task));
++    GError *error = NULL;
++    LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
++
++    if (!lock) {
++        priv->loc_policy_uncertain = TRUE;
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    /* The generated optional-field parser cannot distinguish absent and
++     * malformed modern masks. Legacy decoding is useful for observation but
++     * insufficient authority to change a Qualcomm application's policy. */
++    if (!lock->extended) {
++        g_free (lock);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "AFW policy requires the complete LOC client lock mask");
++        g_object_unref (task);
++        return;
++    }
++    if (acquire && priv->loc_tearing_down) {
++        g_free (lock);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                                 "Modem is shutting down");
++        g_object_unref (task);
++        return;
++    }
++    if (acquire && (lock->clients & QMI_LOC_LOCK_CLIENT_AFW)) {
++        /* Record ownership before issuing the write: a timeout may follow
++         * a successful modem write and still requires restoration. */
++        priv->loc_afw_restore = TRUE;
++        g_set_object (&priv->loc_policy_client, client);
++        lock->clients &= ~(guint64) QMI_LOC_LOCK_CLIENT_AFW;
++    } else if (!acquire && !(lock->clients & QMI_LOC_LOCK_CLIENT_AFW))
++        lock->clients |= QMI_LOC_LOCK_CLIENT_AFW;
++    else {
++        if (!acquire) {
++            priv->loc_afw_restore = FALSE;
++            g_clear_object (&priv->loc_policy_client);
++        }
++        g_free (lock);
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++    loc_engine_lock_set (client, lock, (GAsyncReadyCallback) loc_policy_set_ready, task);
++    g_free (lock);
++}
++
++static void
++loc_policy_change (MMSharedQmi *self, gboolean acquire,
++                    GAsyncReadyCallback callback, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++    QmiClientLoc *client;
++
++    g_task_set_task_data (task, GINT_TO_POINTER (acquire), NULL);
++    if (!acquire && !priv->loc_afw_restore) {
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++    if (priv->loc_policy_uncertain) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "LOC policy query failed; a fresh modem connection is required");
++        g_object_unref (task);
++        return;
++    }
++    client = priv->loc_policy_client;
++    if (!client)
++        client = QMI_CLIENT_LOC (mm_shared_qmi_peek_client (self, QMI_SERVICE_LOC, MM_PORT_QMI_FLAG_DEFAULT, NULL));
++    if (!client) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Couldn't find the LOC policy client");
++        g_object_unref (task);
++        return;
++    }
++    loc_engine_lock_get (client, (GAsyncReadyCallback) loc_policy_get_ready, task);
++}
++
++typedef struct {
++    GError       *error;
++    QmiClientLoc *client;
++    MMModemLocationSource sources;
++} LocSessionContext;
++
++static void
++loc_session_context_free (LocSessionContext *ctx)
++{
++    g_clear_error (&ctx->error);
++    g_clear_object (&ctx->client);
++    g_free (ctx);
++}
++
++static GTask *
++loc_session_task_new (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++
++    g_task_set_task_data (task, g_new0 (LocSessionContext, 1), (GDestroyNotify) loc_session_context_free);
++    return task;
++}
++
++static void
++loc_session_return (GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++
++    if (ctx->error)
++        g_task_return_error (task, g_steal_pointer (&ctx->error));
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++loc_session_released (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++    GError *error = NULL;
++
++    if (!g_task_propagate_boolean (G_TASK (res), &error)) {
++        if (ctx->error) {
++            g_prefix_error (&ctx->error, "AFW policy restoration failed (%s); ", error->message);
++            g_clear_error (&error);
++        } else {
++            ctx->error = error;
++            g_prefix_error (&ctx->error, "AFW policy restoration failed: ");
++        }
++    }
++    loc_session_return (task);
++}
++
++static void
++loc_session_release (GTask *task)
++{
++    loc_policy_change (g_task_get_source_object (task), FALSE,
++                        (GAsyncReadyCallback) loc_session_released, task);
++}
++
++static void
++loc_session_started (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++
++    if (!start_gps_engine_finish (self, res, &ctx->error))
++        loc_session_release (task);
++    else {
++        Private *priv = get_private (self);
++
++        priv->loc_session_active = TRUE;
++        priv->enabled_sources |= ctx->sources;
++        mm_iface_modem_location_gathering_started (MM_IFACE_MODEM_LOCATION (self), ctx->sources);
++        loc_session_return (task);
++    }
++}
++
++static void
++loc_session_acquired (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++
++    if (!g_task_propagate_boolean (G_TASK (res), &ctx->error)) {
++        loc_session_release (task);
++        return;
++    }
++    if (get_private (self)->loc_tearing_down) {
++        g_set_error_literal (&ctx->error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                             "Modem is shutting down");
++        loc_session_release (task);
++        return;
++    }
++    start_gps_engine_raw (self, (GAsyncReadyCallback) loc_session_started, task);
++}
++
++static void
++loc_session_unregistered (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++    QmiMessageLocRegisterEventsOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_register_events_finish (client, res, &error);
++    if (!output || !qmi_message_loc_register_events_output_get_result (output, &error)) {
++        if (ctx->error) {
++            g_prefix_error (&ctx->error, "LOC event cleanup failed (%s); ", error->message);
++            g_clear_error (&error);
++        } else
++            ctx->error = error;
++    }
++    if (output)
++        qmi_message_loc_register_events_output_unref (output);
++    loc_session_release (task);
++}
++
++static void
++loc_session_stopped (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++    QmiMessageLocRegisterEventsInput *input;
++
++    if (stop_gps_engine_finish (self, res, &ctx->error)) {
++        MMModemLocationSource sources = MM_MODEM_LOCATION_SOURCE_GPS_RAW | MM_MODEM_LOCATION_SOURCE_GPS_NMEA;
++
++        get_private (self)->enabled_sources &= ~sources;
++        mm_iface_modem_location_gathering_stopped (MM_IFACE_MODEM_LOCATION (self), sources);
++    }
++    /* Restore policy even when Stop fails. Retained session ownership then
++     * prevents a later Start from silently orphaning a possibly live engine. */
++    input = qmi_message_loc_register_events_input_new ();
++    qmi_message_loc_register_events_input_set_event_registration_mask (input, 0, NULL);
++    qmi_message_loc_register_events_input_set_client_type (input, QMI_LOC_CLIENT_TYPE_AFW, NULL);
++    qmi_client_loc_register_events (ctx->client, input, 5, NULL,
++                                    (GAsyncReadyCallback) loc_session_unregistered, task);
++    qmi_message_loc_register_events_input_unref (input);
++}
++
++static void
++stop_gps_engine (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    GTask *task;
++    LocSessionContext *ctx;
++
++    if (!priv->loc_application_client) {
++        stop_gps_engine_raw (self, callback, user_data);
++        return;
++    }
++    priv->loc_session_active = FALSE;
++    task = loc_session_task_new (self, callback, user_data);
++    ctx = g_task_get_task_data (task);
++    if (priv->loc_client) {
++        ctx->client = QMI_CLIENT_LOC (g_object_ref (priv->loc_client));
++        stop_gps_engine_raw (self, (GAsyncReadyCallback) loc_session_stopped, task);
++    } else
++        loc_session_release (task);
++}
++
++static void
++loc_session_previous_stopped (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    LocSessionContext *ctx = g_task_get_task_data (task);
++
++    if (!stop_gps_engine_finish (self, res, &ctx->error)) {
++        loc_session_return (task);
++        return;
++    }
++    loc_policy_change (self, TRUE, (GAsyncReadyCallback) loc_session_acquired, task);
++}
++
++static void
++start_gps_engine (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    GTask *task;
++    LocSessionContext *ctx;
++    MmGdbusModemLocation *skeleton = NULL;
++
++    if (!priv->loc_application_client) {
++        start_gps_engine_raw (self, callback, user_data);
++        return;
++    }
++    task = loc_session_task_new (self, callback, user_data);
++    ctx = g_task_get_task_data (task);
++    /* Both GPS sources share the engine. Preserve the currently requested
++     * subscribers, including Setup's provisional enable, across old-session
++     * cleanup. A later Setup step may still explicitly disable one source. */
++    g_object_get (self, MM_IFACE_MODEM_LOCATION_DBUS_SKELETON, &skeleton, NULL);
++    if (skeleton) {
++        ctx->sources = mm_gdbus_modem_location_get_enabled (skeleton) &
++            (MM_MODEM_LOCATION_SOURCE_GPS_NMEA | MM_MODEM_LOCATION_SOURCE_GPS_RAW);
++        g_object_unref (skeleton);
++    }
++    if (priv->loc_tearing_down) {
++        LocSessionContext *ctx = g_task_get_task_data (task);
++
++        g_set_error_literal (&ctx->error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                             "Modem is shutting down");
++        loc_session_return (task);
++    } else if (priv->loc_client || priv->loc_afw_restore)
++        stop_gps_engine (self, (GAsyncReadyCallback) loc_session_previous_stopped, task);
++    else
++        loc_policy_change (self, TRUE, (GAsyncReadyCallback) loc_session_acquired, task);
++}
++/* End LOC session policy */
+ 
+ /*****************************************************************************/
+ /* Location: internal helper: select operation mode (msa/msb/standalone) */
+@@ -6364,6 +6967,99 @@
+     g_object_unref (task);
+ }
+ 
++/* LOC operation teardown barrier */
++static void loc_teardown_step (MMSharedQmi *self);
++
++typedef struct {
++    GAsyncReadyCallback callback;
++    gpointer            user_data;
++} LocOperationContext;
++
++static void
++loc_operation_ready (MMSharedQmi *self, GAsyncResult *res, LocOperationContext *ctx)
++{
++    Private *priv = get_private (self);
++
++    /* Finish the caller's state update before allowing port teardown. */
++    if (ctx->callback)
++        ctx->callback (G_OBJECT (self), res, ctx->user_data);
++    g_assert (priv->loc_operations);
++    priv->loc_operations--;
++    if (!priv->loc_operations && priv->loc_teardown_task)
++        loc_teardown_step (self);
++    g_free (ctx);
++}
++
++static GTask *
++loc_operation_task_new (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    LocOperationContext *ctx;
++    GTask *task;
++
++    if (!priv->loc_application_client)
++        return g_task_new (self, NULL, callback, user_data);
++    if (priv->loc_tearing_down) {
++        task = g_task_new (self, NULL, callback, user_data);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                                 "Location operations are shutting down");
++        g_object_unref (task);
++        return NULL;
++    }
++    ctx = g_new (LocOperationContext, 1);
++    ctx->callback = callback;
++    ctx->user_data = user_data;
++    priv->loc_operations++;
++    return g_task_new (self, NULL, (GAsyncReadyCallback) loc_operation_ready, ctx);
++}
++
++static void
++loc_teardown_stopped (MMSharedQmi *self, GAsyncResult *res, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    GTask *task = g_steal_pointer (&priv->loc_teardown_task);
++    GError *error = NULL;
++
++    if (!stop_gps_engine_finish (self, res, &error))
++        g_task_return_error (task, error);
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++loc_teardown_step (MMSharedQmi *self)
++{
++    stop_gps_engine (self, (GAsyncReadyCallback) loc_teardown_stopped, NULL);
++}
++
++void
++mm_shared_qmi_location_shutdown (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    Private *priv = get_private (self);
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++
++    if (priv->loc_tearing_down) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
++                                 "Location teardown already requested");
++        g_object_unref (task);
++        return;
++    }
++    /* Fence new acquisitions before waiting for existing operations. This
++     * covers parent enable, NMEA setup, and a lock transaction already sent. */
++    priv->loc_tearing_down = TRUE;
++    priv->loc_teardown_task = task;
++    if (!priv->loc_operations)
++        loc_teardown_step (self);
++}
++
++gboolean
++mm_shared_qmi_location_shutdown_finish (MMSharedQmi *self, GAsyncResult *res, GError **error)
++{
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++/* End LOC operation teardown barrier */
++
+ /*****************************************************************************/
+ /* Location: disable */
+ 
+@@ -6437,7 +7133,9 @@
+     self = MM_SHARED_QMI (_self);
+     priv = get_private (self);
+ 
+-    task = g_task_new (self, NULL, callback, user_data);
++    task = loc_operation_task_new (MM_SHARED_QMI (self), callback, user_data);
++    if (!task)
++        return;
+     g_task_set_task_data (task, GUINT_TO_POINTER (source), NULL);
+ 
+     /* NOTE: no parent disable_location_gathering() implementation */
+@@ -6603,7 +7301,8 @@
+     }
+ 
+     /* Only setup NMEA traces and start GPS engine if not done already */
+-    if (!(priv->enabled_sources & (MM_MODEM_LOCATION_SOURCE_GPS_NMEA | MM_MODEM_LOCATION_SOURCE_GPS_RAW))) {
++    if (!(priv->enabled_sources & (MM_MODEM_LOCATION_SOURCE_GPS_NMEA | MM_MODEM_LOCATION_SOURCE_GPS_RAW)) ||
++        (priv->loc_application_client && !priv->loc_session_active)) {
+         setup_required_nmea_traces (self,
+                                     (GAsyncReadyCallback)setup_required_nmea_traces_ready,
+                                     task);
+@@ -6625,7 +7324,9 @@
+     GTask   *task;
+     Private *priv;
+ 
+-    task = g_task_new (self, NULL, callback, user_data);
++    task = loc_operation_task_new (MM_SHARED_QMI (self), callback, user_data);
++    if (!task)
++        return;
+     g_task_set_task_data (task, GUINT_TO_POINTER (source), NULL);
+ 
+     priv = get_private (MM_SHARED_QMI (self));
+--- a/src/mm-shared-qmi.h
++++ b/src/mm-shared-qmi.h
+@@ -64,6 +64,8 @@
+                                         gpointer              user_data);
+ 
+ void mm_shared_qmi_set_location_application_client (MMSharedQmi *self);
++void mm_shared_qmi_location_shutdown (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data);
++gboolean mm_shared_qmi_location_shutdown_finish (MMSharedQmi *self, GAsyncResult *res, GError **error);
+ 
+ /* Shared QMI 3GPP operations */
+ 
+--- a/src/mm-base-modem.c
++++ b/src/mm-base-modem.c
+@@ -103,6 +103,8 @@
+     gboolean valid;
+     gboolean reprobe;
+     gboolean torn_down;
++    GPtrArray *teardown_waiters;
++    GError *teardown_error;
+ 
+     guint max_timeouts;
+ 
+@@ -2382,16 +2384,65 @@
+     return g_task_propagate_boolean (G_TASK (res), error);
+ }
+ 
++static void
++teardown_ports_completed (MMBaseModem *self, GAsyncResult *res, gpointer user_data)
++{
++    GPtrArray *waiters = g_steal_pointer (&self->priv->teardown_waiters);
++    guint i;
++
++    mm_base_modem_teardown_ports_finish (self, res, &self->priv->teardown_error);
++    for (i = 0; i < waiters->len; i++) {
++        GTask *task = g_ptr_array_index (waiters, i);
++
++        if (self->priv->teardown_error)
++            g_task_return_error (task, g_error_copy (self->priv->teardown_error));
++        else
++            g_task_return_boolean (task, TRUE);
++    }
++    g_ptr_array_unref (waiters);
++}
++
++static void
++prepare_teardown_ready (MMBaseModem *self, GAsyncResult *res, TeardownContext *ctx)
++{
++    MM_BASE_MODEM_GET_CLASS (self)->prepare_teardown_finish (self, res, &ctx->error);
++    teardown_ports_tables (self, ctx);
++    teardown_context_unref (ctx);
++}
++
+ void
+ mm_base_modem_teardown_ports (MMBaseModem         *self,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+ {
+     TeardownContext *ctx;
+-
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++
++    /* Cancellation can trigger a second device removal while protocol cleanup
++     * is pending. Every caller must await the same cleanup and port closure. */
++    if (self->priv->teardown_waiters) {
++        g_ptr_array_add (self->priv->teardown_waiters, task);
++        return;
++    }
++    if (self->priv->torn_down) {
++        if (self->priv->teardown_error)
++            g_task_return_error (task, g_error_copy (self->priv->teardown_error));
++        else
++            g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
+     self->priv->torn_down = TRUE;
+-
+-    ctx = teardown_context_new (G_OBJECT (self), callback, user_data);
++    self->priv->teardown_waiters = g_ptr_array_new_with_free_func (g_object_unref);
++    g_ptr_array_add (self->priv->teardown_waiters, task);
++
++    ctx = teardown_context_new (G_OBJECT (self), (GAsyncReadyCallback) teardown_ports_completed, NULL);
++    if (MM_BASE_MODEM_GET_CLASS (self)->prepare_teardown &&
++        MM_BASE_MODEM_GET_CLASS (self)->prepare_teardown_finish) {
++        MM_BASE_MODEM_GET_CLASS (self)->prepare_teardown (
++            self, (GAsyncReadyCallback) prepare_teardown_ready, ctx);
++        return;
++    }
+     teardown_ports_tables (self, ctx);
+     teardown_context_unref (ctx);
+ }
+@@ -2577,6 +2628,7 @@
+     g_strfreev (self->priv->drivers);
+     g_free (self->priv->plugin);
+ 
++    g_clear_error (&self->priv->teardown_error);
+     G_OBJECT_CLASS (mm_base_modem_parent_class)->finalize (object);
+ }
+ 
+--- a/src/mm-base-modem.h
++++ b/src/mm-base-modem.h
+@@ -132,6 +132,10 @@
+                                       const gchar    *name,
+                                       MMPortType      ptype);
+ 
++    /* Await protocol cleanup while QMI/MBIM ports are still open. */
++    void     (* prepare_teardown)        (MMBaseModem *self, GAsyncReadyCallback callback, gpointer user_data);
++    gboolean (* prepare_teardown_finish) (MMBaseModem *self, GAsyncResult *res, GError **error);
++
+     /* signals */
+     void (* link_port_grabbed)  (MMBaseModem *self,
+                                  MMPort      *link_port);
+--- a/src/mm-device.c
++++ b/src/mm-device.c
+@@ -479,7 +479,10 @@
+     self = g_task_get_source_object (task);
+ 
+     success = mm_base_modem_teardown_ports_finish (modem, res, &error);
+-    clear_modem (self);
++    /* Coalesced removals complete together; only dispose the same modem once,
++     * never a replacement created after a physical quick removal. */
++    if (self->priv->modem == modem)
++        clear_modem (self);
+ 
+     if (!success)
+         g_task_return_error (task, error);
+--- a/src/mm-iface-modem-location.c
++++ b/src/mm-iface-modem-location.c
+@@ -44,6 +44,7 @@
+ /*****************************************************************************/
+ 
+ typedef struct {
++    MMModemLocationSource confirmed_stopped_sources;
+     /* 3GPP location */
+     MMLocation3gpp *location_3gpp;
+     /* GPS location */
+@@ -565,6 +566,8 @@
+ 
+     /* Update status in the context */
+     ctx = get_location_context (self);
++    if (enabled)
++        ctx->confirmed_stopped_sources &= ~source;
+ 
+     switch (source) {
+     case MM_MODEM_LOCATION_SOURCE_3GPP_LAC_CI:
+@@ -609,6 +612,32 @@
+     g_object_unref (skeleton);
+ }
+ 
++void
++mm_iface_modem_location_gathering_started (MMIfaceModemLocation *self, MMModemLocationSource sources)
++{
++    MMModemLocationSource source;
++
++    for (source = MM_MODEM_LOCATION_SOURCE_3GPP_LAC_CI; source <= MM_MODEM_LOCATION_SOURCE_LAST; source <<= 1) {
++        if (sources & source)
++            update_location_source_status (self, source, TRUE);
++    }
++}
++
++/* A driver may confirm that acquisition stopped and then fail a later cleanup
++ * step. Preserve that fact instead of re-enabling the public source on error. */
++void
++mm_iface_modem_location_gathering_stopped (MMIfaceModemLocation *self, MMModemLocationSource sources)
++{
++    LocationContext *ctx = get_location_context (self);
++    MMModemLocationSource source;
++
++    ctx->confirmed_stopped_sources |= sources;
++    for (source = MM_MODEM_LOCATION_SOURCE_3GPP_LAC_CI; source <= MM_MODEM_LOCATION_SOURCE_LAST; source <<= 1) {
++        if (sources & source)
++            update_location_source_status (self, source, FALSE);
++    }
++}
++
+ /*****************************************************************************/
+ 
+ typedef struct {
+@@ -661,6 +690,10 @@
+         return;
+     }
+ 
++    /* Cleanup of an older failed session may have confirmed the engine stopped
++     * after this request's provisional enable. Reassert only after success. */
++    update_location_source_status (self, ctx->current, TRUE);
++
+     /* Keep on with next ones... */
+     ctx->current = ctx->current << 1;
+     setup_gathering_step (task);
+@@ -679,8 +712,10 @@
+     if (!MM_IFACE_MODEM_LOCATION_GET_IFACE (self)->disable_location_gathering_finish (self, res, &error)) {
+         gchar *str;
+ 
+-        /* Back to enabled then */
+-        update_location_source_status (self, ctx->current, TRUE);
++        /* Undo a failed disable unless the driver confirmed it had already
++         * stopped acquisition before encountering a later cleanup error. */
++        if (!(get_location_context (self)->confirmed_stopped_sources & ctx->current))
++            update_location_source_status (self, ctx->current, TRUE);
+ 
+         str = mm_modem_location_source_build_string_from_mask (ctx->current);
+         g_prefix_error (&error,
+--- a/src/mm-iface-modem-location.h
++++ b/src/mm-iface-modem-location.h
+@@ -155,4 +155,7 @@
+ void mm_iface_modem_location_bind_simple_status (MMIfaceModemLocation *self,
+                                                  MMSimpleStatus *status);
+ 
++void mm_iface_modem_location_gathering_started (MMIfaceModemLocation *self, MMModemLocationSource sources);
++void mm_iface_modem_location_gathering_stopped (MMIfaceModemLocation *self, MMModemLocationSource sources);
++
+ #endif /* MM_IFACE_MODEM_LOCATION_H */
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -172,9 +172,25 @@
+ }
+ 
+ static void
++prepare_teardown (MMBaseModem *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    mm_shared_qmi_location_shutdown (MM_SHARED_QMI (self), callback, user_data);
++}
++
++static gboolean
++prepare_teardown_finish (MMBaseModem *self, GAsyncResult *res, GError **error)
++{
++    return mm_shared_qmi_location_shutdown_finish (MM_SHARED_QMI (self), res, error);
++}
++
++static void
+ mm_broadband_modem_qmi_qcom_soc_class_init (MMBroadbandModemQmiQcomSocClass *klass)
+ {
+     MMBroadbandModemQmiClass *broadband_modem_qmi_class = MM_BROADBAND_MODEM_QMI_CLASS (klass);
+ 
++    MMBaseModemClass *base_modem_class = MM_BASE_MODEM_CLASS (klass);
++
++    base_modem_class->prepare_teardown = prepare_teardown;
++    base_modem_class->prepare_teardown_finish = prepare_teardown_finish;
+     broadband_modem_qmi_class->peek_port_qmi_for_data = peek_port_qmi_for_data;
+ }

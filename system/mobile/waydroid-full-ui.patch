@@ -1,0 +1,23 @@
+--- a/tools/actions/app_manager.py
++++ b/tools/actions/app_manager.py
+@@ -75,7 +75,9 @@
+     def justLaunch():
+         platformService = IPlatform.get_service(args)
+         if platformService:
+-            platformService.setprop("waydroid.active_apps", args.PACKAGE)
++            # Keep Android focus changes inside one display. Per-task Wayland
++            # focus can deadlock HWC against Android's window/display locks.
++            platformService.setprop("waydroid.active_apps", "Waydroid")
+             platformService.launchApp(args.PACKAGE)
+             multiwin = platformService.getprop(
+                 "persist.waydroid.multi_windows", "false")
+@@ -138,8 +140,7 @@
+             ret = platformService.launchIntent(args.ACTION, args.URI)
+             if ret == "":
+                 return
+-            pkg = ret if ret != "android" else "Waydroid"
+-            platformService.setprop("waydroid.active_apps", pkg)
++            platformService.setprop("waydroid.active_apps", "Waydroid")
+             multiwin = platformService.getprop(
+                 "persist.waydroid.multi_windows", "false")
+             if multiwin == "false":

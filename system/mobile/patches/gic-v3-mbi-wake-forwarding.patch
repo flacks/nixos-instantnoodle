@@ -1,0 +1,35 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] irqchip/gic-v3-mbi: Forward wake requests to the parent
+
+A PCIe PME service using an MBI interrupt cannot arm its wake IRQ because
+neither the per-device MSI chip nor the MBI chip forwards irq_set_wake.
+The IRQ core returns -ENXIO even when the underlying GIC supports wake.
+
+Forward wake requests through both domains to the parent GIC. Preserve
+an existing device-domain callback and propagate errors from parents that
+do not support wake rather than unconditionally declaring wake support.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/irqchip/irq-gic-v3-mbi.c b/drivers/irqchip/irq-gic-v3-mbi.c
+--- a/drivers/irqchip/irq-gic-v3-mbi.c
++++ b/drivers/irqchip/irq-gic-v3-mbi.c
+@@ -38,6 +38,7 @@
+ 	.irq_eoi		= irq_chip_eoi_parent,
+ 	.irq_set_type		= irq_chip_set_type_parent,
+ 	.irq_set_affinity	= irq_chip_set_affinity_parent,
++	.irq_set_wake		= irq_chip_set_wake_parent,
+ };
+ 
+ static int mbi_irq_gic_domain_alloc(struct irq_domain *domain,
+@@ -167,6 +168,10 @@
+ 	if (!msi_lib_init_dev_msi_info(dev, domain, real_parent, info))
+ 		return false;
+ 
++	/* Wake requests must cross both MSI domains to reach the GIC. */
++	if (!info->chip->irq_set_wake)
++		info->chip->irq_set_wake = irq_chip_set_wake_parent;
++
+ 	switch (info->bus_token) {
+ 	case DOMAIN_BUS_PCI_DEVICE_MSI:
+ 	case DOMAIN_BUS_PCI_DEVICE_MSIX:

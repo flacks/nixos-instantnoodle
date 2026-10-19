@@ -1,0 +1,32 @@
+{
+  "libffi": {
+    "url": "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz",
+    "hash": "sha256-sN6p3yPIY6elDoJUQPPr/6vWXfFJcQjl1Dd0eEOJWk4="
+  },
+  "wayland": {
+    "url": "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.25.0/downloads/wayland-1.25.0.tar.xz",
+    "hash": "sha256-wGXwQK/f8xd2gGAPJJcn5Boa/CL8zyciLxX1MG+qHwM="
+  },
+  "xkbcommon": {
+    "url": "https://xkbcommon.org/download/libxkbcommon-1.7.0.tar.xz",
+    "hash": "sha256-ZXgvChCktFWvnGuqtwQOL1N1IMqi7CCSgFzf02hjskc="
+  },
+  "libdrm": {
+    "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz",
+    "hash": "sha256-/Gj50LoupjyUMqKZ4U/qCfrXqKZugDn814AspZ93tPU="
+  },
+  "ndk": {
+    "url": "https://dl.google.com/android/repository/android-ndk-r29-linux.zip",
+    "hash": "sha256-Sru83IQvPUh5IG6WldUnCWA+Ut1o08H/8Es7Xnowjs8="
+  },
+  "system": {
+    "url": "https://sourceforge.net/projects/waydroid/files/images/system/lineage/waydroid_arm64/lineage-20.0-20260927-VANILLA-waydroid_arm64-system.zip/download",
+    "hash": "sha256-X7gXntRFX0WRnFor+/3RWRYZKVmUrTISF/A7sdz8U6c=",
+    "name": "lineage-20.0-20260927-VANILLA-waydroid_arm64-system.zip"
+  },
+  "vendor": {
+    "url": "https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20260927-MAINLINE-waydroid_arm64-vendor.zip/download",
+    "hash": "sha256-IKScEZYaWscpUyD1eHZO6rPJgrIX8b/edHOt/CLnR64=",
+    "name": "lineage-20.0-20260927-MAINLINE-waydroid_arm64-vendor.zip"
+  }
+}

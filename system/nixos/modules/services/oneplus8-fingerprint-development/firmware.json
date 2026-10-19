@@ -1,0 +1,38 @@
+{
+  "gfp9608.b00": {
+    "sha256": "664896cd164fc2a9c8909c59aa17eb3bf8f7194694e26336e1f7891e378f55b1",
+    "size": 512
+  },
+  "gfp9608.b01": {
+    "sha256": "b0d5bb1877e3ea2ec650a9630012d72cd06e149e85b070761628f3b47fe9cd24",
+    "size": 6952
+  },
+  "gfp9608.b02": {
+    "sha256": "4dedf02f6be970a2689bf6206ff1f9454df33d6d7ddda0fa52aea3b688e12eaa",
+    "size": 4280488
+  },
+  "gfp9608.b03": {
+    "sha256": "5ffb356430768b54d6ed360fb28f7c13a3dcf4ba3a8d245b3d53992aadec8dbc",
+    "size": 201
+  },
+  "gfp9608.b04": {
+    "sha256": "0bbc03b62e9e0b09760c7db390fbc0b3deb68bdde0b7b82e8e81b0949a8149f3",
+    "size": 2612220
+  },
+  "gfp9608.b05": {
+    "sha256": "8d1f52e42a6b82055969c7a2239dc295dc8adf36d0ea9332fabca9332ac8bfef",
+    "size": 1376
+  },
+  "gfp9608.b06": {
+    "sha256": "b484979b5b269dd1882c43d5518489f84ee26ae068c185819837ddba0cb90c61",
+    "size": 336
+  },
+  "gfp9608.b07": {
+    "sha256": "117ad202b8812a8886b4c6bde24a091a1853cb11e70e575dcef7895e619c5371",
+    "size": 115395
+  },
+  "gfp9608.mdt": {
+    "sha256": "2b8b1be47ec0929074b6511370db9b6ae655093acbc33ebbfa625d1e3499bfff",
+    "size": 7464
+  }
+}

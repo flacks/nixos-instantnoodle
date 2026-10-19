@@ -1,0 +1,173 @@
+From 93c5936580d0db85b8cc51fbe7e16ad9dc7810fe Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 15:28:40 -0400
+Subject: [PATCH] camera: separate recording duration from zoom controls
+
+Place the zoom reset and elapsed timer in one horizontal status row so their allocations cannot overlap. Remove independent timer offsets and exercise the actual recording state with application CSS at portrait, landscape and desktop sizes.
+---
+ data/resources/style.css    |  5 ----
+ data/resources/ui/camera.ui | 54 ++++++++++++++++++++-----------------
+ src/widgets/camera.rs       | 39 +++++++++++++++++++++++++++
+ 3 files changed, 69 insertions(+), 29 deletions(-)
+
+diff --git a/data/resources/style.css b/data/resources/style.css
+index 638e11c..826fc92 100644
+--- a/data/resources/style.css
++++ b/data/resources/style.css
+@@ -81,9 +81,4 @@ button.gallerycontrols.circular {
+ camera .recording-label {
+   padding: 12px 24px;
+   border-radius: 500px;
+-  margin-bottom: 100px;
+-}
+-
+-camera.portrait .recording-label {
+-  margin-bottom: 24px;
+ }
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 8302725..2d62d55 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -99,23 +99,6 @@
+                   <object class="GtkWindowHandle">
+                     <child>
+                       <object class="GtkOverlay" id="preview_overlay">
+-                        <child type="overlay">
+-                          <object class="GtkRevealer" id="recording_revealer">
+-                            <property name="halign">center</property>
+-                            <property name="valign">end</property>
+-                            <property name="transition-type">crossfade</property>
+-                            <child>
+-                              <object class="GtkLabel" id="recording_label">
+-                                <style>
+-                                  <class name="recording-label"/>
+-                                  <class name="heading"/>
+-                                  <class name="numeric"/>
+-                                  <class name="osd"/>
+-                                </style>
+-                              </object>
+-                            </child>
+-                          </object>
+-                        </child>
+                         <child type="overlay">
+                           <object class="AdwMultiLayoutView" id="multi_layout_view">
+                             <child type="countdown-button">
+@@ -504,16 +487,39 @@
+                           </object>
+                         </child>
+                         <child type="overlay">
+-                          <object class="GtkButton" id="zoom_reset">
+-                            <property name="label">1.0×</property>
+-                            <property name="tooltip-text" translatable="yes">Reset Zoom</property>
++                          <object class="GtkBox">
++                            <property name="orientation">horizontal</property>
++                            <property name="spacing">12</property>
+                             <property name="halign">center</property>
+                             <property name="valign">end</property>
+                             <property name="margin-bottom">104</property>
+-                            <style>
+-                              <class name="pill"/>
+-                              <class name="osd"/>
+-                            </style>
++                            <child>
++                              <object class="GtkButton" id="zoom_reset">
++                                <property name="label">1.0×</property>
++                                <property name="tooltip-text" translatable="yes">Reset Zoom</property>
++                                <property name="valign">center</property>
++                                <style>
++                                  <class name="pill"/>
++                                  <class name="osd"/>
++                                </style>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkRevealer" id="recording_revealer">
++                                <property name="valign">center</property>
++                                <property name="transition-type">slide-left</property>
++                                <child>
++                                  <object class="GtkLabel" id="recording_label">
++                                    <style>
++                                      <class name="recording-label"/>
++                                      <class name="heading"/>
++                                      <class name="numeric"/>
++                                      <class name="osd"/>
++                                    </style>
++                                  </object>
++                                </child>
++                              </object>
++                            </child>
+                           </object>
+                         </child>
+                         <child>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 7533df1..c055230 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -874,6 +874,13 @@ mod tests {
+         let resources = std::env::var("SNAPSHOT_TEST_RESOURCE")
+             .unwrap_or_else(|_| crate::config::RESOURCES_FILE.to_owned());
+         gio::resources_register(&gio::Resource::load(resources).unwrap());
++        let css = gtk::CssProvider::new();
++        css.load_from_resource("/org/gnome/Snapshot/style.css");
++        gtk::style_context_add_provider_for_display(
++            &gtk::gdk::Display::default().unwrap(),
++            &css,
++            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
++        );
+         let camera = Camera::new();
+         let imp = camera.imp();
+         assert_eq!(imp.viewfinder.zoom(), 1.0);
+@@ -944,6 +951,11 @@ mod tests {
+             "zoom reset is covered by another overlay: {}",
+             reset_target.type_().name()
+         );
++        camera.show_recording_label();
++        // Exercise the real recording overlay, including a long elapsed time.
++        // Preview-only allocation misses collisions with the hidden timer.
++        imp.recording_duration.set(6000);
++        imp.recording_label.set_label("100∶00");
+         for (width, height) in [(400, 700), (700, 360), (1100, 700)] {
+             window.set_default_size(width, height);
+             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+@@ -956,11 +968,38 @@ mod tests {
+             let shutter = &imp.camera_controls.imp().shutter_button;
+             let zoom_bounds = imp.zoom_reset.compute_bounds(&camera).unwrap();
+             let shutter_bounds = shutter.compute_bounds(&camera).unwrap();
++            let timer_bounds = imp.recording_label.compute_bounds(&camera).unwrap();
+             assert!(
+                 zoom_bounds.intersection(&shutter_bounds).is_none(),
+                 "zoom reset overlaps shutter at {width}x{height}: zoom {zoom_bounds:?}, shutter {shutter_bounds:?}"
+             );
++            assert!(
++                zoom_bounds.intersection(&timer_bounds).is_none(),
++                "zoom reset overlaps recording timer at {width}x{height}: zoom {zoom_bounds:?}, timer {timer_bounds:?}"
++            );
++            assert!(
++                timer_bounds.intersection(&shutter_bounds).is_none(),
++                "recording timer overlaps shutter at {width}x{height}: timer {timer_bounds:?}, shutter {shutter_bounds:?}"
++            );
++            for bounds in [zoom_bounds, timer_bounds] {
++                assert!(bounds.x() >= 0.0 && bounds.y() >= 0.0);
++                assert!(bounds.x() + bounds.width() <= camera.width() as f32);
++                assert!(bounds.y() + bounds.height() <= camera.height() as f32);
++            }
++            let reset_target = camera
++                .pick(
++                    f64::from(zoom_bounds.x() + zoom_bounds.width() / 2.0),
++                    f64::from(zoom_bounds.y() + zoom_bounds.height() / 2.0),
++                    gtk::PickFlags::DEFAULT,
++                )
++                .unwrap();
++            assert!(
++                reset_target == *imp.zoom_reset.upcast_ref::<gtk::Widget>()
++                    || reset_target.is_ancestor(&*imp.zoom_reset),
++                "recording overlay covers zoom reset at {width}x{height}"
++            );
+         }
++        camera.hide_recording_label();
+         window.close();
+         // Instantiate the real preferences template, too, without opening any
+         // camera or using the operator's settings or session bus.
+-- 
+2.55.0
+

@@ -1,0 +1,238 @@
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -94,6 +94,8 @@
+     guint                           loc_operations;
+     GTask                          *loc_teardown_task;
+     QmiClientLoc                   *loc_policy_client;
++    QmiClientLoc                   *loc_policy_recovery_client;
++    gboolean                        loc_policy_recovery_attempted;
+     MMLocPolicyLease               *loc_policy_lease;
+     QmiClient                      *loc_client;
+     gulong                          loc_location_nmea_indication_id;
+@@ -144,6 +146,7 @@
+     if (priv->feature_nas_ssp_acquisition_order_preference_array)
+         g_array_unref (priv->feature_nas_ssp_acquisition_order_preference_array);
+     g_clear_object (&priv->loc_policy_client);
++    g_clear_object (&priv->loc_policy_recovery_client);
+     mm_loc_policy_lease_free (priv->loc_policy_lease);
+     g_strfreev (priv->loc_assistance_data_servers);
+     g_slice_free (Private, priv);
+@@ -6231,23 +6234,90 @@
+     return TRUE;
+ }
+ 
++static void loc_policy_get_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task);
++
++static void
++loc_policy_recovery_client_ready (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    Private *priv = get_private (self);
++    QmiClient *client;
++    GError *error = NULL;
++
++    client = MM_SHARED_QMI_GET_INTERFACE (self)->allocate_location_policy_client_finish (self, res, &error);
++    if (!client) {
++        g_prefix_error (&error, "Couldn't allocate a fresh LOC policy client: ");
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    /* Never clear uncertainty by returning the default or previous client. */
++    if (client == QMI_CLIENT (priv->loc_policy_client) ||
++        client == mm_shared_qmi_peek_client (self, QMI_SERVICE_LOC, MM_PORT_QMI_FLAG_DEFAULT, NULL)) {
++        g_object_unref (client);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "LOC policy recovery did not allocate a fresh client");
++        g_object_unref (task);
++        return;
++    }
++    priv->loc_policy_recovery_client = QMI_CLIENT_LOC (client);
++    priv->loc_policy_uncertain = FALSE;
++    loc_engine_lock_get (priv->loc_policy_recovery_client,
++                         (GAsyncReadyCallback) loc_policy_get_ready, task);
++}
++
++static void
++loc_policy_allocate_recovery_client (GTask *task)
++{
++    MMSharedQmi *self = g_task_get_source_object (task);
++    Private *priv = get_private (self);
++
++    /* One additional client per object bounds allocation and recovery even if
++     * both transports fail. The port owns its release during normal teardown. */
++    if (priv->loc_policy_recovery_attempted ||
++        !MM_SHARED_QMI_GET_INTERFACE (self)->allocate_location_policy_client ||
++        !MM_SHARED_QMI_GET_INTERFACE (self)->allocate_location_policy_client_finish) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "No fresh LOC policy connection is available; restoration remains pending");
++        g_object_unref (task);
++        return;
++    }
++    priv->loc_policy_recovery_attempted = TRUE;
++    MM_SHARED_QMI_GET_INTERFACE (self)->allocate_location_policy_client (
++        self, (GAsyncReadyCallback) loc_policy_recovery_client_ready, task);
++}
++
++static void
++loc_policy_query_failed (GTask *task, GError *error)
++{
++    Private *priv = get_private (g_task_get_source_object (task));
++    LocPolicyContext *ctx = g_task_get_task_data (task);
++
++    /* The transaction helper has already retired the old indication watch.
++     * Never issue another Get on that client. Acquisition stays failed, while
++     * owned restoration may make one attempt over an independent connection. */
++    priv->loc_policy_uncertain = TRUE;
++    if (!ctx->acquire && !priv->loc_policy_recovery_attempted) {
++        g_clear_error (&error);
++        loc_policy_allocate_recovery_client (task);
++        return;
++    }
++    g_task_return_error (task, error);
++    g_object_unref (task);
++}
++
+ /* Own only the AFW bit we clear. Every restoration reads the current mask, so
+  * changes to NFW, privileged, or unknown client bits are preserved. */
+ static void
+ loc_policy_verify_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
+ {
+-    Private *priv = get_private (g_task_get_source_object (task));
+     LocPolicyContext *ctx = g_task_get_task_data (task);
+     gboolean acquire = ctx->acquire;
+     GError *error = NULL;
+     LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
+ 
+     if (!lock) {
+-        /* LOC indications carry no transaction token. Do not issue another
+-         * Get on this client after an ambiguous failed Get: its late reply
+-         * could otherwise be mistaken for a fresh mask. */
+-        priv->loc_policy_uncertain = TRUE;
+-        g_task_return_error (task, error);
++        loc_policy_query_failed (task, error);
++        return;
+     } else if (!lock->extended || (!!(lock->clients & QMI_LOC_LOCK_CLIENT_AFW) == acquire))
+         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                  "LOC application lock readback did not confirm the requested policy "
+@@ -6289,9 +6359,7 @@
+     LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
+ 
+     if (!lock) {
+-        priv->loc_policy_uncertain = TRUE;
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
++        loc_policy_query_failed (task, error);
+         return;
+     }
+     /* The generated optional-field parser cannot distinguish absent and
+@@ -6368,12 +6436,14 @@
+         return;
+     }
+     if (priv->loc_policy_uncertain) {
+-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+-                                 "LOC policy query failed; a fresh modem connection is required");
+-        g_object_unref (task);
+-        return;
+-    }
+-    client = priv->loc_policy_client;
++        loc_policy_allocate_recovery_client (task);
++        return;
++    }
++    /* Retiring an ownership lease must not return us to the poisoned default
++     * client. Keep the successful recovery transport for later sessions. */
++    client = priv->loc_policy_recovery_client;
++    if (!client)
++        client = priv->loc_policy_client;
+     if (!client)
+         client = QMI_CLIENT_LOC (mm_shared_qmi_peek_client (self, QMI_SERVICE_LOC, MM_PORT_QMI_FLAG_DEFAULT, NULL));
+     if (!client) {
+--- a/src/mm-shared-qmi.h
++++ b/src/mm-shared-qmi.h
+@@ -45,6 +45,14 @@
+                                  MMPortQmiFlag   flag,
+                                  GError        **error);
+ 
++    /* One independent LOC policy transport, owned by the QMI port. */
++    void (* allocate_location_policy_client) (MMSharedQmi *self,
++                                               GAsyncReadyCallback callback,
++                                               gpointer user_data);
++    QmiClient * (* allocate_location_policy_client_finish) (MMSharedQmi *self,
++                                                            GAsyncResult *res,
++                                                            GError **error);
++
+     /* Peek location interface of the parent class of the object */
+     MMIfaceModemLocationInterface * (* peek_parent_location_interface) (MMSharedQmi *self);
+ };
+--- a/src/mm-broadband-modem-qmi.c
++++ b/src/mm-broadband-modem-qmi.c
+@@ -212,6 +212,51 @@
+                      qmi_service_get_string (service));
+ 
+     return client;
++}
++
++/* A separate port-owned client keeps late default-client LOC indications out
++ * of restoration. Neither data clients nor the original GPS client are reset. */
++static QmiClient *
++shared_qmi_allocate_location_policy_client_finish (MMSharedQmi *self, GAsyncResult *res, GError **error)
++{
++    return g_task_propagate_pointer (G_TASK (res), error);
++}
++
++static void
++location_policy_client_allocated (MMPortQmi *port, GAsyncResult *res, GTask *task)
++{
++    QmiClient *client;
++    GError *error = NULL;
++
++    if (!mm_port_qmi_allocate_client_finish (port, res, &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    client = mm_port_qmi_get_client (port, QMI_SERVICE_LOC, MM_PORT_QMI_FLAG_LOC_POLICY_RECOVERY);
++    if (!client)
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Allocated LOC recovery client is no longer available");
++    else
++        g_task_return_pointer (task, client, g_object_unref);
++    g_object_unref (task);
++}
++
++static void
++shared_qmi_allocate_location_policy_client (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++    MMPortQmi *port;
++
++    port = mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (self));
++    if (!port) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "No QMI port for LOC policy recovery");
++        g_object_unref (task);
++        return;
++    }
++    mm_port_qmi_allocate_client (port, QMI_SERVICE_LOC, MM_PORT_QMI_FLAG_LOC_POLICY_RECOVERY,
++                                NULL, (GAsyncReadyCallback) location_policy_client_allocated, task);
+ }
+ 
+ /*****************************************************************************/
+@@ -14400,6 +14445,8 @@
+ shared_qmi_init (MMSharedQmi *iface)
+ {
+     iface->peek_client = shared_qmi_peek_client;
++    iface->allocate_location_policy_client = shared_qmi_allocate_location_policy_client;
++    iface->allocate_location_policy_client_finish = shared_qmi_allocate_location_policy_client_finish;
+     iface->peek_parent_location_interface = peek_parent_location_interface;
+ }
+ 
+--- a/src/mm-port-qmi.h
++++ b/src/mm-port-qmi.h
+@@ -95,6 +95,7 @@
+     MM_PORT_QMI_FLAG_DEFAULT  = 0,
+     MM_PORT_QMI_FLAG_WDS_IPV4 = 1,
+     MM_PORT_QMI_FLAG_WDS_IPV6 = 2,
++    MM_PORT_QMI_FLAG_LOC_POLICY_RECOVERY = 3,
+ } MMPortQmiFlag;
+ 
+ void     mm_port_qmi_allocate_client        (MMPortQmi            *self,

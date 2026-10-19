@@ -1,0 +1,167 @@
+Subject: [PATCH] aperture: import NV12 preview planes independently
+
+Avoid corrupt external-texture chroma on Adreno 650. Keep NV12 on the
+recording branch and convert only the preview to RGBA on the GPU.
+Exercise the production preview bin with synthetic SMPTE colors.
+
+diff --git a/aperture/src/gpu_crop.rs b/aperture/src/gpu_crop.rs
+index 2ad0b3d..e2e5eeb 100644
+--- a/aperture/src/gpu_crop.rs
++++ b/aperture/src/gpu_crop.rs
+@@ -22,6 +22,38 @@ pub(crate) fn yuv_format() -> gst_video::VideoFormat {
+     }
+ }
+ 
++pub(crate) fn nv12_preview_sink(sink: &gst::Element) -> Result<gst::Bin, glib::BoolError> {
++    let bin = gst::Bin::builder().name("aperture-nv12-preview").build();
++    let upload = gst::ElementFactory::make("glupload").build()?;
++    // Import the Y and UV planes separately. Direct external-texture import
++    // of this linear NV12 allocation corrupts chroma on Adreno 650. Fixating
++    // NV12 here prevents glupload from selecting its direct RGBA import path.
++    let planes = gst::ElementFactory::make("capsfilter")
++        .property(
++            "caps",
++            "video/x-raw(memory:GLMemory),format=NV12,texture-target=2D"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        )
++        .build()?;
++    let convert = gst::ElementFactory::make("glcolorconvert").build()?;
++    let rgba = gst::ElementFactory::make("capsfilter")
++        .property(
++            "caps",
++            "video/x-raw(memory:GLMemory),format=RGBA"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        )
++        .build()?;
++    let elements = [&upload, &planes, &convert, &rgba, sink];
++    bin.add_many(elements)?;
++    gst::Element::link_many(elements)?;
++    bin.add_pad(&gst::GhostPad::with_target(
++        &upload.static_pad("sink").unwrap(),
++    )?)?;
++    Ok(bin)
++}
++
+ #[derive(Clone, Debug)]
+ struct Geometry {
+     input: VideoInfo,
+@@ -271,3 +303,84 @@ impl Geometry {
+             .build()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gst_video::VideoFrameExt;
++
++    #[test]
++    #[ignore = "requires the device EGL renderer and linear DMA allocator"]
++    fn nv12_preview_colors() {
++        gst::init().unwrap();
++        let render_node = std::env::var("APERTURE_GL_RENDER_NODE").unwrap();
++        for (width, height) in [(1400, 1050), (1440, 1080), (2320, 1748)] {
++            let pipeline = gst::parse::launch(&format!(
++                "videotestsrc num-buffers=1 pattern=smpte ! \
++                 video/x-raw,format=RGBA,width={width},height={height},colorimetry=sRGB ! tee name=t \
++                 t. ! queue ! appsink name=reference sync=false \
++                 t. ! queue ! glupload ! glcolorconvert ! \
++                 video/x-raw(memory:GLMemory),format=NV12,colorimetry={YUV_COLORIMETRY} ! \
++                 gldownload ! aperturelinear render-node={render_node} cpu-cached=true name=source"
++            ))
++            .unwrap()
++            .downcast::<gst::Pipeline>()
++            .unwrap();
++            let download = gst::parse::bin_from_description(
++                "gldownload ! video/x-raw,format=RGBA ! appsink name=result sync=false",
++                true,
++            )
++            .unwrap();
++            let result = download.by_name("result").unwrap();
++            let preview = nv12_preview_sink(download.upcast_ref()).unwrap();
++            pipeline.add(&preview).unwrap();
++            pipeline.by_name("source").unwrap().link(&preview).unwrap();
++            pipeline.set_state(gst::State::Playing).unwrap();
++            let pull = |sink: &gst::Element| {
++                sink.emit_by_name::<Option<gst::Sample>>(
++                    "try-pull-sample",
++                    &[&gst::ClockTime::from_seconds(5)],
++                )
++                .expect("Synthetic preview timed out")
++            };
++            let expected = pull(&pipeline.by_name("reference").unwrap());
++            let actual = pull(&result);
++            let map = |sample: &gst::Sample| {
++                let info = VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
++                assert_eq!(info.format(), gst_video::VideoFormat::Rgba);
++                gst_video::VideoFrame::from_buffer_readable(sample.buffer_owned().unwrap(), &info)
++                    .unwrap()
++            };
++            let expected = map(&expected);
++            let actual = map(&actual);
++            // Sample the interiors of all seven SMPTE color bars. Avoid the
++            // subsampled edges and randomized lower section of the pattern.
++            let mut max_error = 0;
++            for bar in 0..7 {
++                let x = (bar * 2 + 1) * width as usize / 14;
++                let y = height as usize / 4;
++                for channel in 0..3 {
++                    let want = expected.plane_data(0).unwrap()
++                        [y * expected.plane_stride()[0] as usize + x * 4 + channel];
++                    let got = actual.plane_data(0).unwrap()
++                        [y * actual.plane_stride()[0] as usize + x * 4 + channel];
++                    max_error = max_error.max(want.abs_diff(got));
++                }
++            }
++            drop(actual);
++            drop(expected);
++            pipeline.set_state(gst::State::Null).unwrap();
++            assert!(
++                pipeline
++                    .state(Some(gst::ClockTime::from_seconds(5)))
++                    .0
++                    .is_ok()
++            );
++            assert!(
++                max_error <= 3,
++                "Preview chroma error {max_error} at {width}x{height}"
++            );
++            eprintln!("NV12 preview colors pass: {width}x{height}, maximum error {max_error}");
++        }
++    }
++}
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 92f2c91..86aca17 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -375,7 +375,17 @@ mod imp {
+                     .intersect(&yuv_caps)
+                     .is_empty()
+             };
+-            let sink = if is_yuv_natively_supported {
++            let is_gl_supported = paintable
++                .property::<Option<gdk::GLContext>>("gl-context")
++                .is_some();
++            let gpu_nv12 = std::env::var_os("APERTURE_GL_YUV").is_some()
++                && crate::gpu_crop::yuv_format() == gst_video::VideoFormat::Nv12;
++            let sink = if gpu_nv12 && is_gl_supported {
++                // Convert only the display branch; retain NV12 for the encoder.
++                crate::gpu_crop::nv12_preview_sink(&paintablesink)
++                    .expect("Missing GPU preview elements")
++                    .upcast()
++            } else if is_yuv_natively_supported {
+                 let bin = gst::Bin::default();
+ 
+                 bin.add(&paintablesink).unwrap();
+@@ -387,9 +397,6 @@ mod imp {
+ 
+                 bin.upcast()
+             } else {
+-                let is_gl_supported = paintable
+-                    .property::<Option<gdk::GLContext>>("gl-context")
+-                    .is_some();
+                 if is_gl_supported {
+                     gst::ElementFactory::make("glsinkbin")
+                         .property("sink", &paintablesink)

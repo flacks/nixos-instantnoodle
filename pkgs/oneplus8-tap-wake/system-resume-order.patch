@@ -1,0 +1,52 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Input: s6sy761 - restore sensing before enabling resume IRQ
+
+The system resume callback enables the touchscreen IRQ before restoring its
+power supplies and waiting for the controller's boot-complete event.  A
+level-low interrupt can therefore run the event handler against an unpowered
+controller or consume the boot event that s6sy761_power_on() expects, leaving
+resume to fail with -ENODEV.
+
+Keep the IRQ masked until power-on has completed.  If power-on fails, leave it
+masked so the handler cannot continue issuing I2C transfers to an unavailable
+controller.
+
+Power loss also stops sensing, while the input devices and their open counts
+survive system sleep.  Restore SENSE_ON for retained input clients before
+unmasking the IRQ; input_open() will not run again just because the controller
+was powered off.  Keep sensing off when there are no clients and propagate
+command failures rather than claiming successful resume.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/input/touchscreen/s6sy761.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -643,10 +643,21 @@ static int s6sy761_resume(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
++	int ret;
+ 
+ 	WRITE_ONCE(sdata->gesture_mode, 0);
++	ret = s6sy761_power_on(sdata);
++	if (ret)
++		return ret;
++
++	if (sdata->sensing_users) {
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++		if (ret)
++			return ret;
++	}
++
+ 	enable_irq(sdata->client->irq);
+ 
+-	return s6sy761_power_on(sdata);
++	return 0;
+ }
+ 
+ static const struct dev_pm_ops s6sy761_pm_ops = {
+-- 
+2.51.0

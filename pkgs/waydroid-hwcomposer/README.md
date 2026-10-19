@@ -1,0 +1,76 @@
+# Waydroid display focus recovery
+
+The September 2026 Android 13 ARM64 vendor image reconnects display 0 on
+`xdg_toplevel.configure`, including focus changes whose dimensions are unchanged.
+On Phosh, switching from a native app back to Waydroid can then produce repeated
+null client-target buffers while Spotify continues rendering internally. Scrolling
+restores presentation; restarting Android is not required.
+
+The patch compares effective dimensions after applying the existing fixed-size
+properties. Focus-only configure events preserve the display and input device;
+real resize/rotation still updates geometry and calls the existing hotplug path.
+Requested dimensions are retained for calibration. No synthetic touch events,
+repaint timer, navigation changes, or software rendering are added.
+
+## Build
+
+This package requires an **aarch64-linux build host**. From the canonical NixOS
+checkout on racecar, use the configured Ideal/Pyrocene builders:
+
+```sh
+rtk proxy nix build --impure --expr '
+  let f = builtins.getFlake "<source-checkout>";
+      p = import f.inputs.nixpkgs { system = "aarch64-linux"; };
+  in p.callPackage <source-checkout> {}
+' --max-jobs 0 --builders @/etc/nix/machines \
+  --option extra-platforms i686-linux --no-link --print-out-paths
+```
+
+`git-sources.json` pins the Waydroid source, Android interface headers, and
+standalone HIDL build recipe. `archives.json` pins the Android headers, static
+libraries and official September 27, 2026 system/vendor OTA images. Only generic
+shared libraries are extracted from those images for linking; phone partitions,
+application data and credentials are not build inputs. The NDK supplies headers
+and ARM runtime libraries, **never its x86 compiler binaries**. Native ARM Clang
+builds the Android library; the host HIDL generator also builds natively.
+
+The Android library uses Soong’s normal `-DNDEBUG -UDEBUG` release flags
+([Android 13 defaults](https://android.googlesource.com/platform/build/soong/+/refs/heads/android13-release/cc/config/global.go)).
+Omitting these in the first standalone canary enabled a debug-only assertion on
+an empty startup frame, restarting Android’s display service before it recovered.
+The callback regression tests keep their explicit checks enabled.
+
+The standalone build recipe and libc++ compatibility definitions are adapted
+from Shiro836/waydroid-nvidia's `build/hwcomposer` and `build/hidl-gen`, at the
+commit pinned in `git-sources.json`. Its NVIDIA, graphics and policy patches are
+not applied. The output contains only the stripped Android display library and
+rejects references to Nix build dependencies; build tooling is not installed on
+phones.
+
+## Verification and qualification
+
+`test-configure.py` compiles the actual upstream configure callback with minimal
+Wayland/property boundary stubs. The old code fails the focus-only test. The
+patched code must also preserve real rotation, ignore repeated sizes and invalid
+size hints, and honor fixed-size overrides.
+
+The native Nix build passed the callback tests and linked with `--no-undefined`.
+All 19 link libraries exported for comparison matched the pinned official images.
+The stripped output is about 563 KiB including its store archive and has no Nix
+runtime dependencies. The corrected release canary on Crystal passed startup and
+six automatic native-app → Waydroid focus cycles (three each for Spotify and
+Signal), with stable compositor/framework processes, nondecreasing presented-frame
+counters, zero missing-buffer/import errors and no Android crash signals. FD650
+GPU acceleration and forced client composition remain enabled. The owner accepted
+immediate Spotify and Signal response without a recovery swipe, normal rotation
+and scrolling. The shared OnePlus 8 module enables `displayFocusFix` whenever
+Waydroid is enabled; the pre-start overlay checks `supported-images.json` and
+removes only its own override on incompatible image updates or option disable.
+
+A canary must preserve the original images and Android app data, start in the
+existing full-UI mode, confirm accelerated FD650 rendering, and compare repeated
+native-app → Waydroid transitions without touch input. Check real rotation and
+normal input afterward. Restart the whole Waydroid container to load or remove
+an overlay; an in-container framework restart has previously left orphaned
+services. Do not switch to per-app windows as part of this fix: their independent
+focus-lock deadlock remains bypassed by the existing full-UI launcher patch.

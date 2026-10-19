@@ -1,0 +1,13 @@
+diff --git a/tools/helpers/images.py b/tools/helpers/images.py
+--- a/tools/helpers/images.py
++++ b/tools/helpers/images.py
+@@ -135,5 +135,9 @@ def make_prop(args, cfg, full_props_path):
+         raise RuntimeError("waydroid_base.prop is broken!!?")
+ 
++    # Preserve camera YUV imports on the OnePlus 8's Mesa/Adreno renderer.
++    props = [prop for prop in props if not prop.startswith("gralloc.gbm.legacy=")]
++    props.append("gralloc.gbm.legacy=true")
++
+     def add_prop(key, cfg_key):
+         value = cfg[cfg_key]
+         if value != "None":

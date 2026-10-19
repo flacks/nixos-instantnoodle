@@ -1,0 +1,142 @@
+From 89de2a8dec877b2bdb1c8f5276223d3cbf7b3300 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 15:02:13 -0400
+Subject: [PATCH] camera: reverse display rotation for front-facing sensors
+
+Keep mounting orientation and preview mirroring unchanged. Account for the opposite viewing direction when composing device rotation, for both preview and capture tags. Cover both landscape directions and saved JPEG orientation.
+---
+ aperture/src/orientation.rs | 37 +++++++++++++++++++++++++++++++------
+ aperture/src/viewfinder.rs  | 33 ++++++++++++++++++++++++++++++---
+ 2 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/aperture/src/orientation.rs b/aperture/src/orientation.rs
+index ef19130..39045d1 100644
+--- a/aperture/src/orientation.rs
++++ b/aperture/src/orientation.rs
+@@ -24,10 +24,16 @@ impl Orientation {
+     }
+ 
+     // Wayland/DisplayConfig turns are counter-clockwise; image tags describe
+-    // clockwise corrections. Compensating the display therefore adds turns.
+-    pub fn for_display(self, display_turns: u32) -> Self {
++    // clockwise corrections. The camera's facing direction reverses the
++    // device-rotation correction; keep the mounting correction unchanged.
++    pub fn for_display(self, display_turns: u32, front_facing: bool) -> Self {
++        let correction = if front_facing {
++            4 - display_turns % 4
++        } else {
++            display_turns % 4
++        };
+         Self {
+-            turns: (self.turns + display_turns % 4) % 4,
++            turns: (self.turns + correction) % 4,
+             ..self
+         }
+     }
+@@ -61,7 +67,23 @@ mod tests {
+             .iter()
+             .enumerate()
+         {
+-            assert_eq!(mounted.for_display(turns as u32).tag(), *expected);
++            assert_eq!(mounted.for_display(turns as u32, false).tag(), *expected);
++        }
++    }
++
++    #[test]
++    fn front_camera_reverses_device_rotation_without_changing_mount() {
++        for prefix in ["", "flip-"] {
++            let mounted = Orientation::parse(&format!("{prefix}rotate-270")).unwrap();
++            for (turns, expected) in ["rotate-270", "rotate-180", "rotate-90", "rotate-0"]
++                .iter()
++                .enumerate()
++            {
++                assert_eq!(
++                    mounted.for_display(turns as u32, true).tag(),
++                    format!("{prefix}{expected}")
++                );
++            }
+         }
+     }
+ 
+@@ -72,8 +94,11 @@ mod tests {
+                 let tag = format!("{prefix}{rotation}");
+                 let orientation = Orientation::parse(&tag).unwrap();
+                 assert_eq!(orientation.tag(), tag);
+-                assert_eq!(orientation.for_display(1).for_display(3), orientation);
+-                assert_eq!(orientation.for_display(4), orientation);
++                assert_eq!(
++                    orientation.for_display(1, false).for_display(3, false),
++                    orientation
++                );
++                assert_eq!(orientation.for_display(4, false), orientation);
+             }
+         }
+         assert!(Orientation::parse("rotate-45").is_none());
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 67c1b5e..63a85e0 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -974,9 +974,9 @@ impl Viewfinder {
+         imp.rotate_with_display
+             .get()
+             .then(|| {
+-                imp.input_orientation
+-                    .get()
+-                    .map(|orientation| orientation.for_display(self.display_rotation()))
++                imp.input_orientation.get().map(|orientation| {
++                    orientation.for_display(self.display_rotation(), imp.is_front_camera.get())
++                })
+             })
+             .flatten()
+     }
+@@ -1687,6 +1687,19 @@ mod tests {
+         // The display rotates to landscape without changing camera source caps.
+         view.set_property("display-rotation", 3_u32);
+         assert_eq!(orientation(), "rotate180");
++        // Front sensors face along the display normal; their device rotation
++        // correction has the opposite sign from rear-facing sensors.
++        view.imp().is_front_camera.set(true);
++        view.update_preview_orientation();
++        assert_eq!(orientation(), "rotate0");
++        view.set_display_rotation(1);
++        assert_eq!(orientation(), "rotate180");
++        view.set_display_rotation(0);
++        assert_eq!(orientation(), "rotate270");
++        view.imp().is_front_camera.set(false);
++        view.set_display_rotation(3);
++        assert_eq!(orientation(), "rotate180");
++
+         let input = source.static_pad("src").unwrap().current_caps().unwrap();
+         assert_eq!(
+             input.structure(0).unwrap().get::<i32>("width").unwrap(),
+@@ -1753,6 +1766,8 @@ mod tests {
+             let previous: gst::Caps = bin.property("image-capture-caps");
+             view.set_photo_resolution(requested);
+             assert_eq!(bin.property::<gst::Caps>("image-capture-caps"), previous);
++            view.imp().is_front_camera.set(requested != "auto");
++            view.set_tags();
+             view.configure_photo_capture(Some(&photo_modes));
+             let output =
+                 PathBuf::from(&directory).join(format!("synthetic-resolution-{requested}.jpg"));
+@@ -1762,6 +1777,18 @@ mod tests {
+             let info = discoverer
+                 .discover_uri(&gio::File::for_path(&output).uri())
+                 .unwrap();
++            assert_eq!(
++                info.tags()
++                    .unwrap()
++                    .get::<gst::tags::ImageOrientation>()
++                    .unwrap()
++                    .get(),
++                if requested == "auto" {
++                    "rotate-180"
++                } else {
++                    "rotate-0"
++                }
++            );
+             let stream = &info.video_streams()[0];
+             assert_eq!((stream.width(), stream.height()), (width, height));
+             let input = source.static_pad("src").unwrap().current_caps().unwrap();
+-- 
+2.55.0
+

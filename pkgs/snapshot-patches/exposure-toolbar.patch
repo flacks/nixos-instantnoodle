@@ -1,0 +1,595 @@
+From e662fd1a9d5c5483ba36488669af44f2dfec2f17 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 30 Sep 2026 19:41:23 -0400
+Subject: [PATCH] camera: group flash and exposure menus with capture options
+
+Replace the fixed flash pill and Preferences exposure rows with capability-aware symbolic menu buttons beside the countdown timer. Keep the controls within the adaptive layout, expose a stateful EV selection and session-only lock, and show only the exposure-lock state accepted by the backend.
+
+Exercise menu actions and control allocations at narrow phone widths and landscape sizes in the GTK template smoke test.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ aperture/src/viewfinder.rs                    |   5 +
+ .../icons/camera-exposure-symbolic.svg        |   1 +
+ .../icons/camera-flash-auto-symbolic.svg      |   1 +
+ .../icons/camera-flash-off-symbolic.svg       |   1 +
+ .../icons/camera-flash-on-symbolic.svg        |   1 +
+ data/resources/resources.gresource.xml.in     |   4 +
+ data/resources/ui/camera.ui                   | 116 +++++++++++---
+ data/resources/ui/preferences_window.ui       |  26 ---
+ src/widgets/camera.rs                         | 148 ++++++++++++++++--
+ src/widgets/preferences_window.rs             |  45 ------
+ 10 files changed, 244 insertions(+), 104 deletions(-)
+ create mode 100644 data/resources/icons/camera-exposure-symbolic.svg
+ create mode 100644 data/resources/icons/camera-flash-auto-symbolic.svg
+ create mode 100644 data/resources/icons/camera-flash-off-symbolic.svg
+ create mode 100644 data/resources/icons/camera-flash-on-symbolic.svg
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 6bb5d9d..7e029a7 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -965,6 +965,11 @@ impl Viewfinder {
+         // Retire an older UI cookie without resetting the retained lens target.
+         self.clear_focus(false);
+         let accepted = state.apply(&source, self.next_focus_cookie(), &controls);
++        log::debug!(
++            "Exposure controls for selection {} stream {}: {controls}, accepted {accepted}",
++            state.exposure.selection,
++            state.exposure.stream
++        );
+         if accepted {
+             imp.exposure_applied_stream.set(Some(stream));
+         }
+diff --git a/data/resources/icons/camera-exposure-symbolic.svg b/data/resources/icons/camera-exposure-symbolic.svg
+new file mode 100644
+index 0000000..e6ab52c
+--- /dev/null
++++ b/data/resources/icons/camera-exposure-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 2a6 6 0 0 1 0 12z"/></svg>
+diff --git a/data/resources/icons/camera-flash-auto-symbolic.svg b/data/resources/icons/camera-flash-auto-symbolic.svg
+new file mode 100644
+index 0000000..3cd6266
+--- /dev/null
++++ b/data/resources/icons/camera-flash-auto-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M6 1 1 8h3l-1 6 6-8H6zM11 3h2l3 10h-2l-.6-2h-3l-.6 2H8zm.9 2.5L11 9h1.8z"/></svg>
+diff --git a/data/resources/icons/camera-flash-off-symbolic.svg b/data/resources/icons/camera-flash-off-symbolic.svg
+new file mode 100644
+index 0000000..57e24a0
+--- /dev/null
++++ b/data/resources/icons/camera-flash-off-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="m9 1-3 4 2 2 1-1zM4 8l-1 1h4l-1 6 4-5-2-2z"/><path d="m2 2 12 12" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+diff --git a/data/resources/icons/camera-flash-on-symbolic.svg b/data/resources/icons/camera-flash-on-symbolic.svg
+new file mode 100644
+index 0000000..ecae8b2
+--- /dev/null
++++ b/data/resources/icons/camera-flash-on-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9 1 3 9h4l-1 6 7-9H9z"/></svg>
+diff --git a/data/resources/resources.gresource.xml.in b/data/resources/resources.gresource.xml.in
+index 032e6fc..f2f4437 100644
+--- a/data/resources/resources.gresource.xml.in
++++ b/data/resources/resources.gresource.xml.in
+@@ -13,6 +13,10 @@
+     <file>sounds/camera-shutter.wav</file>
+   </gresource>
+   <gresource prefix="/org/gnome/Snapshot/icons/16x16/actions/">
++    <file preprocess="xml-stripblanks" alias="camera-flash-on-symbolic.svg">icons/camera-flash-on-symbolic.svg</file>
++    <file preprocess="xml-stripblanks" alias="camera-flash-off-symbolic.svg">icons/camera-flash-off-symbolic.svg</file>
++    <file preprocess="xml-stripblanks" alias="camera-flash-auto-symbolic.svg">icons/camera-flash-auto-symbolic.svg</file>
++    <file preprocess="xml-stripblanks" alias="camera-exposure-symbolic.svg">icons/camera-exposure-symbolic.svg</file>
+     <file alias="video-camera-symbolic.svg">icons/video-camera-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="cameras-symbolic.svg">icons/cameras-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="camera-timer-symbolic.svg">icons/camera-timer-symbolic.svg</file>
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 0ad1891..0270bb3 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -12,6 +12,7 @@
+         <setter object="multi_layout_view" property="layout-name">single_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
++        <setter object="capture_options" property="orientation">horizontal</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -21,6 +22,7 @@
+         <setter object="multi_layout_view" property="layout-name">dual_portrait_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">vertical</setter>
+         <setter object="camera_controls" property="orientation">vertical</setter>
++        <setter object="capture_options" property="orientation">vertical</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -30,6 +32,7 @@
+         <setter object="multi_layout_view" property="layout-name">dual_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
++        <setter object="capture_options" property="orientation">horizontal</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -101,8 +104,14 @@
+                       <object class="GtkOverlay" id="preview_overlay">
+                         <child type="overlay">
+                           <object class="AdwMultiLayoutView" id="multi_layout_view">
+-                            <child type="countdown-button">
+-                              <object class="GtkMenuButton">
++                            <child type="capture-options">
++                              <object class="GtkBox" id="capture_options">
++                                <property name="orientation">vertical</property>
++                                <property name="spacing">6</property>
++                                <property name="halign">center</property>
++                                <property name="valign">center</property>
++                                <child>
++                              <object class="GtkMenuButton" id="countdown_control">
+                                 <property name="menu-model">countdown_menu</property>
+                                 <property name="icon-name">camera-timer-symbolic</property>
+                                 <property name="valign">center</property>
+@@ -113,6 +122,30 @@
+                                   <class name="flat" />
+                                 </style>
+                               </object>
++                                </child>
++                                <child>
++                                  <object class="GtkMenuButton" id="flash_control">
++                                    <property name="menu-model">flash_menu</property>
++                                    <property name="icon-name">camera-flash-off-symbolic</property>
++                                    <property name="tooltip-text" translatable="yes">Photo Flash</property>
++                                    <style>
++                                      <class name="circular"/>
++                                      <class name="flat"/>
++                                    </style>
++                                  </object>
++                                </child>
++                                <child>
++                                  <object class="GtkMenuButton" id="exposure_control">
++                                    <property name="menu-model">exposure_menu</property>
++                                    <property name="icon-name">camera-exposure-symbolic</property>
++                                    <property name="tooltip-text" translatable="yes">Exposure</property>
++                                    <style>
++                                      <class name="circular"/>
++                                      <class name="flat"/>
++                                    </style>
++                                  </object>
++                                </child>
++                              </object>
+                             </child>
+                             <child type="primary-menu">
+                               <object class="GtkMenuButton">
+@@ -234,7 +267,7 @@
+                                         </child>
+                                         <child type="end">
+                                           <object class="AdwLayoutSlot">
+-                                            <property name="id">countdown-button</property>
++                                            <property name="id">capture-options</property>
+                                           </object>
+                                         </child>
+                                       </object>
+@@ -291,7 +324,7 @@
+                                         </child>
+                                         <child type="end">
+                                           <object class="AdwLayoutSlot">
+-                                            <property name="id">countdown-button</property>
++                                            <property name="id">capture-options</property>
+                                           </object>
+                                         </child>
+                                       </object>
+@@ -384,7 +417,7 @@
+                                         </style>
+                                         <child type="start">
+                                           <object class="AdwLayoutSlot">
+-                                            <property name="id">countdown-button</property>
++                                            <property name="id">capture-options</property>
+                                           </object>
+                                         </child>
+                                         <child type="center">
+@@ -430,7 +463,7 @@
+                                             </child>
+                                             <child>
+                                               <object class="AdwLayoutSlot">
+-                                                <property name="id">countdown-button</property>
++                                                <property name="id">capture-options</property>
+                                               </object>
+                                             </child>
+                                           </object>
+@@ -486,21 +519,6 @@
+                             </child>
+                           </object>
+                         </child>
+-                        <child type="overlay">
+-                          <object class="GtkMenuButton" id="flash_control">
+-                            <property name="menu-model">flash_menu</property>
+-                            <property name="label" translatable="yes">Flash: Off</property>
+-                            <property name="halign">start</property>
+-                            <property name="valign">start</property>
+-                            <property name="margin-start">16</property>
+-                            <property name="margin-top">56</property>
+-                            <property name="tooltip-text" translatable="yes">Photo Flash</property>
+-                            <style>
+-                              <class name="pill"/>
+-                              <class name="osd"/>
+-                            </style>
+-                          </object>
+-                        </child>
+                         <child type="overlay">
+                           <object class="GtkBox">
+                             <property name="orientation">horizontal</property>
+@@ -637,6 +655,62 @@
+       </item>
+     </section>
+   </menu>
++  <menu id="exposure_menu">
++    <section>
++      <attribute name="label" translatable="yes">Exposure Compensation</attribute>
++      <item>
++        <attribute name="label" translatable="yes">−2 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">-2.0</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">−1.5 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">-1.5</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">−1 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">-1.0</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">−0.5 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">-0.5</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">0 EV (Default)</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">0.0</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">+0.5 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">0.5</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">+1 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">1.0</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">+1.5 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">1.5</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">+2 EV</attribute>
++        <attribute name="action">camera-exposure.compensation</attribute>
++        <attribute name="target" type="d">2.0</attribute>
++      </item>
++    </section>
++    <section>
++      <item>
++        <attribute name="label" translatable="yes">Lock Exposure</attribute>
++        <attribute name="action">camera-exposure.lock</attribute>
++      </item>
++    </section>
++  </menu>
+   <menu id="flash_menu">
+     <section>
+       <item>
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index 0e7e9be..969bb79 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -6,32 +6,6 @@
+       <object class="AdwPreferencesPage">
+         <property name="title" translatable="yes">General</property>
+         <property name="icon-name">applications-system-symbolic</property>
+-        <child>
+-          <object class="AdwPreferencesGroup" id="exposure_group">
+-            <property name="title" translatable="yes">Exposure</property>
+-            <child>
+-              <object class="AdwSpinRow" id="exposure_compensation">
+-                <property name="title" translatable="yes">Exposure Compensation</property>
+-                <property name="subtitle" translatable="yes">Negative values darken the image; positive values brighten it.</property>
+-                <property name="digits">1</property>
+-                <property name="adjustment">
+-                  <object class="GtkAdjustment">
+-                    <property name="lower">-2</property>
+-                    <property name="upper">2</property>
+-                    <property name="step-increment">0.5</property>
+-                    <property name="page-increment">1</property>
+-                  </object>
+-                </property>
+-              </object>
+-            </child>
+-            <child>
+-              <object class="AdwSwitchRow" id="exposure_lock">
+-                <property name="title" translatable="yes">Lock Exposure</property>
+-                <property name="subtitle" translatable="yes">Hold the current shutter time and gain until unlocked or switching cameras.</property>
+-              </object>
+-            </child>
+-          </object>
+-        </child>
+         <child>
+           <object class="AdwPreferencesGroup">
+             <property name="title" translatable="yes">General</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index a385d88..9fbdadb 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -40,6 +40,14 @@ mod imp {
+         #[template_child]
+         pub flash_control: TemplateChild<gtk::MenuButton>,
+         #[template_child]
++        pub exposure_control: TemplateChild<gtk::MenuButton>,
++        #[template_child]
++        pub countdown_control: TemplateChild<gtk::MenuButton>,
++        #[template_child]
++        pub capture_options: TemplateChild<gtk::Box>,
++        pub compensation_action: OnceCell<gio::SimpleAction>,
++        pub exposure_lock_action: OnceCell<gio::SimpleAction>,
++        #[template_child]
+         pub preview_overlay: TemplateChild<gtk::Overlay>,
+ 
+         pub recording_duration: Cell<u32>,
+@@ -147,6 +155,55 @@ mod imp {
+             let flash_actions = gio::SimpleActionGroup::new();
+             flash_actions.add_action(&self.settings().create_action("flash-mode"));
+             obj.insert_action_group("camera-flash", Some(&flash_actions));
++            let exposure_actions = gio::SimpleActionGroup::new();
++            let compensation = gio::SimpleAction::new_stateful(
++                "compensation",
++                Some(glib::VariantTy::DOUBLE),
++                &self.viewfinder.exposure_compensation().to_variant(),
++            );
++            compensation.connect_change_state(glib::clone!(
++                #[weak]
++                obj,
++                move |_, value| {
++                    if let Some(value) = value.and_then(|v| v.get::<f64>()) {
++                        obj.imp().viewfinder.set_exposure_compensation(value);
++                        obj.update_exposure_control();
++                    }
++                }
++            ));
++            let lock = gio::SimpleAction::new_stateful("lock", None, &false.to_variant());
++            lock.connect_change_state(glib::clone!(
++                #[weak]
++                obj,
++                move |_, value| {
++                    if let Some(value) = value.and_then(|v| v.get::<bool>()) {
++                        obj.imp().viewfinder.set_exposure_locked(value);
++                        // Show the state accepted by the camera, including rejection.
++                        obj.update_exposure_control();
++                    }
++                }
++            ));
++            exposure_actions.add_action(&compensation);
++            exposure_actions.add_action(&lock);
++            self.compensation_action.set(compensation).unwrap();
++            self.exposure_lock_action.set(lock).unwrap();
++            obj.insert_action_group("camera-exposure", Some(&exposure_actions));
++            for property in [
++                "exposure-controls-supported",
++                "exposure-compensation",
++                "exposure-locked",
++                "is-recording",
++            ] {
++                self.viewfinder.connect_notify_local(
++                    Some(property),
++                    glib::clone!(
++                        #[weak]
++                        obj,
++                        move |_, _| obj.update_exposure_control()
++                    ),
++                );
++            }
++            obj.update_exposure_control();
+             self.settings().connect_changed(
+                 Some("flash-mode"),
+                 glib::clone!(
+@@ -890,17 +947,47 @@ impl Camera {
+ 
+     fn update_flash_control(&self) {
+         let imp = self.imp();
+-        let label = match imp.settings().string("flash-mode").as_str() {
+-            "on" => gettext("Flash: On"),
+-            "auto" => gettext("Flash: Auto"),
+-            _ => gettext("Flash: Off"),
++        let (icon, tooltip) = match imp.settings().string("flash-mode").as_str() {
++            "on" => ("camera-flash-on-symbolic", gettext("Flash: On")),
++            "auto" => ("camera-flash-auto-symbolic", gettext("Flash: Auto")),
++            _ => ("camera-flash-off-symbolic", gettext("Flash: Off")),
+         };
+-        imp.flash_control.set_label(&label);
++        imp.flash_control.set_icon_name(icon);
++        imp.flash_control.set_tooltip_text(Some(&tooltip));
++        imp.flash_control
++            .update_property(&[gtk::accessible::Property::Label(&tooltip)]);
+         imp.flash_control.set_visible(
+             self.capture_mode() == crate::CaptureMode::Picture && imp.viewfinder.has_flash(),
+         );
+     }
+ 
++    fn update_exposure_control(&self) {
++        let imp = self.imp();
++        let viewfinder = &imp.viewfinder;
++        let supported = viewfinder.exposure_controls_supported();
++        let available = supported && !viewfinder.is_recording();
++        let locked = viewfinder.exposure_locked();
++        let ev = viewfinder.exposure_compensation();
++        if let Some(action) = imp.compensation_action.get() {
++            action.set_state(&ev.to_variant());
++            action.set_enabled(available && !locked);
++        }
++        if let Some(action) = imp.exposure_lock_action.get() {
++            action.set_state(&locked.to_variant());
++            action.set_enabled(available);
++        }
++        imp.exposure_control.set_visible(supported);
++        imp.exposure_control.set_sensitive(available);
++        let tooltip = if locked {
++            gettext("Exposure Locked")
++        } else {
++            gettext("Exposure: {} EV").replace("{}", &format!("{ev:+.1}"))
++        };
++        imp.exposure_control.set_tooltip_text(Some(&tooltip));
++        imp.exposure_control
++            .update_property(&[gtk::accessible::Property::Label(&tooltip)]);
++    }
++
+     fn show_recording_label(&self) {
+         let imp = self.imp();
+ 
+@@ -1067,12 +1154,17 @@ mod tests {
+             "zoom reset is covered by another overlay: {}",
+             reset_target.type_().name()
+         );
++        // Exercise all capability-dependent buttons at phone widths. Devices
++        // without these controls hide them, so a preview-only smoke test would
++        // otherwise miss toolbar/shutter collisions.
++        imp.flash_control.set_visible(true);
++        imp.exposure_control.set_visible(true);
+         camera.show_recording_label();
+         // Exercise the real recording overlay, including a long elapsed time.
+         // Preview-only allocation misses collisions with the hidden timer.
+         imp.recording_duration.set(6000);
+         imp.recording_label.set_label("100∶00");
+-        for (width, height) in [(400, 700), (700, 360), (1100, 700)] {
++        for (width, height) in [(360, 800), (400, 700), (800, 360), (1100, 700)] {
+             window.set_default_size(width, height);
+             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+             while std::time::Instant::now() < deadline {
+@@ -1085,6 +1177,30 @@ mod tests {
+             let zoom_bounds = imp.zoom_reset.compute_bounds(&camera).unwrap();
+             let shutter_bounds = shutter.compute_bounds(&camera).unwrap();
+             let timer_bounds = imp.recording_label.compute_bounds(&camera).unwrap();
++            let mut button_bounds = Vec::new();
++            for button in [
++                &*imp.countdown_control,
++                &*imp.flash_control,
++                &*imp.exposure_control,
++            ] {
++                let bounds = button.compute_bounds(&camera).unwrap();
++                assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
++                assert!(bounds.x() >= 0.0 && bounds.y() >= 0.0);
++                assert!(bounds.x() + bounds.width() <= camera.width() as f32);
++                assert!(bounds.y() + bounds.height() <= camera.height() as f32);
++                assert!(
++                    bounds.intersection(&shutter_bounds).is_none(),
++                    "capture option overlaps shutter at {width}x{height}"
++                );
++                for previous in &button_bounds {
++                    assert!(
++                        bounds.intersection(previous).is_none(),
++                        "capture options overlap at {width}x{height}"
++                    );
++                }
++                button_bounds.push(bounds);
++            }
++
+             assert!(
+                 zoom_bounds.intersection(&shutter_bounds).is_none(),
+                 "zoom reset overlaps shutter at {width}x{height}: zoom {zoom_bounds:?}, shutter {shutter_bounds:?}"
+@@ -1120,16 +1236,24 @@ mod tests {
+         // Instantiate the real preferences template, too, without opening any
+         // camera or using the operator's settings or session bus.
+         let preferences = crate::PreferencesWindow::new(false, &imp.viewfinder);
+-        assert!(!preferences.imp().exposure_group.is_visible());
++        camera.update_exposure_control();
++        assert!(!imp.exposure_control.is_visible());
+         imp.viewfinder.set_exposure_compensation(0.5);
+-        assert_eq!(preferences.imp().exposure_compensation.value(), 0.5);
+-        preferences.imp().exposure_compensation.set_value(-1.0);
++        let compensation = imp.compensation_action.get().unwrap();
++        assert_eq!(compensation.state().unwrap().get::<f64>(), Some(0.5));
++        // Activate the real action without needing a physical sensor in this
++        // allocation test. Production enablement remains capability dependent.
++        compensation.set_enabled(true);
++        compensation.change_state(&(-1.0_f64).to_variant());
+         assert_eq!(imp.viewfinder.exposure_compensation(), -1.0);
+         assert_eq!(imp.settings().double("exposure-compensation"), -1.0);
+-        // Without live completed metadata, the UI must not claim an exposure lock.
+-        preferences.imp().exposure_lock.set_active(true);
++        // Without live completed metadata, neither the action nor the viewfinder
++        // may claim an exposure lock.
++        let lock = imp.exposure_lock_action.get().unwrap();
++        lock.set_enabled(true);
++        lock.change_state(&true.to_variant());
+         assert!(!imp.viewfinder.exposure_locked());
+-        assert!(!preferences.imp().exposure_lock.is_active());
++        assert_eq!(lock.state().unwrap().get::<bool>(), Some(false));
+         assert_eq!(preferences.imp().background_timeout.selected(), 0);
+         preferences.imp().background_timeout.set_selected(1);
+         assert_eq!(imp.settings().uint("background-camera-timeout"), 60);
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 5190347..7227664 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -38,12 +38,6 @@ mod imp {
+         #[template_child]
+         pub experimental_group: TemplateChild<adw::PreferencesGroup>,
+         #[template_child]
+-        pub exposure_group: TemplateChild<adw::PreferencesGroup>,
+-        #[template_child]
+-        pub exposure_compensation: TemplateChild<adw::SpinRow>,
+-        #[template_child]
+-        pub exposure_lock: TemplateChild<adw::SwitchRow>,
+-        #[template_child]
+         pub photo_quality: TemplateChild<adw::ComboRow>,
+         #[template_child]
+         pub video_quality: TemplateChild<adw::ComboRow>,
+@@ -131,45 +125,6 @@ mod imp {
+             self.video_quality
+                 .set_sensitive(!self.obj().is_app_recording());
+ 
+-            let viewfinder = self.obj().viewfinder();
+-            viewfinder
+-                .bind_property(
+-                    "exposure-controls-supported",
+-                    &*self.exposure_group,
+-                    "visible",
+-                )
+-                .sync_create()
+-                .build();
+-            viewfinder
+-                .bind_property(
+-                    "exposure-compensation",
+-                    &*self.exposure_compensation,
+-                    "value",
+-                )
+-                .bidirectional()
+-                .sync_create()
+-                .build();
+-            viewfinder
+-                .bind_property("exposure-locked", &*self.exposure_lock, "active")
+-                .sync_create()
+-                .build();
+-            self.exposure_lock.connect_active_notify(glib::clone!(
+-                #[weak(rename_to = obj)]
+-                self.obj(),
+-                move |row| {
+-                    obj.viewfinder().set_exposure_locked(row.is_active());
+-                    // A rejected command must not leave a false lock indicator.
+-                    row.set_active(obj.viewfinder().exposure_locked());
+-                }
+-            ));
+-            viewfinder
+-                .bind_property("exposure-locked", &*self.exposure_compensation, "sensitive")
+-                .invert_boolean()
+-                .sync_create()
+-                .build();
+-            self.exposure_group
+-                .set_sensitive(!self.obj().is_app_recording());
+-
+             self.settings.set(settings).unwrap();
+             self.obj().refresh_photo_resolutions();
+             self.obj().refresh_video_modes();
+-- 
+2.55.0
+

@@ -1,0 +1,195 @@
+From fda46ad7521ebb3519a917660099cc9401abe92a Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 13:52:14 -0400
+Subject: [PATCH] aperture: isolate preview timing from capture frames
+
+Keep preview QoS feedback inside the viewfinder and bound its display/QR queues to the newest two frames. Display deadline misses must not make the shared crop drop recording frames, and a stalled preview consumer must not block capture.
+
+Exercise real GStreamer branches with injected preview QoS and a blocked preview. Both regressions fail before the change and preserve the full recording sequence after it.
+---
+ aperture/src/pipeline_tee.rs | 158 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 157 insertions(+), 1 deletion(-)
+
+diff --git a/aperture/src/pipeline_tee.rs b/aperture/src/pipeline_tee.rs
+index 8e8d0c8..f44c549 100644
+--- a/aperture/src/pipeline_tee.rs
++++ b/aperture/src/pipeline_tee.rs
+@@ -34,6 +34,19 @@ mod imp {
+ 
+             let pad = tee.static_pad("sink").unwrap();
+             let ghost_pad = gst::GhostPad::with_target(&pad).unwrap();
++            ghost_pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
++                // This bin only feeds the preview and QR analysis. Their
++                // display deadlines must not discard shared source frames
++                // that are still needed by camerabin's recording branch.
++                if info
++                    .event()
++                    .is_some_and(|event| matches!(event.view(), gst::EventView::Qos(_)))
++                {
++                    gst::PadProbeReturn::Drop
++                } else {
++                    gst::PadProbeReturn::Ok
++                }
++            });
+             ghost_pad.set_active(true).unwrap();
+ 
+             obj.add_pad(&ghost_pad).unwrap();
+@@ -66,7 +79,15 @@ impl PipelineTee {
+     pub fn add_branch(&self, branch: &gst::Element) {
+         let imp = self.imp();
+ 
+-        let queue = gst::ElementFactory::make("queue").build().unwrap();
++        // A slow display or QR consumer may skip old preview frames, but must
++        // neither accumulate a stale preview nor block photos/video upstream.
++        let queue = gst::ElementFactory::make("queue")
++            .property("max-size-buffers", 2_u32)
++            .property("max-size-bytes", 0_u32)
++            .property("max-size-time", 0_u64)
++            .property_from_str("leaky", "downstream")
++            .build()
++            .unwrap();
+ 
+         imp.hashmap
+             .lock()
+@@ -133,3 +154,138 @@ impl PipelineTee {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn recording_and_preview() -> (gst::Pipeline, gst::Element, gst::Element, gst::Element) {
++        gst::init().unwrap();
++        let pipeline = gst::parse::launch(
++            "appsrc name=source format=time is-live=true \
++             caps=video/x-raw,format=I420,width=64,height=48,framerate=10/1 \
++             ! videocrop qos=true ! tee name=shared \
++             shared. ! queue ! appsink name=recording sync=false async=false wait-on-eos=false",
++        )
++        .unwrap()
++        .downcast::<gst::Pipeline>()
++        .unwrap();
++        let preview = PipelineTee::new();
++        let display = gst::ElementFactory::make("appsink")
++            .property("sync", false)
++            .property("wait-on-eos", false)
++            .property("async", false)
++            .build()
++            .unwrap();
++        preview.add_branch(&display);
++        pipeline.add(&preview).unwrap();
++        pipeline.by_name("shared").unwrap().link(&preview).unwrap();
++        let source = pipeline.by_name("source").unwrap();
++        let recording = pipeline.by_name("recording").unwrap();
++        (pipeline, source, recording, display)
++    }
++
++    fn push(source: &gst::Element, index: u64) {
++        let mut buffer = gst::Buffer::with_size(64 * 48 * 3 / 2).unwrap();
++        let data = buffer.get_mut().unwrap();
++        data.set_pts(gst::ClockTime::from_mseconds(index * 100));
++        data.set_duration(gst::ClockTime::from_mseconds(100));
++        assert_eq!(
++            source.emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer]),
++            gst::FlowReturn::Ok
++        );
++    }
++
++    fn pull(sink: &gst::Element) -> Option<u64> {
++        sink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&1_000_000_000_u64])
++            .map(|sample| sample.buffer().unwrap().pts().unwrap().mseconds())
++    }
++
++    #[test]
++    fn late_preview_feedback_does_not_drop_recording_frames() {
++        let (pipeline, source, recording, display) = recording_and_preview();
++        pipeline.set_state(gst::State::Playing).unwrap();
++        push(&source, 0);
++        let first_preview = pull(&display);
++        let first_recorded = pull(&recording);
++        // Simulate the preview missing its deadline by 200 ms. Those frames
++        // are still useful to the recording branch on the shared source.
++        display
++            .static_pad("sink")
++            .unwrap()
++            .push_event(gst::event::Qos::new(
++                gst::QOSType::Underflow,
++                0.5,
++                200_000_000,
++                gst::ClockTime::ZERO,
++            ));
++        for index in 1..5 {
++            push(&source, index);
++        }
++        assert_eq!(
++            source.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]),
++            gst::FlowReturn::Ok
++        );
++        let mut received = Vec::new();
++        while let Some(pts) = pull(&recording) {
++            received.push(pts);
++        }
++        let eos = recording.property::<bool>("eos");
++        pipeline.set_state(gst::State::Null).unwrap();
++        assert!(pipeline.state(Some(gst::ClockTime::SECOND)).0.is_ok());
++        assert_eq!(first_preview, Some(0));
++        assert_eq!(first_recorded, Some(0));
++        assert!(eos);
++        assert_eq!(received, [100, 200, 300, 400]);
++    }
++
++    #[test]
++    fn blocked_preview_retains_recent_frames_without_blocking_recording() {
++        let (pipeline, source, recording, display) = recording_and_preview();
++        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
++        let (release, gate) = std::sync::mpsc::sync_channel(1);
++        let gate = std::sync::Mutex::new(gate);
++        display
++            .static_pad("sink")
++            .unwrap()
++            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
++                entered.send(()).unwrap();
++                // Bound this wait even if the recording assertion fails.
++                let _ = gate
++                    .lock()
++                    .unwrap()
++                    .recv_timeout(std::time::Duration::from_secs(3));
++                gst::PadProbeReturn::Remove
++            });
++        pipeline.set_state(gst::State::Playing).unwrap();
++        push(&source, 0);
++        waiting
++            .recv_timeout(std::time::Duration::from_secs(2))
++            .unwrap();
++        for index in 1..40 {
++            push(&source, index);
++        }
++        assert_eq!(
++            source.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]),
++            gst::FlowReturn::Ok
++        );
++        let mut recorded = Vec::new();
++        while let Some(pts) = pull(&recording) {
++            recorded.push(pts);
++        }
++        let eos = recording.property::<bool>("eos");
++        release.send(()).unwrap();
++        let mut shown = Vec::new();
++        while let Some(pts) = pull(&display) {
++            shown.push(pts);
++        }
++        pipeline.set_state(gst::State::Null).unwrap();
++        assert!(pipeline.state(Some(gst::ClockTime::SECOND)).0.is_ok());
++        assert!(
++            eos,
++            "recording stalled behind the blocked preview: {recorded:?}"
++        );
++        assert_eq!(recorded, (0..40).map(|i| i * 100).collect::<Vec<_>>());
++        assert_eq!(shown, [0, 3800, 3900]);
++    }
++}
+-- 
+2.55.0
+

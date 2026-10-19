@@ -1,0 +1,350 @@
+Subject: [PATCH] aperture: qualify opt-in Venus H.264 recording
+
+Require High/CABAC with a valid level and bitrate on qualified Venus devices.
+A list of hardware and software profiles permits the driver to choose an
+invalid Baseline/CABAC combination. Retain software encoding when disabled
+or when the factory is absent. Exercise the real GPU source, encodebin, audio,
+MP4 and software decode in an ignored, separately invoked device test.
+
+diff --git a/aperture/src/gpu_crop.rs b/aperture/src/gpu_crop.rs
+index 89ba50f..7e0af33 100644
+--- a/aperture/src/gpu_crop.rs
++++ b/aperture/src/gpu_crop.rs
+@@ -11,6 +11,9 @@ use gtk::glib;
+ 
+ use crate::focus_geometry::{Rect, Step};
+ 
++// Limited-range BT.709 matrix with the software ISP's sRGB tone response.
++pub(crate) const YUV_COLORIMETRY: &str = "2:3:7:1";
++
+ #[derive(Clone, Debug)]
+ struct Geometry {
+     input: VideoInfo,
+@@ -92,9 +95,11 @@ impl GpuCrop {
+                         // BT.709 luma/chroma matrix and limited range, preserving
+                         // the software ISP's sRGB transfer function. glcolorconvert
+                         // changes the matrix, not the RGB tone response.
+-                        "video/x-raw(memory:GLMemory),format=I420,colorimetry=2:3:7:1"
+-                            .parse::<gst::Caps>()
+-                            .unwrap(),
++                        format!(
++                            "video/x-raw(memory:GLMemory),format=I420,colorimetry={YUV_COLORIMETRY}"
++                        )
++                        .parse::<gst::Caps>()
++                        .unwrap(),
+                     )
+                     .build()?,
+             );
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index d3f804e..5fbb677 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1370,8 +1370,30 @@ impl Viewfinder {
+             self.video_quality(),
+         );
+ 
++        // Enable only on a device whose Venus driver and recording modes have
++        // been qualified. The default software path and other V4L2 drivers
++        // retain their existing negotiation policy.
++        let venus = self.enable_hw_encoding()
++            && std::env::var("APERTURE_VENUS_ENCODING").as_deref() == Ok("1")
++            && gst::ElementFactory::find("v4l2h264enc").is_some();
++        let mut video_properties_map = ElementProperties::builder_map();
++        if venus {
++            video_properties_map = video_properties_map.item(
++                ElementPropertiesMapItem::builder("v4l2h264enc")
++                    .field(
++                        "extra-controls",
++                        gst::Structure::builder("controls")
++                            .field("video_bitrate", quality.video_bps as i32)
++                            // V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC. Venus can
++                            // produce nonconforming CAVLC at low QP in Baseline.
++                            .field("h264_entropy_mode", 1_i32)
++                            .build(),
++                    )
++                    .build(),
++            );
++        }
+         // Video encoder properties
+-        let video_properties_map = ElementProperties::builder_map()
++        let video_properties_map = video_properties_map
+             .item(
+                 ElementPropertiesMapItem::builder("x264enc")
+                     .field("bitrate", quality.video_kbps)
+@@ -1482,12 +1504,32 @@ impl Viewfinder {
+                     .name("MP4 audio/video")
+                     .description("Standard MP4/H264/MP3");
+ 
+-                let video_profile = gst_pbutils::EncodingVideoProfile::builder(
+-                    &gst::Caps::builder("video/x-h264").build(),
+-                )
+-                .variable_framerate(true)
+-                .element_properties(video_properties_map)
+-                .build();
++                // Venus must use High with CABAC. A profile list is unsafe:
++                // V4L2 can fixate Baseline despite a preferred High entry, and
++                // Baseline with CABAC is invalid. Disabling hardware recording
++                // (or an absent factory) retains the software profile below.
++                // Level 4 covers the bounded output modes through 1080p30.
++                let video_caps = if venus {
++                    "video/x-h264,profile=(string)high,level=(string)4"
++                        .parse::<gst::Caps>()
++                        .unwrap()
++                } else {
++                    gst::Caps::builder("video/x-h264").build()
++                };
++                // This restriction is downstream of encodebin's converters;
++                // camera-source caps alone do not constrain the encoder input.
++                let restriction = std::env::var_os("APERTURE_GL_YUV").map(|_| {
++                    gst::Caps::builder("video/x-raw")
++                        .field("colorimetry", crate::gpu_crop::YUV_COLORIMETRY)
++                        .build()
++                });
++                let mut profile = gst_pbutils::EncodingVideoProfile::builder(&video_caps)
++                    .variable_framerate(true)
++                    .element_properties(video_properties_map);
++                if let Some(restriction) = restriction.as_ref() {
++                    profile = profile.restriction(restriction);
++                }
++                let video_profile = profile.build();
+                 container_profile = container_profile.add_profile(video_profile);
+ 
+                 if !self.disable_audio_recording() {
+@@ -1831,6 +1873,12 @@ impl Viewfinder {
+             gst_video::VideoFormat::Nv12,
+         ])
+         .field("pixel-aspect-ratio", gst::Fraction::new(1, 1));
++        if std::env::var_os("APERTURE_GL_YUV").is_some() {
++            // Preserve the GPU source's tone response through I420/NV12
++            // negotiation. V4L2's default BT.601 fixation changes the tags
++            // without a corresponding transfer-function conversion.
++            video_caps = video_caps.field("colorimetry", crate::gpu_crop::YUV_COLORIMETRY);
++        }
+         if let Some(size) =
+             caps.and_then(|caps| crate::utils::caps::video_mode(caps, &self.video_resolution()))
+         {
+@@ -2538,6 +2586,224 @@ mod tests {
+         }
+     }
+ 
++    /// Explicit device test; never run by package checks or ordinary test discovery.
++    #[test]
++    #[ignore = "requires a qualified Venus device and an external shutdown deadline"]
++    fn venus_gpu_recording() {
++        assert_eq!(std::env::var("APERTURE_VENUS_ENCODING").as_deref(), Ok("1"));
++        for flag in [
++            "APERTURE_GL_CROP",
++            "APERTURE_GL_CPU_CACHED",
++            "APERTURE_GL_YUV",
++        ] {
++            assert_eq!(std::env::var(flag).as_deref(), Ok("1"));
++        }
++        crate::init("org.gnome.Snapshot.Tests");
++        let device = std::env::var("SNAPSHOT_TEST_VENUS_DEVICE").unwrap();
++        let probe = gst::ElementFactory::make("v4l2h264enc").build().unwrap();
++        assert_eq!(probe.property::<String>("device"), device);
++        drop(probe);
++        let directory = PathBuf::from(std::env::var("SNAPSHOT_TEST_OUTPUT_DIR").unwrap());
++        let discoverer = gst_pbutils::Discoverer::new(gst::ClockTime::from_seconds(10)).unwrap();
++        struct StopPipeline(gst::Element);
++        impl Drop for StopPipeline {
++            fn drop(&mut self) {
++                let _ = self.0.set_state(gst::State::Null);
++                let _ = self.0.state(gst::ClockTime::from_seconds(5));
++            }
++        }
++        for rate in [15, 30] {
++            let output = directory.join(format!("venus-gpu-{rate}.mp4"));
++            assert!(!output.exists(), "Do not overwrite existing media");
++            let view = Viewfinder::new();
++            view.set_enable_hw_encoding(true);
++            view.set_disable_audio_recording(false);
++            view.set_video_format(VideoFormat::H264Mp4);
++            view.set_video_frame_rate(rate);
++            let source = gst::ElementFactory::make("videotestsrc")
++                .property("is-live", true)
++                .property_from_str("pattern", "ball")
++                .build()
++                .unwrap();
++            let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++            let caps = format!(
++                "video/x-raw,format=BGRx,width=1920,height=1080,framerate={rate}/1,colorimetry=sRGB,interlace-mode=progressive"
++            ).parse::<gst::Caps>().unwrap();
++            filter.set_property("caps", &caps);
++            let sink = gst::ElementFactory::make("appsink")
++                .property("max-buffers", 1_u32)
++                .property("drop", true)
++                .build()
++                .unwrap();
++            let audio = gst::ElementFactory::make("audiotestsrc")
++                .property("is-live", true)
++                .build()
++                .unwrap();
++            let bin = view.imp().camerabin();
++            let _cleanup = StopPipeline(bin.clone());
++            bin.set_property("camera-source", &wrapper);
++            bin.set_property("audio-source", &audio);
++            bin.set_property("viewfinder-sink", &sink);
++            bin.set_property(
++                "viewfinder-caps",
++                "video/x-raw,width=1920,height=1080"
++                    .parse::<gst::Caps>()
++                    .unwrap(),
++            );
++            view.configure_video_capture(Some(&caps));
++            view.setup_recording();
++            bin.set_state(gst::State::Playing).unwrap();
++            sample(&sink);
++            bin.set_property_from_str("mode", "mode-video");
++            bin.set_property("location", output.to_str().unwrap());
++            bin.emit_by_name::<()>("start-capture", &[]);
++            sample(&sink);
++            let encoder = bin
++                .clone()
++                .downcast::<gst::Bin>()
++                .unwrap()
++                .iterate_recurse()
++                .into_iter()
++                .map(Result::unwrap)
++                .find(|element| {
++                    element
++                        .factory()
++                        .is_some_and(|factory| factory.name() == "v4l2h264enc")
++                })
++                .expect("The app must select Venus, not silently use software");
++            assert_eq!(encoder.property::<String>("device"), device);
++            let controls = encoder.property::<gst::Structure>("extra-controls");
++            assert_eq!(controls.get::<i32>("video_bitrate").unwrap(), 6_000_000);
++            assert_eq!(controls.get::<i32>("h264_entropy_mode").unwrap(), 1);
++            // Preview and encoding negotiate independently. A preview sample
++            // is not evidence that the encoder has received its first frame.
++            let encoded_pad = encoder.static_pad("src").unwrap();
++            let ready_deadline = Instant::now() + Duration::from_secs(5);
++            while encoded_pad.current_caps().is_none() && Instant::now() < ready_deadline {
++                sample(&sink);
++            }
++            let encoded_caps = encoded_pad
++                .current_caps()
++                .expect("Encoder did not negotiate");
++            let encoded = encoded_caps.structure(0).unwrap();
++            assert_eq!(encoded.get::<&str>("profile").unwrap(), "high");
++            assert_eq!(encoded.get::<&str>("level").unwrap(), "4");
++            let input_caps = encoder.static_pad("sink").unwrap().current_caps().unwrap();
++            assert_eq!(
++                input_caps
++                    .structure(0)
++                    .unwrap()
++                    .get::<&str>("format")
++                    .unwrap(),
++                "NV12"
++            );
++            let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
++            assert_eq!(
++                input_info.colorimetry().transfer(),
++                gst_video::VideoTransferFunction::Srgb
++            );
++            assert_eq!(
++                input_info.colorimetry().matrix(),
++                gst_video::VideoColorMatrix::Bt709
++            );
++            eprintln!(
++                "VENUS rate={rate} controls={controls} input={input_caps} output={encoded_caps}"
++            );
++            for zoom in [1.0, 1.13, 3.13, 1.53, 2.05, 1.0] {
++                view.set_zoom(zoom);
++                let until = Instant::now() + Duration::from_millis(1500);
++                while Instant::now() < until {
++                    sample(&sink);
++                }
++            }
++            bin.emit_by_name::<()>("stop-capture", &[]);
++            wait_for(bin, "video-done");
++            bin.set_state(gst::State::Null).unwrap();
++            let (result, current, _) = bin.state(gst::ClockTime::from_seconds(5));
++            result.unwrap();
++            assert_eq!(current, gst::State::Null);
++            let info = discoverer
++                .discover_uri(&gio::File::for_path(&output).uri())
++                .unwrap();
++            assert_eq!(info.audio_streams().len(), 1);
++            let streams = info.video_streams();
++            assert_eq!(streams.len(), 1);
++            assert_eq!((streams[0].width(), streams[0].height()), (1920, 1080));
++            assert_eq!(streams[0].framerate(), gst::Fraction::new(rate as i32, 1));
++            let saved_caps = streams[0].caps().unwrap();
++            let saved_color: gst_video::VideoColorimetry = saved_caps
++                .structure(0)
++                .unwrap()
++                .get::<&str>("colorimetry")
++                .unwrap()
++                .parse()
++                .unwrap();
++            assert_eq!(
++                saved_color.transfer(),
++                gst_video::VideoTransferFunction::Srgb
++            );
++            assert_eq!(saved_color.matrix(), gst_video::VideoColorMatrix::Bt709);
++            assert!((8_000_000_000..13_000_000_000).contains(&info.duration().unwrap().nseconds()));
++            let decode = gst::parse::launch(&format!(
++                "filesrc location={} ! qtdemux ! h264parse name=parsed ! openh264dec ! appsink name=decoded sync=false",
++                output.display()
++            )).unwrap().downcast::<gst::Pipeline>().unwrap();
++            let _decode_cleanup = StopPipeline(decode.clone().upcast());
++            let decoded = decode.by_name("decoded").unwrap();
++            let packets = Arc::new(AtomicU64::new(0));
++            let observed = packets.clone();
++            decode
++                .by_name("parsed")
++                .unwrap()
++                .static_pad("src")
++                .unwrap()
++                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
++                    observed.fetch_add(1, Ordering::Relaxed);
++                    gst::PadProbeReturn::Ok
++                });
++            decode.set_state(gst::State::Playing).unwrap();
++            let mut count = 0;
++            let mut previous = None;
++            while let Some(frame) = decoded.emit_by_name::<Option<gst::Sample>>(
++                "try-pull-sample",
++                &[&gst::ClockTime::from_seconds(5)],
++            ) {
++                let buffer = frame.buffer().unwrap();
++                assert!(!buffer.flags().contains(gst::BufferFlags::CORRUPTED));
++                let pts = buffer.pts().unwrap();
++                assert!(previous.is_none_or(|last| pts > last));
++                previous = Some(pts);
++                count += 1;
++            }
++            assert!(decoded.property::<bool>("eos"));
++            let message = decode
++                .bus()
++                .unwrap()
++                .timed_pop_filtered(
++                    gst::ClockTime::from_seconds(5),
++                    &[gst::MessageType::Eos, gst::MessageType::Error],
++                )
++                .unwrap();
++            decode.set_state(gst::State::Null).unwrap();
++            assert!(
++                matches!(message.view(), gst::MessageView::Eos(_)),
++                "{message:?}"
++            );
++            assert!(count >= rate * 8, "Only {count} frames at {rate} fps");
++            assert_eq!(
++                u64::from(count),
++                packets.load(Ordering::Relaxed),
++                "Every encoded MP4 video frame must decode"
++            );
++            eprintln!(
++                "VENUS MP4 PASS rate={rate} decoded={count} duration={:?} bytes={}",
++                info.duration(),
++                std::fs::metadata(&output).unwrap().len()
++            );
++            std::fs::remove_file(output).unwrap();
++        }
++    }
++
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");

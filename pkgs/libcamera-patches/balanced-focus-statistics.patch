@@ -1,0 +1,253 @@
+From 7346d376938b203f2103d04993e544b5b2585d57 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 21:41:15 -0400
+Subject: [PATCH] software_isp: Measure focus contrast in both image directions
+
+Accumulate vertical as well as horizontal green-sample gradients, retaining only the previous sampled row. Normalize each direction by its edge count and the mean intensity so rectangular focus windows and exposure changes do not bias the metric.
+
+Exercise the actual statistics path with rotated stripe targets, reduced contrast, exposure scaling, supported Bayer formats and cropped line pointers. Verify that row history cannot leak across frames or focus windows.
+---
+ .../internal/software_isp/swfocusstats.h      |  59 ++++++++--
+ test/swfocusstats.cpp                         | 101 +++++++++++++++++-
+ 2 files changed, 149 insertions(+), 11 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swfocusstats.h b/include/libcamera/internal/software_isp/swfocusstats.h
+index effbb7d..5ac9099 100644
+--- a/include/libcamera/internal/software_isp/swfocusstats.h
++++ b/include/libcamera/internal/software_isp/swfocusstats.h
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <stdint.h>
++#include <vector>
+ 
+ #include <libcamera/geometry.h>
+ 
+@@ -32,13 +33,20 @@ public:
+ 				  int64_t(bounds.x) + bounds.width);
+ 		bottom_ = std::min(y + window.height,
+ 				   int64_t(bounds.y) + bounds.height);
+-		sum_ = samples_ = edges_ = edgeCount_ = 0;
++		sum_ = samples_ = 0;
++		horizontalEdges_ = horizontalCount_ = 0;
++		verticalEdges_ = verticalCount_ = 0;
++		/* Retain capacity, but never compare samples from different frames. */
++		previousLine_.clear();
++		lineSamples_ = previousLineCount_ = 0;
+ 		havePrevious_ = false;
+ 		lineSelected_ = false;
+ 	}
+ 
+ 	void startLine(unsigned int y)
+ 	{
++		previousLineCount_ = lineSamples_;
++		lineSamples_ = 0;
+ 		/* Each green sample represents a complete 2 × 2 Bayer block. */
+ 		lineSelected_ = int64_t(y) >= top_ && int64_t(y) + 1 < bottom_;
+ 		havePrevious_ = false;
+@@ -54,26 +62,59 @@ public:
+ 		++samples_;
+ 		if (havePrevious_) {
+ 			const int64_t delta = int64_t(green) - previous_;
+-			edges_ += delta * delta;
+-			++edgeCount_;
++			horizontalEdges_ += delta * delta;
++			++horizontalCount_;
+ 		}
++		if (lineSamples_ < previousLine_.size()) {
++			Sample &above = previousLine_[lineSamples_];
++			if (lineSamples_ < previousLineCount_ && above.x == x) {
++				const int64_t delta = int64_t(green) - above.green;
++				verticalEdges_ += delta * delta;
++				++verticalCount_;
++			}
++			above = { x, green };
++		} else {
++			previousLine_.push_back({ x, green });
++		}
++		++lineSamples_;
+ 		previous_ = green;
+ 		havePrevious_ = true;
+ 	}
+ 
+-	bool valid() const { return edgeCount_ != 0; }
++	bool valid() const { return horizontalCount_ || verticalCount_; }
+ 
+ 	uint64_t sharpness() const
+ 	{
+-		const long double green = sum_;
+-		return green > 0 ? edges_ * static_cast<long double>(samples_) *
+-					   1000000 / (green * green)
+-				 : 0;
++		if (!sum_)
++			return 0;
++
++		/*
++		 * Weight both directions equally, including non-square regions.
++		 * Normalize by mean green squared so exposure changes do not
++		 * masquerade as changes in focus.
++		 */
++		const long double horizontal = horizontalCount_
++						       ? static_cast<long double>(horizontalEdges_) / horizontalCount_
++						       : 0;
++		const long double vertical = verticalCount_
++						     ? static_cast<long double>(verticalEdges_) / verticalCount_
++						     : 0;
++		const long double mean = static_cast<long double>(sum_) / samples_;
++		return (horizontal + vertical) * 1000000 / (mean * mean);
+ 	}
+ 
+ private:
++	struct Sample {
++		unsigned int x;
++		uint32_t green;
++	};
++
+ 	int64_t left_ = 0, top_ = 0, right_ = 0, bottom_ = 0;
+-	uint64_t sum_ = 0, samples_ = 0, edges_ = 0, edgeCount_ = 0;
++	uint64_t sum_ = 0, samples_ = 0;
++	uint64_t horizontalEdges_ = 0, horizontalCount_ = 0;
++	uint64_t verticalEdges_ = 0, verticalCount_ = 0;
++	std::vector<Sample> previousLine_;
++	size_t lineSamples_ = 0, previousLineCount_ = 0;
+ 	uint32_t previous_ = 0;
+ 	bool havePrevious_ = false;
+ 	bool lineSelected_ = false;
+diff --git a/test/swfocusstats.cpp b/test/swfocusstats.cpp
+index 5201c15..843b064 100644
+--- a/test/swfocusstats.cpp
++++ b/test/swfocusstats.cpp
+@@ -31,15 +31,112 @@ using namespace libcamera;
+ class SwFocusStatsTest : public Test
+ {
+ protected:
++	int checkDirections(const GlobalConfiguration &configuration,
++			    const PixelFormat &format, unsigned int depth, bool packed)
++	{
++		SwStatsCpu stats(configuration, true);
++		CHECK(stats.isValid());
++		StreamConfiguration cfg;
++		cfg.pixelFormat = format;
++		cfg.size = { 64, 32 };
++		cfg.stride = packed ? 80 : depth == 8 ? 64
++						      : 128;
++		CHECK(stats.configure(cfg) == 0);
++		stats.setWindow(Rectangle(cfg.size));
++
++		std::vector<uint8_t> pixels(cfg.stride * cfg.size.height);
++		SharedFD fd(MemFd::create("focus-directions-test", pixels.size()));
++		CHECK(fd.isValid());
++		const std::array<FrameBuffer::Plane, 1> planes = { {
++			{ fd, 0, static_cast<unsigned int>(pixels.size()) },
++		} };
++		FrameBuffer buffer(planes);
++		void *mapped = mmap(nullptr, sizeof(SwIspStats), PROT_READ,
++				    MAP_SHARED, stats.getStatsFD().get(), 0);
++		CHECK(mapped != MAP_FAILED);
++		const auto *result = static_cast<const SwIspStats *>(mapped);
++		std::array<uint64_t, 2> scores{};
++		unsigned int frame = 0;
++		/* Reduced contrast approximates blur; halved intensity checks exposure. */
++		for (unsigned int amplitude : { 64U, 32U, 0U }) {
++			for (unsigned int divisor : { 1U, 2U }) {
++				for (unsigned int direction = 0; direction < scores.size(); ++direction) {
++					for (unsigned int y = 0; y < cfg.size.height; ++y) {
++						for (unsigned int x = 0; x < cfg.size.width; ++x) {
++							const unsigned int coordinate = direction ? y : x;
++							const uint8_t value = (coordinate / 4 % 2
++										       ? 128 + amplitude
++										       : 128 - amplitude) /
++									      divisor;
++							const unsigned int offset = y * cfg.stride;
++							if (packed) {
++								pixels[offset + x / 4 * 5 + x % 4] = value;
++							} else if (depth == 8) {
++								pixels[offset + x] = value;
++							} else {
++								const uint16_t sample = value << (depth - 8);
++								pixels[offset + x * 2] = sample & 0xff;
++								pixels[offset + x * 2 + 1] = sample >> 8;
++							}
++						}
++					}
++					CHECK(pwrite(fd.get(), pixels.data(), pixels.size(), 0) ==
++					      static_cast<ssize_t>(pixels.size()));
++					stats.processFrame(frame, 0, &buffer, {});
++					frame += 4;
++					CHECK(result->focusValid);
++					scores[direction] = result->sharpness;
++				}
++				CHECK(scores[0] == scores[1]);
++				const uint64_t expected = amplitude * amplitude * 1000000ULL / (64 * 64);
++				CHECK(scores[0] == expected);
++			}
++		}
++		CHECK(munmap(mapped, sizeof(SwIspStats)) == 0);
++		return TestPass;
++	}
++
++	int checkSmallRegions()
++	{
++		SwFocusStats stats;
++		const Rectangle bounds{ 0, 0, 16, 16 };
++		const SwIspFocusRegion column{ { 4, 0, 2, 16 }, 0, true };
++		stats.startFrame(column, bounds, {});
++		for (unsigned int y = 0; y < 16; y += 4) {
++			stats.startLine(y);
++			for (unsigned int x = 0; x < 16; x += 4)
++				stats.addSample(x, y / 4 % 2 ? 192 : 64);
++		}
++		CHECK(stats.valid());
++		CHECK(stats.sharpness() == 1000000);
++
++		/* No vertical neighbours may survive into a new frame or region. */
++		const SwIspFocusRegion point{ { 4, 0, 2, 2 }, 0, true };
++		stats.startFrame(point, bounds, {});
++		stats.startLine(0);
++		stats.addSample(4, 64);
++		CHECK(!stats.valid() && stats.sharpness() == 0);
++		stats.startFrame({}, bounds, {});
++		for (unsigned int y = 0; y < 16; y += 4) {
++			stats.startLine(y);
++			for (unsigned int x = 0; x < 16; x += 4)
++				stats.addSample(x, 0);
++		}
++		CHECK(stats.valid() && stats.sharpness() == 0);
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		GlobalConfiguration configuration;
++		CHECK(checkSmallRegions() == TestPass);
+ 		for (const auto &[format, depth, packed] : std::array{
+ 			     std::tuple{ formats::SBGGR8, 8U, false },
+ 			     std::tuple{ formats::SGRBG10, 10U, false },
+ 			     std::tuple{ formats::SRGGB12, 12U, false },
+ 			     std::tuple{ formats::SBGGR10_CSI2P, 10U, true },
+ 			     std::tuple{ formats::SGBRG10_CSI2P, 10U, true } }) {
++			CHECK(checkDirections(configuration, format, depth, packed) == TestPass);
+ 			SwStatsCpu stats(configuration, true);
+ 			CHECK(stats.isValid());
+ 			StreamConfiguration cfg;
+@@ -85,7 +182,7 @@ protected:
+ 			const SwIspStats baseline = *result;
+ 			CHECK(baseline.valid && baseline.focusValid);
+ 			CHECK(baseline.frame == 0);
+-			CHECK(baseline.sharpness == 226562);
++			CHECK(baseline.sharpness == 259523);
+ 
+ 			SwIspFocusRegion region{ { 0, 0, 32, 16 }, 41, true };
+ 			stats.processFrame(4, 0, &buffer, region);
+@@ -134,7 +231,7 @@ protected:
+ 
+ 			/* Match full-buffer statistics against cropped CPU line pointers. */
+ 			const Rectangle crop{ 8, 4, 48, 24 };
+-			region.window = { 8, 4, 24, 12 };
++			region.window = { 8, 4, 24, 20 };
+ 			region.generation = 44;
+ 			stats.setWindow(crop);
+ 			stats.processFrame(28, 0, &buffer, region);
+-- 
+2.55.0
+

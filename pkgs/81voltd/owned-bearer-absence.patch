@@ -1,0 +1,69 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] modem: confirm absent owned bearer after UnknownMethod
+
+GDBus returns UnknownMethod for a bearer that has already been unexported.
+After an initial-attach change, this can leave IMS shutdown marked unclean
+and prevent subsequent startup even though its owned objects are gone.
+
+On UnknownMethod, introspect only the original bearer path on the pinned
+unique ModemManager owner. Accept cleanup only if the bearer interface is
+absent or that unique owner has exited. A present interface, failed query
+or malformed reply still preserves the unclean marker. Keep the existing
+shutdown deadline and never query or modify a replacement provider.
+
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -526,6 +526,32 @@
+ 	       g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT);
+ }
+ 
++/* UnknownMethod also describes an unexported GDBus object. Confirm absence
++ * against the pinned unique owner; never infer it from the APN or a new owner. */
++static gboolean owned_interface_absent(QVDModem *ctx, struct qvd_owned_bearer *owned,
++                                      gint64 deadline)
++{
++	g_autoptr(GVariant) reply = NULL;
++	g_autoptr(GDBusNodeInfo) info = NULL;
++	g_autoptr(GError) error = NULL;
++	const gchar *xml;
++	gint64 remaining = (deadline - g_get_monotonic_time()) / 1000;
++
++	if (remaining <= 0)
++		return FALSE;
++	reply = g_dbus_connection_call_sync(ctx->dbus, owned->owner, owned->path,
++		"org.freedesktop.DBus.Introspectable", "Introspect", NULL,
++		G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NO_AUTO_START,
++		MIN(remaining, 5000), NULL, &error);
++	if (reply == NULL)
++		return g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
++		       g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN);
++	g_variant_get(reply, "(&s)", &xml);
++	info = g_dbus_node_info_new_for_xml(xml, &error);
++	return info != NULL && g_dbus_node_info_lookup_interface(info,
++		"org.freedesktop.ModemManager1.Bearer") == NULL;
++}
++
+ static gboolean release_owned(QVDModem *ctx, struct qvd_owned_bearer *owned,
+ 			      gint64 deadline)
+ {
+@@ -539,6 +565,9 @@
+ 		"org.freedesktop.ModemManager1.Bearer", "Disconnect", NULL, NULL,
+ 		G_DBUS_CALL_FLAGS_NO_AUTO_START, MIN(remaining, 30000), NULL, &error);
+ 	if (reply == NULL && !remote_absent(error)) {
++		if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD) &&
++		    owned_interface_absent(ctx, owned, deadline))
++			return TRUE;
+ 		g_warning("Could not disconnect an owned IMS bearer: domain %s, code %d",
+ 			  g_quark_to_string(error->domain), error->code);
+ 		return FALSE;
+@@ -556,7 +585,9 @@
+ 		g_autofree gchar *name = g_dbus_error_get_remote_error(error);
+ 
+ 		return remote_absent(error) ||
+-		       g_strcmp0(name, "org.freedesktop.ModemManager1.Error.Core.NotFound") == 0;
++		       g_strcmp0(name, "org.freedesktop.ModemManager1.Error.Core.NotFound") == 0 ||
++		       (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD) &&
++		        owned_interface_absent(ctx, owned, deadline));
+ 	}
+ 	return TRUE;
+ }

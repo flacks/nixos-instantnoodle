@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Associate the existing PM8150L flash with the main rear sensor. */
+/ {
+	fragment@0 {
+		target-path = "/soc@0/cci@ac4f000/i2c-bus@0/camera@1a";
+		__overlay__ {
+			flash-leds = <&camera_base_flash>;
+		};
+	};
+};

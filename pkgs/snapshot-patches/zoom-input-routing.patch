@@ -1,0 +1,194 @@
+From 1f4936c3eeb9048a87af027eecf21fbb5bb401c4 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 13:32:37 -0400
+Subject: [PATCH] camera: receive pinch input above the control overlay
+
+The full-size controls overlay receives preview touches, so a gesture on the sibling viewfinder never sees them. Attach the two-point gesture to their common ancestor in the capture phase and place the zoom reset above the controls overlay.
+
+Extend the real GTK smoke to check the preview input route and reset-button hit target. Both checks reproduce the failure before their respective fixes.
+---
+ data/resources/ui/camera.ui | 28 ++++++------
+ src/widgets/camera.rs       | 90 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 102 insertions(+), 16 deletions(-)
+
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index ca85b23..8302725 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -98,7 +98,7 @@
+                 <property name="content">
+                   <object class="GtkWindowHandle">
+                     <child>
+-                      <object class="GtkOverlay">
++                      <object class="GtkOverlay" id="preview_overlay">
+                         <child type="overlay">
+                           <object class="GtkRevealer" id="recording_revealer">
+                             <property name="halign">center</property>
+@@ -116,19 +116,6 @@
+                             </child>
+                           </object>
+                         </child>
+-                        <child type="overlay">
+-                          <object class="GtkButton" id="zoom_reset">
+-                            <property name="label">1.0×</property>
+-                            <property name="tooltip-text" translatable="yes">Reset Zoom</property>
+-                            <property name="halign">end</property>
+-                            <property name="valign">center</property>
+-                            <property name="margin-end">12</property>
+-                            <style>
+-                              <class name="pill"/>
+-                              <class name="osd"/>
+-                            </style>
+-                          </object>
+-                        </child>
+                         <child type="overlay">
+                           <object class="AdwMultiLayoutView" id="multi_layout_view">
+                             <child type="countdown-button">
+@@ -516,6 +503,19 @@
+                             </child>
+                           </object>
+                         </child>
++                        <child type="overlay">
++                          <object class="GtkButton" id="zoom_reset">
++                            <property name="label">1.0×</property>
++                            <property name="tooltip-text" translatable="yes">Reset Zoom</property>
++                            <property name="halign">center</property>
++                            <property name="valign">end</property>
++                            <property name="margin-bottom">104</property>
++                            <style>
++                              <class name="pill"/>
++                              <class name="osd"/>
++                            </style>
++                          </object>
++                        </child>
+                         <child>
+                           <object class="FlashBin" id="flash_bin">
+                             <child>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 1de94cc..22e528a 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -35,6 +35,8 @@ mod imp {
+ 
+         #[template_child]
+         pub zoom_reset: TemplateChild<gtk::Button>,
++        #[template_child]
++        pub preview_overlay: TemplateChild<gtk::Overlay>,
+ 
+         pub recording_duration: Cell<u32>,
+         pub recording_source: RefCell<Option<glib::source::SourceId>>,
+@@ -206,10 +208,14 @@ mod imp {
+             ));
+ 
+             let zoom_gesture = gtk::GestureZoom::new();
++            // Controls occupy an overlay above the picture. Receive touches on
++            // their shared ancestor before a child can claim the sequence.
++            zoom_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+             zoom_gesture.connect_begin(glib::clone!(
+                 #[weak]
+                 obj,
+-                move |_, _| {
++                move |gesture, _| {
++                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                     obj.imp()
+                         .gesture_zoom_start
+                         .set(obj.imp().viewfinder.zoom());
+@@ -227,7 +233,7 @@ mod imp {
+                     }
+                 }
+             ));
+-            self.viewfinder.add_controller(zoom_gesture);
++            self.preview_overlay.add_controller(zoom_gesture);
+             self.zoom_reset.connect_clicked(glib::clone!(
+                 #[weak]
+                 obj,
+@@ -755,6 +761,86 @@ mod tests {
+         assert_eq!(imp.zoom_reset.label().as_deref(), Some("2.5×"));
+         imp.zoom_reset.emit_clicked();
+         assert_eq!(imp.viewfinder.zoom(), 1.0);
++        // A pinch must be received on the actual input route. Transparent
++        // control overlays can become the event target instead of the picture.
++        let window = gtk::Window::builder()
++            .default_width(400)
++            .default_height(700)
++            .child(&camera)
++            .build();
++        imp.stack.set_visible_child_name("camera");
++        window.present();
++        let context = glib::MainContext::default();
++        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
++        while std::time::Instant::now() < deadline {
++            while context.pending() {
++                context.iteration(false);
++            }
++            std::thread::sleep(std::time::Duration::from_millis(5));
++        }
++        let target = camera
++            .pick(
++                f64::from(camera.width()) / 2.0,
++                f64::from(camera.height()) / 2.0,
++                gtk::PickFlags::DEFAULT,
++            )
++            .expect("a mapped preview input target");
++        let mut route = Some(target);
++        let mut pinch_on_route = false;
++        while let Some(widget) = route {
++            let controllers = widget.observe_controllers();
++            for index in 0..controllers.n_items() {
++                if controllers.item(index).unwrap().is::<gtk::GestureZoom>() {
++                    pinch_on_route = true;
++                }
++            }
++            route = widget.parent();
++        }
++        assert!(
++            pinch_on_route,
++            "preview touch target bypasses the pinch controller"
++        );
++        let reset_point = imp
++            .zoom_reset
++            .compute_point(
++                &camera,
++                &gtk::graphene::Point::new(
++                    imp.zoom_reset.width() as f32 / 2.0,
++                    imp.zoom_reset.height() as f32 / 2.0,
++                ),
++            )
++            .unwrap();
++        let reset_target = camera
++            .pick(
++                f64::from(reset_point.x()),
++                f64::from(reset_point.y()),
++                gtk::PickFlags::DEFAULT,
++            )
++            .unwrap();
++        assert!(
++            reset_target == *imp.zoom_reset.upcast_ref::<gtk::Widget>()
++                || reset_target.is_ancestor(&*imp.zoom_reset),
++            "zoom reset is covered by another overlay: {}",
++            reset_target.type_().name()
++        );
++        for (width, height) in [(400, 700), (700, 360), (1100, 700)] {
++            window.set_default_size(width, height);
++            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
++            while std::time::Instant::now() < deadline {
++                while context.pending() {
++                    context.iteration(false);
++                }
++                std::thread::sleep(std::time::Duration::from_millis(5));
++            }
++            let shutter = &imp.camera_controls.imp().shutter_button;
++            let zoom_bounds = imp.zoom_reset.compute_bounds(&camera).unwrap();
++            let shutter_bounds = shutter.compute_bounds(&camera).unwrap();
++            assert!(
++                zoom_bounds.intersection(&shutter_bounds).is_none(),
++                "zoom reset overlaps shutter at {width}x{height}: zoom {zoom_bounds:?}, shutter {shutter_bounds:?}"
++            );
++        }
++        window.close();
+         // Instantiate the real preferences template, too, without opening any
+         // camera or using the operator's settings or session bus.
+         let preferences = crate::PreferencesWindow::new(false);
+-- 
+2.55.0
+

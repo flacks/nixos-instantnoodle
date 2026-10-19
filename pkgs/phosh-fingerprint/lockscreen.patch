@@ -1,0 +1,220 @@
+--- a/po/POTFILES.in
++++ b/po/POTFILES.in
+@@ -38,6 +38,7 @@
+ src/favorite-list-model.c
+ src/feedbackinfo.c
+ src/feedback-manager.c
++src/fingerprint.c
+ src/home.c
+ src/idle-manager.c
+ src/layersurface.c
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -10,6 +10,7 @@
+ #define G_LOG_DOMAIN "phosh-lockscreen"
+ 
+ #include "auth.h"
++#include "fingerprint.h"
+ #include "call-notification.h"
+ #include "calls-manager.h"
+ #include "keypad.h"
+@@ -124,11 +125,84 @@
+   PhoshCallsManager *calls_manager;
+   char *active;              /* opaque handle to the active call */
+ 
++  PhoshFingerprint *fingerprint;
+   PhoshLockscreenBg *background;
+ } PhoshLockscreenPrivate;
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
+ 
++
++static void
++on_fingerprint_scan_active_changed (PhoshFingerprint *fingerprint,
++                                    GParamSpec       *pspec,
++                                    PhoshShell       *shell)
++{
++  gboolean active;
++
++  g_object_get (fingerprint, "scan-active", &active, NULL);
++  phosh_shell_set_state (shell, PHOSH_STATE_FINGERPRINT_SCAN, active);
++}
++
++
++static double
++fingerprint_scale (void)
++{
++  PhoshMonitor *monitor = phosh_shell_get_primary_monitor (phosh_shell_get_default ());
++
++  if (!monitor || !phosh_monitor_is_configured (monitor) ||
++      !phosh_monitor_is_builtin (monitor) ||
++      phosh_monitor_get_transform (monitor) != PHOSH_MONITOR_TRANSFORM_NORMAL)
++    return 0;
++  return phosh_monitor_get_fractional_scale (monitor);
++}
++
++
++static void
++update_fingerprint (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  GtkAllocation position;
++  gboolean allowed;
++
++  if (!priv->fingerprint)
++    return;
++  allowed = priv->require_unlock && !priv->auth &&
++    !phosh_shell_get_blanked (phosh_shell_get_default ()) &&
++    fabs (hdy_carousel_get_position (HDY_CAROUSEL (priv->carousel))) < 0.001 &&
++    hdy_deck_get_visible_child (priv->deck) == priv->box_info &&
++    !hdy_deck_get_transition_running (priv->deck) &&
++    phosh_fingerprint_position (priv->fingerprint,
++                                gtk_widget_get_allocated_width (GTK_WIDGET (self)),
++                                gtk_widget_get_allocated_height (GTK_WIDGET (self)),
++                                fingerprint_scale (), &position);
++  phosh_fingerprint_set_allowed (priv->fingerprint, allowed);
++}
++
++static gboolean
++position_fingerprint (GtkOverlay *overlay, GtkWidget *widget,
++                      GtkAllocation *allocation, PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  if (widget != GTK_WIDGET (priv->fingerprint))
++    return FALSE;
++  return phosh_fingerprint_position (priv->fingerprint,
++                                     gtk_widget_get_allocated_width (GTK_WIDGET (overlay)),
++                                     gtk_widget_get_allocated_height (GTK_WIDGET (overlay)),
++                                     fingerprint_scale (), allocation);
++}
++
++static void
++fingerprint_authenticated (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++
++  /* Recheck visibility, page and blanking at the actual unlock boundary. */
++  update_fingerprint (self);
++  if (priv->fingerprint && gtk_widget_get_visible (GTK_WIDGET (priv->fingerprint)) &&
++      gtk_widget_get_mapped (GTK_WIDGET (self)) && !priv->auth)
++    g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
++}
+ 
+ static gboolean
+ is_valid (PhoshLockscreen *self, GtkGesture *gesture, double *x_center)
+@@ -571,6 +632,7 @@
+ {
+   PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+   g_clear_handle_id (&priv->idle_timer, g_source_remove);
++  update_fingerprint (self);
+ }
+ 
+ static void
+@@ -952,6 +1014,34 @@
+   on_deck_visible_child_changed (self, NULL, priv->deck);
+   on_info_reveal_child_changed (self);
+ 
++  priv->fingerprint = PHOSH_FINGERPRINT (phosh_fingerprint_new ());
++  if (priv->fingerprint) {
++    GtkWidget *overlay = gtk_overlay_new ();
++
++    g_object_ref (priv->carousel);
++    gtk_container_remove (GTK_CONTAINER (self), priv->carousel);
++    gtk_container_add (GTK_CONTAINER (overlay), priv->carousel);
++    g_object_unref (priv->carousel);
++    gtk_container_add (GTK_CONTAINER (self), overlay);
++    g_signal_connect_object (priv->fingerprint, "notify::scan-active",
++                             G_CALLBACK (on_fingerprint_scan_active_changed), shell, 0);
++    phosh_fingerprint_attach_mask (priv->fingerprint, GTK_OVERLAY (overlay));
++    gtk_overlay_add_overlay (GTK_OVERLAY (overlay), GTK_WIDGET (priv->fingerprint));
++    g_signal_connect (overlay, "get-child-position", G_CALLBACK (position_fingerprint), self);
++    g_signal_connect_swapped (self, "size-allocate", G_CALLBACK (update_fingerprint), self);
++    g_signal_connect_swapped (self, "notify::require-unlock", G_CALLBACK (update_fingerprint), self);
++    g_signal_connect_swapped (self, "notify::scale-factor", G_CALLBACK (update_fingerprint), self);
++    g_signal_connect_object (shell, "notify::shell-state", G_CALLBACK (update_fingerprint),
++                             self, G_CONNECT_SWAPPED);
++    g_signal_connect_object (priv->deck, "notify::visible-child", G_CALLBACK (update_fingerprint),
++                             self, G_CONNECT_SWAPPED);
++    g_signal_connect_object (priv->deck, "notify::transition-running", G_CALLBACK (update_fingerprint),
++                             self, G_CONNECT_SWAPPED);
++    g_signal_connect_object (priv->fingerprint, "authenticated",
++                             G_CALLBACK (fingerprint_authenticated), self, G_CONNECT_SWAPPED);
++    gtk_widget_show (overlay);
++  }
++
+   phosh_lockscreen_add_background (self);
+ }
+ 
+@@ -981,6 +1071,11 @@
+   PhoshLockscreen *self = PHOSH_LOCKSCREEN (object);
+   PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+ 
++  if (priv->fingerprint) {
++    phosh_fingerprint_cancel (priv->fingerprint);
++    phosh_shell_set_state (phosh_shell_get_default (), PHOSH_STATE_FINGERPRINT_SCAN, FALSE);
++    g_clear_object (&priv->fingerprint);
++  }
+   g_clear_object (&priv->notification_settings);
+   g_clear_handle_id (&priv->idle_timer, g_source_remove);
+   g_clear_object (&priv->calls_manager);
+@@ -1030,6 +1125,9 @@
+   length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
+   if (length == 0)
+     return;
++
++  if (priv->fingerprint)
++    phosh_fingerprint_cancel (priv->fingerprint);
+ 
+   input = gtk_entry_get_text (GTK_ENTRY (priv->entry_pin));
+ 
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -410,6 +410,7 @@
+   'lockscreen-bg.c',
+   'lockscreen-manager.c',
+   'lockscreen.c',
++  'fingerprint.c',
+   'monitor-manager.c',
+   'network-auth-manager.c',
+   'network-auth-prompt.c',
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -44,6 +44,7 @@
+  * @PHOSH_STATE_LOCKED: displays locked
+  * @PHOSH_STATE_SETTINGS: settings menu unfolded from top bar
+  * @PHOSH_STATE_OVERVIEW: overview unfolded from bottom bar
++ * @PHOSH_STATE_FINGERPRINT_SCAN: optical capture or its hardware cleanup active
+  *
+  * These flags are used to keep track of the state
+  * the #PhoshShell is in.
+@@ -55,6 +56,7 @@
+   PHOSH_STATE_LOCKED              = 1 << 2,
+   PHOSH_STATE_SETTINGS            = 1 << 3,
+   PHOSH_STATE_OVERVIEW            = 1 << 4,
++  PHOSH_STATE_FINGERPRINT_SCAN     = 1 << 5,
+ } PhoshShellStateFlags;
+ 
+ 
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -276,8 +276,8 @@
+   if (use_top_layer)
+     goto set_layer;
+ 
+-  /* If there's a modal dialog make sure it can extend over the top-panel */
+-  use_top_layer = !!(state & PHOSH_STATE_MODAL_SYSTEM_PROMPT);
++  /* Modal dialogs and optical capture masks must cover the top-panel. */
++  use_top_layer = !!(state & (PHOSH_STATE_MODAL_SYSTEM_PROMPT | PHOSH_STATE_FINGERPRINT_SCAN));
+ 
+  set_layer:
+   layer = use_top_layer ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+@@ -2634,7 +2634,7 @@
+ 
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_SHELL_STATE]);
+ 
+-  if (state & PHOSH_STATE_MODAL_SYSTEM_PROMPT)
++  if (state & (PHOSH_STATE_MODAL_SYSTEM_PROMPT | PHOSH_STATE_FINGERPRINT_SCAN))
+     update_top_level_layer (self);
+ }
+ 

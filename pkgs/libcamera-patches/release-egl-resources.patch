@@ -1,0 +1,363 @@
+From 0cc0a4d51859dc4db564d696730c7f0834d54543 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 21:02:37 -0400
+Subject: [PATCH] software_isp: release EGL images and contexts after use
+
+Release each imported output image after drawing, including the drawing
+error path. Check imports before installing cleanup so a failed import
+cannot destroy an invalid handle. The per-frame scope guard follows
+Gianfranco Mariotti's reviewed upstream change:
+https://patchwork.libcamera.org/patch/26319/
+
+Release the worker context during stop, before its thread exits. Repeated
+photo stream restarts otherwise overwrite the only context handle while
+leaving previous contexts alive. Keep the shared EGL display available to
+other users in the process.
+
+Exercise the actual debayer with counted EGL calls: successive frames,
+stream restarts, drawing errors, failed imports and repeated stop. These
+checks separately reproduced the frame leak, context leak and invalid
+cleanup before the corrections. They do not prove the cause of Chimera's
+unlogged hardware reset.
+---
+ include/libcamera/internal/egl.h           |   1 +
+ src/libcamera/egl.cpp                      |  20 +-
+ src/libcamera/software_isp/debayer_egl.cpp |   8 +-
+ test/egl-resources.cpp                     | 238 +++++++++++++++++++++
+ test/meson.build                           |   4 +
+ 5 files changed, 266 insertions(+), 5 deletions(-)
+ create mode 100644 test/egl-resources.cpp
+
+diff --git a/include/libcamera/internal/egl.h b/include/libcamera/internal/egl.h
+index 8a2d96d..88f0083 100644
+--- a/include/libcamera/internal/egl.h
++++ b/include/libcamera/internal/egl.h
+@@ -101,6 +101,7 @@ public:
+ 	~eGL();
+ 
+ 	int initEGLContext();
++	void reset();
+ 
+ 	int createInputDMABufTexture2D(eGLImage &eglImage, int fd);
+ 	int createOutputDMABufTexture2D(eGLImage &eglImage, int fd);
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index 5b9bbf4..472ae56 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -78,11 +78,25 @@ eGL::eGL()
+  */
+ eGL::~eGL()
+ {
+-	if (context_ != EGL_NO_CONTEXT)
+-		eglDestroyContext(display_, context_);
++	reset();
++}
++
++/**
++ * \brief Release the context on the worker thread before it stops
++ *
++ * The EGL display may be shared with other users in this process. Leave its
++ * lifetime unchanged, but release this helper's current binding and context.
++ */
++void eGL::reset()
++{
++	if (context_ != EGL_NO_CONTEXT) {
++		if (eglGetCurrentContext() == context_)
++			eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++		eglDestroyContext(display_, std::exchange(context_, EGL_NO_CONTEXT));
++	}
+ 
+ 	if (surface_ != EGL_NO_SURFACE)
+-		eglDestroySurface(display_, surface_);
++		eglDestroySurface(display_, std::exchange(surface_, EGL_NO_SURFACE));
+ }
+ 
+ /**
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 6376d5f..d4606ce 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -494,7 +494,9 @@ int DebayerEGL::debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &par
+ 	egl_.createTexture2D(*eglImageBayerIn_, glFormat_, inputConfig_.stride / bytesPerPixel_, height_, in.planes()[0].data());
+ 
+ 	/* Generate the output render framebuffer as render to texture */
+-	egl_.createOutputDMABufTexture2D(*eglImageBayerOut_, out_fd);
++	if (egl_.createOutputDMABufTexture2D(*eglImageBayerOut_, out_fd))
++		return -ENODEV;
++	utils::scope_exit outImageGuard([&] { egl_.destroyDMABufTexture(*eglImageBayerOut_); });
+ 
+ 	setShaderVariableValues(params);
+ 	glViewport(0, 0, geometry_.viewport.width, geometry_.viewport.height);
+@@ -585,7 +587,9 @@ void DebayerEGL::stop()
+ 	eglImageBayerIn_.reset();
+ 
+ 	if (programId_)
+-		glDeleteProgram(programId_);
++		glDeleteProgram(std::exchange(programId_, 0));
++
++	egl_.reset();
+ }
+ 
+ SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
+diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
+new file mode 100644
+index 0000000..d764ee9
+--- /dev/null
++++ b/test/egl-resources.cpp
+@@ -0,0 +1,238 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Exercise the real GPU debayer against counted EGL resource boundaries. */
++
++#include <array>
++#include <cstring>
++#include <iostream>
++#include <set>
++#include <unistd.h>
++#include <vector>
++
++#include <libcamera/base/memfd.h>
++
++#include <libcamera/formats.h>
++
++#include "../src/libcamera/software_isp/debayer_egl.h"
++
++#include "test.h"
++
++using namespace libcamera;
++
++namespace {
++std::set<EGLImageKHR> images;
++std::set<EGLContext> contexts;
++EGLContext currentContext = EGL_NO_CONTEXT;
++unsigned int createdImages;
++unsigned int destroyedImages;
++unsigned int draws;
++unsigned int finishes;
++bool drawingError;
++bool failImport;
++bool badDestroy;
++GLenum pendingError;
++uintptr_t nextHandle = 1;
++
++EGLImageKHR createImage(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *)
++{
++	if (failImport)
++		return EGL_NO_IMAGE_KHR;
++	auto image = reinterpret_cast<EGLImageKHR>(nextHandle++);
++	images.insert(image);
++	++createdImages;
++	return image;
++}
++EGLBoolean destroyImage(EGLDisplay, EGLImageKHR image)
++{
++	if (images.erase(image) != 1)
++		badDestroy = true;
++	++destroyedImages;
++	return EGL_TRUE;
++}
++void imageTarget(GLenum, GLeglImageOES)
++{
++}
++const GLubyte *version(GLenum)
++{
++	return reinterpret_cast<const GLubyte *>("test GLES");
++}
++} // namespace
++
++/* GL commands without a context are harmless no-ops in GLVND. Override only
++ * calls that produce values, import resources, or provide observable effects. */
++extern "C" {
++EGLBoolean eglBindAPI(EGLenum)
++{
++	return EGL_TRUE;
++}
++EGLDisplay eglGetPlatformDisplay(EGLenum, void *, const EGLAttrib *)
++{
++	return reinterpret_cast<EGLDisplay>(1);
++}
++EGLBoolean eglInitialize(EGLDisplay, EGLint *, EGLint *)
++{
++	return EGL_TRUE;
++}
++const char *eglQueryString(EGLDisplay, EGLint)
++{
++	return "test EGL";
++}
++EGLBoolean eglChooseConfig(EGLDisplay, const EGLint *, EGLConfig *config, EGLint, EGLint *count)
++{
++	*config = reinterpret_cast<EGLConfig>(1);
++	*count = 1;
++	return EGL_TRUE;
++}
++EGLContext eglCreateContext(EGLDisplay, EGLConfig, EGLContext, const EGLint *)
++{
++	auto context = reinterpret_cast<EGLContext>(nextHandle++);
++	contexts.insert(context);
++	return context;
++}
++EGLBoolean eglMakeCurrent(EGLDisplay, EGLSurface, EGLSurface, EGLContext context)
++{
++	currentContext = context;
++	return EGL_TRUE;
++}
++EGLContext eglGetCurrentContext()
++{
++	return currentContext;
++}
++EGLBoolean eglDestroyContext(EGLDisplay, EGLContext context)
++{
++	if (contexts.erase(context) != 1 || currentContext == context)
++		badDestroy = true;
++	return EGL_TRUE;
++}
++EGLBoolean eglDestroySurface(EGLDisplay, EGLSurface)
++{
++	return EGL_TRUE;
++}
++EGLBoolean eglDestroyImage(EGLDisplay display, EGLImage image)
++{
++	return destroyImage(display, image);
++}
++__eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name)
++{
++	if (!strcmp(name, "eglCreateImageKHR"))
++		return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(createImage);
++	if (!strcmp(name, "eglDestroyImageKHR"))
++		return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(destroyImage);
++	if (!strcmp(name, "glEGLImageTargetTexture2DOES"))
++		return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(imageTarget);
++	if (!strcmp(name, "glGetString"))
++		return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(version);
++	return nullptr;
++}
++GLuint glCreateShader(GLenum)
++{
++	return 1;
++}
++GLuint glCreateProgram()
++{
++	return 1;
++}
++void glGetShaderiv(GLuint, GLenum name, GLint *value)
++{
++	*value = name == GL_COMPILE_STATUS ? GL_TRUE : 0;
++}
++void glGetProgramiv(GLuint, GLenum, GLint *value)
++{
++	*value = GL_TRUE;
++}
++void glGetIntegerv(GLenum, GLint *value)
++{
++	*value = 16;
++}
++GLenum glGetError()
++{
++	return std::exchange(pendingError, GL_NO_ERROR);
++}
++GLenum glCheckFramebufferStatus(GLenum)
++{
++	return GL_FRAMEBUFFER_COMPLETE;
++}
++void glDrawArrays(GLenum, GLint, GLsizei)
++{
++	++draws;
++	if (drawingError)
++		pendingError = GL_INVALID_OPERATION;
++}
++void glFinish()
++{
++	++finishes;
++}
++}
++
++#define CHECK(condition)                                                                                     \
++	do {                                                                                                 \
++		if (!(condition)) {                                                                          \
++			std::cerr << __LINE__ << ": " << #condition << " (created "                          \
++				  << createdImages << ", destroyed " << destroyedImages << ")" << std::endl; \
++			return TestFail;                                                                     \
++		}                                                                                            \
++	} while (0)
++
++class EglResourcesTest : public Test
++{
++protected:
++	int run() override
++	{
++		GlobalConfiguration configuration;
++		auto stats = std::make_unique<SwStatsCpu>(configuration, true);
++		CHECK(stats->isValid());
++		DebayerEGL debayer(std::move(stats), configuration);
++		StreamConfiguration input;
++		input.pixelFormat = formats::SBGGR8;
++		input.size = { 64, 32 };
++		input.stride = 64;
++		StreamConfiguration output;
++		output.pixelFormat = formats::XRGB8888;
++		output.size = { 60, 32 };
++		std::tie(output.stride, output.frameSize) =
++			debayer.strideAndFrameSize(output.pixelFormat, output.size);
++		CHECK(debayer.configure(input, { output }, false) == 0);
++		SharedFD inputFd(MemFd::create("egl-test-input", 64 * 32));
++		SharedFD outputFd(MemFd::create("egl-test-output", output.frameSize));
++		CHECK(inputFd.isValid() && outputFd.isValid());
++		std::vector<uint8_t> pixels(64 * 32, 128);
++		CHECK(pwrite(inputFd.get(), pixels.data(), pixels.size(), 0) == static_cast<ssize_t>(pixels.size()));
++		const std::array<FrameBuffer::Plane, 1> inputPlanes = { { { inputFd, 0, 64 * 32 } } };
++		const std::array<FrameBuffer::Plane, 1> outputPlanes = { { { outputFd, 0, output.frameSize } } };
++		FrameBuffer in(inputPlanes), out(outputPlanes);
++		DebayerParams params{};
++
++		for (unsigned int cycle = 0; cycle < 3; ++cycle) {
++			CHECK(debayer.start() == 0);
++			for (unsigned int frame = 0; frame < 4; ++frame) {
++				debayer.process(frame, &in, &out, params);
++				CHECK(images.empty());
++				CHECK(!badDestroy);
++			}
++			debayer.stop();
++			CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
++		}
++		CHECK(createdImages == 12 && destroyedImages == 12);
++		CHECK(draws == 12 && finishes == 12);
++		CHECK(debayer.start() == 0);
++		drawingError = true;
++		debayer.process(12, &in, &out, params);
++		CHECK(images.empty() && !badDestroy);
++		CHECK(createdImages == 13 && destroyedImages == 13);
++		CHECK(draws == 13 && finishes == 12);
++		drawingError = false;
++		failImport = true;
++		debayer.process(13, &in, &out, params);
++		CHECK(images.empty() && !badDestroy);
++		CHECK(createdImages == 13 && destroyedImages == 13);
++		CHECK(draws == 13 && finishes == 12);
++		CHECK(out.metadata().status == FrameMetadata::FrameError);
++		debayer.stop();
++		CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
++		debayer.stop();
++		CHECK(contexts.empty() && !badDestroy);
++		std::cout << "EGL images released across frames, restarts and drawing errors" << std::endl;
++		return TestPass;
++	}
++};
++
++TEST_REGISTER(EglResourcesTest)
+diff --git a/test/meson.build b/test/meson.build
+index f9ef8b5..43b14c9 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -78,6 +78,10 @@ internal_tests = [
+     {'name': 'yaml-parser', 'sources': ['yaml-parser.cpp']},
+ ]
+ 
++if softisp_enabled and gles_headless_enabled
++    internal_tests += [{'name': 'egl-resources', 'sources': ['egl-resources.cpp'], 'dependencies': [libegl, libglesv2]}]
++endif
++
+ if softisp_enabled
+     internal_tests += [{'name': 'debayer_crop', 'sources': ['debayer_crop.cpp']}]
+     internal_tests += [{'name': 'debayer_geometry', 'sources': ['debayer_geometry.cpp']}]
+-- 
+2.55.0
+

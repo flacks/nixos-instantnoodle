@@ -1,0 +1,326 @@
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -85,6 +85,7 @@
+     MMModemLocationSource           enabled_sources;
+     QmiClient                      *pds_client;
+     gulong                          pds_location_event_report_indication_id;
++    gboolean                        loc_application_client;
+     QmiClient                      *loc_client;
+     gulong                          loc_location_nmea_indication_id;
+     gchar                         **loc_assistance_data_servers;
+@@ -165,6 +166,14 @@
+     return priv;
+ }
+ 
++/* Qualcomm application-framework location clients must identify themselves
++ * before requesting a session. Other modem plugins retain their sequence. */
++void
++mm_shared_qmi_set_location_application_client (MMSharedQmi *self)
++{
++    get_private (self)->loc_application_client = TRUE;
++}
++
+ /*****************************************************************************/
+ /* Register in network (3GPP interface) */
+ 
+@@ -5591,6 +5600,113 @@
+     qmi_message_pds_set_auto_tracking_state_input_unref (input);
+ }
+ 
++/* LOC session startup */
++typedef struct {
++    GError   *error;
++    gboolean stopped;
++} LocStartFailure;
++
++static void
++loc_start_failure_free (LocStartFailure *ctx)
++{
++    g_clear_error (&ctx->error);
++    g_free (ctx);
++}
++
++static void
++loc_clear_client (GTask *task)
++{
++    Private *priv = get_private (g_task_get_source_object (task));
++
++    if (priv->loc_location_nmea_indication_id) {
++        g_signal_handler_disconnect (priv->loc_client, priv->loc_location_nmea_indication_id);
++        priv->loc_location_nmea_indication_id = 0;
++    }
++    g_clear_object (&priv->loc_client);
++}
++
++static void
++loc_failed_start_unregister_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    LocStartFailure *ctx = g_task_get_task_data (task);
++    QmiMessageLocRegisterEventsOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_register_events_finish (client, res, &error);
++    if (!output || !qmi_message_loc_register_events_output_get_result (output, &error)) {
++        g_prefix_error (&ctx->error, "Event cleanup failed (%s); ", error->message);
++        g_clear_error (&error);
++    }
++    if (output)
++        qmi_message_loc_register_events_output_unref (output);
++
++    /* Keep the client if Stop was ambiguous, so a later attempt can retry it. */
++    if (ctx->stopped)
++        loc_clear_client (task);
++    g_task_return_error (task, g_steal_pointer (&ctx->error));
++    g_object_unref (task);
++}
++
++static void
++loc_failed_start_unregister (QmiClientLoc *client, GTask *task)
++{
++    QmiMessageLocRegisterEventsInput *input;
++
++    input = qmi_message_loc_register_events_input_new ();
++    qmi_message_loc_register_events_input_set_event_registration_mask (input, 0, NULL);
++    qmi_message_loc_register_events_input_set_client_type (input, QMI_LOC_CLIENT_TYPE_AFW, NULL);
++    qmi_client_loc_register_events (client, input, 5, NULL,
++                                    (GAsyncReadyCallback) loc_failed_start_unregister_ready, task);
++    qmi_message_loc_register_events_input_unref (input);
++}
++
++static void
++loc_failed_start_stop_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    LocStartFailure *ctx = g_task_get_task_data (task);
++    QmiMessageLocStopOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_stop_finish (client, res, &error);
++    ctx->stopped = output && qmi_message_loc_stop_output_get_result (output, &error);
++    if (!ctx->stopped) {
++        g_prefix_error (&ctx->error, "Session cleanup failed (%s); ", error->message);
++        g_clear_error (&error);
++    }
++    if (output)
++        qmi_message_loc_stop_output_unref (output);
++    loc_failed_start_unregister (client, task);
++}
++
++static void
++loc_start_failed (QmiClientLoc *client, GTask *task, GError *error, gboolean ambiguous_start)
++{
++    LocStartFailure *ctx;
++
++    if (!get_private (g_task_get_source_object (task))->loc_application_client) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    ctx = g_new0 (LocStartFailure, 1);
++    ctx->error = error;
++    ctx->stopped = !ambiguous_start;
++    g_task_set_task_data (task, ctx, (GDestroyNotify) loc_start_failure_free);
++    if (ambiguous_start) {
++        QmiMessageLocStopInput *input;
++
++        input = qmi_message_loc_stop_input_new ();
++        qmi_message_loc_stop_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
++        qmi_client_loc_stop (client, input, 5, NULL,
++                             (GAsyncReadyCallback) loc_failed_start_stop_ready, task);
++        qmi_message_loc_stop_input_unref (input);
++    } else
++        loc_failed_start_unregister (client, task);
++}
++
++static void loc_start_engine (QmiClientLoc *client, GTask *task);
++
+ static void
+ loc_register_events_ready (QmiClientLoc *client,
+                            GAsyncResult *res,
+@@ -5604,15 +5720,13 @@
+    output = qmi_client_loc_register_events_finish (client, res, &error);
+    if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
++        loc_start_failed (client, task, error, FALSE);
+         return;
+    }
+ 
+     if (!qmi_message_loc_register_events_output_get_result (output, &error)) {
+-        g_prefix_error (&error, "Couldn't not register tracking events: ");
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
++        g_prefix_error (&error, "Couldn't register tracking events: ");
++        loc_start_failed (client, task, error, FALSE);
+         qmi_message_loc_register_events_output_unref (output);
+         return;
+     }
+@@ -5631,6 +5745,11 @@
+                           G_CALLBACK (loc_location_nmea_indication_cb),
+                           self);
+ 
++    if (priv->loc_application_client) {
++        loc_start_engine (client, task);
++        return;
++    }
++
+     g_task_return_boolean (task, TRUE);
+     g_object_unref (task);
+ }
+@@ -5647,20 +5766,24 @@
+     output = qmi_client_loc_start_finish (client, res, &error);
+     if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
++        loc_start_failed (client, task, error, TRUE);
+         return;
+     }
+ 
+     if (!qmi_message_loc_start_output_get_result (output, &error)) {
+         g_prefix_error (&error, "Couldn't start GPS engine: ");
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
++        loc_start_failed (client, task, error, FALSE);
+         qmi_message_loc_start_output_unref (output);
+         return;
+     }
+ 
+     qmi_message_loc_start_output_unref (output);
++
++    if (get_private (g_task_get_source_object (task))->loc_application_client) {
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
+ 
+     input = qmi_message_loc_register_events_input_new ();
+     qmi_message_loc_register_events_input_set_event_registration_mask (
+@@ -5675,6 +5798,59 @@
+ }
+ 
+ static void
++loc_start_engine (QmiClientLoc *client, GTask *task)
++{
++    QmiMessageLocStartInput *input;
++
++    input = qmi_message_loc_start_input_new ();
++    qmi_message_loc_start_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
++    qmi_message_loc_start_input_set_intermediate_report_state (input, QMI_LOC_INTERMEDIATE_REPORT_STATE_DISABLE, NULL);
++    qmi_message_loc_start_input_set_minimum_interval_between_position_reports (input, 1000, NULL);
++    qmi_message_loc_start_input_set_fix_recurrence_type (input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
++    qmi_client_loc_start (QMI_CLIENT_LOC (client),
++                          input,
++                          10,
++                          NULL,
++                          (GAsyncReadyCallback) loc_start_ready,
++                          task);
++    qmi_message_loc_start_input_unref (input);
++}
++
++static void
++loc_register_for_start (QmiClientLoc *client, GTask *task)
++{
++    QmiMessageLocRegisterEventsInput *input;
++
++    input = qmi_message_loc_register_events_input_new ();
++    qmi_message_loc_register_events_input_set_event_registration_mask (
++        input, QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA, NULL);
++    qmi_message_loc_register_events_input_set_client_type (
++        input, QMI_LOC_CLIENT_TYPE_AFW, NULL);
++    qmi_client_loc_register_events (client, input, 10, NULL,
++                                    (GAsyncReadyCallback) loc_register_events_ready, task);
++    qmi_message_loc_register_events_input_unref (input);
++}
++
++static void
++loc_recover_start_stop_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
++{
++    QmiMessageLocStopOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_loc_stop_finish (client, res, &error);
++    if (!output || !qmi_message_loc_stop_output_get_result (output, &error)) {
++        g_prefix_error (&error, "Couldn't clean up previous GPS session: ");
++        g_task_return_error (task, error);
++        g_object_unref (task);
++    } else {
++        loc_clear_client (task);
++        loc_register_for_start (client, task);
++    }
++    if (output)
++        qmi_message_loc_stop_output_unref (output);
++}
++
++static void
+ start_gps_engine (MMSharedQmi         *self,
+                   GAsyncReadyCallback  callback,
+                   gpointer             user_data)
+@@ -5711,20 +5887,23 @@
+                                         MM_PORT_QMI_FLAG_DEFAULT,
+                                         NULL);
+     if (client) {
+-        QmiMessageLocStartInput *input;
+-
+-        input = qmi_message_loc_start_input_new ();
+-        qmi_message_loc_start_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
+-        qmi_message_loc_start_input_set_intermediate_report_state (input, QMI_LOC_INTERMEDIATE_REPORT_STATE_DISABLE, NULL);
+-        qmi_message_loc_start_input_set_minimum_interval_between_position_reports (input, 1000, NULL);
+-        qmi_message_loc_start_input_set_fix_recurrence_type (input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
+-        qmi_client_loc_start (QMI_CLIENT_LOC (client),
+-                              input,
+-                              10,
+-                              NULL,
+-                              (GAsyncReadyCallback) loc_start_ready,
+-                              task);
+-        qmi_message_loc_start_input_unref (input);
++        if (get_private (self)->loc_application_client) {
++            Private *priv = get_private (self);
++
++            if (priv->loc_client) {
++                QmiMessageLocStopInput *input;
++
++                /* A previous transport failure may have left this session
++                 * running. Confirm Stop before registering/starting again. */
++                input = qmi_message_loc_stop_input_new ();
++                qmi_message_loc_stop_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
++                qmi_client_loc_stop (QMI_CLIENT_LOC (priv->loc_client), input, 5, NULL,
++                                     (GAsyncReadyCallback) loc_recover_start_stop_ready, task);
++                qmi_message_loc_stop_input_unref (input);
++            } else
++                loc_register_for_start (QMI_CLIENT_LOC (client), task);
++        } else
++            loc_start_engine (QMI_CLIENT_LOC (client), task);
+         return;
+     }
+ 
+--- a/src/mm-shared-qmi.h
++++ b/src/mm-shared-qmi.h
+@@ -63,6 +63,8 @@
+                                         GAsyncReadyCallback   callback,
+                                         gpointer              user_data);
+ 
++void mm_shared_qmi_set_location_application_client (MMSharedQmi *self);
++
+ /* Shared QMI 3GPP operations */
+ 
+ void     mm_shared_qmi_3gpp_register_in_network        (MMIfaceModem3gpp               *self,
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -24,6 +24,7 @@
+ #include "ModemManager.h"
+ #include "mm-log.h"
+ #include "mm-iface-modem.h"
++#include "mm-shared-qmi.h"
+ #include "mm-broadband-modem-qmi-qcom-soc.h"
+ 
+ G_DEFINE_TYPE (MMBroadbandModemQmiQcomSoc, mm_broadband_modem_qmi_qcom_soc, MM_TYPE_BROADBAND_MODEM_QMI)
+@@ -167,6 +168,7 @@
+ static void
+ mm_broadband_modem_qmi_qcom_soc_init (MMBroadbandModemQmiQcomSoc *self)
+ {
++    mm_shared_qmi_set_location_application_client (MM_SHARED_QMI (self));
+ }
+ 
+ static void

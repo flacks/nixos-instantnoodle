@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.mobian-project.CallAudio" path="/org/mobian-project/callaudio/">
+    <key name="call-volume" type="u">
+      <range min="0" max="2147483647"/>
+      <default>16384</default>
+      <summary>Remembered call output volume</summary>
+      <description>
+        The last volume chosen during a call, in PulseAudio volume units.
+        65536 is 100 percent. The initial default is 25 percent. Ringtone
+        attenuation and the restored media volume do not change this setting.
+      </description>
+    </key>
+  </schema>
+</schemalist>

@@ -1,0 +1,69 @@
+Subject: [PATCH] mm: bind proxy and call signals to their owners
+
+Calls and MM proxies can outlive a removed origin or application-side call.
+Disconnect callbacks when the target is disposed and when a call is removed
+from its origin. Otherwise late state changes dereference a freed target,
+which can abort Calls during incoming-call handling.
+
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -390,6 +390,7 @@
+ 
+   for (GList *node = paths; node != NULL; node = node->next) {
+     g_hash_table_steal_extended (self->calls, node->data, NULL, &call);
++    g_signal_handlers_disconnect_by_data (call, self);
+     g_signal_emit_by_name (self, "call-removed",
+                            CALLS_CALL (call), reason);
+     g_object_unref (call);
+@@ -470,9 +471,8 @@
+ 
+   call = calls_mm_call_new (mm_call);
+ 
+-  g_signal_connect (call, "notify::state",
+-                    G_CALLBACK (call_state_changed_cb),
+-                    self);
++  g_signal_connect_object (call, "notify::state",
++                           G_CALLBACK (call_state_changed_cb), self, 0);
+ 
+   path = mm_call_dup_path (mm_call);
+   g_hash_table_insert (self->calls, path, call);
+@@ -598,6 +598,7 @@
+     return;
+   }
+ 
++  g_signal_handlers_disconnect_by_data (call, self);
+   mm_reason = calls_mm_call_get_disconnect_reason (CALLS_MM_CALL (call));
+   g_signal_emit_by_name (self,
+                          "call-removed",
+@@ -992,10 +993,10 @@
+                                      call_waiting_query_cb,
+                                      g_object_ref (self));
+ 
+-  g_signal_connect (self->voice, "call-added",
+-                    G_CALLBACK (call_added_cb), self);
+-  g_signal_connect (self->voice, "call-deleted",
+-                    G_CALLBACK (call_deleted_cb), self);
++  g_signal_connect_object (self->voice, "call-added",
++                           G_CALLBACK (call_added_cb), self, 0);
++  g_signal_connect_object (self->voice, "call-deleted",
++                           G_CALLBACK (call_deleted_cb), self, 0);
+ 
+   mm_modem_voice_list_calls (self->voice,
+                              NULL,
+--- a/plugins/provider/mm/calls-mm-call.c
++++ b/plugins/provider/mm/calls-mm-call.c
+@@ -299,10 +299,10 @@
+   const char *path;
+   gboolean outgoing;
+ 
+-  g_signal_connect_swapped (gdbus_call, "notify::number",
+-                            G_CALLBACK (notify_id_cb), self);
+-  g_signal_connect_swapped (gdbus_call, "state-changed",
+-                            G_CALLBACK (state_changed_cb), self);
++  g_signal_connect_object (gdbus_call, "notify::number",
++                           G_CALLBACK (notify_id_cb), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (gdbus_call, "state-changed",
++                           G_CALLBACK (state_changed_cb), self, G_CONNECT_SWAPPED);
+ 
+   number = mm_call_get_number (self->mm_call);
+   notify_id_cb (self, number);

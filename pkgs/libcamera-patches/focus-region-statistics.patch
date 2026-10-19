@@ -1,0 +1,627 @@
+From a34d715a0c9bc8902e0d2c5d6d1205470a8a4a65 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 15:55:36 -0400
+Subject: [PATCH] software_isp: measure autofocus within a selected region
+
+Keep focus statistics separate from colour sums and the exposure histogram.
+Carry the applied region generation alongside the measured score so an IPA
+can reject statistics from an earlier target. Preserve full-frame metering
+when no window is selected, including its normalized sharpness scale.
+
+Handle packed Bayer coordinates and cropped CPU line pointers explicitly.
+EGL statistics read the original buffer, so retain the input crop origin.
+Cover region selection, unchanged colour statistics, empty/clipped regions,
+generation changes and crop-coordinate equivalence with synthetic frames.
+---
+ .../internal/software_isp/debayer_params.h    |   3 +
+ .../internal/software_isp/meson.build         |   1 +
+ .../internal/software_isp/swfocusstats.h      |  82 +++++++++
+ .../internal/software_isp/swisp_stats.h       |   4 +
+ .../internal/software_isp/swstats_cpu.h       |  10 +-
+ src/libcamera/software_isp/debayer_cpu.cpp    |   3 +-
+ src/libcamera/software_isp/debayer_egl.cpp    |   9 +-
+ src/libcamera/software_isp/swstats_cpu.cpp    |  92 +++++-----
+ test/meson.build                              |   4 +
+ test/swfocusstats.cpp                         | 163 ++++++++++++++++++
+ 10 files changed, 311 insertions(+), 60 deletions(-)
+ create mode 100644 include/libcamera/internal/software_isp/swfocusstats.h
+ create mode 100644 test/swfocusstats.cpp
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 1c0412d..abec0d2 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ 
+ #include "libcamera/internal/matrix.h"
++#include "libcamera/internal/software_isp/swfocusstats.h"
+ #include "libcamera/internal/vector.h"
+ 
+ namespace libcamera {
+@@ -23,6 +24,8 @@ struct DebayerParams {
+ 	float gamma;
+ 	float contrastExp;
+ 	RGB<float> gains;
++	/* Focus window in input-buffer coordinates, before the debayer crop. */
++	SwIspFocusRegion focus;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/meson.build b/include/libcamera/internal/software_isp/meson.build
+index df7c3b9..689b92d 100644
+--- a/include/libcamera/internal/software_isp/meson.build
++++ b/include/libcamera/internal/software_isp/meson.build
+@@ -4,6 +4,7 @@ libcamera_internal_headers += files([
+     'benchmark.h',
+     'debayer_params.h',
+     'software_isp.h',
++    'swfocusstats.h',
+     'swisp_stats.h',
+     'swstats_cpu.h',
+ ])
+diff --git a/include/libcamera/internal/software_isp/swfocusstats.h b/include/libcamera/internal/software_isp/swfocusstats.h
+new file mode 100644
+index 0000000..effbb7d
+--- /dev/null
++++ b/include/libcamera/internal/software_isp/swfocusstats.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Spatial focus statistics, independent of exposure and colour statistics. */
++
++#pragma once
++
++#include <algorithm>
++#include <stdint.h>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++struct SwIspFocusRegion {
++	Rectangle window;
++	uint64_t generation = 0;
++	bool useWindow = false;
++};
++
++class SwFocusStats
++{
++public:
++	void startFrame(const SwIspFocusRegion &region, const Rectangle &bounds,
++			const Point &inputOrigin)
++	{
++		const Rectangle &window = region.useWindow ? region.window : bounds;
++		/* Avoid signed/unsigned overflow when clipping application windows. */
++		const int64_t x = int64_t(window.x) - (region.useWindow ? inputOrigin.x : 0);
++		const int64_t y = int64_t(window.y) - (region.useWindow ? inputOrigin.y : 0);
++		left_ = std::max<int64_t>(x, bounds.x);
++		top_ = std::max<int64_t>(y, bounds.y);
++		right_ = std::min(x + window.width,
++				  int64_t(bounds.x) + bounds.width);
++		bottom_ = std::min(y + window.height,
++				   int64_t(bounds.y) + bounds.height);
++		sum_ = samples_ = edges_ = edgeCount_ = 0;
++		havePrevious_ = false;
++		lineSelected_ = false;
++	}
++
++	void startLine(unsigned int y)
++	{
++		/* Each green sample represents a complete 2 × 2 Bayer block. */
++		lineSelected_ = int64_t(y) >= top_ && int64_t(y) + 1 < bottom_;
++		havePrevious_ = false;
++	}
++
++	void addSample(unsigned int x, uint32_t green)
++	{
++		if (!lineSelected_ || int64_t(x) < left_ || int64_t(x) + 1 >= right_) {
++			havePrevious_ = false;
++			return;
++		}
++		sum_ += green;
++		++samples_;
++		if (havePrevious_) {
++			const int64_t delta = int64_t(green) - previous_;
++			edges_ += delta * delta;
++			++edgeCount_;
++		}
++		previous_ = green;
++		havePrevious_ = true;
++	}
++
++	bool valid() const { return edgeCount_ != 0; }
++
++	uint64_t sharpness() const
++	{
++		const long double green = sum_;
++		return green > 0 ? edges_ * static_cast<long double>(samples_) *
++					   1000000 / (green * green)
++				 : 0;
++	}
++
++private:
++	int64_t left_ = 0, top_ = 0, right_ = 0, bottom_ = 0;
++	uint64_t sum_ = 0, samples_ = 0, edges_ = 0, edgeCount_ = 0;
++	uint32_t previous_ = 0;
++	bool havePrevious_ = false;
++	bool lineSelected_ = false;
++};
++
++} /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index fcc51df..b994bbd 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -32,6 +32,10 @@ struct SwIspStats {
+ 	 *        may run more often than exposure and white-balance updates.
+ 	 */
+ 	bool focusValid;
++	/**
++	 * \brief Generation of the focus region actually used for these statistics
++	 */
++	uint64_t focusGeneration;
+ 	/**
+ 	 * \brief Sums of colour channels of all the sampled pixels
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 7058f05..0b6e747 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -21,6 +21,7 @@
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/shared_mem_object.h"
++#include "libcamera/internal/software_isp/swfocusstats.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+ #include "benchmark.h"
+@@ -53,9 +54,11 @@ public:
+ 
+ 	int configure(const StreamConfiguration &inputCfg);
+ 	void setWindow(const Rectangle &window);
+-	void startFrame(uint32_t frame);
++	void startFrame(uint32_t frame, const SwIspFocusRegion &focus = {},
++			const Point &inputOrigin = {});
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+-	void processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input);
++	void processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input,
++			  const SwIspFocusRegion &focus = {});
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[])
+ 	{
+@@ -66,6 +69,7 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		focusStats_.startLine(y);
+ 		(this->*stats0_)(src);
+ 	}
+ 
+@@ -78,6 +82,7 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
++		focusStats_.startLine(y);
+ 		(this->*stats2_)(src);
+ 	}
+ 
+@@ -118,6 +123,7 @@ private:
+ 
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	SwIspStats stats_;
++	SwFocusStats focusStats_;
+ 	const bool focusStatistics_;
+ 	Benchmark bench_;
+ };
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index e52ee39..5a88518 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -862,7 +862,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		return;
+ 	}
+ 
+-	stats_->startFrame(frame);
++	/* Line statistics see coordinates relative to the debayer crop. */
++	stats_->startFrame(frame, params.focus, window_.topLeft());
+ 
+ 	if (inputConfig_.patternSize.height == 2)
+ 		process2(frame, in.planes()[0].data(), out.planes()[0].data());
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 4d0caa6..be111cc 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -340,11 +340,8 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
+ 
+-	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
+-	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	/* Statistics read the original input buffer, before the EGL crop. */
++	stats_->setWindow(window_);
+ 
+ 	return 0;
+ }
+@@ -563,7 +560,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+ 
+ 	/* Calculate stats for the whole frame */
+-	stats_->processFrame(frame, 0, input);
++	stats_->processFrame(frame, 0, input, params.focus);
+ 	dmaSyncers.clear();
+ 
+ 	outputBufferReady.emit(output);
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index d8e08ed..c84a138 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -167,38 +167,29 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+-#define SWSTATS_START_LINE_STATS(pixel_t)                                               \
+-	pixel_t r, g, g2, b;                                                            \
+-	uint64_t yVal;                                                                  \
+-                                                                                        \
+-	uint64_t sumR = 0;                                                              \
+-	uint64_t sumG = 0;                                                              \
+-	uint64_t sumB = 0;                                                              \
+-	uint64_t edges = 0;                                                             \
+-	pixel_t previousG = 0;                                                          \
+-	bool havePrevious = false;
+-
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                              \
+-	sumR += r;                                                                      \
+-	sumG += g;                                                                      \
+-	sumB += b;                                                                      \
+-                                                                                        \
+-	yVal = r * kRedYMul;                                                            \
+-	yVal += g * kGreenYMul;                                                         \
+-	yVal += b * kBlueYMul;                                                          \
+-	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;  \
+-	if (havePrevious) {                                                             \
+-		const int64_t delta = static_cast<int64_t>(g) - previousG;              \
+-		edges += static_cast<uint64_t>(delta * delta);                          \
+-	}                                                                               \
+-	previousG = g;                                                                  \
+-	havePrevious = true;
+-
+-#define SWSTATS_FINISH_LINE_STATS()                                                     \
+-	stats_.sum_.r() += sumR;                                                        \
+-	stats_.sum_.g() += sumG;                                                        \
+-	stats_.sum_.b() += sumB;                                                        \
+-	stats_.sharpness += edges;
++#define SWSTATS_START_LINE_STATS(pixel_t) \
++	pixel_t r, g, g2, b;              \
++	uint64_t yVal;                    \
++                                          \
++	uint64_t sumR = 0;                \
++	uint64_t sumG = 0;                \
++	uint64_t sumB = 0;
++
++#define SWSTATS_ACCUMULATE_LINE_STATS(div, pixelX)                                     \
++	sumR += r;                                                                     \
++	sumG += g;                                                                     \
++	sumB += b;                                                                     \
++                                                                                       \
++	yVal = r * kRedYMul;                                                           \
++	yVal += g * kGreenYMul;                                                        \
++	yVal += b * kBlueYMul;                                                         \
++	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++	focusStats_.addSample(window_.x + (pixelX), g);
++
++#define SWSTATS_FINISH_LINE_STATS() \
++	stats_.sum_.r() += sumR;    \
++	stats_.sum_.g() += sumG;    \
++	stats_.sum_.b() += sumB;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[])
+ {
+@@ -219,7 +210,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[])
+ 
+ 		g = (g + g2) / 2;
+ 
+-		SWSTATS_ACCUMULATE_LINE_STATS(1)
++		SWSTATS_ACCUMULATE_LINE_STATS(1, x)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
+@@ -245,7 +236,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[])
+ 		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 4 for 10 -> 8 bpp value */
+-		SWSTATS_ACCUMULATE_LINE_STATS(4)
++		SWSTATS_ACCUMULATE_LINE_STATS(4, x)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
+@@ -271,7 +262,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[])
+ 		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 16 for 12 -> 8 bpp value */
+-		SWSTATS_ACCUMULATE_LINE_STATS(16)
++		SWSTATS_ACCUMULATE_LINE_STATS(16, x)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
+@@ -297,7 +288,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[])
+ 		r = src1[x + 1];
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+-		SWSTATS_ACCUMULATE_LINE_STATS(1)
++		SWSTATS_ACCUMULATE_LINE_STATS(1, x / 5 * 4)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
+@@ -323,7 +314,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[])
+ 		g2 = src1[x + 1];
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+-		SWSTATS_ACCUMULATE_LINE_STATS(1)
++		SWSTATS_ACCUMULATE_LINE_STATS(1, x / 5 * 4)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
+@@ -332,10 +323,13 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[])
+ /**
+  * \brief Reset state to start statistics gathering for a new frame
+  * \param[in] frame The frame number
++ * \param[in] focus Focus region in input-buffer coordinates
++ * \param[in] inputOrigin Input-buffer origin of the line pointers
+  *
+  * This may only be called after a successful setWindow() call.
+  */
+-void SwStatsCpu::startFrame(uint32_t frame)
++void SwStatsCpu::startFrame(uint32_t frame, const SwIspFocusRegion &focus,
++			    const Point &inputOrigin)
+ {
+ 	if (!focusStatistics_ && frame % kStatPerNumFrames)
+ 		return;
+@@ -345,7 +339,8 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 
+ 	stats_.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 	stats_.yHistogram.fill(0);
+-	stats_.sharpness = 0;
++	focusStats_.startFrame(focus, window_, inputOrigin);
++	stats_.focusGeneration = focus.generation;
+ }
+ 
+ /**
+@@ -358,17 +353,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
+ 	stats_.valid = frame % kStatPerNumFrames == 0;
+-	stats_.focusValid = focusStatistics_ || stats_.valid;
++	stats_.focusValid = (focusStatistics_ || stats_.valid) && focusStats_.valid();
++	stats_.sharpness = stats_.focusValid ? focusStats_.sharpness() : 0;
+ 	*sharedStats_ = stats_;
+-	if (stats_.focusValid) {
+-		uint64_t samples = 0;
+-		for (uint32_t count : stats_.yHistogram)
+-			samples += count;
+-		const long double green = stats_.sum_.g();
+-		sharedStats_->sharpness = green > 0
+-			? stats_.sharpness * static_cast<long double>(samples) * 1000000 /
+-			  (green * green) : 0;
+-	}
+ 	statsReady.emit(frame, bufferId);
+ }
+ 
+@@ -526,6 +513,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
++		focusStats_.startLine(window_.y + y);
+ 		(this->*stats0_)(linePointers);
+ 		src += stride_ * 2;
+ 	}
+@@ -536,10 +524,12 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+  * \param[in] frame The frame number
+  * \param[in] bufferId ID of the statistics buffer
+  * \param[in] input The frame to process
++ * \param[in] focus Focus region in input-buffer coordinates
+  *
+  * This may only be called after a successful setWindow() call.
+  */
+-void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input)
++void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input,
++			      const SwIspFocusRegion &focus)
+ {
+ 	if (!focusStatistics_ && frame % kStatPerNumFrames) {
+ 		finishFrame(frame, bufferId);
+@@ -547,7 +537,7 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *in
+ 	}
+ 
+ 	bench_.startFrame();
+-	startFrame(frame);
++	startFrame(frame, focus);
+ 
+ 	MappedFrameBuffer in(input, MappedFrameBuffer::MapFlag::Read);
+ 	if (!in.isValid()) {
+diff --git a/test/meson.build b/test/meson.build
+index 52f0436..54d01ed 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -78,6 +78,10 @@ internal_tests = [
+     {'name': 'yaml-parser', 'sources': ['yaml-parser.cpp']},
+ ]
+ 
++if softisp_enabled
++    internal_tests += [{'name': 'swfocusstats', 'sources': ['swfocusstats.cpp']}]
++endif
++
+ internal_non_parallel_tests = [
+     {'name': 'fence', 'sources': ['fence.cpp']},
+     {'name': 'mapped-buffer', 'sources': ['mapped-buffer.cpp']},
+diff --git a/test/swfocusstats.cpp b/test/swfocusstats.cpp
+new file mode 100644
+index 0000000..5990b80
+--- /dev/null
++++ b/test/swfocusstats.cpp
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Spatial autofocus statistics without changing exposure metering. */
++
++#include <array>
++#include <iostream>
++#include <limits>
++#include <sys/mman.h>
++#include <tuple>
++#include <unistd.h>
++#include <vector>
++
++#include <libcamera/base/memfd.h>
++
++#include <libcamera/formats.h>
++#include <libcamera/framebuffer.h>
++#include <libcamera/stream.h>
++
++#include "libcamera/internal/global_configuration.h"
++#include "libcamera/internal/software_isp/swstats_cpu.h"
++
++#include "test.h"
++
++using namespace libcamera;
++
++#define CHECK(condition)                                                  \
++	if (!(condition)) {                                               \
++		std::cerr << __LINE__ << ": " << #condition << std::endl; \
++		return TestFail;                                          \
++	}
++
++class SwFocusStatsTest : public Test
++{
++protected:
++	int run() override
++	{
++		GlobalConfiguration configuration;
++		for (const auto &[format, depth, packed] : std::array{
++			     std::tuple{ formats::SBGGR8, 8U, false },
++			     std::tuple{ formats::SGRBG10, 10U, false },
++			     std::tuple{ formats::SRGGB12, 12U, false },
++			     std::tuple{ formats::SBGGR10_CSI2P, 10U, true },
++			     std::tuple{ formats::SGBRG10_CSI2P, 10U, true } }) {
++			SwStatsCpu stats(configuration, true);
++			CHECK(stats.isValid());
++			StreamConfiguration cfg;
++			cfg.pixelFormat = format;
++			cfg.size = { 64, 32 };
++			cfg.stride = packed ? 80 : depth == 8 ? 64
++							      : 128;
++			CHECK(stats.configure(cfg) == 0);
++			stats.setWindow(Rectangle(cfg.size));
++
++			std::vector<uint8_t> pixels(cfg.stride * cfg.size.height);
++			for (unsigned int y = 0; y < cfg.size.height; ++y) {
++				for (unsigned int x = 0; x < cfg.size.width; ++x) {
++					const uint8_t value = x < 32 && y < 16
++								      ? ((x / 4) % 2 ? 192 : 64)
++								      : 128;
++					const unsigned int offset = y * cfg.stride;
++					if (packed) {
++						pixels[offset + x / 4 * 5 + x % 4] = value;
++					} else if (depth == 8) {
++						pixels[offset + x] = value;
++					} else {
++						const uint16_t sample = value << (depth - 8);
++						pixels[offset + x * 2] = sample & 0xff;
++						pixels[offset + x * 2 + 1] = sample >> 8;
++					}
++				}
++			}
++
++			SharedFD fd(MemFd::create("focus-stats-test", pixels.size()));
++			CHECK(fd.isValid());
++			CHECK(pwrite(fd.get(), pixels.data(), pixels.size(), 0) ==
++			      static_cast<ssize_t>(pixels.size()));
++			const std::array<FrameBuffer::Plane, 1> planes = { {
++				{ fd, 0, static_cast<unsigned int>(pixels.size()) },
++			} };
++			FrameBuffer buffer(planes);
++			void *mapped = mmap(nullptr, sizeof(SwIspStats), PROT_READ,
++					    MAP_SHARED, stats.getStatsFD().get(), 0);
++			CHECK(mapped != MAP_FAILED);
++			const auto *result = static_cast<const SwIspStats *>(mapped);
++			stats.processFrame(0, 0, &buffer, {});
++			const SwIspStats baseline = *result;
++			CHECK(baseline.valid && baseline.focusValid);
++			CHECK(baseline.sharpness == 226562);
++
++			SwIspFocusRegion region{ { 0, 0, 32, 16 }, 41, true };
++			stats.processFrame(4, 0, &buffer, region);
++			CHECK(result->focusValid && result->sharpness > 100000);
++			CHECK(result->focusGeneration == 41);
++			CHECK(result->sum_ == baseline.sum_);
++			CHECK(result->yHistogram == baseline.yHistogram);
++
++			region.window = { 32, 0, 32, 16 };
++			region.generation = 42;
++			stats.processFrame(8, 0, &buffer, region);
++			CHECK(result->focusValid && result->sharpness == 0);
++			CHECK(result->focusGeneration == 42);
++			CHECK(result->sum_ == baseline.sum_);
++			CHECK(result->yHistogram == baseline.yHistogram);
++
++			region.window = { 0, 16, 32, 16 };
++			stats.processFrame(9, 0, &buffer, region);
++			CHECK(!result->valid && result->focusValid);
++			CHECK(result->sharpness == 0);
++
++			region.window = { 100, 100, 8, 8 };
++			stats.processFrame(12, 0, &buffer, region);
++			CHECK(!result->focusValid && result->sharpness == 0);
++			CHECK(result->sum_ == baseline.sum_);
++			CHECK(result->yHistogram == baseline.yHistogram);
++
++			region.window = { -16, -16, 48, 32 };
++			stats.processFrame(16, 0, &buffer, region);
++			CHECK(result->focusValid && result->sharpness > 100000);
++
++			region.useWindow = false;
++			region.generation = 43;
++			stats.processFrame(20, 0, &buffer, region);
++			CHECK(result->focusGeneration == 43);
++			CHECK(result->sharpness == baseline.sharpness);
++
++			region.useWindow = true;
++			region.window = { std::numeric_limits<int>::min(),
++					  std::numeric_limits<int>::min(),
++					  std::numeric_limits<unsigned int>::max(),
++					  std::numeric_limits<unsigned int>::max() };
++			stats.processFrame(24, 0, &buffer, region);
++			CHECK(result->sharpness == baseline.sharpness);
++
++			/* Match full-buffer statistics against cropped CPU line pointers. */
++			const Rectangle crop{ 8, 4, 48, 24 };
++			region.window = { 8, 4, 24, 12 };
++			region.generation = 44;
++			stats.setWindow(crop);
++			stats.processFrame(28, 0, &buffer, region);
++			const SwIspStats cropped = *result;
++			CHECK(cropped.focusValid && cropped.sharpness > 100000);
++			stats.setWindow(Rectangle(crop.size()));
++			stats.startFrame(32, region, crop.topLeft());
++			const unsigned int cropBytes = packed ? crop.x / 4 * 5
++							      : crop.x * (depth == 8 ? 1 : 2);
++			for (unsigned int y = 0; y < crop.height; y += 2) {
++				const uint8_t *line = pixels.data() +
++						      (crop.y + y) * cfg.stride + cropBytes;
++				const uint8_t *lines[] = { nullptr, line, line + cfg.stride };
++				stats.processLine0(32, y, lines);
++			}
++			stats.finishFrame(32, 0);
++			CHECK(result->focusGeneration == 44);
++			CHECK(result->focusValid);
++			CHECK(result->sharpness == cropped.sharpness);
++			CHECK(result->sum_ == cropped.sum_);
++			CHECK(result->yHistogram == cropped.yHistogram);
++			CHECK(munmap(mapped, sizeof(SwIspStats)) == 0);
++		}
++		return TestPass;
++	}
++};
++
++TEST_REGISTER(SwFocusStatsTest)

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc@0/cci@ac4f000/i2c-bus@0";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			rear_lens: lens@72 {
+				compatible = "onnn,lc898217xc";
+				reg = <0x72>;
+				vdd-supply = <&camera_base_vio>;
+				vana-supply = <&camera_base_rear_vaf>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc@0/cci@ac4f000/i2c-bus@0/camera@1a";
+		__overlay__ {
+			lens-focus = <&rear_lens>;
+		};
+	};
+};

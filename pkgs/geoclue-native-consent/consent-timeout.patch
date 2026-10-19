@@ -1,0 +1,58 @@
+Subject: [PATCH] Allow a bounded human response interval for location consent
+
+Use five minutes for the agent decision and ten seconds more for Client.Start,
+which can also wait five seconds for agent startup. Restore each proxy default
+immediately after submission so unrelated calls retain their existing bounds.
+
+--- a/src/gclue-service-client.c
++++ b/src/gclue-service-client.c
+@@ -440,6 +440,7 @@
+         GClueConfig *config;
+         GClueAppPerm app_perm;
+         guint32 uid;
++        gint previous_timeout;
+ 
+         uid = gclue_client_info_get_user_id (priv->client_info);
+         max_accuracy = gclue_agent_get_max_accuracy_level (priv->agent_proxy);
+@@ -470,12 +471,16 @@
+                 return;
+         }
+ 
++        /* Give a person time to unlock the screen and answer the prompt. */
++        previous_timeout = g_dbus_proxy_get_default_timeout (G_DBUS_PROXY (priv->agent_proxy));
++        g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (priv->agent_proxy), 300000);
+         gclue_agent_call_authorize_app (priv->agent_proxy,
+                                         data->desktop_id,
+                                         data->accuracy_level,
+                                         NULL,
+                                         on_authorize_app_ready,
+                                         data);
++        g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (priv->agent_proxy), previous_timeout);
+ }
+ 
+ static gboolean
+--- a/libgeoclue/gclue-simple.c
++++ b/libgeoclue/gclue-simple.c
+@@ -385,6 +385,7 @@
+         GClueSimple *simple = g_task_get_source_object (task);
+         GClueSimplePrivate *priv = simple->priv;
+         g_autoptr (GError) error = NULL;
++        gint previous_timeout;
+ 
+         priv->client = gclue_client_proxy_create_full_finish (res, &error);
+         if (error != NULL) {
+@@ -409,10 +410,14 @@
+                                  simple,
+                                  G_CONNECT_DEFAULT);
+ 
++        /* Include the agent startup grace and its five-minute consent wait. */
++        previous_timeout = g_dbus_proxy_get_default_timeout (G_DBUS_PROXY (priv->client));
++        g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (priv->client), 310000);
+         gclue_client_call_start (priv->client,
+                                  g_task_get_cancellable (priv->task),
+                                  on_client_started,
+                                  priv->task);
++        g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (priv->client), previous_timeout);
+ }
+ 
+ /* We use the portal if we are inside a flatpak,

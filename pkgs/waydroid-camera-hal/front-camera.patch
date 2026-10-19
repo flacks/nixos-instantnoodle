@@ -1,0 +1,157 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] identify the two native phone sensors truthfully
+
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -26,6 +26,7 @@
+ #include "CameraMetadata.h"
+ #include "../../3.2/default/include/convert.h"
+ #include "ExternalCameraDevice_3_4.h"
++#include "profile.h"
+ 
+ namespace android {
+ namespace hardware {
+@@ -311,7 +312,7 @@
+     UPDATE(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES,
+            &antibandingMode, 1);
+ 
+-    const int32_t controlMaxRegions[] = {/*AE*/ 0, /*AWB*/ 0, /*AF*/ 0};
++    const int32_t controlMaxRegions[] = {/*AE*/ 0, /*AWB*/ 0, /*AF*/ mDevicePath == "/dev/video42" ? 1 : 0};
+     UPDATE(ANDROID_CONTROL_MAX_REGIONS, controlMaxRegions,
+            ARRAY_SIZE(controlMaxRegions));
+ 
+@@ -370,7 +371,10 @@
+     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+            &opticalStabilizationMode, 1);
+ 
+-    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
++    const auto mobile = mobile_camera::profile(
++            mDevicePath == "/dev/video42" ? 42 : mDevicePath == "/dev/video43" ? 43 : -1);
++    const uint8_t facing = mobile ? (mobile->front ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_BACK)
++                                  : ANDROID_LENS_FACING_EXTERNAL;
+     UPDATE(ANDROID_LENS_FACING, &facing, 1);
+ 
+     // android.noiseReduction
+@@ -426,7 +430,7 @@
+     // natural display orientation. For devices with natural landscape display (ex: tablet/TV), the
+     // orientation should be 0. For devices with natural portrait display (phone), the orientation
+     // should be 270.
+-    const int32_t orientation = mCfg.orientation;
++    const int32_t orientation = mobile ? mobile->orientation : mCfg.orientation;
+     UPDATE(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
+ 
+     // android.shading
+@@ -492,8 +496,11 @@
+         ANDROID_SENSOR_TEST_PATTERN_MODE,
+         ANDROID_STATISTICS_FACE_DETECT_MODE,
+         ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE};
+-    UPDATE(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, availableRequestKeys,
+-           ARRAY_SIZE(availableRequestKeys));
++    {
++    std::vector<int32_t> mobileKeys(availableRequestKeys, availableRequestKeys + ARRAY_SIZE(availableRequestKeys));
++    if (mDevicePath == "/dev/video42") mobileKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
++    UPDATE(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, mobileKeys.data(), mobileKeys.size());
++    }
+ 
+     const int32_t availableResultKeys[] = {
+         ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
+@@ -530,8 +537,11 @@
+         ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE,
+         ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
+         ANDROID_STATISTICS_SCENE_FLICKER};
+-    UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, availableResultKeys,
+-           ARRAY_SIZE(availableResultKeys));
++    {
++    std::vector<int32_t> mobileKeys(availableResultKeys, availableResultKeys + ARRAY_SIZE(availableResultKeys));
++    if (mDevicePath == "/dev/video42") mobileKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
++    UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, mobileKeys.data(), mobileKeys.size());
++    }
+ 
+     UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+            AVAILABLE_CHARACTERISTICS_KEYS_3_4.data(),
+@@ -563,10 +573,14 @@
+ 
+ 
+     // TODO: Check V4L2_CID_AUTO_FOCUS_*.
+-    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_AUTO,
++    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE, ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO, ANDROID_CONTROL_AF_MODE_AUTO,
+                                         ANDROID_CONTROL_AF_MODE_OFF};
+-    UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes,
+-           ARRAY_SIZE(afAvailableModes));
++    const uint8_t fixedFocusModes[] = {ANDROID_CONTROL_AF_MODE_OFF};
++    if (mDevicePath == "/dev/video43") {
++        UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, fixedFocusModes, 1);
++    } else {
++        UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes, ARRAY_SIZE(afAvailableModes));
++    }
+ 
+     // TODO: V4L2_CID_SCENE_MODE
+     const uint8_t availableSceneMode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <inttypes.h>
+ #include "ExternalCameraDeviceSession.h"
++#include "focus-client.h"
+ 
+ #include "android-base/macros.h"
+ #include <utils/Timers.h>
+@@ -493,6 +494,7 @@
+         ALOGV("%s: closing V4L2 camera FD %d", __FUNCTION__, mV4l2Fd.get());
+         mV4l2Fd.reset();
+         mClosed = true;
++        mobile_camera::forget_focus(this);
+     }
+     return Void();
+ }
+@@ -2507,7 +2509,7 @@
+     const uint8_t aePrecaptureTrigger = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
+     UPDATE(md, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &aePrecaptureTrigger, 1);
+ 
+-    const uint8_t afMode = ANDROID_CONTROL_AF_MODE_AUTO;
++    const uint8_t afMode = mCameraId == "142" ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE : ANDROID_CONTROL_AF_MODE_OFF;
+     UPDATE(md, ANDROID_CONTROL_AF_MODE, &afMode, 1);
+ 
+     const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+@@ -2624,19 +2626,29 @@
+         }
+     }
+ 
+-    // For USB camera, the USB camera handles everything and we don't have control
+-    // over AF. We only simply fake the AF metadata based on the request
+-    // received here.
+-    uint8_t afState;
+-    if (afTrigger) {
+-        afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+-    } else {
+-        afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+-    }
+-    UPDATE(md, ANDROID_CONTROL_AF_STATE, &afState, 1);
+-
+     camera_metadata_ro_entry activeArraySize =
+             mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++    uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++    if (mCameraId == "142" && activeArraySize.count == 4) {
++        mobile_camera::Packet request{};
++        request.mode = md.exists(ANDROID_CONTROL_AF_MODE) ? md.find(ANDROID_CONTROL_AF_MODE).data.u8[0]
++                                                         : ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
++        request.trigger = md.exists(ANDROID_CONTROL_AF_TRIGGER) ? md.find(ANDROID_CONTROL_AF_TRIGGER).data.u8[0] : 0;
++        request.active_width = activeArraySize.data.i32[2] - activeArraySize.data.i32[0];
++        request.active_height = activeArraySize.data.i32[3] - activeArraySize.data.i32[1];
++        if (md.exists(ANDROID_CONTROL_AF_REGIONS)) {
++            const auto region = md.find(ANDROID_CONTROL_AF_REGIONS);
++            if (region.count >= 5 && region.data.i32[4] > 0) {
++                const int32_t left = std::clamp(region.data.i32[0], 0, request.active_width);
++                const int32_t top = std::clamp(region.data.i32[1], 0, request.active_height);
++                const int32_t right = std::clamp(region.data.i32[2], left, request.active_width);
++                const int32_t bottom = std::clamp(region.data.i32[3], top, request.active_height);
++                request.x = left; request.y = top; request.width = right - left; request.height = bottom - top;
++            }
++        }
++        afState = mobile_camera::focus_result(this, request, afTrigger);
++    }
++    UPDATE(md, ANDROID_CONTROL_AF_STATE, &afState, 1);
+ 
+     return fillCaptureResultCommon(md, timestamp, activeArraySize);
+ }

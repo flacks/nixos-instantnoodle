@@ -1,0 +1,43 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] pulse: synchronize microphone state on source changes
+
+A profile transition can create a source while its mixer is temporarily
+muted. The source can subsequently become unmuted, but MicState remains
+stale because source CHANGE notifications are ignored. Call routing then
+mistakes the cached state for a user request to mute the next route.
+
+Observe changes to the selected source without resetting the default
+source or its port. Ignore late replies for a source that was removed.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -130,8 +130,11 @@
+         return;
+     }
+ 
+-    if (info->index != self->source_id)
+-        return;
++    if (self->source_id < 0 || info->index != (uint32_t)self->source_id)
++        return;
++
++    self->mic_state = info->mute ? CALL_AUDIO_MIC_OFF : CALL_AUDIO_MIC_ON;
++    g_object_set(self->manager, "mic-state", self->mic_state, NULL);
+ 
+     for (i = 0; i < info->n_ports; i++) {
+         pa_source_port_info *port = info->ports[i];
+@@ -645,7 +648,12 @@
+         }
+         break;
+     case PA_SUBSCRIPTION_EVENT_SOURCE:
+-        if (idx == self->source_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
++        if (self->source_id >= 0 && idx == (uint32_t)self->source_id &&
++            kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
++            op = pa_context_get_source_info_by_index(ctx, idx, change_source_info, self);
++            if (op)
++                pa_operation_unref(op);
++        } else if (idx == self->source_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+             g_debug("source %u removed", idx);
+             self->source_id = -1;
+             g_hash_table_destroy(self->source_ports);

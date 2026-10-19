@@ -1,0 +1,65 @@
+From bc958a922f52571b023348b68892e01c385efe38 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 10:45:23 -0400
+Subject: [PATCH] media: i2c: imx471: initialize and return the active crop
+
+The crop query copies an uninitialized rectangle and then falls through
+to -EINVAL. This makes libcamera reject the crop metadata.
+
+Describe the visible native-pixel rectangle from the analog window,
+2x2 binning and digital crop programmed by the sole supported mode.
+Initialize that rectangle for both TRY and ACTIVE formats and return
+success for V4L2_SEL_TGT_CROP.
+
+Fixes: be1589e567ae ("media: i2c: imx471: Add Sony IMX471 image sensor driver")
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/i2c/imx471.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/imx471.c b/drivers/media/i2c/imx471.c
+index 4053aed..b3fc8d3 100644
+--- a/drivers/media/i2c/imx471.c
++++ b/drivers/media/i2c/imx471.c
+@@ -130,6 +130,7 @@ struct imx471_mode {
+ 
+ 	/* H-timing */
+ 	u32 llp;
++	struct v4l2_rect crop;
+ 
+ 	const struct cci_reg_sequence *default_mode_regs;
+ 	unsigned int default_mode_regs_length;
+@@ -283,6 +284,13 @@ static const struct imx471_mode imx471_modes[] = {
+ 		.fll_def = 1308,
+ 		.fll_min = 1308,
+ 		.llp = 2328,
++		/* Digital crop offsets/sizes expressed before 2x2 binning. */
++		.crop = {
++			.left = 8 + 208 * 2,
++			.top = 408 + 108 * 2,
++			.width = 1928 * 2,
++			.height = 1088 * 2,
++		},
+ 		.default_mode_regs = mode_1928x1088_regs,
+ 		.default_mode_regs_length = ARRAY_SIZE(mode_1928x1088_regs),
+ 	},
+@@ -430,6 +438,7 @@ static int imx471_set_pad_format(struct v4l2_subdev *sd,
+ 	imx471_update_pad_format(sensor, mode, fmt);
+ 
+ 	*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
++	*v4l2_subdev_state_get_crop(sd_state, fmt->pad) = mode->crop;
+ 
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+ 		return 0;
+@@ -461,7 +470,7 @@ static int imx471_get_selection(struct v4l2_subdev *sd,
+ 	switch (sel->target) {
+ 	case V4L2_SEL_TGT_CROP:
+ 		sel->r = *v4l2_subdev_state_get_crop(sd_state, sel->pad);
+-		break;
++		return 0;
+ 
+ 	case V4L2_SEL_TGT_NATIVE_SIZE:
+ 		sel->r.top = 0;
+-- 
+2.55.0
+

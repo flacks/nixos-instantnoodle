@@ -1,0 +1,234 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] soc: qcom: add one-shot SDX55 reset sequence diagnostic
+
+Compare the stock AP_STATUS boundary using its GPIO owner, without
+exposing arbitrary pin setters or private descriptors. The startup
+request resets once; power-cycle adds the separate SDX55 power-down
+reset found in the stock ESOC lifecycle. Keep STATUS low for both resets
+and allow each PON operation to complete before the next boundary.
+
+This patch is included only in the explicit diagnostic configuration.
+Both requests share one consumed admission per boot, require joined RC2
+removal and the known SID 8 PMIC identity, and never raise STATUS after
+a partial reset failure. PCI reprobe and firmware admission remain in
+the supervised userspace diagnostic. This does not qualify recovery.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/soc/qcom/instantnoodle-sdx55-lifecycle.c b/drivers/soc/qcom/instantnoodle-sdx55-lifecycle.c
+index b6fd314..7a7d5f7 100644
+--- a/drivers/soc/qcom/instantnoodle-sdx55-lifecycle.c
++++ b/drivers/soc/qcom/instantnoodle-sdx55-lifecycle.c
+@@ -1,11 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* OnePlus instantnoodle embedded SDX55 lifecycle GPIO canary. */
+ 
++#include <linux/capability.h>
++#include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/jiffies.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/pci.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/spmi.h>
++#include <linux/sysfs.h>
+ #include <linux/workqueue.h>
+ 
+ #define SDX55_POLL_INTERVAL_MS 100
+@@ -18,11 +25,176 @@ struct instantnoodle_sdx55 {
+ 	struct gpio_desc *ap2mdm_status;
+ 	struct gpio_desc *ap2mdm_errfatal;
+ 	struct delayed_work poll_work;
++	/* Serializes the one-shot reset transaction and its consumed flag. */
++	struct mutex reset_lock;
++	bool reset_attempted;
+ 	unsigned int samples_left;
+ 	int last_status;
+ 	int last_errfatal;
+ };
+ 
++/* Diagnostic only: one request per boot, with RC2 already removed. */
++static int instantnoodle_sdx55_warm_reset(struct spmi_device *modem)
++{
++	u8 value = 0;
++	int ret;
++
++	ret = spmi_ext_register_writel(modem, 0x0863, &value, 1);
++	if (ret)
++		return ret;
++	usleep_range(500, 600);
++	value = 1;
++	ret = spmi_ext_register_writel(modem, 0x0862, &value, 1);
++	if (ret)
++		return ret;
++	value = 0x80;
++	ret = spmi_ext_register_writel(modem, 0x0863, &value, 1);
++	if (ret)
++		return ret;
++	usleep_range(500, 600);
++	value = 0xa5;
++	return spmi_ext_register_writel(modem, 0x0864, &value, 1);
++}
++
++static int instantnoodle_sdx55_reset_sequence(struct instantnoodle_sdx55 *sdx55,
++					      struct spmi_device *modem,
++					      bool power_cycle)
++{
++	int ret;
++
++	/* No assertion of AP_ERRFATAL: this is a startup timing comparison. */
++	ret = gpiod_get_value_cansleep(sdx55->ap2mdm_errfatal);
++	if (ret)
++		return ret < 0 ? ret : -EBUSY;
++
++	sdx55->reset_attempted = true;
++	ret = gpiod_direction_output(sdx55->ap2mdm_status, 0);
++	if (ret)
++		return ret;
++	ret = gpiod_get_value_cansleep(sdx55->ap2mdm_status);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++
++	/* Stock uses separate warm resets for forced power-down and startup. */
++	if (power_cycle) {
++		ret = instantnoodle_sdx55_warm_reset(modem);
++		if (ret)
++			return ret;
++		/* Keep STATUS low and allow this PON operation to complete. */
++		msleep(150);
++	}
++
++	ret = instantnoodle_sdx55_warm_reset(modem);
++	if (ret)
++		return ret;
++
++	/* Stock PON completion delay begins after the final accepted write. */
++	msleep(150);
++	ret = gpiod_direction_output(sdx55->ap2mdm_status, 1);
++	if (ret)
++		return ret;
++	ret = gpiod_get_value_cansleep(sdx55->ap2mdm_status);
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static ssize_t warm_reset_once_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct instantnoodle_sdx55 *sdx55 = dev_get_drvdata(dev);
++	struct spmi_device *parent, *modem;
++	struct platform_device *host;
++	struct device_node *node;
++	u8 revision[8], pon[8];
++	u32 domain;
++	bool power_cycle;
++	int ret = -ENODEV;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	power_cycle = sysfs_streq(buf, "power-cycle");
++	if (!power_cycle && !sysfs_streq(buf, "1"))
++		return -EINVAL;
++	if (!of_machine_is_compatible("oneplus,instantnoodle"))
++		return -ENODEV;
++
++	mutex_lock(&sdx55->reset_lock);
++	if (sdx55->reset_attempted) {
++		ret = -EALREADY;
++		goto unlock;
++	}
++	node = of_find_node_by_path("/soc@0/pcie@1c10000");
++	if (!node)
++		goto unlock;
++	if (!of_device_is_compatible(node, "qcom,pcie-sm8250") ||
++	    of_property_read_u32(node, "linux,pci-domain", &domain) ||
++	    domain != 2) {
++		of_node_put(node);
++		goto unlock;
++	}
++	host = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!host)
++		goto unlock;
++
++	/* Match controller removal; exclude a concurrent bind or PCI scan. */
++	device_lock(&host->dev);
++	pci_lock_rescan_remove();
++	if (host->dev.driver || pci_find_bus(2, 0)) {
++		ret = -EBUSY;
++		goto put_host;
++	}
++	node = of_find_node_by_path("/soc@0/spmi@c440000/pmic@0");
++	if (!node)
++		goto put_host;
++	parent = spmi_find_device_by_of_node(node);
++	of_node_put(node);
++	if (!parent)
++		goto put_host;
++	if (parent->usid != 0 || parent->ctrl->nr != 0)
++		goto put_parent;
++	modem = spmi_device_alloc(parent->ctrl);
++	if (!modem) {
++		ret = -ENOMEM;
++		goto put_parent;
++	}
++	modem->usid = 8;
++	ret = spmi_ext_register_readl(modem, 0x0100, revision, sizeof(revision));
++	if (ret)
++		goto put_modem;
++	ret = spmi_ext_register_readl(modem, 0x0800, pon, sizeof(pon));
++	if (ret)
++		goto put_modem;
++	if (revision[4] != 0x51 || revision[5] != 0x2a ||
++	    pon[4] != 0x01 || pon[5] != 0x04) {
++		ret = -ENODEV;
++		goto put_modem;
++	}
++	ret = instantnoodle_sdx55_reset_sequence(sdx55, modem, power_cycle);
++	dev_info(dev, "one %s sequence result=%d; no retry\n",
++		 power_cycle ? "power-down/startup" : "startup", ret);
++put_modem:
++	spmi_device_put(modem);
++put_parent:
++	spmi_device_put(parent);
++put_host:
++	pci_unlock_rescan_remove();
++	device_unlock(&host->dev);
++	put_device(&host->dev);
++unlock:
++	mutex_unlock(&sdx55->reset_lock);
++	if (ret)
++		return ret;
++	return count;
++}
++static DEVICE_ATTR_WO(warm_reset_once);
++
++static struct attribute *instantnoodle_sdx55_reset_attrs[] = {
++	&dev_attr_warm_reset_once.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(instantnoodle_sdx55_reset);
++
+ static void instantnoodle_sdx55_poll(struct work_struct *work)
+ {
+ 	struct instantnoodle_sdx55 *sdx55 =
+@@ -73,6 +245,8 @@ static int instantnoodle_sdx55_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	sdx55->dev = dev;
++	mutex_init(&sdx55->reset_lock);
++	platform_set_drvdata(pdev, sdx55);
+ 	sdx55->ap2mdm_errfatal =
+ 		devm_gpiod_get(dev, "ap2mdm-errfatal", GPIOD_OUT_LOW);
+ 	if (IS_ERR(sdx55->ap2mdm_errfatal))
+@@ -131,6 +305,7 @@ static struct platform_driver instantnoodle_sdx55_driver = {
+ 	.probe = instantnoodle_sdx55_probe,
+ 	.driver = {
+ 		.name = "instantnoodle-sdx55-lifecycle",
++		.dev_groups = instantnoodle_sdx55_reset_groups,
+ 		.of_match_table = instantnoodle_sdx55_of_match,
+ 		.suppress_bind_attrs = true,
+ 	},

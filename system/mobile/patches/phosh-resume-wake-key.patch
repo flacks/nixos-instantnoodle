@@ -1,0 +1,62 @@
+From 6f09cd87aabf81a5680f4d771d0b87592d70622d Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 23 Aug 2026 16:55:00 -0400
+Subject: [PATCH] screen-saver-manager: guard wake-key release after resume
+
+Keep GSD Power as the single automatic monitor-unblank authority on resume.
+The physical wake Power event can be queued while userspace is frozen, then
+reach Phosh immediately before or after PrepareForSleep(false). Mark that
+brief transition and consume only the matching release so it cannot blank the
+newly resumed output. Clear the guard after one second when resume was caused
+by another source.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ src/screen-saver-manager.c | 43 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 41 insertions(+), 2 deletions(-)
+
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -84,0 +85,3 @@
++  guint    resume_power_guard_id;
++  gboolean resume_power_guard_active;
++  gboolean suppress_power_button_release;
+@@ -193,0 +197,10 @@
++on_resume_power_guard_expired (gpointer data)
++{
++  PhoshScreenSaverManager *self = PHOSH_SCREEN_SAVER_MANAGER (data);
++
++  self->resume_power_guard_active = FALSE;
++  self->resume_power_guard_id = 0;
++}
++
++
++static void
+@@ -198,0 +212,12 @@
++
++  if (press && self->resume_power_guard_active) {
++    self->resume_power_guard_active = FALSE;
++    self->suppress_power_button_release = TRUE;
++    g_clear_handle_id (&self->resume_power_guard_id, g_source_remove);
++  }
++
++  if (!press && self->suppress_power_button_release) {
++    self->suppress_power_button_release = FALSE;
++    g_clear_handle_id (&self->long_press_id, g_source_remove);
++    return;
++  }
+@@ -556,0 +582,3 @@
++    g_clear_handle_id (&self->resume_power_guard_id, g_source_remove);
++    self->resume_power_guard_active = TRUE;
++    self->suppress_power_button_release = FALSE;
+@@ -561 +589,7 @@
+-    phosh_screen_saver_manager_wakeup_screen (self);
++    if (self->resume_power_guard_active) {
++      self->resume_power_guard_id = g_timeout_add_seconds_once (1,
++                                                               on_resume_power_guard_expired,
++                                                               self);
++      g_source_set_name_by_id (self->resume_power_guard_id,
++                               "[PhoshScreensaverManager] resume power guard");
++    }
+@@ -650,0 +685 @@
++  g_clear_handle_id (&self->resume_power_guard_id, g_source_remove);

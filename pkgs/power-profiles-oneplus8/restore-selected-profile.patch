@@ -1,0 +1,43 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Restore the selected profile alongside the saved active profile
+
+After a restart, releasing a temporary application hold must return to the
+saved user preference rather than the Balanced first-use default.
+
+--- a/src/power-profiles-daemon.c
++++ b/src/power-profiles-daemon.c
+@@ -505,6 +505,7 @@
+ 
+   g_debug ("Applying profile '%s' from configuration file", profile_str);
+   data->active_profile = profile;
++  data->selected_profile = profile;
+   return TRUE;
+ }
+ 
+--- a/tests/integration_test.py
++++ b/tests/integration_test.py
+@@ -2341,6 +2341,24 @@
+         self.start_daemon()
+         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+ 
++    def test_saved_profile_hold_restoration(self):
++        """A temporary hold after restart restores the saved user choice."""
++
++        self.create_platform_profile()
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.stop_daemon()
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++        cookie = self.call_dbus_method(
++            "HoldProfile", GLib.Variant("(sss)", ("performance", "", ""))
++        )
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++
+     def test_save_deferred_load(self):
+         """save profile across runs, but kernel driver loaded after start"""
+ 

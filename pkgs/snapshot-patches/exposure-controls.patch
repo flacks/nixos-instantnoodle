@@ -1,0 +1,497 @@
+From 257576d153f8c391535c93a5d2531604bcd1539c Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 30 Sep 2026 18:33:11 -0400
+Subject: [PATCH] camera: expose capability-gated exposure compensation and
+ lock
+
+Keep automatic exposure as the default, persist compensation in stops, and hold the latest completed shutter/gain values for a session lock. Reapply after stream changes, release the lock when switching sensors, and reject unsupported or stale adapters. Correct the switch indicator when the source rejects a lock.
+
+Exercise the adapter with real control-state geometry and completed exposure, and test the actual preferences template, setting persistence and rejected-lock feedback without camera hardware.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ aperture/src/exposure.rs                | 163 ++++++++++++++++++++++++
+ aperture/src/flash.rs                   |   2 +-
+ aperture/src/lib.rs                     |   1 +
+ aperture/src/viewfinder.rs              |  85 ++++++++++++
+ data/org.gnome.Snapshot.gschema.xml.in  |   6 +
+ data/resources/ui/preferences_window.ui |  26 ++++
+ src/widgets/camera.rs                   |  18 +++
+ src/widgets/preferences_window.rs       |  45 +++++++
+ 8 files changed, 345 insertions(+), 1 deletion(-)
+ create mode 100644 aperture/src/exposure.rs
+
+diff --git a/aperture/src/exposure.rs b/aperture/src/exposure.rs
+new file mode 100644
+index 0000000..81face3
+--- /dev/null
++++ b/aperture/src/exposure.rs
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++use gst::prelude::*;
++
++use crate::flash::Exposure;
++
++pub(crate) struct State {
++    pub exposure: Exposure,
++    pub minimum_ev: f32,
++    pub maximum_ev: f32,
++}
++
++impl State {
++    pub fn read(source: &gst::Element) -> Option<Self> {
++        if !crate::focus::supported(source) {
++            return None;
++        }
++        Self::parse(
++            source
++                .property::<Option<gst::Structure>>("camera-state")?
++                .as_ref(),
++        )
++    }
++
++    fn parse(snapshot: &gst::StructureRef) -> Option<Self> {
++        if !snapshot.get::<bool>("can-control").ok()? {
++            return None;
++        }
++        let controls = snapshot.get::<gst::Structure>("controls").ok()?;
++        for (name, kind) in [("ExposureTime", "int"), ("AnalogueGain", "float")] {
++            if controls
++                .get::<gst::Structure>(name)
++                .ok()?
++                .get::<&str>("type")
++                .ok()?
++                != kind
++            {
++                return None;
++            }
++        }
++        let ev = controls.get::<gst::Structure>("ExposureValue").ok()?;
++        let automatic = controls.get::<gst::Structure>("AeEnable").ok()?;
++        if ev.get::<&str>("type").ok()? != "float"
++            || ev.get::<u32>("choice").ok()? != 1 // SPA_CHOICE_Range
++            || automatic.get::<&str>("type").ok()? != "bool"
++        {
++            return None;
++        }
++        let values = ev.get::<gst::Array>("values").ok()?;
++        if values.len() != 3 {
++            return None;
++        }
++        let minimum_ev = values[1].get::<f32>().ok()?;
++        let maximum_ev = values[2].get::<f32>().ok()?;
++        if !minimum_ev.is_finite() || !maximum_ev.is_finite() || minimum_ev > maximum_ev {
++            return None;
++        }
++        Some(Self {
++            exposure: Exposure::parse(snapshot)?,
++            minimum_ev,
++            maximum_ev,
++        })
++    }
++
++    pub fn controls(&self, ev: f64, locked: Option<(i32, f32)>) -> Option<gst::Structure> {
++        if !ev.is_finite() {
++            return None;
++        }
++        let mut controls = gst::Structure::builder("controls")
++            .field(
++                "ExposureValue",
++                (ev as f32).clamp(self.minimum_ev, self.maximum_ev),
++            )
++            .field("AeEnable", locked.is_none())
++            .build();
++        if let Some((time, gain)) = locked {
++            if time <= 0 || !gain.is_finite() || gain <= 0.0 {
++                return None;
++            }
++            controls.set("ExposureTime", time);
++            controls.set("AnalogueGain", gain);
++        }
++        Some(controls)
++    }
++
++    pub fn apply(&self, source: &gst::Element, cookie: u64, controls: &gst::Structure) -> bool {
++        source.emit_by_name(
++            "set-camera-controls",
++            &[
++                &self.exposure.selection,
++                &self.exposure.stream,
++                &cookie,
++                controls,
++            ],
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn requires_live_capabilities_and_preserves_completed_exposure_for_lock() {
++        gst::init().unwrap();
++        let mut snapshot = include_str!("../tests/fixtures/camera-state.txt")
++            .trim()
++            .parse::<gst::Structure>()
++            .unwrap();
++        assert!(State::parse(&snapshot).is_none());
++        let mut controls = snapshot.get::<gst::Structure>("controls").unwrap();
++        controls.set(
++            "ExposureValue",
++            gst::Structure::builder("control-info")
++                .field("type", "float")
++                .field("choice", 1_u32)
++                .field("values", gst::Array::new([0.0_f32, -2.0, 2.0]))
++                .build(),
++        );
++        controls.set(
++            "AeEnable",
++            gst::Structure::builder("control-info")
++                .field("type", "bool")
++                .build(),
++        );
++        for (name, kind) in [("ExposureTime", "int"), ("AnalogueGain", "float")] {
++            controls.set(
++                name,
++                gst::Structure::builder("control-info")
++                    .field("type", kind)
++                    .build(),
++            );
++        }
++        snapshot.set("controls", controls);
++        let mut result = snapshot.get::<gst::Structure>("result").unwrap();
++        let mut metadata = result.get::<gst::Structure>("metadata").unwrap();
++        metadata.set("ExposureTime", 20000_i32);
++        metadata.set("AnalogueGain", 2.0_f32);
++        metadata.set("SensorTimestamp", 1000000000_i64);
++        result.set("metadata", metadata);
++        snapshot.set("result", result);
++        let state = State::parse(&snapshot).unwrap();
++        let locked = Some((state.exposure.time, state.exposure.gain));
++        let command = state.controls(3.0, locked).unwrap();
++        assert_eq!(command.get::<f32>("ExposureValue").unwrap(), 2.0);
++        assert!(!command.get::<bool>("AeEnable").unwrap());
++        assert_eq!(
++            command.get::<i32>("ExposureTime").unwrap(),
++            state.exposure.time
++        );
++        assert_eq!(
++            command.get::<f32>("AnalogueGain").unwrap(),
++            state.exposure.gain
++        );
++        let automatic = state.controls(0.0, None).unwrap();
++        assert!(automatic.get::<bool>("AeEnable").unwrap());
++        assert!(!automatic.has_field("ExposureTime"));
++        assert!(state.controls(f64::NAN, None).is_none());
++        assert!(state.controls(0.0, Some((0, 1.0))).is_none());
++        snapshot.set("can-control", false);
++        assert!(State::parse(&snapshot).is_none());
++    }
++}
+diff --git a/aperture/src/flash.rs b/aperture/src/flash.rs
+index 81ddd77..7ece127 100644
+--- a/aperture/src/flash.rs
++++ b/aperture/src/flash.rs
+@@ -66,7 +66,7 @@ impl Exposure {
+         Self::parse(state.as_ref())
+     }
+ 
+-    fn parse(state: &gst::StructureRef) -> Option<Self> {
++    pub(crate) fn parse(state: &gst::StructureRef) -> Option<Self> {
+         let result = state.get::<gst::Structure>("result").ok()?;
+         if !result.get::<bool>("active").ok()? || !result.get::<bool>("valid").ok()? {
+             return None;
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 23b3d1b..2fdfddf 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -23,6 +23,7 @@ mod code_detector;
+ mod device_provider;
+ mod enums;
+ mod error;
++mod exposure;
+ mod flash;
+ mod focus;
+ mod focus_geometry;
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index cb64515..6bb5d9d 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -70,6 +70,15 @@ mod imp {
+         #[property(get, set = Self::set_enable_hw_encoding, explicit_notify)]
+         enable_hw_encoding: Cell<bool>,
+ 
++        #[property(get, set = Self::set_exposure_compensation, explicit_notify, minimum = -2.0, maximum = 2.0)]
++        exposure_compensation: Cell<f64>,
++        #[property(get, set = Self::set_exposure_locked, explicit_notify)]
++        exposure_locked: Cell<bool>,
++        #[property(get, explicit_notify)]
++        pub exposure_controls_supported: Cell<bool>,
++        pub held_exposure: Cell<Option<(i32, f32)>>,
++        pub exposure_applied_stream: Cell<Option<(u64, u64)>>,
++
+         /// Digital crop shared by the viewfinder, still and video branches.
+         #[property(get, set = Self::set_zoom, explicit_notify, construct, default = 1.0, minimum = 1.0, maximum = 10.0)]
+         zoom: Cell<f64>,
+@@ -225,6 +234,47 @@ mod imp {
+             obj.notify_stream_paused();
+         }
+ 
++        fn set_exposure_compensation(&self, value: f64) {
++            if !value.is_finite() {
++                return;
++            }
++            let value = value.clamp(-2.0, 2.0);
++            if self.exposure_compensation.replace(value) == value {
++                return;
++            }
++            self.exposure_applied_stream.set(None);
++            self.obj().apply_exposure_controls();
++            self.obj().notify_exposure_compensation();
++        }
++
++        fn set_exposure_locked(&self, locked: bool) {
++            if locked == self.exposure_locked.get() {
++                return;
++            }
++            if locked {
++                let Some(state) = self
++                    .camera_element
++                    .borrow()
++                    .as_ref()
++                    .and_then(crate::exposure::State::read)
++                else {
++                    self.obj().notify_exposure_locked();
++                    return;
++                };
++                self.held_exposure
++                    .set(Some((state.exposure.time, state.exposure.gain)));
++            } else {
++                self.held_exposure.set(None);
++            }
++            self.exposure_locked.set(locked);
++            self.exposure_applied_stream.set(None);
++            if !self.obj().apply_exposure_controls() && locked {
++                self.exposure_locked.set(false);
++                self.held_exposure.set(None);
++            }
++            self.obj().notify_exposure_locked();
++        }
++
+         /// Sets the camera that the `ApertureViewfinder` will use.
+         fn set_camera(&self, camera: Option<crate::Camera>) {
+             let obj = self.obj();
+@@ -284,6 +334,12 @@ mod imp {
+                 obj.start_stream();
+             }
+ 
++            // A camera switch starts with automatic exposure on the new sensor.
++            self.set_exposure_locked(false);
++            self.exposure_applied_stream.set(None);
++            if self.exposure_controls_supported.replace(false) {
++                obj.notify_exposure_controls_supported();
++            }
+             obj.notify_camera();
+         }
+ 
+@@ -887,6 +943,34 @@ impl Viewfinder {
+         self.set_focus_state(FocusState::Idle);
+     }
+ 
++    fn apply_exposure_controls(&self) -> bool {
++        let imp = self.imp();
++        let Some(source) = imp.camera_element.borrow().clone() else {
++            return false;
++        };
++        let Some(state) = crate::exposure::State::read(&source) else {
++            return false;
++        };
++        if !imp.exposure_controls_supported.replace(true) {
++            self.notify_exposure_controls_supported();
++        }
++        let stream = (state.exposure.selection, state.exposure.stream);
++        if imp.exposure_applied_stream.get() == Some(stream) {
++            return true;
++        }
++        let Some(controls) = state.controls(self.exposure_compensation(), imp.held_exposure.get())
++        else {
++            return false;
++        };
++        // Retire an older UI cookie without resetting the retained lens target.
++        self.clear_focus(false);
++        let accepted = state.apply(&source, self.next_focus_cookie(), &controls);
++        if accepted {
++            imp.exposure_applied_stream.set(Some(stream));
++        }
++        accepted
++    }
++
+     fn connect_focus_source(&self, source: &gst::Element) {
+         if !crate::focus::supported(source) {
+             return;
+@@ -908,6 +992,7 @@ impl Viewfinder {
+                 if obj.imp().camera_element.borrow().as_ref() != Some(&source) {
+                     return;
+                 }
++                obj.apply_exposure_controls();
+                 let Some(request) = obj.imp().focus_request.get() else {
+                     return;
+                 };
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index b04f18a..3246b6c 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -9,6 +9,12 @@
+     <value nick="jpeg" value="0" />
+   </enum>
+   <schema path="/org/gnome/Snapshot/" id="@app-id@" gettext-domain="@gettext-package@">
++    <key name="exposure-compensation" type="d">
++      <range min="-2.0" max="2.0"/>
++      <default>0.0</default>
++      <summary>Exposure compensation</summary>
++      <description>Adjust automatic exposure in stops; zero restores normal metering.</description>
++    </key>
+     <key name="flash-mode" type="s">
+       <choices>
+         <choice value="off"/>
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index 969bb79..0e7e9be 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -6,6 +6,32 @@
+       <object class="AdwPreferencesPage">
+         <property name="title" translatable="yes">General</property>
+         <property name="icon-name">applications-system-symbolic</property>
++        <child>
++          <object class="AdwPreferencesGroup" id="exposure_group">
++            <property name="title" translatable="yes">Exposure</property>
++            <child>
++              <object class="AdwSpinRow" id="exposure_compensation">
++                <property name="title" translatable="yes">Exposure Compensation</property>
++                <property name="subtitle" translatable="yes">Negative values darken the image; positive values brighten it.</property>
++                <property name="digits">1</property>
++                <property name="adjustment">
++                  <object class="GtkAdjustment">
++                    <property name="lower">-2</property>
++                    <property name="upper">2</property>
++                    <property name="step-increment">0.5</property>
++                    <property name="page-increment">1</property>
++                  </object>
++                </property>
++              </object>
++            </child>
++            <child>
++              <object class="AdwSwitchRow" id="exposure_lock">
++                <property name="title" translatable="yes">Lock Exposure</property>
++                <property name="subtitle" translatable="yes">Hold the current shutter time and gain until unlocked or switching cameras.</property>
++              </object>
++            </child>
++          </object>
++        </child>
+         <child>
+           <object class="AdwPreferencesGroup">
+             <property name="title" translatable="yes">General</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index bb8ebf1..a385d88 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -400,6 +400,14 @@ mod imp {
+                 .get_only()
+                 .build();
+ 
++            self.settings()
++                .bind(
++                    "exposure-compensation",
++                    &*self.viewfinder,
++                    "exposure-compensation",
++                )
++                .build();
++
+             self.settings()
+                 .bind("photo-resolution", &*self.viewfinder, "photo-resolution")
+                 .build();
+@@ -1112,6 +1120,16 @@ mod tests {
+         // Instantiate the real preferences template, too, without opening any
+         // camera or using the operator's settings or session bus.
+         let preferences = crate::PreferencesWindow::new(false, &imp.viewfinder);
++        assert!(!preferences.imp().exposure_group.is_visible());
++        imp.viewfinder.set_exposure_compensation(0.5);
++        assert_eq!(preferences.imp().exposure_compensation.value(), 0.5);
++        preferences.imp().exposure_compensation.set_value(-1.0);
++        assert_eq!(imp.viewfinder.exposure_compensation(), -1.0);
++        assert_eq!(imp.settings().double("exposure-compensation"), -1.0);
++        // Without live completed metadata, the UI must not claim an exposure lock.
++        preferences.imp().exposure_lock.set_active(true);
++        assert!(!imp.viewfinder.exposure_locked());
++        assert!(!preferences.imp().exposure_lock.is_active());
+         assert_eq!(preferences.imp().background_timeout.selected(), 0);
+         preferences.imp().background_timeout.set_selected(1);
+         assert_eq!(imp.settings().uint("background-camera-timeout"), 60);
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 7227664..5190347 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -38,6 +38,12 @@ mod imp {
+         #[template_child]
+         pub experimental_group: TemplateChild<adw::PreferencesGroup>,
+         #[template_child]
++        pub exposure_group: TemplateChild<adw::PreferencesGroup>,
++        #[template_child]
++        pub exposure_compensation: TemplateChild<adw::SpinRow>,
++        #[template_child]
++        pub exposure_lock: TemplateChild<adw::SwitchRow>,
++        #[template_child]
+         pub photo_quality: TemplateChild<adw::ComboRow>,
+         #[template_child]
+         pub video_quality: TemplateChild<adw::ComboRow>,
+@@ -125,6 +131,45 @@ mod imp {
+             self.video_quality
+                 .set_sensitive(!self.obj().is_app_recording());
+ 
++            let viewfinder = self.obj().viewfinder();
++            viewfinder
++                .bind_property(
++                    "exposure-controls-supported",
++                    &*self.exposure_group,
++                    "visible",
++                )
++                .sync_create()
++                .build();
++            viewfinder
++                .bind_property(
++                    "exposure-compensation",
++                    &*self.exposure_compensation,
++                    "value",
++                )
++                .bidirectional()
++                .sync_create()
++                .build();
++            viewfinder
++                .bind_property("exposure-locked", &*self.exposure_lock, "active")
++                .sync_create()
++                .build();
++            self.exposure_lock.connect_active_notify(glib::clone!(
++                #[weak(rename_to = obj)]
++                self.obj(),
++                move |row| {
++                    obj.viewfinder().set_exposure_locked(row.is_active());
++                    // A rejected command must not leave a false lock indicator.
++                    row.set_active(obj.viewfinder().exposure_locked());
++                }
++            ));
++            viewfinder
++                .bind_property("exposure-locked", &*self.exposure_compensation, "sensitive")
++                .invert_boolean()
++                .sync_create()
++                .build();
++            self.exposure_group
++                .set_sensitive(!self.obj().is_app_recording());
++
+             self.settings.set(settings).unwrap();
+             self.obj().refresh_photo_resolutions();
+             self.obj().refresh_video_modes();
+-- 
+2.55.0
+

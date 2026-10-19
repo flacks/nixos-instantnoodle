@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk+" version="3.24"/>
+  <template class="PhoshPowerProfileQuickSetting" parent="PhoshQuickSetting">
+    <property name="status-icon">info</property>
+    <property name="status-page">status_page</property>
+    <signal name="clicked" handler="on_clicked" object="PhoshPowerProfileQuickSetting" swapped="yes"/>
+  </template>
+  <object class="PhoshStatusIcon" id="info">
+    <property name="visible">1</property>
+  </object>
+  <object class="PhoshStatusPage" id="status_page">
+    <property name="visible">1</property>
+    <property name="title" translatable="yes">Power Mode</property>
+    <property name="content">content</property>
+  </object>
+  <object class="GtkBox" id="content">
+    <property name="visible">1</property>
+    <property name="hexpand">1</property>
+    <property name="orientation">vertical</property>
+    <property name="spacing">12</property>
+    <child>
+      <object class="GtkListBox" id="list_box">
+        <property name="visible">1</property>
+        <property name="hexpand">1</property>
+        <property name="selection-mode">none</property>
+        <signal name="row-activated" handler="on_row_activated" object="PhoshPowerProfileQuickSetting" swapped="yes"/>
+        <style><class name="content"/></style>
+      </object>
+    </child>
+    <child>
+      <object class="GtkLabel" id="error_label">
+        <property name="label" translatable="yes">Could not change power mode. Try again.</property>
+        <property name="wrap">1</property>
+      </object>
+    </child>
+  </object>
+</interface>

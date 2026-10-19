@@ -1,0 +1,40 @@
+Subject: [PATCH] aperture: bound generated recording source cost and stream drift
+
+The full-frame ball generator can miss its own 30 fps deadlines before the
+GPU and encoder see the frame. Use moving SMPTE bars, retaining changing
+noise and the existing zoom/capture workload. Keep the frame-count floor
+and additionally reject recordings whose video ends early relative to audio.
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index df8eb3e..92f2c91 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -2627,7 +2627,11 @@ mod tests {
+             view.set_video_frame_rate(rate);
+             let source = gst::ElementFactory::make("videotestsrc")
+                 .property("is-live", true)
+-                .property_from_str("pattern", "ball")
++                // The ball generator blends every pixel on the CPU and can
++                // fall behind before frames reach the GPU. Moving color bars
++                // retain spatial detail and changing noise with lower cost.
++                .property_from_str("pattern", "smpte")
++                .property("horizontal-speed", 8_i32)
+                 .build()
+                 .unwrap();
+             let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
+@@ -2804,6 +2808,15 @@ mod tests {
+                 "{message:?}"
+             );
+             assert!(count >= rate * 8, "Only {count} frames at {rate} fps");
++            // A live source that falls behind can stamp nominal-rate video
++            // shorter than its real-time audio. Require the streams to finish
++            // together so successful decoding cannot hide a frozen tail.
++            let video_end = previous.unwrap().nseconds() + 1_000_000_000 / u64::from(rate);
++            let duration = info.duration().unwrap().nseconds();
++            assert!(
++                video_end.abs_diff(duration) <= 500_000_000,
++                "Video ends at {video_end} ns but the recording lasts {duration} ns"
++            );
+             assert_eq!(
+                 u64::from(count),
+                 packets.load(Ordering::Relaxed),

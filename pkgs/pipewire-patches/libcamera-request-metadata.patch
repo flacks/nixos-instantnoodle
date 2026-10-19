@@ -1,0 +1,774 @@
+From e61bcdd928d783dc50d19bcbd6c26b6ecef1d36e Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 17:21:47 -0400
+Subject: [PATCH] libcamera: publish request metadata and correlate control batches
+
+Expose focus state, windows and delivered crop as readable node Props.
+Publish changes on the main loop, clear results on stop and frame errors,
+and fence completed frames by stream generation and sequence.
+
+Accept a positive client cookie with a complete control transaction. Echo
+it after the corresponding request is accepted, preserving attribution of
+old in-flight requests. Validate the entire property object before applying
+controls. Use typed metadata builders to avoid variadic ABI mismatches.
+
+Cover metadata state, wraparound, concurrent snapshots, typed readback,
+short buffers and malformed commands on host and native ARM with sanitizers.
+---
+diff --git a/spa/plugins/libcamera/libcamera-controls.hpp b/spa/plugins/libcamera/libcamera-controls.hpp
+index c53d044..1e6c5fe 100644
+--- a/spa/plugins/libcamera/libcamera-controls.hpp
++++ b/spa/plugins/libcamera/libcamera-controls.hpp
+@@ -6,6 +6,8 @@
+ #define SPA_LIBCAMERA_CONTROLS_HPP
+ 
+ #include <array>
++#include <cstring>
++#include <optional>
+ #include <type_traits>
+ #include <vector>
+ 
+@@ -173,6 +175,63 @@ int control_list_update_from_prop(libcamera::ControlList& list, const spa_pod_pr
+ 	return 0;
+ }
+ 
++/* Parse a complete command before publishing any part of it to the data loop. */
++int control_request_from_props(const ControlInfoMap &info, const spa_pod *pod,
++		ControlList &controls, uint64_t &cookie)
++{
++	if (!pod || pod->size > UINT32_MAX - sizeof(spa_pod))
++		return -EINVAL;
++	spa_pod_parser parser;
++	spa_pod_frame frame;
++	spa_pod_parser_init(&parser, pod, SPA_POD_SIZE(pod));
++	if (spa_pod_parser_push_object(&parser, &frame, SPA_TYPE_OBJECT_Props, nullptr) < 0)
++		return -EINVAL;
++	ControlList pending(info);
++	std::optional<uint64_t> pendingCookie;
++	while (parser.state.offset < parser.size) {
++		spa_pod_prop prop;
++		const void *body;
++		if (spa_pod_parser_get_prop_body(&parser, &prop, &body) < 0)
++			return -EINVAL;
++		if (prop.key == SPA_PROP_params) {
++			spa_pod_parser values;
++			spa_pod_frame valuesFrame;
++			const char *name;
++			int64_t value;
++			if (pendingCookie ||
++			    spa_pod_parser_init_struct_body(&values, &valuesFrame, &prop.value, body) < 0 ||
++			    spa_pod_parser_get_string(&values, &name) < 0 ||
++			    strcmp(name, "libcamera.control-cookie") ||
++			    spa_pod_parser_get_long(&values, &value) < 0 || value <= 0 ||
++			    values.state.offset != values.size)
++				return -EINVAL;
++			pendingCookie = value;
++		} else {
++			const uint32_t id = prop_id_to_control(prop.key);
++			if (pending.contains(id))
++				return -EINVAL;
++			int res = control_list_update_from_prop(pending, &prop, body);
++			if (res < 0)
++				return res;
++		}
++	}
++	if (parser.state.offset != parser.size || (pendingCookie && pending.empty()))
++		return -EINVAL;
++	controls = std::move(pending);
++	cookie = pendingCookie.value_or(0);
++	return 0;
++}
++
++spa_pod *control_cookie_details_to_pod(spa_pod_builder &builder)
++{
++	return static_cast<spa_pod *>(spa_pod_builder_add_object(&builder,
++		SPA_TYPE_OBJECT_PropInfo, SPA_PARAM_PropInfo,
++		SPA_PROP_INFO_name, SPA_POD_String("libcamera.control-cookie"),
++		SPA_PROP_INFO_description, SPA_POD_String("Client cookie echoed with camera request metadata"),
++		SPA_PROP_INFO_params, SPA_POD_Bool(true),
++		SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Long(INT64_C(1), INT64_C(1), INT64_MAX)));
++}
++
+ [[nodiscard]]
+ bool control_value_to_pod(spa_pod_builder& b, const libcamera::ControlValue& cv)
+ {
+diff --git a/spa/plugins/libcamera/libcamera-metadata.hpp b/spa/plugins/libcamera/libcamera-metadata.hpp
+new file mode 100644
+index 0000000..05a465b
+--- /dev/null
++++ b/spa/plugins/libcamera/libcamera-metadata.hpp
+@@ -0,0 +1,119 @@
++/* SPA libcamera request metadata */
++/* SPDX-License-Identifier: MIT */
++#ifndef SPA_LIBCAMERA_METADATA_HPP
++#define SPA_LIBCAMERA_METADATA_HPP
++
++#include <map>
++#include <mutex>
++
++#include "libcamera-controls.hpp"
++
++namespace spa_libcamera {
++
++struct CameraMetadata {
++	bool active = false;
++	bool valid = false;
++	uint64_t generation = 0;
++	uint32_t sequence = 0;
++	uint64_t controlCookie = 0;
++	std::map<uint32_t, ControlValue> controls;
++};
++
++class CameraMetadataState {
++public:
++	bool start();
++	bool stop();
++	bool update(uint32_t sequence, const ControlList &metadata, bool valid, uint64_t controlCookie = 0);
++	CameraMetadata snapshot() const;
++
++private:
++	mutable std::mutex mutex_;
++	CameraMetadata value_;
++	bool received_ = false;
++};
++
++inline bool CameraMetadataState::start()
++{
++	std::lock_guard lock(mutex_);
++	value_ = { true, false, value_.generation + 1, 0, 0, {} };
++	received_ = false;
++	return true;
++}
++
++inline bool CameraMetadataState::stop()
++{
++	std::lock_guard lock(mutex_);
++	const bool changed = value_.active;
++	value_ = { false, false, value_.generation, 0, 0, {} };
++	received_ = false;
++	return changed;
++}
++
++inline bool CameraMetadataState::update(uint32_t sequence, const ControlList &metadata, bool valid, uint64_t controlCookie)
++{
++	std::lock_guard lock(mutex_);
++	if (!value_.active || (received_ && int32_t(sequence - value_.sequence) <= 0))
++		return false;
++	CameraMetadata next{ true, valid, value_.generation, sequence, controlCookie, {} };
++	if (valid) {
++		for (uint32_t id : { controls::AF_MODE, controls::AF_STATE, controls::AF_METERING,
++				    controls::AF_WINDOWS, controls::SCALER_CROP }) {
++			if (metadata.contains(id))
++				next.controls.emplace(id, metadata.get(id));
++		}
++	}
++	const bool changed = next.valid != value_.valid || next.controls != value_.controls ||
++			next.controlCookie != value_.controlCookie;
++	value_ = std::move(next);
++	received_ = true;
++	return changed;
++}
++
++inline CameraMetadata CameraMetadataState::snapshot() const
++{
++	std::lock_guard lock(mutex_);
++	return value_;
++}
++
++inline spa_pod *metadata_to_props(spa_pod_builder &builder, const CameraMetadata &metadata)
++{
++	spa_pod_frame object, params, values;
++	spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
++	/* Read-only request results, distinct from requested control properties. */
++	spa_pod_builder_prop(&builder, SPA_PROP_params, 0);
++	spa_pod_builder_push_struct(&builder, &params);
++	/* Use typed builders: a Struct's varargs terminator is a pointer, and
++	 * Long values must be 64-bit even for a 32-bit frame sequence. */
++	spa_pod_builder_string(&builder, "libcamera.active");
++	spa_pod_builder_bool(&builder, metadata.active);
++	spa_pod_builder_string(&builder, "libcamera.metadata-valid");
++	spa_pod_builder_bool(&builder, metadata.valid);
++	spa_pod_builder_string(&builder, "libcamera.stream-generation");
++	spa_pod_builder_long(&builder, metadata.generation);
++	spa_pod_builder_string(&builder, "libcamera.frame");
++	spa_pod_builder_long(&builder, metadata.sequence);
++	spa_pod_builder_string(&builder, "libcamera.control-cookie");
++	spa_pod_builder_long(&builder, metadata.controlCookie);
++	spa_pod_builder_string(&builder, "libcamera.metadata");
++	spa_pod_builder_push_struct(&builder, &values);
++	bool success = true;
++	for (const auto &[id, value] : metadata.controls) {
++		const auto found = controls::controls.find(id);
++		if (found == controls::controls.end()) {
++			success = false;
++			break;
++		}
++		spa_pod_builder_string(&builder, found->second->name().c_str());
++		if (!control_value_to_pod(builder, value)) {
++			success = false;
++			break;
++		}
++	}
++	spa_pod_builder_pop(&builder, &values);
++	spa_pod_builder_pop(&builder, &params);
++	auto *result = static_cast<spa_pod *>(spa_pod_builder_pop(&builder, &object));
++	return success ? result : nullptr;
++}
++
++} /* namespace spa_libcamera */
++#endif
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index 84237a7..4b6400c 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -45,6 +45,7 @@
+ #include "libcamera.h"
+ #include "libcamera-manager.hpp"
+ #include "libcamera-controls.hpp"
++#include "libcamera-metadata.hpp"
+ 
+ using namespace libcamera;
+ using namespace spa_libcamera;
+@@ -57,6 +58,7 @@ namespace {
+ #define BUFFER_FLAG_OUTSTANDING	(1<<0)
+ 
+ struct buffer {
++	uint64_t control_cookie = 0;
+ 	uint32_t id;
+ 	uint32_t flags;
+ 	struct spa_list link;
+@@ -123,6 +125,9 @@ struct impl {
+ 
+ 	struct spa_log *log;
+ 	struct spa_loop *data_loop;
++	struct spa_loop_utils *loop_utils;
++	struct spa_source *metadata_event;
++	CameraMetadataState metadata;
+ 	struct spa_system *system;
+ 
+ 	static constexpr uint64_t info_all =
+@@ -162,15 +167,32 @@ struct impl {
+ 
+ 	ControlList ctrls;
+ 	ControlList initial_controls;
++	uint64_t pending_cookie = 0;
++	uint64_t control_cookie = 0;
+ 	bool active = false;
+ 	bool acquired = false;
+ 
+ 	impl(spa_log *log, spa_loop *data_loop, spa_system *system,
++	     spa_loop_utils *loop_utils, spa_source *metadata_event,
+ 	     std::shared_ptr<CameraManager> manager, std::shared_ptr<Camera> camera,
+ 	     std::unique_ptr<CameraConfiguration> config);
+ 
+ 	struct spa_dll dll;
+ 
++	~impl()
++	{
++		if (active)
++			stop();
++		if (metadata_event)
++			spa_loop_utils_destroy_source(loop_utils, metadata_event);
++	}
++
++	void signal_metadata(bool changed)
++	{
++		if (changed && metadata_event)
++			spa_loop_utils_signal_event(loop_utils, metadata_event);
++	}
++
+ 	void stop()
+ 	{
+ 		spa_loop_locked(
+@@ -198,6 +220,7 @@ struct impl {
+ 
+ 		completed_requests_rb = SPA_RINGBUFFER_INIT();
+ 		active = false;
++		signal_metadata(metadata.stop());
+ 
+ 		for (auto& p : out_ports)
+ 			spa_list_init(&p.queue);
+@@ -287,13 +310,18 @@ int spa_libcamera_buffer_recycle(struct impl *impl, struct port *port, uint32_t
+ 	}
+ 	Request *request = impl->requestPool[buffer_id].get();
+ 	if (impl->active) {
+-		request->controls().merge(impl->ctrls);
+-		impl->ctrls.clear();
++		const uint64_t cookie = impl->ctrls.empty() ? impl->control_cookie : impl->pending_cookie;
++		request->controls().merge(impl->ctrls, ControlList::MergePolicy::OverwriteExisting);
+ 		if ((res = impl->camera->queueRequest(request)) < 0) {
++			impl->signal_metadata(impl->metadata.stop());
+ 			spa_log_warn(impl->log, "can't queue buffer %u: %s",
+ 				buffer_id, spa_strerror(res));
+ 			return res == -EACCES ? -EBUSY : res;
+ 		}
++		/* Attribute the cookie only after the request was accepted. */
++		impl->ctrls.clear();
++		impl->control_cookie = cookie;
++		b->control_cookie = cookie;
+ 	}
+ 	return 0;
+ }
+@@ -779,15 +807,17 @@ spa_libcamera_enum_controls(struct impl *impl, struct port *port, int seq,
+ 	return 0;
+ }
+ 
+-int spa_libcamera_apply_controls(struct impl *impl, libcamera::ControlList&& controls)
++int spa_libcamera_apply_controls(struct impl *impl, libcamera::ControlList&& controls, uint64_t cookie = 0)
+ {
+ 	if (controls.empty())
+ 		return 0;
+ 
+ 	struct invoke_data {
+ 		ControlList *controls;
++		uint64_t cookie;
+ 	} d = {
+ 		.controls = &controls,
++		.cookie = cookie,
+ 	};
+ 
+ 	return spa_loop_locked(
+@@ -799,6 +829,7 @@ int spa_libcamera_apply_controls(struct impl *impl, libcamera::ControlList&& con
+ 
+ 			impl->ctrls.merge(std::move(*d->controls),
+ 					  libcamera::ControlList::MergePolicy::OverwriteExisting);
++			impl->pending_cookie = d->cookie;
+ 
+ 			return 0;
+ 		},
+@@ -827,12 +858,16 @@ void handle_completed_request(struct impl *impl, libcamera::Request *request)
+ 
+ 	const FrameBuffer *buffer = request->findBuffer(port->streamConfig.stream());
+ 	if (buffer == nullptr) {
++		impl->signal_metadata(impl->metadata.stop());
+ 		spa_log_warn(impl->log, "%p: request %p[%" PRIu64 "] has no buffer for stream %p",
+ 				impl, request, request_id, port->streamConfig.stream());
+ 		return;
+ 	}
+ 
+ 	const FrameMetadata &fmd = buffer->metadata();
++	impl->signal_metadata(impl->metadata.update(fmd.sequence, request->metadata(),
++				fmd.status == libcamera::FrameMetadata::Status::FrameSuccess,
++				b->control_cookie));
+ 
+ 	if (impl->clock) {
+ 		double target = (double)port->info.rate.num / port->info.rate.denom;
+@@ -913,6 +948,7 @@ void libcamera_on_fd_events(struct spa_source *source)
+ 	uint64_t cnt;
+ 
+ 	if (source->rmask & SPA_IO_ERR) {
++		impl->signal_metadata(impl->metadata.stop());
+ 		spa_log_error(impl->log, "libcamera %p: error %08x", impl, source->rmask);
+ 		if (impl->source.loop)
+ 			spa_loop_remove_source(impl->data_loop, &impl->source);
+@@ -1130,13 +1166,16 @@ int spa_libcamera_stream_on(struct impl *impl)
+ 
+ 	for (auto& req : impl->requestPool) {
+ 		req->reuse(libcamera::Request::ReuseFlag::ReuseBuffers);
++		impl->out_ports[0].buffers[req->cookie()].control_cookie = 0;
+ 
+ 		if ((res = impl->camera->queueRequest(req.get())) < 0)
+ 			goto err_stop;
+ 	}
+ 
+ 	impl->dll.bw = 0.0;
++	impl->control_cookie = 0;
+ 	impl->active = true;
++	impl->signal_metadata(impl->metadata.start());
+ 
+ 	res = spa_loop_locked(
+ 		impl->data_loop,
+@@ -1222,7 +1261,8 @@ int impl_node_enum_params(void *object, int seq,
+ {
+ 	struct impl *impl = (struct impl*)object;
+ 	struct spa_pod *param;
+-	struct spa_pod_builder b = { 0 };
++	spa_auto(spa_pod_dynamic_builder) dynamic = {};
++	spa_pod_builder_state state;
+ 	uint8_t buffer[1024];
+ 	struct spa_result_node_params result;
+ 	uint32_t count = 0;
+@@ -1230,31 +1270,36 @@ int impl_node_enum_params(void *object, int seq,
+ 
+ 	spa_return_val_if_fail(impl != nullptr, -EINVAL);
+ 	spa_return_val_if_fail(num != 0, -EINVAL);
++	spa_pod_dynamic_builder_init(&dynamic, buffer, sizeof(buffer), 1024);
++	auto &b = dynamic.b;
++	spa_pod_builder_get_state(&b, &state);
+ 
+ 	result.id = id;
+ 	result.next = start;
+ next:
+ 	result.index = result.next++;
+ 
+-	spa_pod_builder_init(&b, buffer, sizeof(buffer));
++	spa_pod_builder_reset(&b, &state);
+ 
+ 	switch (id) {
+ 	case SPA_PARAM_PropInfo:
+ 	{
+-		switch (result.index) {
+-		default:
+-			return spa_libcamera_enum_controls(impl,
+-					GET_OUT_PORT(impl, 0),
+-					seq, result.index, 0, num, filter);
++		if (impl->metadata_event && result.index == 0) {
++			param = control_cookie_details_to_pod(b);
++			if (!param)
++				return -ENOSPC;
++			break;
+ 		}
+-		break;
++		return spa_libcamera_enum_controls(impl, GET_OUT_PORT(impl, 0),
++				seq, result.index, impl->metadata_event ? 1 : 0, num - count, filter);
+ 	}
+ 	case SPA_PARAM_Props:
+ 	{
+-		switch (result.index) {
+-		default:
++		if (result.index != 0 || !impl->metadata_event)
+ 			return 0;
+-		}
++		param = metadata_to_props(b, impl->metadata.snapshot());
++		if (!param)
++			return -ENOSPC;
+ 		break;
+ 	}
+ 	case SPA_PARAM_EnumFormat:
+@@ -1290,27 +1335,15 @@ int impl_node_set_param(void *object,
+ 	switch (id) {
+ 	case SPA_PARAM_Props:
+ 	{
+-		const auto *obj = reinterpret_cast<const spa_pod_object *>(param);
+-		const struct spa_pod_prop *prop;
+-
+ 		if (param == nullptr)
+ 			return 0;
+ 
+ 		libcamera::ControlList controls(impl->camera->controls());
+-		int res;
+-
+-		SPA_POD_OBJECT_FOREACH(obj, prop) {
+-			switch (prop->key) {
+-			default:
+-				res = control_list_update_from_prop(controls, prop, SPA_POD_BODY_CONST(&prop->value));
+-				if (res < 0)
+-					return res;
+-
+-				break;
+-			}
+-		}
+-
+-		res = spa_libcamera_apply_controls(impl, std::move(controls));
++		uint64_t cookie;
++		int res = control_request_from_props(impl->camera->controls(), param, controls, cookie);
++		if (res < 0)
++			return res;
++		res = spa_libcamera_apply_controls(impl, std::move(controls), cookie);
+ 		if (res < 0)
+ 			return res;
+ 
+@@ -1396,6 +1429,16 @@ void emit_node_info(struct impl *impl, bool full)
+ 	}
+ }
+ 
++void on_metadata_event(void *data, uint64_t count)
++{
++	(void)count;
++	auto *impl = static_cast<struct impl *>(data);
++	/* Node hooks belong to the main loop, never the completion data loop. */
++	impl->info.change_mask |= SPA_NODE_CHANGE_MASK_PARAMS;
++	impl->params[NODE_Props].flags ^= SPA_PARAM_INFO_SERIAL;
++	emit_node_info(impl, false);
++}
++
+ void emit_port_info(struct impl *impl, struct port *port, bool full)
+ {
+ 	static const struct spa_dict_item info_items[] = {
+@@ -1916,11 +1959,14 @@ int impl_clear(struct spa_handle *handle)
+ }
+ 
+ impl::impl(spa_log *log, spa_loop *data_loop, spa_system *system,
++	   spa_loop_utils *loop_utils, spa_source *metadata_event,
+ 	   std::shared_ptr<CameraManager> manager, std::shared_ptr<Camera> camera,
+ 	   std::unique_ptr<CameraConfiguration> config)
+ 	: handle({ SPA_VERSION_HANDLE, impl_get_interface, impl_clear }),
+ 	  log(log),
+ 	  data_loop(data_loop),
++	  loop_utils(loop_utils),
++	  metadata_event(metadata_event),
+ 	  system(system),
+ 	  out_ports{{this}},
+ 	  manager(std::move(manager)),
+@@ -1939,6 +1985,8 @@ impl::impl(spa_log *log, spa_loop *data_loop, spa_system *system,
+ 
+ 	params[NODE_PropInfo] = SPA_PARAM_INFO(SPA_PARAM_PropInfo, SPA_PARAM_INFO_READ);
+ 	params[NODE_Props] = SPA_PARAM_INFO(SPA_PARAM_Props, SPA_PARAM_INFO_WRITE);
++	if (metadata_event)
++		params[NODE_Props].flags |= SPA_PARAM_INFO_READ;
+ 	params[NODE_EnumFormat] = SPA_PARAM_INFO(SPA_PARAM_EnumFormat, SPA_PARAM_INFO_READ);
+ 	params[NODE_Format] = SPA_PARAM_INFO(SPA_PARAM_Format, SPA_PARAM_INFO_WRITE);
+ 
+@@ -1973,6 +2021,7 @@ impl_init(const struct spa_handle_factory *factory,
+ 	auto log = static_cast<spa_log *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Log));
+ 	auto data_loop = static_cast<spa_loop *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_DataLoop));
+ 	auto system = static_cast<spa_system *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_System));
++	auto loop_utils = static_cast<spa_loop_utils *>(spa_support_find(support, n_support, SPA_TYPE_INTERFACE_LoopUtils));
+ 
+ 	if (!data_loop) {
+ 		spa_log_error(log, "a data_loop is needed");
+@@ -2006,7 +2055,13 @@ impl_init(const struct spa_handle_factory *factory,
+ 		return -EINVAL;
+ 	}
+ 
+-	new (handle) impl(log, data_loop, system,
++	/* Keep capture usable for SPA hosts that do not provide a main loop. */
++	auto metadata_event = loop_utils
++		? spa_loop_utils_add_event(loop_utils, on_metadata_event, handle) : nullptr;
++	if (loop_utils && !metadata_event)
++		return -errno;
++
++	new (handle) impl(log, data_loop, system, loop_utils, metadata_event,
+ 			  std::move(manager), std::move(camera),
+ 			  std::move(config));
+ 
+diff --git a/spa/plugins/libcamera/meson.build b/spa/plugins/libcamera/meson.build
+index 9d9a157..e5460ad 100644
+--- a/spa/plugins/libcamera/meson.build
++++ b/spa/plugins/libcamera/meson.build
+@@ -13,6 +13,11 @@ libcameralib = shared_library('spa-libcamera',
+   install_dir : spa_plugindir / 'libcamera')
+ 
+ if get_option('tests').allowed()
++
++  test('libcamera-metadata', executable('test-libcamera-metadata',
++    'test-metadata.cpp',
++    dependencies : [ spa_dep, libcamera_dep, pthread_lib ],
++    cpp_args : [ '-UNDEBUG' ]))
+   test('libcamera-controls', executable('test-libcamera-controls',
+     'test-controls.cpp',
+     dependencies : [ spa_dep, libcamera_dep ],
+diff --git a/spa/plugins/libcamera/test-metadata.cpp b/spa/plugins/libcamera/test-metadata.cpp
+new file mode 100644
+index 0000000..7ff8222
+--- /dev/null
++++ b/spa/plugins/libcamera/test-metadata.cpp
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: MIT */
++#include <cassert>
++#include <cstring>
++#include <thread>
++
++#include <spa/pod/iter.h>
++
++#include "libcamera-metadata.hpp"
++
++using namespace spa_libcamera;
++
++static ControlList focus_metadata(int32_t state)
++{
++	ControlList metadata(controls::controls);
++	metadata.set(controls::AfMode, controls::AfModeAuto);
++	metadata.set(controls::AfMetering, controls::AfMeteringWindows);
++	metadata.set(controls::AfState, state);
++	metadata.set(controls::AfWindows, { Rectangle(16, 32, 400, 300) });
++	metadata.set(controls::ScalerCrop, Rectangle(8, 0, 7984, 6000));
++	metadata.set(controls::ExposureTime, 1000);
++	return metadata;
++}
++
++static void check_state()
++{
++	CameraMetadataState state;
++	const auto focused = focus_metadata(controls::AfStateFocused);
++	assert(!state.update(1, focused, true));
++	assert(state.start());
++	assert(state.snapshot().active && !state.snapshot().valid);
++	assert(state.update(10, focused, true));
++	assert(!state.update(11, focused, true));
++	assert(state.snapshot().sequence == 11);
++	assert(state.snapshot().controls.size() == 5);
++	assert(!state.update(9, focus_metadata(controls::AfStateFailed), true));
++	assert(state.snapshot().controls.at(controls::AF_STATE).get<int32_t>() == controls::AfStateFocused);
++	assert(state.update(12, {}, false));
++	assert(!state.snapshot().valid && state.snapshot().controls.empty());
++	assert(state.update(13, focused, true));
++	assert(state.update(14, focused, true, 700));
++	assert(state.snapshot().controlCookie == 700);
++	assert(!state.update(15, focused, true, 700));
++	assert(state.update(16, focused, true, 701));
++	assert(state.stop());
++	assert(!state.stop());
++	assert(!state.snapshot().active && state.snapshot().controls.empty());
++	assert(!state.update(14, focused, true));
++	assert(state.start());
++	assert(state.snapshot().generation == 2);
++	assert(state.update(UINT32_MAX, focused, true));
++	assert(!state.update(0, focused, true));
++	assert(state.snapshot().sequence == 0);
++	assert(state.update(1, focus_metadata(controls::AfStateScanning), true));
++
++	/* A reader gets a consistent snapshot while completion updates arrive. */
++	std::thread writer([&] {
++		for (uint32_t i = 2; i < 500; i++)
++			state.update(i, focus_metadata(i % 2 ? controls::AfStateFocused : controls::AfStateScanning), true);
++	});
++	for (int i = 0; i < 500; i++) {
++		const auto snapshot = state.snapshot();
++		assert(snapshot.active && snapshot.valid && snapshot.generation == 2);
++		assert(snapshot.controls.size() == 5);
++		if (snapshot.sequence >= 2)
++			assert(snapshot.controls.at(controls::AF_STATE).get<int32_t>() ==
++					(snapshot.sequence % 2 ? controls::AfStateFocused : controls::AfStateScanning));
++	}
++	writer.join();
++}
++
++static void check_wire()
++{
++	CameraMetadataState state;
++	state.start();
++	constexpr uint64_t expected_cookie = INT64_C(0x1234567887654321);
++	state.update(UINT32_MAX, focus_metadata(controls::AfStateFocused), true, expected_cookie);
++	alignas(8) uint8_t buffer[4096];
++	spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	const spa_pod *pod = metadata_to_props(builder, state.snapshot());
++	assert(pod);
++	const spa_pod *params;
++	assert(spa_pod_parse_object(pod, SPA_TYPE_OBJECT_Props, nullptr,
++			SPA_PROP_params, SPA_POD_PodStruct(&params)) >= 0);
++	spa_pod_parser parser;
++	spa_pod_frame frame;
++	spa_pod_parser_init(&parser, params, SPA_POD_SIZE(params));
++	assert(spa_pod_parser_push_struct(&parser, &frame) >= 0);
++	const char *key;
++	bool active, valid;
++	int64_t generation, sequence, cookie;
++	spa_pod *values;
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.active"));
++	assert(spa_pod_parser_get_bool(&parser, &active) >= 0 && active);
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.metadata-valid"));
++	assert(spa_pod_parser_get_bool(&parser, &valid) >= 0 && valid);
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.stream-generation"));
++	assert(spa_pod_parser_get_long(&parser, &generation) >= 0 && generation == 1);
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.frame"));
++	assert(spa_pod_parser_get_long(&parser, &sequence) >= 0 && sequence == UINT32_MAX);
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.control-cookie"));
++	assert(spa_pod_parser_get_long(&parser, &cookie) >= 0 && cookie == expected_cookie);
++	assert(spa_pod_parser_get_string(&parser, &key) >= 0 && !strcmp(key, "libcamera.metadata"));
++	assert(spa_pod_parser_get_pod(&parser, &values) >= 0);
++	assert(parser.state.offset == parser.size);
++
++	spa_pod_parser_init(&parser, values, SPA_POD_SIZE(values));
++	assert(spa_pod_parser_push_struct(&parser, &frame) >= 0);
++	unsigned int count = 0;
++	while (parser.state.offset < parser.size) {
++		assert(spa_pod_parser_get_string(&parser, &key) >= 0);
++		spa_pod *value;
++		assert(spa_pod_parser_get_pod(&parser, &value) >= 0);
++		bool found = false;
++		for (const auto &[id, expected] : state.snapshot().controls) {
++			const auto &cid = *controls::controls.at(id);
++			if (cid.name() == key) {
++				assert(control_value_from_pod(cid, value, SPA_POD_BODY_CONST(value)) == expected);
++				found = true;
++			}
++		}
++		assert(found);
++		count++;
++	}
++	assert(count == 5);
++	for (uint32_t size = 0; size < SPA_POD_SIZE(pod); size++) {
++		uint8_t small[4096];
++		builder = SPA_POD_BUILDER_INIT(small, size);
++		assert(!metadata_to_props(builder, state.snapshot()));
++	}
++}
++
++static void check_command()
++{
++	ControlInfoMap::Map entries;
++	entries.emplace(&controls::AfTrigger, ControlInfo(controls::AfTriggerValues));
++	const ControlInfoMap info(std::move(entries), controls::controls);
++	alignas(8) uint8_t buffer[4096];
++	spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	spa_pod_frame object, params;
++	spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
++	spa_pod_builder_add(&builder,
++			control_to_prop_id(controls::AF_TRIGGER), SPA_POD_Int(controls::AfTriggerStart), 0);
++	spa_pod_builder_prop(&builder, SPA_PROP_params, 0);
++	spa_pod_builder_push_struct(&builder, &params);
++	spa_pod_builder_string(&builder, "libcamera.control-cookie");
++	spa_pod_builder_long(&builder, 1234);
++	spa_pod_builder_pop(&builder, &params);
++	auto *pod = static_cast<spa_pod *>(spa_pod_builder_pop(&builder, &object));
++	ControlList command(info);
++	uint64_t cookie = 0;
++	assert(control_request_from_props(info, pod, command, cookie) == 0);
++	assert(cookie == 1234 && command.size() == 1);
++	assert(command.get(controls::AfTrigger) == controls::AfTriggerStart);
++	const uint32_t size = pod->size;
++	for (uint32_t truncated = 0; truncated < size; truncated++) {
++		pod->size = truncated;
++		command.clear();
++		cookie = 99;
++		int result = control_request_from_props(info, pod, command, cookie);
++		/* A complete prefix containing just the command remains a valid pod. */
++		if (result == 0) {
++			assert(cookie == 0);
++		} else {
++			assert(command.empty() && cookie == 99);
++		}
++	}
++	pod->size = size;
++	pod->type = SPA_TYPE_Struct;
++	assert(control_request_from_props(info, pod, command, cookie) == -EINVAL);
++	pod->type = SPA_TYPE_Object;
++	auto *prop = const_cast<spa_pod_prop *>(spa_pod_find_prop(pod, nullptr, SPA_PROP_params));
++	uint8_t *body = static_cast<uint8_t *>(SPA_POD_BODY(&prop->value));
++	const auto *name_pod = reinterpret_cast<spa_pod *>(body);
++	auto *value = reinterpret_cast<spa_pod_long *>(body + SPA_ROUND_UP_N(SPA_POD_SIZE(name_pod), 8));
++	value->value = -1;
++	command.clear();
++	assert(control_request_from_props(info, pod, command, cookie) == -EINVAL);
++	assert(command.empty());
++	value->value = 0;
++	assert(control_request_from_props(info, pod, command, cookie) == -EINVAL);
++	value->value = INT64_MAX;
++	assert(control_request_from_props(info, pod, command, cookie) == 0);
++	assert(cookie == INT64_MAX);
++
++	/* A readback cannot be submitted as a request to forge metadata. */
++	CameraMetadataState state;
++	state.start();
++	state.update(1, focus_metadata(controls::AfStateFocused), true, 1234);
++	builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	const auto *readback = metadata_to_props(builder, state.snapshot());
++	assert(readback);
++	command.clear();
++	assert(control_request_from_props(info, readback, command, cookie) == -EINVAL);
++	assert(command.empty());
++
++	builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	const auto *descriptor = control_cookie_details_to_pod(builder);
++	const char *name;
++	bool is_param;
++	assert(spa_pod_parse_object(descriptor, SPA_TYPE_OBJECT_PropInfo, nullptr,
++			SPA_PROP_INFO_name, SPA_POD_String(&name),
++			SPA_PROP_INFO_params, SPA_POD_Bool(&is_param)) >= 0);
++	assert(is_param && !strcmp(name, "libcamera.control-cookie"));
++	const auto *type = spa_pod_find_prop(descriptor, nullptr, SPA_PROP_INFO_type);
++	assert(type && spa_pod_is_choice(&type->value));
++	const auto *range = reinterpret_cast<const spa_pod_choice *>(&type->value);
++	assert(range->body.type == SPA_CHOICE_Range && range->body.child.type == SPA_TYPE_Long);
++	assert(range->body.child.size == sizeof(int64_t) && SPA_POD_CHOICE_N_VALUES(range) == 3);
++	const auto *limits = static_cast<const int64_t *>(SPA_POD_CHOICE_VALUES(range));
++	assert(limits[0] == 1 && limits[1] == 1 && limits[2] == INT64_MAX);
++}
++
++int main()
++{
++	check_state();
++	check_wire();
++	check_command();
++}

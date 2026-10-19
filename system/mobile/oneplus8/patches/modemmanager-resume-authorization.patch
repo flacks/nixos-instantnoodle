@@ -1,0 +1,48 @@
+Subject: [PATCH] base-manager: renew cancelled authorization requests on resume
+
+Sleep cleanup cancels the manager authorization cancellable, but the same
+manager survives resume. Subsequent manager methods, including SetLogging,
+otherwise fail permanently with Core.Cancelled even if recreated modems work.
+
+Renew the token before normal scanning (including no-auto-scan) and before
+quick-resume synchronization. Keep the old token cancelled for outstanding
+requests; do not reset it. Preserve an uncancelled token on ordinary starts.
+
+--- a/src/mm-base-manager.c
++++ b/src/mm-base-manager.c
+@@ -846,12 +846,26 @@
+     g_free (contents);
+ }
+
++/* A sleep cleanup cancels pending manager authorization requests. Resume must
++ * use a fresh cancellable; resetting the old one could revive pending requests.
++ */
++static void
++ensure_authp_cancellable (MMBaseManager *self)
++{
++    if (g_cancellable_is_cancelled (self->priv->authp_cancellable)) {
++        g_clear_object (&self->priv->authp_cancellable);
++        self->priv->authp_cancellable = g_cancellable_new ();
++    }
++}
++
+ void
+ mm_base_manager_start (MMBaseManager *self,
+                        gboolean       manual_scan)
+ {
+     g_return_if_fail (self != NULL);
+     g_return_if_fail (MM_IS_BASE_MANAGER (self));
++
++    ensure_authp_cancellable (self);
+
+     if (!self->priv->auto_scan && !manual_scan) {
+         /* If we have a list of initial kernel events, process it now */
+@@ -1278,6 +1292,8 @@
+
+     g_return_if_fail (self != NULL);
+     g_return_if_fail (MM_IS_BASE_MANAGER (self));
++
++    ensure_authp_cancellable (self);
+
+     /* Refresh each device */
+     g_hash_table_iter_init (&iter, self->priv->devices);

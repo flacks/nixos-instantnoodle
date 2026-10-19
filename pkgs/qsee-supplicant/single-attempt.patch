@@ -1,0 +1,86 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -28,2 +28,10 @@
+-	if (argc == 3 && !strcmp(argv[1], "--state-dir")) state = argv[2];
+-	else if (argc != 1) { fprintf(stderr, "usage: %s [--state-dir PATH]\n", argv[0]); return 2; }
++	bool once = false;
++	int result = 0;
++	for (int i = 1; i < argc; i++) {
++		if (!strcmp(argv[i], "--once")) once = true;
++		else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc) state = argv[++i];
++		else {
++			fprintf(stderr, "usage: %s [--state-dir PATH] [--once]\n", argv[0]);
++			return 2;
++		}
++	}
+@@ -45 +53,2 @@
+-			qs_qseecom_transport.name, errno, strerror(errno), delay);
++			qs_qseecom_transport.name, errno, strerror(errno), once ? 0 : delay);
++		if (once) { result = 1; break; }
+@@ -50 +59 @@
+-	fprintf(stderr, "event=shutdown\n"); return 0;
++	fprintf(stderr, "event=shutdown\n"); return result;
+--- a/Makefile
++++ b/Makefile
+@@ -36 +36,4 @@
+-check: test-protocol test-notify test-app-acquire
++test-main: tests/test_main.c
++	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
++
++check: test-protocol test-notify test-app-acquire test-main
+@@ -39,0 +43 @@
++	./test-main
+--- /dev/null
++++ b/tests/test_main.c
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include "qsee_supplicant.h"
++#include "notify.h"
++unsigned test_sleep(unsigned seconds);
++#define main supplicant_main
++#define sleep test_sleep
++#include "../src/main.c"
++#undef sleep
++#undef main
++static unsigned attempts, sleeps, closes, opens;
++static int mode;
++const struct qs_service qs_builtin_services[] = { { .id = 10 } };
++const size_t qs_builtin_service_count = 1;
++int qs_store_open(struct qs_store *s, const char *path, uint32_t fm, uint32_t dm)
++{
++ assert(!strcmp(path,"/isolated") && fm==0600 && dm==0700);s->root_fd=7;opens++;return 0;
++}
++void qs_store_close(struct qs_store *s) { assert(s->root_fd==7);closes++; }
++int qs_notify(const char *state) { assert(strstr(state,"READY=1"));return 0; }
++unsigned test_sleep(unsigned seconds) { assert(seconds==1);sleeps++;return 0; }
++static int serve(struct qs_store *s,const struct qs_service *services,size_t count,
++ volatile sig_atomic_t *stop,void (*ready)(void *),void *data)
++{
++ assert(s->root_fd==7 && services==qs_builtin_services && count==1);attempts++;
++ if(mode==1) {ready(data);return 0;}
++ if(mode==2 && attempts==2) return 0;
++ if(mode==3) {*stop=1;return 0;}
++ errno=EIO;return -1;
++}
++const struct qs_transport qs_qseecom_transport={.name="fake",.serve=serve};
++static void reset(void) {attempts=sleeps=closes=opens=0;stopping=0;mode=0;}
++int main(void)
++{
++ char *once[]={"qsee","--once","--state-dir","/isolated",NULL};
++ char *order[]={"qsee","--state-dir","/isolated","--once",NULL};
++ char *normal[]={"qsee","--state-dir","/isolated",NULL};
++ char *invalid[]={"qsee","--unknown",NULL};
++ char *missing[]={"qsee","--state-dir",NULL};
++ reset();assert(supplicant_main(4,once)==1);assert(attempts==1 && !sleeps && opens==1 && closes==1);
++ reset();assert(supplicant_main(4,order)==1);assert(attempts==1 && !sleeps && closes==1);
++ reset();mode=1;assert(!supplicant_main(4,once));assert(attempts==1 && !sleeps && closes==1);
++ reset();mode=2;assert(!supplicant_main(3,normal));assert(attempts==2 && sleeps==1 && closes==1);
++ reset();mode=3;assert(!supplicant_main(4,once));assert(attempts==1 && !sleeps && closes==1);
++ reset();assert(supplicant_main(2,invalid)==2 && !opens && !attempts);
++ reset();assert(supplicant_main(2,missing)==2 && !opens && !attempts);
++ puts("single-attempt transport and unchanged retry behavior: passed");return 0;
++}

@@ -1,0 +1,85 @@
+Subject: [PATCH] sms: qmi: select IMS for a registered SMS transport
+
+Explicitly select SMS over IMS when WMS reports full transport service.
+This applies to raw and stored 3GPP messages, including multipart sends.
+Keep the existing path for CDMA, absent IMS service and older libqmi.
+An unsupported status query also keeps existing behavior. Do not retry
+failed submissions automatically across transports.
+
+--- a/src/mm-sms-qmi.c
++++ b/src/mm-sms-qmi.c
+@@ -306,6 +306,7 @@
+     MMBaseModem *modem;
+     QmiClientWms *client;
+     gboolean from_storage;
++    gboolean use_ims;
+     GList *current;
+ } SmsSendContext;
+ 
+@@ -434,6 +435,9 @@
+          QMI_WMS_MESSAGE_FORMAT_CDMA),
+         array,
+         NULL);
++
++    if (ctx->use_ims)
++        qmi_message_wms_raw_send_input_set_sms_on_ims (input, TRUE, NULL);
+ 
+     qmi_client_wms_raw_send (ctx->client,
+                              input,
+@@ -562,6 +566,9 @@
+          QMI_WMS_MESSAGE_MODE_CDMA),
+         NULL);
+ 
++    if (ctx->use_ims)
++        qmi_message_wms_send_from_memory_storage_input_set_sms_on_ims (input, TRUE, NULL);
++
+     qmi_client_wms_send_from_memory_storage (
+         ctx->client,
+         input,
+@@ -593,6 +600,26 @@
+         sms_send_generic (task);
+ }
+ 
++#if QMI_CHECK_VERSION(1, 38, 0)
++static void
++sms_transport_ready (QmiClientWms *client,
++                     GAsyncResult *res,
++                     GTask *task)
++{
++    SmsSendContext *ctx;
++    g_autoptr(QmiMessageWmsGetTransportNetworkRegistrationStatusOutput) output = NULL;
++    QmiWmsNWRegistration status;
++
++    ctx = g_task_get_task_data (task);
++    output = qmi_client_wms_get_transport_network_registration_status_finish (client, res, NULL);
++    ctx->use_ims = (output &&
++                   qmi_message_wms_get_transport_network_registration_status_output_get_result (output, NULL) &&
++                   qmi_message_wms_get_transport_network_registration_status_output_get_registration_status (output, &status, NULL) &&
++                   status == QMI_WMS_NW_REGISTRATION_STATUS_FULL_SERVICE);
++    sms_send_next_part (task);
++}
++#endif
++
+ static void
+ sms_send (MMBaseSms *self,
+           GAsyncReadyCallback callback,
+@@ -630,6 +657,19 @@
+         g_object_unref (task);
+         return;
+     }
++
++#if QMI_CHECK_VERSION(1, 38, 0)
++    /* Prefer IMS only when its SMS transport is registered. Unsupported or
++     * unavailable transport status preserves the existing modem-selected path.
++     * Do not retry failed submissions over another transport: that can duplicate
++     * a message whose network acknowledgement was lost. */
++    if (MM_SMS_PART_IS_3GPP ((MMSmsPart *)ctx->current->data)) {
++        qmi_client_wms_get_transport_network_registration_status (
++            ctx->client, NULL, 5, NULL,
++            (GAsyncReadyCallback)sms_transport_ready, task);
++        return;
++    }
++#endif
+ 
+     sms_send_next_part (task);
+ }

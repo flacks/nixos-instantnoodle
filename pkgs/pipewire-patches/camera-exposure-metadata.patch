@@ -1,0 +1,196 @@
+From 732827d18526dd428cd383b84c4d6c8094fe0a1e Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 30 Sep 2026 10:06:51 -0400
+Subject: [PATCH] gst: preserve exposure and sensor timestamps in camera
+ metadata
+
+---
+ spa/plugins/libcamera/libcamera-controls.hpp |  4 +++
+ spa/plugins/libcamera/libcamera-metadata.hpp |  4 ++-
+ spa/plugins/libcamera/test-metadata.cpp      | 19 +++++++---
+ src/gst/gstpipewirecameraformat.c            | 15 ++++++++
+ src/gst/test-cameraformat.cpp                | 37 ++++++++++++++++++++
+ 5 files changed, 74 insertions(+), 5 deletions(-)
+
+diff --git a/spa/plugins/libcamera/libcamera-controls.hpp b/spa/plugins/libcamera/libcamera-controls.hpp
+index 1e6c5fe..993f176 100644
+--- a/spa/plugins/libcamera/libcamera-controls.hpp
++++ b/spa/plugins/libcamera/libcamera-controls.hpp
+@@ -259,6 +259,10 @@ bool control_value_to_pod(spa_pod_builder& b, const libcamera::ControlValue& cv)
+ 		spa_pod_builder_int(&b, cv.get<int32_t>());
+ 		break;
+ 	}
++	case libcamera::ControlTypeInteger64: {
++		spa_pod_builder_long(&b, cv.get<int64_t>());
++		break;
++	}
+ 	case libcamera::ControlTypeFloat: {
+ 		spa_pod_builder_float(&b, cv.get<float>());
+ 		break;
+diff --git a/spa/plugins/libcamera/libcamera-metadata.hpp b/spa/plugins/libcamera/libcamera-metadata.hpp
+index 05a465b..93cee7a 100644
+--- a/spa/plugins/libcamera/libcamera-metadata.hpp
++++ b/spa/plugins/libcamera/libcamera-metadata.hpp
+@@ -57,7 +57,9 @@ inline bool CameraMetadataState::update(uint32_t sequence, const ControlList &me
+ 	CameraMetadata next{ true, valid, value_.generation, sequence, controlCookie, {} };
+ 	if (valid) {
+ 		for (uint32_t id : { controls::AF_MODE, controls::AF_STATE, controls::AF_METERING,
+-				    controls::AF_WINDOWS, controls::SCALER_CROP }) {
++				    controls::AF_WINDOWS, controls::SCALER_CROP,
++				    controls::EXPOSURE_TIME, controls::ANALOGUE_GAIN,
++				    controls::SENSOR_TIMESTAMP }) {
+ 			if (metadata.contains(id))
+ 				next.controls.emplace(id, metadata.get(id));
+ 		}
+diff --git a/spa/plugins/libcamera/test-metadata.cpp b/spa/plugins/libcamera/test-metadata.cpp
+index 7ff8222..24cb0c5 100644
+--- a/spa/plugins/libcamera/test-metadata.cpp
++++ b/spa/plugins/libcamera/test-metadata.cpp
+@@ -18,6 +18,8 @@ static ControlList focus_metadata(int32_t state)
+ 	metadata.set(controls::AfWindows, { Rectangle(16, 32, 400, 300) });
+ 	metadata.set(controls::ScalerCrop, Rectangle(8, 0, 7984, 6000));
+ 	metadata.set(controls::ExposureTime, 1000);
++	metadata.set(controls::AnalogueGain, 2.5f);
++	metadata.set(controls::SensorTimestamp, INT64_C(0x200000000000001));
+ 	return metadata;
+ }
+ 
+@@ -31,7 +33,10 @@ static void check_state()
+ 	assert(state.update(10, focused, true));
+ 	assert(!state.update(11, focused, true));
+ 	assert(state.snapshot().sequence == 11);
+-	assert(state.snapshot().controls.size() == 5);
++	assert(state.snapshot().controls.size() == 8);
++	assert(state.snapshot().controls.at(controls::EXPOSURE_TIME).get<int32_t>() == 1000);
++	assert(state.snapshot().controls.at(controls::ANALOGUE_GAIN).get<float>() == 2.5f);
++	assert(state.snapshot().controls.at(controls::SENSOR_TIMESTAMP).get<int64_t>() == INT64_C(0x200000000000001));
+ 	assert(!state.update(9, focus_metadata(controls::AfStateFailed), true));
+ 	assert(state.snapshot().controls.at(controls::AF_STATE).get<int32_t>() == controls::AfStateFocused);
+ 	assert(state.update(12, {}, false));
+@@ -60,7 +65,7 @@ static void check_state()
+ 	for (int i = 0; i < 500; i++) {
+ 		const auto snapshot = state.snapshot();
+ 		assert(snapshot.active && snapshot.valid && snapshot.generation == 2);
+-		assert(snapshot.controls.size() == 5);
++		assert(snapshot.controls.size() == 8);
+ 		if (snapshot.sequence >= 2)
+ 			assert(snapshot.controls.at(controls::AF_STATE).get<int32_t>() ==
+ 					(snapshot.sequence % 2 ? controls::AfStateFocused : controls::AfStateScanning));
+@@ -114,14 +119,20 @@ static void check_wire()
+ 		for (const auto &[id, expected] : state.snapshot().controls) {
+ 			const auto &cid = *controls::controls.at(id);
+ 			if (cid.name() == key) {
+-				assert(control_value_from_pod(cid, value, SPA_POD_BODY_CONST(value)) == expected);
++				if (id == controls::SENSOR_TIMESTAMP) {
++					int64_t timestamp;
++					assert(spa_pod_get_long(value, &timestamp) >= 0);
++					assert(timestamp == expected.get<int64_t>());
++				} else {
++					assert(control_value_from_pod(cid, value, SPA_POD_BODY_CONST(value)) == expected);
++				}
+ 				found = true;
+ 			}
+ 		}
+ 		assert(found);
+ 		count++;
+ 	}
+-	assert(count == 5);
++	assert(count == 8);
+ 	for (uint32_t size = 0; size < SPA_POD_SIZE(pod); size++) {
+ 		uint8_t small[4096];
+ 		builder = SPA_POD_BUILDER_INIT(small, size);
+diff --git a/src/gst/gstpipewirecameraformat.c b/src/gst/gstpipewirecameraformat.c
+index 9216149..c7c8783 100644
+--- a/src/gst/gstpipewirecameraformat.c
++++ b/src/gst/gstpipewirecameraformat.c
+@@ -96,6 +96,21 @@ parse_results (const struct spa_pod *pod)
+       if (spa_pod_get_int (value, &number) < 0)
+         return NULL;
+       gst_structure_set (values, key, G_TYPE_INT, number, NULL);
++    } else if (!strcmp (key, "ExposureTime")) {
++      int32_t exposure;
++      if (spa_pod_get_int (value, &exposure) < 0 || exposure <= 0)
++        return NULL;
++      gst_structure_set (values, key, G_TYPE_INT, exposure, NULL);
++    } else if (!strcmp (key, "AnalogueGain")) {
++      float gain;
++      if (spa_pod_get_float (value, &gain) < 0 || !isfinite (gain) || gain <= 0)
++        return NULL;
++      gst_structure_set (values, key, G_TYPE_FLOAT, gain, NULL);
++    } else if (!strcmp (key, "SensorTimestamp")) {
++      int64_t timestamp;
++      if (spa_pod_get_long (value, &timestamp) < 0 || timestamp <= 0)
++        return NULL;
++      gst_structure_set (values, key, G_TYPE_INT64, timestamp, NULL);
+     } else if (!strcmp (key, "ScalerCrop")) {
+       g_autoptr (GstStructure) rectangle = parse_rectangle (value);
+       if (!rectangle)
+diff --git a/src/gst/test-cameraformat.cpp b/src/gst/test-cameraformat.cpp
+index 357d4c9..9a0bec2 100644
+--- a/src/gst/test-cameraformat.cpp
++++ b/src/gst/test-cameraformat.cpp
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include <cassert>
+ #include <cmath>
++#include <limits>
+ #include "gstpipewirecameraformat.h"
+ #include "../../spa/plugins/libcamera/libcamera-metadata.hpp"
+ 
+@@ -38,6 +39,9 @@ static void check_metadata()
+ 	controls.set(controls::AfState, controls::AfStateScanning);
+ 	controls.set(controls::AfWindows, { Rectangle(100, 200, 800, 600) });
+ 	controls.set(controls::ScalerCrop, Rectangle(8, 0, 7984, 6000));
++	controls.set(controls::ExposureTime, 20000);
++	controls.set(controls::AnalogueGain, 2.5f);
++	controls.set(controls::SensorTimestamp, INT64_C(0x200000000000001));
+ 	CameraMetadataState state;
+ 	state.start();
+ 	state.update(UINT32_MAX, controls, true, INT64_C(0x1234567887654321));
+@@ -57,6 +61,13 @@ static void check_metadata()
+ 	const auto *values = gst_value_get_structure(gst_structure_get_value(result, "metadata"));
+ 	gint afstate;
+ 	assert(gst_structure_get_int(values, "AfState", &afstate) && afstate == controls::AfStateScanning);
++	gint exposure;
++	gint64 timestamp;
++	gfloat gain;
++	assert(gst_structure_get_int(values, "ExposureTime", &exposure) && exposure == 20000);
++	assert(gst_structure_get(values, "AnalogueGain", G_TYPE_FLOAT, &gain, nullptr) && gain == 2.5f);
++	assert(gst_structure_get_int64(values, "SensorTimestamp", &timestamp) &&
++	       timestamp == INT64_C(0x200000000000001));
+ 	const auto *crop = gst_value_get_structure(gst_structure_get_value(values, "ScalerCrop"));
+ 	gint x;
+ 	guint width;
+@@ -71,6 +82,32 @@ static void check_metadata()
+ 		assert(!gst_pipewire_camera_parse_metadata(pod));
+ 	}
+ 	pod->size = size;
++	/* Known exposure fields must fail closed rather than drive flash policy
++	 * with missing, non-positive or non-finite measurements. */
++	for (unsigned int invalid = 0; invalid < 5; invalid++) {
++		ControlList bad(controls::controls);
++		switch (invalid) {
++		case 0:
++			bad.set(controls::ExposureTime, 0);
++			break;
++		case 1:
++			bad.set(controls::AnalogueGain, 0.0f);
++			break;
++		case 2:
++			bad.set(controls::AnalogueGain, std::numeric_limits<float>::quiet_NaN());
++			break;
++		case 3:
++			bad.set(controls::AnalogueGain, std::numeric_limits<float>::infinity());
++			break;
++		default:
++			bad.set(controls::SensorTimestamp, INT64_C(-1));
++			break;
++		}
++		state.update(invalid, bad, true);
++		builder = SPA_POD_BUILDER_INIT(bytes, sizeof(bytes));
++		pod = metadata_to_props(builder, state.snapshot());
++		assert(pod && !gst_pipewire_camera_parse_metadata(pod));
++	}
+ 	state.stop();
+ 	builder = SPA_POD_BUILDER_INIT(bytes, sizeof(bytes));
+ 	pod = metadata_to_props(builder, state.snapshot());

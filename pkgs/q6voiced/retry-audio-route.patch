@@ -1,0 +1,207 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Retry voice PCM setup while the desktop enables the call route
+
+Incoming call publication can precede the desktop's Voice Call profile.
+ALSA may temporarily reject the hostless PCM before its backend route is
+available. A single failed open then leaves the connected call silent.
+
+Schedule retries for up to ten seconds while audio is wanted, processing
+D-Bus messages between attempts. Use monotonic deadlines so unrelated bus
+traffic cannot exhaust the attempt budget early. Ending the call cancels retries. Close both
+partial handles before retrying and report the actual ALSA operation and
+error instead of an unrelated errno value.
+
+---
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -4,51 +4,113 @@
+ #include <dbus/dbus.h>
+ #include <string.h>
+ #include <alsa/asoundlib.h>
++#include <time.h>
++#include <stdint.h>
++
++#define PCM_RETRY_LIMIT 100
++#define PCM_RETRY_WINDOW_MS 10000
++#define PCM_RETRY_INTERVAL_MS 100
+ 
+ struct q6voiced {
+ 	DBusConnection *conn;
+ 	char card[64];
+ 	snd_pcm_t *tx, *rx;
++	bool want_audio;
++	unsigned int open_attempts;
++	int64_t retry_at, retry_deadline;
+ };
+ 
++static int64_t monotonic_ms(void)
++{
++	struct timespec now;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
++		perror("clock_gettime");
++		exit(EXIT_FAILURE);
++	}
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static int prepare_pcm(struct q6voiced *v, snd_pcm_t **pcm,
++                       snd_pcm_stream_t stream)
++{
++	const char *direction = stream == SND_PCM_STREAM_CAPTURE ? "tx" : "rx";
++	const char *stage = "open";
++	int ret;
++
++	ret = snd_pcm_open(pcm, v->card, stream, SND_PCM_NONBLOCK);
++	if (ret < 0)
++		goto out;
++	stage = "parameters";
++	ret = snd_pcm_set_params(*pcm, SND_PCM_FORMAT_S16_LE,
++		SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000);
++	if (ret < 0)
++		goto out;
++	stage = "prepare";
++	ret = snd_pcm_prepare(*pcm);
++out:
++	if (ret < 0 && (v->open_attempts == 1 ||
++	               v->open_attempts == PCM_RETRY_LIMIT))
++		fprintf(stderr, "Voice %s %s failed (attempt %u): %s\n",
++			direction, stage, v->open_attempts, snd_strerror(ret));
++	return ret;
++}
++
+ static void q6voiced_open(struct q6voiced *v)
+ {
+ 	if (v->tx)
+-		return; /* Already active */
+-
+-	/*
+-	 * Opening the PCM devices starts the stream.
+-	 * This should be replaced by a codec2codec link probably.
+-	 */
+-	if (snd_pcm_open(&v->tx, v->card, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
+-	    snd_pcm_set_params(v->tx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+-	    snd_pcm_prepare(v->tx) < 0) {
+-		perror("Failed to open tx");
+-		goto error;
+-	}
+-	if (snd_pcm_open(&v->rx, v->card, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
+-	    snd_pcm_set_params(v->rx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+-	    snd_pcm_prepare(v->rx) < 0) {
+-		perror("Failed to open rx");
+-		goto error;
+-	}
+-
++		return;
++
++	v->open_attempts++;
++	v->retry_at = monotonic_ms() + PCM_RETRY_INTERVAL_MS;
++	if (prepare_pcm(v, &v->tx, SND_PCM_STREAM_CAPTURE) < 0 ||
++	    prepare_pcm(v, &v->rx, SND_PCM_STREAM_PLAYBACK) < 0) {
++		if (v->tx)
++			snd_pcm_close(v->tx);
++		if (v->rx)
++			snd_pcm_close(v->rx);
++		v->rx = v->tx = NULL;
++		return;
++	}
+ 	printf("PCM devices were opened.\n");
+-	return;
+-
+-error:
+-	if (v->tx) {
+-		snd_pcm_close(v->tx);
+-		v->tx = NULL;
+-	}
+-	if (v->rx) {
+-		snd_pcm_close(v->rx);
+-		v->rx = NULL;
+-	}
++}
++
++static bool q6voiced_needs_retry(struct q6voiced *v)
++{
++	return v->want_audio && !v->tx && v->open_attempts < PCM_RETRY_LIMIT &&
++		monotonic_ms() < v->retry_deadline;
++}
++
++static int q6voiced_retry_timeout(struct q6voiced *v)
++{
++	int64_t remaining;
++
++	if (!q6voiced_needs_retry(v))
++		return -1;
++	remaining = v->retry_at - monotonic_ms();
++	return remaining > 0 ? remaining : 0;
++}
++
++static void q6voiced_retry(struct q6voiced *v)
++{
++	if (q6voiced_needs_retry(v) && monotonic_ms() >= v->retry_at)
++		q6voiced_open(v);
++}
++
++static void q6voiced_request_open(struct q6voiced *v)
++{
++	if (v->want_audio)
++		return;
++	v->want_audio = true;
++	v->open_attempts = 0;
++	v->retry_deadline = monotonic_ms() + PCM_RETRY_WINDOW_MS;
++	q6voiced_open(v);
+ }
+ 
+ static void q6voiced_close(struct q6voiced *v)
+ {
++	v->want_audio = false;
++	v->open_attempts = 0;
+ 	if (!v->tx)
+ 		return; /* Not active */
+ 
+@@ -123,7 +185,7 @@
+ 		goto out;
+ 	dbus_message_iter_get_basic(&value, &state);
+ 	if (mm_state_is_active(state))
+-		q6voiced_open(v);
++		q6voiced_request_open(v);
+ out:
+ 	dbus_message_unref(reply);
+ }
+@@ -133,7 +195,7 @@
+ 	// Check if the message is a signal from the correct interface and with the correct name
+ 	// TODO: Should we also check the call state for oFono?
+ 	if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallAdded")) {
+-		q6voiced_open(v);
++		q6voiced_request_open(v);
+ 	} else if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallRemoved")) {
+ 		q6voiced_close(v);
+ 	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice", "CallAdded")) {
+@@ -156,7 +218,7 @@
+ 			return; /* No change */
+ 
+ 		if (mm_state_is_active(new_state))
+-			q6voiced_open(v);
++			q6voiced_request_open(v);
+ 		else if (mm_state_is_active(old_state) && !mm_state_is_active(new_state))
+ 			q6voiced_close(v);
+ 	}
+@@ -203,7 +265,7 @@
+ 	}
+ 
+ 	// Loop listening for signals being emmitted
+-	while (dbus_connection_read_write(conn, -1)) {
++	while (dbus_connection_read_write(conn, q6voiced_retry_timeout(&v))) {
+ 		// We need to process all received messages
+ 		while (msg = dbus_connection_pop_message(conn)) {
+ 			handle_signal(&v, msg, &err);
+@@ -214,7 +276,9 @@
+ 
+ 			dbus_message_unref(msg);
+ 		}
+-	}
++		q6voiced_retry(&v);
++	}
++	q6voiced_close(&v);
+ 
+ 	return 0;
+ }

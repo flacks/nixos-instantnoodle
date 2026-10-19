@@ -1,0 +1,369 @@
+From aec6b7c175d95801fae86cb33f0619e1672a3a09 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 21:59:32 -0400
+Subject: [PATCH] viewfinder: Apply digital zoom before resizing raw camera
+ frames
+
+Expose source-side zoom through a raw-source bin so camerabin disables
+its later digital crop. Crop native pixels before preview resizing and
+refresh the crop when input caps change. Clear the applied crop on stop
+so smaller replacement frames can negotiate before restoring zoom.
+Keep compressed sources on the existing camerabin path.
+
+Include the native crop in negotiated focus-coordinate mapping. The real
+pipeline regression previously lost all two-pixel checker detail at 4x
+zoom; it now preserves the native crop. A restart with smaller input also
+retains the selected zoom and returns frames. Existing capture,
+orientation, focus mapping and reset checks pass.
+---
+ aperture/src/focus_pipeline.rs     |   1 +
+ aperture/src/lib.rs                |   1 +
+ aperture/src/native_zoom_source.rs | 148 +++++++++++++++++++++++++++++
+ aperture/src/viewfinder.rs         | 135 +++++++++++++++++++++++++-
+ 4 files changed, 282 insertions(+), 3 deletions(-)
+ create mode 100644 aperture/src/native_zoom_source.rs
+
+diff --git a/aperture/src/focus_pipeline.rs b/aperture/src/focus_pipeline.rs
+index d5b5179..14c520d 100644
+--- a/aperture/src/focus_pipeline.rs
++++ b/aperture/src/focus_pipeline.rs
+@@ -112,6 +112,7 @@ pub(crate) fn steps(
+         output: frame(&previous),
+     }];
+     for (name, is_crop) in [
++        ("aperture-native-zoom", true),
+         ("aperture-preview-scale", false),
+         ("src-crop", true),
+         ("zoom-videocrop", true),
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 70fbee1..4ddc9f1 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -26,6 +26,7 @@ mod error;
+ mod focus;
+ mod focus_geometry;
+ mod focus_pipeline;
++mod native_zoom_source;
+ mod orientation;
+ mod pipeline_tee;
+ mod utils;
+diff --git a/aperture/src/native_zoom_source.rs b/aperture/src/native_zoom_source.rs
+new file mode 100644
+index 0000000..7bf6ef2
+--- /dev/null
++++ b/aperture/src/native_zoom_source.rs
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Expose source-side zoom to camerabin, before the raw preview is resized.
++
++use std::sync::{LazyLock, Mutex, OnceLock};
++
++use gst::prelude::*;
++use gst::subclass::prelude::*;
++use gtk::glib;
++
++mod imp {
++    use super::*;
++
++    #[derive(Debug)]
++    pub struct NativeZoomSource {
++        zoom: Mutex<f32>,
++        pub crop: OnceLock<gst::Element>,
++    }
++
++    impl Default for NativeZoomSource {
++        fn default() -> Self {
++            Self {
++                zoom: Mutex::new(1.0),
++                crop: OnceLock::new(),
++            }
++        }
++    }
++
++    #[glib::object_subclass]
++    impl ObjectSubclass for NativeZoomSource {
++        const NAME: &'static str = "ApertureNativeZoomSource";
++        type Type = super::NativeZoomSource;
++        type ParentType = gst::Bin;
++    }
++
++    impl ObjectImpl for NativeZoomSource {
++        fn properties() -> &'static [glib::ParamSpec] {
++            static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
++                vec![
++                    glib::ParamSpecFloat::builder("zoom")
++                        .minimum(1.0)
++                        .maximum(10.0)
++                        .default_value(1.0)
++                        .build(),
++                    glib::ParamSpecFloat::builder("max-zoom")
++                        .default_value(10.0)
++                        .read_only()
++                        .build(),
++                ]
++            });
++            PROPERTIES.as_ref()
++        }
++
++        fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
++            match pspec.name() {
++                "zoom" => self.zoom.lock().unwrap().to_value(),
++                "max-zoom" => 10.0_f32.to_value(),
++                _ => unreachable!(),
++            }
++        }
++
++        fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
++            match pspec.name() {
++                "zoom" => {
++                    *self.zoom.lock().unwrap() = value.get().unwrap();
++                    self.update_crop();
++                }
++                _ => unreachable!(),
++            }
++        }
++    }
++
++    impl GstObjectImpl for NativeZoomSource {}
++    impl ElementImpl for NativeZoomSource {
++        fn change_state(
++            &self,
++            transition: gst::StateChange,
++        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
++            let result = self.parent_change_state(transition)?;
++            if transition == gst::StateChange::PausedToReady {
++                // A subsequent input can be smaller than the previous crop.
++                // Start negotiation uncropped, then restore zoom from new caps.
++                if let Some(crop) = self.crop.get() {
++                    crop.set_properties(&[
++                        ("left", &0_i32),
++                        ("right", &0_i32),
++                        ("top", &0_i32),
++                        ("bottom", &0_i32),
++                    ]);
++                }
++            }
++            Ok(result)
++        }
++    }
++    impl BinImpl for NativeZoomSource {}
++
++    impl NativeZoomSource {
++        pub fn update_crop(&self) {
++            let Some(crop) = self.crop.get() else {
++                return;
++            };
++            let Some(caps) = crop.static_pad("sink").and_then(|pad| pad.current_caps()) else {
++                return;
++            };
++            let Ok(info) = gst_video::VideoInfo::from_caps(&caps) else {
++                return;
++            };
++            let zoom = f64::from(*self.zoom.lock().unwrap());
++            // Keep the crop centered and aligned for subsampled raw formats.
++            let margin = |size: u32| ((f64::from(size) - f64::from(size) / zoom) / 2.0) as i32 & !1;
++            let (horizontal, vertical) = (margin(info.width()), margin(info.height()));
++            if crop.property::<i32>("left") == horizontal && crop.property::<i32>("top") == vertical
++            {
++                return;
++            }
++            crop.set_properties(&[
++                ("left", &horizontal),
++                ("right", &horizontal),
++                ("top", &vertical),
++                ("bottom", &vertical),
++            ]);
++        }
++    }
++}
++
++glib::wrapper! {
++    pub struct NativeZoomSource(ObjectSubclass<imp::NativeZoomSource>)
++        @extends gst::Bin, gst::Element, gst::Object;
++}
++
++impl NativeZoomSource {
++    pub fn new() -> Self {
++        glib::Object::new()
++    }
++
++    pub fn attach_crop(&self, crop: &gst::Element) {
++        self.imp().crop.set(crop.clone()).unwrap();
++        crop.static_pad("sink").unwrap().connect_notify(
++            Some("caps"),
++            glib::clone!(
++                #[weak(rename_to = source)]
++                self,
++                move |_, _| source.imp().update_crop(),
++            ),
++        );
++        self.imp().update_crop();
++    }
++}
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 6d76408..aa5dd0e 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1551,7 +1551,11 @@ impl Viewfinder {
+     ) -> Result<(gst::Element, gst::Element), glib::BoolError> {
+         use gst::prelude::*;
+ 
+-        let bin = gst::Bin::new();
++        let zoom_source = raw_only.then(crate::native_zoom_source::NativeZoomSource::new);
++        let bin = zoom_source
++            .as_ref()
++            .map(|source| source.clone().upcast::<gst::Bin>())
++            .unwrap_or_else(gst::Bin::new);
+ 
+         let capsfilter = gst::ElementFactory::make("capsfilter").build()?;
+         let capsfilter_post_decode = gst::ElementFactory::make("capsfilter").build()?;
+@@ -1569,8 +1573,12 @@ impl Viewfinder {
+                 .name("aperture-preview-scale")
+                 .property("add-borders", true)
+                 .build()?;
+-            bin.add(&scale)?;
+-            gst::Element::link_many([&capsfilter, &scale, &capsfilter_post_decode])?;
++            let crop = gst::ElementFactory::make("videocrop")
++                .name("aperture-native-zoom")
++                .build()?;
++            bin.add_many([&crop, &scale])?;
++            gst::Element::link_many([&capsfilter, &crop, &scale, &capsfilter_post_decode])?;
++            zoom_source.as_ref().unwrap().attach_crop(&crop);
+         } else {
+             let decodebin3 = gst::ElementFactory::make("decodebin3").build()?;
+             bin.add(&decodebin3)?;
+@@ -2129,9 +2137,130 @@ mod tests {
+         );
+     }
+ 
++    fn zoom_retains_native_detail() {
++        let view = Viewfinder::new();
++        let source = gst::ElementFactory::make("appsrc")
++            .property("is-live", true)
++            .property("format", gst::Format::Time)
++            .build()
++            .unwrap();
++        let caps: gst::Caps = "video/x-raw,format=RGB,width=640,height=480,framerate=15/1"
++            .parse()
++            .unwrap();
++        source.set_property("caps", &caps);
++        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        filter.set_property("caps", &caps);
++        let sink = gst::ElementFactory::make("appsink")
++            .property("sync", false)
++            .property("max-buffers", 1_u32)
++            .property("drop", true)
++            .build()
++            .unwrap();
++        let bin = view.imp().camerabin();
++        bin.set_property("camera-source", &wrapper);
++        bin.set_property("viewfinder-sink", &sink);
++        bin.set_property(
++            "viewfinder-caps",
++            "video/x-raw,format=RGB,width=160,height=120"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        view.set_zoom(4.0);
++        bin.set_state(gst::State::Playing).unwrap();
++        let mut input = Vec::with_capacity(640 * 480 * 3);
++        for y in 0..480 {
++            for x in 0..640 {
++                let value = if (x / 2 + y / 2) % 2 == 0 { 32 } else { 224 };
++                input.extend_from_slice(&[value; 3]);
++            }
++        }
++        let mut output = Vec::new();
++        for sequence in 0..3 {
++            let mut buffer = gst::Buffer::from_mut_slice(input.clone());
++            buffer
++                .get_mut()
++                .unwrap()
++                .set_pts(gst::ClockTime::from_mseconds(sequence * 67));
++            buffer
++                .get_mut()
++                .unwrap()
++                .set_duration(gst::ClockTime::from_mseconds(67));
++            assert!(
++                source
++                    .emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer])
++                    .into_result()
++                    .is_ok()
++            );
++            output = pixels(&sample(&sink));
++        }
++        bin.set_state(gst::State::Null).unwrap();
++        assert!(bin.state(Some(gst::ClockTime::from_seconds(5))).0.is_ok());
++        // Reusing a source with smaller input must not retain an oversized crop.
++        let smaller: gst::Caps = "video/x-raw,format=RGB,width=320,height=240,framerate=15/1"
++            .parse()
++            .unwrap();
++        source.set_property("caps", &smaller);
++        filter.set_property("caps", &smaller);
++        bin.set_state(gst::State::Playing).unwrap();
++        let mut smaller_pixels = Vec::with_capacity(320 * 240 * 3);
++        for y in 0..240 {
++            for x in 0..320 {
++                smaller_pixels.extend_from_slice(&[
++                    (x * 255 / 319) as u8,
++                    (y * 255 / 239) as u8,
++                    199,
++                ]);
++            }
++        }
++        let mut buffer = gst::Buffer::from_mut_slice(smaller_pixels);
++        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
++        buffer
++            .get_mut()
++            .unwrap()
++            .set_duration(gst::ClockTime::from_mseconds(67));
++        assert!(
++            source
++                .emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer])
++                .into_result()
++                .is_ok()
++        );
++        let resized = sample(&sink);
++        bin.set_state(gst::State::Null).unwrap();
++        assert!(bin.state(Some(gst::ClockTime::from_seconds(5))).0.is_ok());
++        let resized = pixels(&resized);
++        assert_eq!(resized.len(), 160 * 120 * 3);
++        for (x, y) in [(40, 30), (120, 90)] {
++            let expected = [(120 + x / 2) * 255 / 319, (90 + y / 2) * 255 / 239];
++            for channel in 0..2 {
++                assert!(
++                    (i32::from(resized[(y * 160 + x) * 3 + channel]) - expected[channel] as i32)
++                        .abs()
++                        < 3,
++                    "Zoom was not restored after the input size changed"
++                );
++            }
++        }
++        assert_eq!(output.len(), 160 * 120 * 3);
++        let mean_error = output
++            .chunks_exact(3)
++            .enumerate()
++            .map(|(index, rgb)| {
++                let (x, y) = (240 + index % 160, 180 + index / 160);
++                let expected = if (x / 2 + y / 2) % 2 == 0 { 32 } else { 224 };
++                u64::from(rgb[0].abs_diff(expected))
++            })
++            .sum::<u64>()
++            / (160 * 120);
++        assert!(
++            mean_error < 3,
++            "Digital zoom lost native detail: mean pixel error {mean_error}"
++        );
++    }
++
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
++        zoom_retains_native_detail();
+         focus_feedback_must_not_reset_the_lens();
+         paintable_orientation_preserves_frame_shape();
+         focus_mapping_matches_rendered_pixels();
+-- 
+2.55.0
+

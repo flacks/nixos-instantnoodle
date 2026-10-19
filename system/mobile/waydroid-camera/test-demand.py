@@ -1,0 +1,109 @@
+"""Exercise producer lifetime without a camera or Android account."""
+import asyncio
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('camera_demand', Path(__file__).with_name('demand.py'))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class LifetimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_replacement_is_released_before_recovery(self):
+        actions = []
+        async def events():
+            yield ('rear', 1)
+            yield ('front', 1)
+        async def start(side):
+            actions.append(('start', side))
+            if side == 'front':
+                raise OSError('Replacement could not start')
+        async def stop():
+            actions.append(('stop', None))
+        with self.assertRaises(OSError):
+            await module.follow_camera_demand(events(), start, stop)
+        self.assertEqual(actions, [('start', 'rear'), ('stop', None),
+                                   ('start', 'front'), ('stop', None)])
+
+    async def test_switch_releases_old_sensor_before_starting_next(self):
+        self.assertTrue(hasattr(module, 'follow_camera_demand'), 'Two-camera demand ownership is missing')
+        actions=[]
+        active=None
+        async def events():
+            for item in [('rear',0),('front',0),('rear',1),('front',1),('rear',0),('front',0)]:
+                yield item
+        async def start(side):
+            nonlocal active
+            self.assertIsNone(active)
+            active=side;actions.append(('start',side))
+        async def stop():
+            nonlocal active
+            await asyncio.sleep(0)
+            actions.append(('stop',active));active=None
+        await module.follow_camera_demand(events(),start,stop)
+        self.assertEqual(actions,[('start','rear'),('stop','rear'),('start','front'),('stop','front')])
+
+    async def exercise(self, counts, fail=False):
+        actions = []
+        async def events():
+            for count in counts:
+                yield count
+            if fail:
+                raise OSError('device removed')
+        async def start(): actions.append('start')
+        async def stop(): actions.append('stop')
+        try:
+            await module.follow_demand(events(), start, stop)
+        except OSError:
+            if not fail: raise
+        return actions
+
+    async def test_idle_and_duplicate_notifications_do_not_capture(self):
+        self.assertEqual(await self.exercise([0, 0]), [])
+        self.assertEqual(await self.exercise([0, 1, 1, 0, 0, 1, 0]), ['start', 'stop', 'start', 'stop'])
+
+    async def test_consumer_exit_or_device_loss_releases_camera(self):
+        self.assertEqual(await self.exercise([1]), ['start', 'stop'])
+        self.assertEqual(await self.exercise([1], fail=True), ['start', 'stop'])
+
+    async def test_cancellation_awaits_release(self):
+        actions = []
+        started = asyncio.Event()
+        async def events():
+            yield 1
+            await asyncio.Future()
+        async def start(): actions.append('start'); started.set()
+        async def stop(): await asyncio.sleep(0); actions.append('stop')
+        task = asyncio.create_task(module.follow_demand(events(), start, stop))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError): await task
+        self.assertEqual(actions, ['start', 'stop'])
+
+    async def test_cancel_during_stop_keeps_child_until_reaped(self):
+        producer = module.Producer('unused')
+        child = object()
+        producer.child = child
+        stopping = asyncio.Event()
+        reaped = asyncio.Event()
+        async def delayed_termination(process):
+            self.assertIs(process, child)
+            stopping.set()
+            await reaped.wait()
+        with patch.object(module, 'terminate', delayed_termination):
+            task = asyncio.create_task(producer.stop())
+            await stopping.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertIs(producer.child, child)
+            self.assertFalse(task.done())
+            reaped.set()
+            with self.assertRaises(asyncio.CancelledError): await task
+            self.assertIsNone(producer.child)
+
+
+if __name__ == '__main__': unittest.main()

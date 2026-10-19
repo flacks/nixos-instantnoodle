@@ -1,0 +1,160 @@
+From 64e623b6b3eff61b7ea33bb6fb2a13d5b29485f3 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 09:55:23 -0400
+Subject: [PATCH] media: i2c: imx471: support discrete supplies and OF
+ enumeration
+
+The OnePlus 8 wires the IMX471 to a CCI controller and exposes separate
+analog, digital and I/O supplies. Add a DT match and acquire all three
+rails for OF systems, retaining the single-supply ACPI configuration.
+
+Sequence rails before the input clock and release reset only after they
+settle. Reverse the sequence on suspend and unwind only successfully
+enabled rails after a power-on failure. The millisecond delays follow
+the stock OnePlus 8 sensor-module configuration.
+
+This bring-up patch still needs its DT binding and physical
+qualification before upstream submission.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/i2c/imx471.c | 59 ++++++++++++++++++++++++++------------
+ 1 file changed, 41 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/media/i2c/imx471.c b/drivers/media/i2c/imx471.c
+index 4053aed..35041d2 100644
+--- a/drivers/media/i2c/imx471.c
++++ b/drivers/media/i2c/imx471.c
+@@ -10,6 +10,7 @@
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-cci.h>
+@@ -118,6 +119,8 @@
+ 
+ static const char * const imx471_supply_name[] = {
+ 	"vana",
++	"vdig",
++	"vio",
+ };
+ 
+ struct imx471_mode {
+@@ -149,6 +152,7 @@ struct imx471 {
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
+ 	struct clk *img_clk;
++	unsigned int num_supplies;
+ 
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -290,10 +294,12 @@ static const struct imx471_mode imx471_modes[] = {
+ 
+ static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
+ {
+-	for (unsigned int i = 0; i < ARRAY_SIZE(imx471_supply_name); i++)
++	sensor->num_supplies = dev_of_node(dev) ? ARRAY_SIZE(imx471_supply_name) : 1;
++
++	for (unsigned int i = 0; i < sensor->num_supplies; i++)
+ 		sensor->supplies[i].supply = imx471_supply_name[i];
+ 
+-	return devm_regulator_bulk_get(dev, ARRAY_SIZE(imx471_supply_name),
++	return devm_regulator_bulk_get(dev, sensor->num_supplies,
+ 				       sensor->supplies);
+ }
+ 
+@@ -515,16 +521,24 @@ static int imx471_identify_module(struct imx471 *sensor)
+ 	return 0;
+ }
+ 
++static void imx471_disable_supplies(struct imx471 *sensor, unsigned int count)
++{
++	while (count--) {
++		regulator_disable(sensor->supplies[count].consumer);
++		usleep_range(1000, 1500);
++	}
++}
++
+ static int imx471_power_off(struct device *dev)
+ {
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct imx471 *sensor = to_imx471(sd);
+ 
+-	clk_disable_unprepare(sensor->img_clk);
+ 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
+-
+-	regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
+-			       sensor->supplies);
++	usleep_range(1000, 1500);
++	clk_disable_unprepare(sensor->img_clk);
++	usleep_range(1000, 1500);
++	imx471_disable_supplies(sensor, sensor->num_supplies);
+ 
+ 	return 0;
+ }
+@@ -533,28 +547,30 @@ static int imx471_power_on(struct device *dev)
+ {
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct imx471 *sensor = to_imx471(sd);
++	unsigned int i;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(imx471_supply_name),
+-				    sensor->supplies);
+-	if (ret < 0) {
+-		dev_err(dev, "failed to enable regulators: %d\n", ret);
+-		return ret;
++	/* Keep reset asserted while the analog, digital and I/O rails settle. */
++	for (i = 0; i < sensor->num_supplies; i++) {
++		ret = regulator_enable(sensor->supplies[i].consumer);
++		if (ret)
++			goto disable_supplies;
++		usleep_range(1000, 1500);
+ 	}
+ 
+ 	ret = clk_prepare_enable(sensor->img_clk);
+-	if (ret < 0) {
+-		regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
+-				       sensor->supplies);
+-		dev_err(dev, "failed to enable imaging clock: %d\n", ret);
+-		return ret;
+-	}
++	if (ret)
++		goto disable_supplies;
++	usleep_range(1000, 1500);
+ 
+ 	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+-
+ 	usleep_range(10000, 15000);
+ 
+ 	return 0;
++
++disable_supplies:
++	imx471_disable_supplies(sensor, i);
++	return ret;
+ }
+ 
+ static int imx471_enable_stream(struct v4l2_subdev *sd,
+@@ -939,10 +955,17 @@ static const struct acpi_device_id imx471_acpi_ids[] __maybe_unused = {
+ };
+ MODULE_DEVICE_TABLE(acpi, imx471_acpi_ids);
+ 
++static const struct of_device_id imx471_of_match[] = {
++	{ .compatible = "sony,imx471" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, imx471_of_match);
++
+ static struct i2c_driver imx471_i2c_driver = {
+ 	.driver = {
+ 		.name = "imx471",
+ 		.acpi_match_table = ACPI_PTR(imx471_acpi_ids),
++		.of_match_table = imx471_of_match,
+ 		.pm = pm_sleep_ptr(&imx471_pm_ops),
+ 	},
+ 	.probe = imx471_probe,
+-- 
+2.55.0
+

@@ -1,0 +1,39 @@
+From b36fbae64b5a1abaf100544209233947264e935e Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 10:53:05 -0400
+Subject: [PATCH] libipa: camera_sensor_helper: Add IMX471 analogue gain model
+
+The OnePlus 8 stock IMX471 sensor library converts gain to the register
+code as 1024 - 1024 / gain, and converts it back as 1024 / (1024 - code).
+Provide this mapping instead of treating the register value as linear
+gain. Leave black level and sensor delays uncalibrated.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index e3e3e53..818d9ff 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -632,6 +632,16 @@ class CameraSensorHelperImx462 : public CameraSensorHelperImx290
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx462", CameraSensorHelperImx462)
+ 
++class CameraSensorHelperImx471 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx471()
++	{
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx471", CameraSensorHelperImx471)
++
+ class CameraSensorHelperImx477 : public CameraSensorHelper
+ {
+ public:
+-- 
+2.55.0
+

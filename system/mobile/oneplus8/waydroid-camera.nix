@@ -1,0 +1,148 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.mobile.oneplus8.waydroidCamera;
+  phosh = config.services.xserver.desktopManager.phosh;
+  kernel = config.boot.kernelPackages.kernel;
+  loopback = pkgs.callPackage ../../../pkgs/oneplus8-v4l2loopback {
+    inherit kernel;
+    source = pkgs.linuxPackages.v4l2loopback.src;
+  };
+  adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal { };
+  demand = pkgs.callPackage ../waydroid-camera/demand-package.nix { };
+  producer = pkgs.callPackage ../../../pkgs/waydroid-camera-producer { };
+  nodesCheck =
+    pkgs.runCommand "waydroid-camera-nodes-check" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        python3 ${../waydroid-camera/test-nodes.py} ${config.virtualisation.waydroid.package}/lib/waydroid/tools/helpers/lxc.py
+        touch "$out"
+      '';
+  images = pkgs.writeText "waydroid-camera-qualified-images.json" (
+    builtins.toJSON adapter.supportedImages
+  );
+  plugins =
+    with pkgs.gst_all_1;
+    lib.makeSearchPath "lib/gstreamer-1.0" [
+      (lib.getLib gstreamer)
+      gst-plugins-base
+      gst-plugins-good
+      config.system.build.oneplus8CameraPipewire
+    ];
+  pipelineCheck = pkgs.runCommand "waydroid-camera-pipeline-check" { } ''
+    export GST_PLUGIN_SYSTEM_PATH_1_0=${lib.escapeShellArg plugins}
+    export GST_PLUGIN_PATH_1_0=
+    export GST_REGISTRY="$TMPDIR/camera-registry.bin"
+    for element in pipewiresrc videorate glupload glcolorscale glcolorconvert gldownload jpegenc fdsink; do
+      ${lib.getBin pkgs.gst_all_1.gstreamer}/bin/gst-inspect-1.0 "$element" > /dev/null
+    done
+    touch "$out"
+  '';
+  feed = pkgs.writeShellScript "waydroid-camera-rear-feed" ''
+    export CAMERA_PRODUCER=${producer}/bin/camera-producer
+    export FFMPEG=${lib.getBin pkgs.ffmpeg-headless}/bin/ffmpeg
+    export GST_PLUGIN_SYSTEM_PATH_1_0=${lib.escapeShellArg plugins}
+    ${builtins.readFile ../waydroid-camera/rear-feed.sh}
+  '';
+  frontFeed = pkgs.writeShellScript "waydroid-camera-front-feed" ''
+    export CAMERA_TARGET=libcamera_input._base_soc_0_cci_ac50000_i2c-bus_0_camera_10
+    export CAMERA_WIDTH=2320
+    export CAMERA_HEIGHT=1748
+    export LOOPBACK_DEVICE=/dev/video43
+    export CAMERA_CONTROL_SOCKET=-
+    exec ${feed}
+  '';
+  overlay = "${pkgs.python3}/bin/python3 ${../waydroid-camera/overlay.py}";
+  startDemand = pkgs.writeShellScript "waydroid-camera-demand-start" ''
+    desktop_uid=$(${pkgs.coreutils}/bin/id -u)
+    export XDG_RUNTIME_DIR="/run/user/$desktop_uid"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    exec ${pkgs.python3}/bin/python3 ${demand}/libexec/demand.py \
+      --watcher ${demand}/bin/camera-client-events --feed ${feed} \
+      --front-device /dev/video43 --front-feed ${frontFeed}
+  '';
+in
+{
+  options.mobile.oneplus8.waydroidCamera.enable =
+    lib.mkEnableOption "the Android 13 rear and front camera relay"
+    // {
+      default = config.mobile.androidApps.enable;
+      defaultText = lib.literalExpression "config.mobile.androidApps.enable";
+    };
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          config.mobile.androidApps.enable
+          && config.mobile.androidApps.legacyGpuAllocator
+          && config.mobile.oneplus8.camera.rearStream.enable
+          && phosh.enable;
+        message = "The OnePlus 8 Android camera relay requires Waydroid, the legacy GPU allocator, the rear sensor, and Phosh.";
+      }
+    ];
+    mobile.androidApps.extraPatches = [ ../waydroid-camera/nodes.patch ];
+    boot.extraModulePackages = [ loopback ];
+    system.extraDependencies = [
+      nodesCheck
+      pipelineCheck
+    ];
+    systemd.services.waydroid-camera-prepare = {
+      description = "Prepare the Android rear and front camera relays";
+      before = [ "waydroid-container.service" ];
+      partOf = [ "waydroid-container.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = [
+          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl"
+          "${overlay} --package ${adapter} --images ${images}"
+        ];
+        ExecStop = "${overlay} --disable";
+        TimeoutStartSec = 120;
+      };
+    };
+    systemd.services.waydroid-container = {
+      requires = [ "waydroid-camera-prepare.service" ];
+      after = [ "waydroid-camera-prepare.service" ];
+    };
+    systemd.services.waydroid-camera-demand = {
+      description = "Release the Android camera when no client streams";
+      wantedBy = [ "waydroid-container.service" ];
+      after = [
+        "waydroid-container.service"
+        "phosh.service"
+      ];
+      bindsTo = [ "waydroid-container.service" ];
+      partOf = [ "waydroid-container.service" ];
+      unitConfig = {
+        StartLimitIntervalSec = 60;
+        StartLimitBurst = 5;
+      };
+      environment = {
+        WAYLAND_DISPLAY = "wayland-0";
+        GST_GL_PLATFORM = "egl";
+      };
+      serviceConfig = {
+        User = phosh.user;
+        SupplementaryGroups = [
+          "video"
+          "render"
+        ];
+        ExecStart = startDemand;
+        Restart = "on-failure";
+        RestartSec = 3;
+        TimeoutStopSec = 15;
+        NoNewPrivileges = true;
+      };
+    };
+    system.build.oneplus8WaydroidCameraAdapter = adapter;
+    system.build.oneplus8WaydroidCameraDemand = demand;
+    system.build.oneplus8WaydroidCameraProducer = producer;
+    system.build.oneplus8WaydroidCameraLoopback = loopback;
+    system.build.oneplus8WaydroidCameraNodesCheck = nodesCheck;
+    system.build.oneplus8WaydroidCameraPipelineCheck = pipelineCheck;
+  };
+}

@@ -1,0 +1,43 @@
+From f5c6e28578c6dc860c01f443f02849c9b70b6dce Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 17:49:06 -0400
+Subject: [PATCH] soc: qcom: smp2p: Reset inbound values only on remote restart
+
+The v2 support resets each inbound entry's last_value so that signals
+already asserted by a restarted remote are delivered again. However,
+qcom_smp2p_check_ssr() clears the values even when the restart-done bit
+has not changed. Every subsequent parent interrupt can therefore replay
+unchanged rising-edge signals.
+
+On the SM8250 OnePlus 8, SLPI notifications repeatedly deliver the ready
+and handover interrupts while the remote processor remains running,
+producing "Handover signaled, but it already happened" errors.
+
+Preserve the cached values when no restart is detected. Keep the reset
+for either transition of the restart-done bit so new remote instances
+can still reassert the same signals.
+
+Fixes: 42c4cf5d4828 ("soc: qcom: smp2p: Add support for smp2p v2")
+Cc: stable@vger.kernel.org
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/soc/qcom/smp2p.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/soc/qcom/smp2p.c b/drivers/soc/qcom/smp2p.c
+index af0ceea..0d58868 100644
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -194,6 +194,9 @@ static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
+ 
+ 	restart_done = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
+ 	restart = restart_done != smp2p->ssr_ack;
++	if (!restart)
++		return false;
++
+ 	list_for_each_entry(entry, &smp2p->inbound, node) {
+ 		if (!entry->value)
+ 			continue;
+-- 
+2.55.0
+

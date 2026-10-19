@@ -1,0 +1,174 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.mobile.androidApps;
+  hwcomposer = pkgs.callPackage ../../pkgs/waydroid-hwcomposer { };
+in
+{
+  imports = [
+    ./waydroid-screen-power.nix
+    ./waydroid-mpris.nix
+  ];
+
+  options.mobile.androidApps = {
+    extraPatches = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "Additional platform-specific Waydroid patches.";
+    };
+    enable = lib.mkEnableOption "on-demand Android apps through Waydroid";
+    fullUi = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Open Android apps in a shared Android display. This avoids the Waydroid
+        per-task focus callback that can deadlock Android's window and display
+        services. Disable to restore upstream app-window behavior.
+      '';
+    };
+    gpuComposition = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Use GPU client composition on Android 13. This avoids stale Waydroid
+        surfaces after switching between Android and native applications.
+        Hardware-accelerated rendering remains enabled.
+      '';
+    };
+    displayFocusFix = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Preserve the Android display across focus-only Wayland events. The
+        ARM64 Android 13 library is applied only to the qualified image pair;
+        changing images restores their stock library until requalified.
+      '';
+    };
+    legacyGpuAllocator = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Use Waydroid's legacy Mesa GBM allocator. On the OnePlus 8, the newer
+        minigbm wrapper exports camera YV12 buffers that Android's GPU compositor
+        cannot import. The legacy allocator retains hardware acceleration.
+      '';
+    };
+  };
+
+  config = lib.mkIf config.mobile.androidApps.enable {
+    virtualisation.waydroid.enable = true;
+    virtualisation.waydroid.package = lib.mkDefault (
+      pkgs.waydroid-nftables.overrideAttrs (old: {
+        patches =
+          (old.patches or [ ])
+          ++ [ ./waydroid-pid-limit.patch ]
+          ++ cfg.extraPatches
+          ++ lib.optional config.mobile.androidApps.fullUi ./waydroid-full-ui.patch
+          ++ lib.optional config.mobile.androidApps.legacyGpuAllocator ./waydroid-legacy-gbm.patch;
+        postPatch =
+          (old.postPatch or "")
+          + ''
+            substituteInPlace tools/helpers/lxc.py \
+              --replace-fail '@pidLimitHook@' '${pkgs.writeShellScript "waydroid-pid-limit" ''
+                set -eu
+                # pre-mount runs in the new PID namespace with the host proc mount.
+                # Refuse the host namespace and kernels with a global pid_max.
+                test "$(${pkgs.coreutils}/bin/readlink /proc/self/ns/pid)" != \
+                  "$(${pkgs.coreutils}/bin/readlink /proc/1/ns/pid)"
+                release=$(${pkgs.coreutils}/bin/uname -r)
+                major=''${release%%.*}
+                rest=''${release#*.}
+                minor=''${rest%%.*}
+                if (( major < 6 || (major == 6 && minor < 14) )); then
+                  echo "Waydroid needs Linux >=6.14 for its private PID limit" >&2
+                  exit 1
+                fi
+                printf '65535\n' > /proc/sys/kernel/pid_max
+              ''}'
+          ''
+          + lib.optionalString config.mobile.androidApps.fullUi ''
+            ${pkgs.python3}/bin/python3 ${./tests/waydroid-full-ui.py} tools/actions/app_manager.py
+          '';
+      })
+    );
+
+    # Bionic's 32-bit recursive mutexes store the owner TID in 16 bits. The
+    # namespace-local limit needs Linux 6.14; older kernels change the host too.
+    assertions = [
+      {
+        assertion = !cfg.displayFocusFix || pkgs.stdenv.hostPlatform.isAarch64;
+        message = "The qualified Waydroid display focus fix requires ARM64 images.";
+      }
+      {
+        assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.14";
+        message = "mobile.androidApps requires Linux 6.14 or newer for Waydroid's private PID limit.";
+      }
+    ];
+
+    # Android's netd still uses its own legacy iptables binaries, even when
+    # the host-side bridge helper uses nftables.
+    mobile.kernel.structuredConfig = [
+      (
+        helpers: with helpers; {
+          NETFILTER_XTABLES_LEGACY = whenAtLeast "6.17" yes;
+          IP_NF_FILTER = module;
+          IP_NF_MANGLE = module;
+          IP_NF_RAW = module;
+          IP_NF_NAT = module;
+          IP6_NF_FILTER = module;
+          IP6_NF_MANGLE = module;
+          IP6_NF_RAW = module;
+          IP6_NF_NAT = module;
+        }
+      )
+    ];
+
+    # Android cannot execute NixOS's modprobe path inside its mount namespace.
+    # Load the legacy socket interfaces on demand before starting the container.
+    systemd.services.waydroid-container.serviceConfig.ExecStartPre = [
+      "${pkgs.kmod}/bin/modprobe -a ip_tables ip6_tables"
+    ]
+    ++ [
+      (pkgs.writeShellScript "waydroid-hwcomposer-overlay" ''
+        exec ${pkgs.python3}/bin/python3 ${./waydroid-hwcomposer-overlay.py} ${lib.optionalString cfg.displayFocusFix ''
+          --library ${hwcomposer}/lib/hw/hwcomposer.waydroid.so \
+          --images ${pkgs.writeText "waydroid-qualified-images.json" (builtins.toJSON hwcomposer.supportedImages)}
+        ''}
+      '')
+      (pkgs.writeShellScript "waydroid-gpu-composition-overlay" ''
+        set -eu
+        ${
+          if config.mobile.androidApps.gpuComposition then
+            ''
+              ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-gpu-composition.rc} \
+                /var/lib/waydroid/overlay/vendor/etc/init/mobile-gpu-composition.rc
+              ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-gpu-composition.sh} \
+                /var/lib/waydroid/overlay/vendor/etc/mobile-gpu-composition.sh
+            ''
+          else
+            ''
+              ${pkgs.coreutils}/bin/rm -f \
+                /var/lib/waydroid/overlay/vendor/etc/init/mobile-gpu-composition.rc \
+                /var/lib/waydroid/overlay/vendor/etc/mobile-gpu-composition.sh
+            ''
+        }
+      '')
+    ];
+
+    # The upstream package provides D-Bus activation. Launching Waydroid starts
+    # the service; a phone need not start an Android runtime at every boot.
+    systemd.services.waydroid-container.wantedBy = lib.mkForce [ ];
+
+    # Android's compositor cannot keep using the old Wayland connection after
+    # Phosh exits. Stop Android before the compositor, including session
+    # restarts, rather than leaving its framework attached to a lost display.
+    # PartOf propagates stop/restart without starting Waydroid at login.
+    systemd.services.waydroid-container.after = lib.optional config.services.xserver.desktopManager.phosh.enable "phosh.service";
+    systemd.services.waydroid-container.partOf = lib.optional config.services.xserver.desktopManager.phosh.enable "phosh.service";
+  };
+}

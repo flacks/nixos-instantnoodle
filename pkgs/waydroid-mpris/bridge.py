@@ -1,0 +1,293 @@
+"""Android MediaSession to session-bus MPRIS, without playback polling."""
+import math
+import re
+import asyncio
+import hashlib
+import json
+import sys
+import time
+
+ID = re.compile(r'[a-f0-9]{32}_s[1-9][0-9]{0,5}')
+PLAYING = {3, 4, 5, 6, 8, 9, 10, 11}
+
+
+def encode_snapshot(values):
+    line = json.dumps({'sessions': values}, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+    if len(line) >= 65536:
+        raise ValueError('Media frame exceeds wire limit')
+    return line
+
+
+def validate(frame):
+    if not isinstance(frame, dict) or not isinstance(frame.get('sessions'), list) or len(frame['sessions']) > 16:
+        raise ValueError('Invalid session frame')
+    result = []
+    seen = set()
+    for raw in frame['sessions']:
+        if not isinstance(raw, dict) or not isinstance(raw.get('id'), str) or not ID.fullmatch(raw['id']) or raw['id'] in seen:
+            raise ValueError('Invalid session identity')
+        value = {'id': raw['id']}
+        seen.add(raw['id'])
+        for key in ['label', 'package', 'title', 'artist', 'album']:
+            text = raw.get(key, '')
+            if not isinstance(text, str) or len(text) > 512:
+                raise ValueError('Invalid media text')
+            value[key] = text.replace('\0', '').encode('utf-8', 'replace').decode('utf-8')
+        for key, maximum in [('state', 11), ('actions', 2**63-1), ('duration', 31536000000), ('position', 31536000000), ('updated', 2**53-1)]:
+            number = raw.get(key, 0)
+            if type(number) is not int or not 0 <= number <= maximum:
+                raise ValueError('Invalid media value')
+            value[key] = number
+        speed = raw.get('speed', 1.0)
+        if type(speed) not in (int, float) or not math.isfinite(speed) or not 0 <= speed <= 16:
+            raise ValueError('Invalid playback rate')
+        value['speed'] = speed
+        result.append(value)
+    return result
+
+
+class Sessions:
+    def __init__(self):
+        self.selected = None
+
+    def update(self, frame):
+        values = validate(frame)
+        self.selected = next((value for value in values if value['state'] in PLAYING),
+                             values[0] if values else None)
+
+    def command(self, command):
+        if self.selected is None:
+            return None
+        required = {'play': 4 | 512, 'pause': 2 | 512, 'stop': 1,
+                    'next': 32, 'previous': 16,
+                    'playpause': 512 | (2 if self.selected['state'] in PLAYING else 4)}
+        if command not in required or not self.selected['actions'] & required[command]:
+            return None
+        return {'id': self.selected['id'], 'command': command}
+
+
+def interfaces(sessions, send):
+    from dbus_next import Variant, DBusError
+    from dbus_next.constants import PropertyAccess
+    from dbus_next.service import ServiceInterface, method, dbus_property
+
+    def current():
+        return sessions.selected or {}
+
+    def invoke(command):
+        value = sessions.command(command)
+        if value:
+            send(value)
+
+    class Root(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.mpris.MediaPlayer2')
+
+        @method()
+        def Raise(self):
+            pass
+
+        @method()
+        def Quit(self):
+            pass
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanQuit(self) -> 'b':
+            return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanRaise(self) -> 'b':
+            return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def HasTrackList(self) -> 'b':
+            return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Identity(self) -> 's':
+            return current().get('label') or 'Android media'
+
+        @dbus_property(access=PropertyAccess.READ)
+        def DesktopEntry(self) -> 's':
+            package = current().get('package', '')
+            return 'waydroid.' + package if re.fullmatch(r'[A-Za-z0-9_.]+', package) else 'Waydroid'
+
+        @dbus_property(access=PropertyAccess.READ)
+        def SupportedUriSchemes(self) -> 'as':
+            return []
+
+        @dbus_property(access=PropertyAccess.READ)
+        def SupportedMimeTypes(self) -> 'as':
+            return []
+
+    class Player(ServiceInterface):
+        def __init__(self):
+            super().__init__('org.mpris.MediaPlayer2.Player')
+
+        @method()
+        def Next(self):
+            invoke('next')
+
+        @method()
+        def Previous(self):
+            invoke('previous')
+
+        @method()
+        def Pause(self):
+            invoke('pause')
+
+        @method()
+        def PlayPause(self):
+            invoke('playpause')
+
+        @method()
+        def Stop(self):
+            invoke('stop')
+
+        @method()
+        def Play(self):
+            invoke('play')
+
+        @method()
+        def Seek(self, offset: 'x'):
+            pass  # CanSeek is false; MPRIS specifies no effect in this case.
+
+        @method()
+        def SetPosition(self, track: 'o', position: 'x'):
+            pass
+
+        @method()
+        def OpenUri(self, uri: 's'):
+            raise DBusError('org.freedesktop.DBus.Error.NotSupported', 'Open the Android app to choose media')
+
+        @dbus_property(access=PropertyAccess.READ)
+        def PlaybackStatus(self) -> 's':
+            state = current().get('state', 0)
+            return 'Playing' if state in PLAYING else 'Paused' if state == 2 else 'Stopped'
+
+        @dbus_property(access=PropertyAccess.READWRITE)
+        def Rate(self) -> 'd':
+            return 1.0
+
+        @Rate.setter
+        def Rate(self, value: 'd'):
+            if value != 1.0:
+                raise DBusError('org.freedesktop.DBus.Error.NotSupported', 'Playback rate is controlled by the Android app')
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Metadata(self) -> 'a{sv}':
+            value = current()
+            if not value:
+                return {}
+            identity = json.dumps([value.get(k) for k in ['id', 'title', 'artist', 'album', 'duration']], ensure_ascii=True)
+            track = hashlib.sha256(identity.encode()).hexdigest()
+            data = {'mpris:trackid': Variant('o', '/org/mpris/MediaPlayer2/track/' + track),
+                    'xesam:title': Variant('s', value['title'] or self_root.Identity)}
+            if value['artist']:
+                data['xesam:artist'] = Variant('as', [value['artist']])
+            if value['album']:
+                data['xesam:album'] = Variant('s', value['album'])
+            if value['duration']:
+                data['mpris:length'] = Variant('x', value['duration'] * 1000)
+            return data
+
+        @dbus_property(access=PropertyAccess.READWRITE)
+        def Volume(self) -> 'd':
+            return 1.0
+
+        @Volume.setter
+        def Volume(self, value: 'd'):
+            if value != 1.0:
+                raise DBusError('org.freedesktop.DBus.Error.NotSupported', 'Use the system volume controls')
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Position(self) -> 'x':
+            value = current()
+            if not value:
+                return 0
+            position = value['position'] * 1000
+            if value['state'] == 3:
+                elapsed = max(0, time.clock_gettime(time.CLOCK_BOOTTIME) * 1000 - value['updated'])
+                position += int(elapsed * value['speed'] * 1000)
+            return min(position, value['duration'] * 1000) if value['duration'] else position
+
+        @dbus_property(access=PropertyAccess.READ)
+        def MinimumRate(self) -> 'd':
+            return 1.0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def MaximumRate(self) -> 'd':
+            return 1.0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanGoNext(self) -> 'b':
+            return sessions.command('next') is not None
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanGoPrevious(self) -> 'b':
+            return sessions.command('previous') is not None
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanPlay(self) -> 'b':
+            return sessions.command('play') is not None
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanPause(self) -> 'b':
+            return sessions.command('pause') is not None
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanSeek(self) -> 'b':
+            return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def CanControl(self) -> 'b':
+            return any(sessions.command(command) is not None for command in ['play', 'pause', 'next', 'previous', 'stop', 'playpause'])
+
+    self_root = Root()
+    return self_root, Player()
+
+
+async def publish():
+    from dbus_next.aio import MessageBus
+    from dbus_next.constants import NameFlag, RequestNameReply
+
+    reader = asyncio.StreamReader(limit=65536)
+    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    sessions = Sessions()
+    bus = None
+    root = player = None
+    old_root = old_player = None
+    send = lambda value: print(json.dumps(value, separators=(',', ':')), flush=True)
+    try:
+        while line := await reader.readline():
+            sessions.update(json.loads(line))
+            if sessions.selected is None:
+                if bus:
+                    bus.disconnect()
+                    bus = None
+                old_root = old_player = None
+                continue
+            if bus is None:
+                bus = await MessageBus().connect()
+                root, player = interfaces(sessions, send)
+                bus.export('/org/mpris/MediaPlayer2', root)
+                bus.export('/org/mpris/MediaPlayer2', player)
+                result = await bus.request_name('org.mpris.MediaPlayer2.waydroid', NameFlag.DO_NOT_QUEUE)
+                if result != RequestNameReply.PRIMARY_OWNER:
+                    raise RuntimeError('Another Android media bridge owns the player name')
+            root_values = {'Identity': root.Identity, 'DesktopEntry': root.DesktopEntry}
+            player_values = {key: getattr(player, key) for key in ['PlaybackStatus', 'Metadata', 'CanGoNext', 'CanGoPrevious', 'CanPlay', 'CanPause', 'CanControl']}
+            # Position advances from the existing timestamp; no progress timer.
+            if root_values != old_root:
+                root.emit_properties_changed(root_values)
+                old_root = root_values
+            if player_values != old_player:
+                player.emit_properties_changed(player_values)
+                old_player = player_values
+    finally:
+        if bus:
+            bus.disconnect()
+
+
+if __name__ == '__main__':
+    asyncio.run(publish())

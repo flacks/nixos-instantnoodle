@@ -1,0 +1,108 @@
+From c83784f970e7ce75486be04554753919dbf0111c Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 10:48:58 -0400
+Subject: [PATCH] gst: preserve raw video pixel aspect before caps fixation
+
+Translate the SPA pixel aspect into caps and make the square-pixel default explicit for raw video. Otherwise downstream videoscale ranges can fixate to 1/2147483647, collapsing the camera focus mapping. Cover missing, square and non-square aspects through the source negotiation intersection.
+---
+ src/gst/gstpipewireformat.c |  8 ++++++
+ src/gst/meson.build         |  8 ++++++
+ src/gst/test-format.c       | 51 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+)
+ create mode 100644 src/gst/test-format.c
+
+diff --git a/src/gst/gstpipewireformat.c b/src/gst/gstpipewireformat.c
+index fa97d3e..ac21ed0 100644
+--- a/src/gst/gstpipewireformat.c
++++ b/src/gst/gstpipewireformat.c
+@@ -1316,6 +1316,14 @@ gst_caps_from_format (const struct spa_pod *format)
+     if ((prop = spa_pod_object_find_prop (obj, prop, SPA_FORMAT_VIDEO_maxFramerate))) {
+       handle_fraction_prop (prop, "max-framerate", res);
+     }
++    if ((prop = spa_pod_object_find_prop (obj, prop, SPA_FORMAT_VIDEO_pixelAspectRatio))) {
++      handle_fraction_prop (prop, "pixel-aspect-ratio", res);
++    } else if (media_subtype == SPA_MEDIA_SUBTYPE_raw) {
++      /* Raw video defaults to square pixels. Make that explicit before
++       * intersecting with downstream caps, where an unconstrained aspect
++       * ratio would otherwise fixate to the smallest allowed fraction. */
++      gst_caps_set_simple (res, "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1, NULL);
++    }
+     if (spa_pod_parse_object(format,
+       SPA_TYPE_OBJECT_Format, NULL,
+       SPA_FORMAT_VIDEO_colorRange, SPA_POD_OPT_Id(&colorimetry.range),
+diff --git a/src/gst/meson.build b/src/gst/meson.build
+index d66c2c6..1f117ce 100644
+--- a/src/gst/meson.build
++++ b/src/gst/meson.build
+@@ -59,3 +59,11 @@ if get_option('tests').allowed() and get_option('spa-plugins').allowed() and get
+       pipewire_module_protocol_native, pipewire_module_client_node, pipewire_module_access ],
+     env : [ 'G_DEBUG=fatal-warnings' ])
+ endif
++
++if get_option('tests').allowed()
++  test('gst-format', executable('test-gst-format',
++    'test-format.c', 'gstpipewireformat.c',
++    include_directories : [ configinc ],
++    dependencies : [ spa_dep, gst_dep, mathlib ]),
++    env : [ 'G_DEBUG=fatal-warnings' ])
++endif
+diff --git a/src/gst/test-format.c b/src/gst/test-format.c
+new file mode 100644
+index 0000000..4ad5ee9
+--- /dev/null
++++ b/src/gst/test-format.c
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: MIT */
++#include <gst/gst.h>
++#include <spa/param/video/format-utils.h>
++#include "gstpipewireformat.h"
++
++static void
++check_pixel_aspect (gconstpointer data)
++{
++  const struct spa_fraction *aspect = data;
++  uint8_t buffer[1024];
++  struct spa_pod_builder builder = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
++  struct spa_video_info_raw info = {
++    .format = SPA_VIDEO_FORMAT_BGRx,
++    .size = SPA_RECTANGLE (3992, 3000),
++    .framerate = SPA_FRACTION (30, 1),
++    .pixel_aspect_ratio = *aspect,
++  };
++  const struct spa_pod *format = spa_format_video_raw_build (&builder,
++      SPA_PARAM_Format, &info);
++  g_autoptr (GstCaps) peer = gst_caps_from_format (format);
++  /* videoscale permits arbitrary input PAR for a square-pixel output. */
++  g_autoptr (GstCaps) possible = gst_caps_from_string (
++      "video/x-raw,pixel-aspect-ratio=(fraction)[1/2147483647,2147483647/1]");
++  g_autoptr (GstCaps) caps = gst_caps_intersect_full (peer, possible,
++      GST_CAPS_INTERSECT_FIRST);
++  gint numerator, denominator;
++
++  caps = gst_caps_fixate (g_steal_pointer (&caps));
++  g_assert_true (gst_structure_get_fraction (gst_caps_get_structure (caps, 0),
++      "pixel-aspect-ratio", &numerator, &denominator));
++  g_test_message ("negotiated pixel aspect: %d/%d", numerator, denominator);
++  g_assert_cmpint (numerator, ==, aspect->denom ? aspect->num : 1);
++  g_assert_cmpint (denominator, ==, aspect->denom ? aspect->denom : 1);
++}
++
++int
++main (int argc, char **argv)
++{
++  static const struct spa_fraction missing = { 0, 0 };
++  static const struct spa_fraction square = { 1, 1 };
++  static const struct spa_fraction wide = { 4, 3 };
++  static const struct spa_fraction tall = { 3, 4 };
++
++  gst_init (&argc, &argv);
++  g_test_init (&argc, &argv, NULL);
++  g_test_add_data_func ("/format/pixel-aspect/default", &missing, check_pixel_aspect);
++  g_test_add_data_func ("/format/pixel-aspect/square", &square, check_pixel_aspect);
++  g_test_add_data_func ("/format/pixel-aspect/wide", &wide, check_pixel_aspect);
++  g_test_add_data_func ("/format/pixel-aspect/tall", &tall, check_pixel_aspect);
++  return g_test_run ();
++}
+-- 
+2.55.0
+

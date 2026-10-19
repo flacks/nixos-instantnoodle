@@ -1,0 +1,77 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] osk: expose optional wvkbd typing feedback preferences
+
+Bind live wvkbd settings when its schema is installed and no other
+recognized keyboard owns the panel. Keep the controls hidden elsewhere.
+
+--- a/src/ms-osk-panel.c
++++ b/src/ms-osk-panel.c
+@@ -87,4 +87,7 @@
+
+   AdwSwitchRow     *key_indicator_switch;
++  GtkWidget        *wvkbd_feedback_group;
++  AdwSwitchRow     *wvkbd_key_preview;
++  AdwSwitchRow     *wvkbd_haptic_feedback;
+
+   /* Word completion */
+@@ -543,4 +546,7 @@
+   gtk_widget_class_bind_template_child (widget_class, MsOskPanel, osk_layout_prefs);
+   gtk_widget_class_bind_template_child (widget_class, MsOskPanel, key_indicator_switch);
++  gtk_widget_class_bind_template_child (widget_class, MsOskPanel, wvkbd_feedback_group);
++  gtk_widget_class_bind_template_child (widget_class, MsOskPanel, wvkbd_key_preview);
++  gtk_widget_class_bind_template_child (widget_class, MsOskPanel, wvkbd_haptic_feedback);
+   gtk_widget_class_bind_template_callback (widget_class, on_key_indicator_switch_activate_changed);
+
+@@ -873,4 +879,19 @@
+
+ static void
++ms_osk_panel_init_wvkbd (MsOskPanel *self)
++{
++  gboolean preview, haptics;
++
++  preview = ms_schema_bind_property ("org.wvkbd", "key-preview",
++                                     G_OBJECT (self->wvkbd_key_preview), "active",
++                                     G_SETTINGS_BIND_DEFAULT);
++  haptics = ms_schema_bind_property ("org.wvkbd", "haptic-feedback",
++                                     G_OBJECT (self->wvkbd_haptic_feedback), "active",
++                                     G_SETTINGS_BIND_DEFAULT);
++  gtk_widget_set_visible (self->wvkbd_feedback_group, preview && haptics);
++}
++
++
++static void
+ ms_osk_panel_init (MsOskPanel *self)
+ {
+@@ -895,4 +916,6 @@
+   else if (is_osk_app () == MS_OSK_APP_SQUEEKBOARD)
+     ms_osk_panel_init_squeek (self);
++  else
++    ms_osk_panel_init_wvkbd (self);
+ }
+
+--- a/src/ui/ms-osk-panel.ui
++++ b/src/ui/ms-osk-panel.ui
+@@ -53,4 +53,23 @@
+
+             <child>
++              <object class="AdwPreferencesGroup" id="wvkbd_feedback_group">
++                <property name="visible">False</property>
++                <property name="title" translatable="yes">Typing feedback</property>
++                <child>
++                  <object class="AdwSwitchRow" id="wvkbd_key_preview">
++                    <property name="title" translatable="yes">Key previews</property>
++                    <property name="subtitle" translatable="yes">Show an enlarged letter above the pressed key</property>
++                  </object>
++                </child>
++                <child>
++                  <object class="AdwSwitchRow" id="wvkbd_haptic_feedback">
++                    <property name="title" translatable="yes">Vibrate on keypress</property>
++                    <property name="subtitle" translatable="yes">Uses the haptic strength selected in Feedback</property>
++                  </object>
++                </child>
++              </object>
++            </child>
++
++            <child>
+               <object class="AdwPreferencesGroup" id="keyboard_height_prefs">
+                 <property name="visible">False</property>

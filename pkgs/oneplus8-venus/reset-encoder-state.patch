@@ -1,0 +1,52 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] media: venus: Reset encoder state after stopping streaming
+
+Draining an encoder leaves enc_state at VENUS_ENC_STATE_STOPPED. Stopping
+both queues tears down the firmware session but does not reset this state.
+When userspace starts another recording on the same file handle, vb2
+passes its queued buffers to buf_queue() before calling start_streaming().
+The stale stopped state causes venc_vb2_buf_queue() to complete those
+buffers with an empty payload instead of queuing them for the new session.
+GStreamer interprets the empty capture buffer as EOS and stops its video
+thread before the second recording receives a frame.
+
+Reset the encoder state after stream teardown, before userspace can queue
+buffers for another stream. Keep drain handling unchanged when streaming
+has not been stopped.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/platform/qcom/venus/venc.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -1315,6 +1315,18 @@
+ 	return ret;
+ }
+ 
++static void venc_stop_streaming(struct vb2_queue *q)
++{
++	struct venus_inst *inst = vb2_get_drv_priv(q);
++
++	venus_helper_vb2_stop_streaming(q);
++
++	mutex_lock(&inst->lock);
++	/* Queued buffers reach buf_queue() before the next start_streaming(). */
++	inst->enc_state = VENUS_ENC_STATE_INIT;
++	mutex_unlock(&inst->lock);
++}
++
+ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+@@ -1343,7 +1355,7 @@
+ 	.buf_cleanup = venc_buf_cleanup,
+ 	.buf_prepare = venus_helper_vb2_buf_prepare,
+ 	.start_streaming = venc_start_streaming,
+-	.stop_streaming = venus_helper_vb2_stop_streaming,
++	.stop_streaming = venc_stop_streaming,
+ 	.buf_queue = venc_vb2_buf_queue,
+ };
+ 

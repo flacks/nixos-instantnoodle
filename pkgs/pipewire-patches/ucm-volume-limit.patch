@@ -1,0 +1,158 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] alsa: support per-use-case UCM mixer volume limits
+
+A codec mixer can serve use cases with different gain requirements. The
+OnePlus 8 microphone needs more gain for media capture than DSP calls;
+limiting its kernel control would also lower the established media range.
+
+Add optional PlaybackVolumeLimit and CaptureVolumeLimit UCM values in raw
+mixer steps. Apply them to the synthesized volume element before probing,
+using ACP's existing range validation and dB mapping. Keep the master mute
+element independent and preserve existing behavior when no limit is given.
+
+This is a downstream UCM extension pending agreement with ALSA and PipeWire.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/spa/plugins/alsa/acp/alsa-ucm.c
++++ b/spa/plugins/alsa/acp/alsa-ucm.c
+@@ -95,6 +95,7 @@
+     {"CapturePCM", PA_ALSA_PROP_UCM_SOURCE},
+     {"PlaybackCTL", PA_ALSA_PROP_UCM_PLAYBACK_CTL_DEVICE},
+     {"PlaybackVolume", PA_ALSA_PROP_UCM_PLAYBACK_VOLUME},
++    {"PlaybackVolumeLimit", PA_ALSA_PROP_UCM_PLAYBACK_VOLUME_LIMIT},
+     {"PlaybackSwitch", PA_ALSA_PROP_UCM_PLAYBACK_SWITCH},
+     {"PlaybackMixer", PA_ALSA_PROP_UCM_PLAYBACK_MIXER_DEVICE},
+     {"PlaybackMixerElem", PA_ALSA_PROP_UCM_PLAYBACK_MIXER_ELEM},
+@@ -105,6 +106,7 @@
+     {"PlaybackChannels", PA_ALSA_PROP_UCM_PLAYBACK_CHANNELS},
+     {"CaptureCTL", PA_ALSA_PROP_UCM_CAPTURE_CTL_DEVICE},
+     {"CaptureVolume", PA_ALSA_PROP_UCM_CAPTURE_VOLUME},
++    {"CaptureVolumeLimit", PA_ALSA_PROP_UCM_CAPTURE_VOLUME_LIMIT},
+     {"CaptureSwitch", PA_ALSA_PROP_UCM_CAPTURE_SWITCH},
+     {"CaptureMixer", PA_ALSA_PROP_UCM_CAPTURE_MIXER_DEVICE},
+     {"CaptureMixerElem", PA_ALSA_PROP_UCM_CAPTURE_MIXER_ELEM},
+@@ -275,6 +277,19 @@
+     return value2;
+ }
+ 
++/* An optional limit uses the raw mixer step, as ACP's volume-limit does. */
++static long ucm_parse_volume_limit(const char *value) {
++    long limit;
++
++    if (!value)
++        return -1;
++    if (pa_atol(value, &limit) < 0 || limit < 0) {
++        pa_log_warn("Ignoring invalid UCM volume limit");
++        return -1;
++    }
++    return limit;
++}
++
+ /* Get the volume identifier */
+ static pa_alsa_ucm_volume *ucm_get_mixer_volume(
+         pa_alsa_ucm_device *device,
+@@ -282,7 +297,8 @@
+         const char *cprop,
+         const char *cid,
+         const char *masterid,
+-        const char *mastertype)
++        const char *mastertype,
++        const char *limitid)
+ {
+     pa_alsa_ucm_volume *vol;
+     char *mixer_elem;
+@@ -298,6 +314,7 @@
+     vol->mixer_elem = mixer_elem;
+     vol->master_elem = pa_xstrdup(pa_proplist_gets(device->proplist, masterid));
+     vol->master_type = pa_xstrdup(pa_proplist_gets(device->proplist, mastertype));
++    vol->volume_limit = ucm_parse_volume_limit(pa_proplist_gets(device->proplist, limitid));
+     return vol;
+ }
+ 
+@@ -537,7 +554,8 @@
+                                    PA_ALSA_PROP_UCM_PLAYBACK_VOLUME,
+                                    "PlaybackVolume",
+                                    PA_ALSA_PROP_UCM_PLAYBACK_MASTER_ELEM,
+-                                   PA_ALSA_PROP_UCM_PLAYBACK_MASTER_TYPE);
++                                   PA_ALSA_PROP_UCM_PLAYBACK_MASTER_TYPE,
++                                   PA_ALSA_PROP_UCM_PLAYBACK_VOLUME_LIMIT);
+         if (vol)
+             pa_hashmap_put(device->playback_volumes, pa_xstrdup(pa_proplist_gets(verb->proplist, PA_ALSA_PROP_UCM_NAME)), vol);
+     }
+@@ -566,7 +584,8 @@
+                                    PA_ALSA_PROP_UCM_CAPTURE_VOLUME,
+                                    "CaptureVolume",
+                                    PA_ALSA_PROP_UCM_CAPTURE_MASTER_ELEM,
+-                                   PA_ALSA_PROP_UCM_CAPTURE_MASTER_TYPE);
++                                   PA_ALSA_PROP_UCM_CAPTURE_MASTER_TYPE,
++                                   PA_ALSA_PROP_UCM_CAPTURE_VOLUME_LIMIT);
+         if (vol)
+           pa_hashmap_put(device->capture_volumes, pa_xstrdup(pa_proplist_gets(verb->proplist, PA_ALSA_PROP_UCM_NAME)), vol);
+     }
+@@ -1393,6 +1412,20 @@
+     return (unsigned) priority;
+ }
+ 
++static pa_alsa_path *ucm_synthesize_volume_path(pa_alsa_ucm_volume *vol, pa_alsa_direction_t direction) {
++    pa_alsa_path *path = pa_alsa_path_synthesize(vol->mixer_elem, direction);
++
++    if (!path)
++        return NULL;
++    path->elements->volume_limit = vol->volume_limit;
++    if (vol->master_elem) {
++        pa_alsa_element *e = pa_alsa_element_get(path, vol->master_elem, false);
++        e->switch_use = PA_ALSA_SWITCH_MUTE;
++        e->volume_use = PA_ALSA_VOLUME_MERGE;
++    }
++    return path;
++}
++
+ static void ucm_add_port_props(
+        pa_device_port *port,
+        bool is_sink)
+@@ -1460,17 +1493,11 @@
+     PA_HASHMAP_FOREACH_KV(verb_name, vol, is_sink ? dev->playback_volumes : dev->capture_volumes, state) {
+         if (pa_hashmap_get(data->paths, verb_name))
+             continue;
+-        pa_alsa_path *path = pa_alsa_path_synthesize(vol->mixer_elem,
++        pa_alsa_path *path = ucm_synthesize_volume_path(vol,
+                                                      is_sink ? PA_ALSA_DIRECTION_OUTPUT : PA_ALSA_DIRECTION_INPUT);
+         if (!path)
+             pa_log_warn("Failed to set up volume control: %s", vol->mixer_elem);
+         else {
+-            if (vol->master_elem) {
+-                pa_alsa_element *e = pa_alsa_element_get(path, vol->master_elem, false);
+-                e->switch_use = PA_ALSA_SWITCH_MUTE;
+-                e->volume_use = PA_ALSA_VOLUME_MERGE;
+-            }
+-
+             pa_hashmap_put(data->paths, pa_xstrdup(verb_name), path);
+ 
+             /* Add path also to already created empty path set */
+--- a/spa/plugins/alsa/acp/alsa-ucm.h
++++ b/spa/plugins/alsa/acp/alsa-ucm.h
+@@ -52,6 +52,7 @@
+ 
+ /** For devices: Playback control volume ID string. e.g PlaybackVolume */
+ #define PA_ALSA_PROP_UCM_PLAYBACK_VOLUME            "alsa.ucm.playback.volume"
++#define PA_ALSA_PROP_UCM_PLAYBACK_VOLUME_LIMIT      "alsa.ucm.playback.volume.limit"
+ 
+ /** For devices: Playback switch e.g PlaybackSwitch */
+ #define PA_ALSA_PROP_UCM_PLAYBACK_SWITCH            "alsa.ucm.playback.switch"
+@@ -91,6 +92,7 @@
+ 
+ /** For devices: Capture controls volume ID string. e.g CaptureVolume */
+ #define PA_ALSA_PROP_UCM_CAPTURE_VOLUME             "alsa.ucm.capture.volume"
++#define PA_ALSA_PROP_UCM_CAPTURE_VOLUME_LIMIT      "alsa.ucm.capture.volume.limit"
+ 
+ /** For devices: Capture switch e.g CaptureSwitch */
+ #define PA_ALSA_PROP_UCM_CAPTURE_SWITCH             "alsa.ucm.capture.switch"
+@@ -313,6 +315,7 @@
+     char *mixer_elem;	/* mixer element identifier */
+     char *master_elem;	/* master mixer element identifier */
+     char *master_type;
++    long volume_limit; /* Raw mixer step, or -1 for no limit. */
+ };
+ 
+ #endif

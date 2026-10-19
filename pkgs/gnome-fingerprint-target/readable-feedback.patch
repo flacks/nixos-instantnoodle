@@ -1,0 +1,40 @@
+--- a/panels/system/users/cc-fingerprint-dialog.c
++++ b/panels/system/users/cc-fingerprint-dialog.c
+@@ -701,6 +701,10 @@
+   gtk_image_set_from_icon_name (self->enroll_result_image, icon_name);
+   gtk_label_set_label (self->enroll_result_message, message);
+   gtk_label_set_wrap (self->enroll_result_message, TRUE);
++  if (self->target)
++    cc_fingerprint_target_set_feedback (self->target, message,
++                                        enroll_state == ENROLL_STATE_SUCCESS);
++
+ }
+ 
+ static gboolean
+@@ -751,7 +755,16 @@
+ 
+       if (!completed)
+         {
+-          set_enroll_result_message (self, ENROLL_STATE_SUCCESS, NULL);
++          const char *message = NULL;
++
++          if (self->target)
++            {
++              if (enroll_stages >= 34 && self->enroll_stages_passed >= enroll_stages - 2)
++                message = _("Lift and place the same finger again to confirm");
++              else
++                message = _("Scan accepted — lift and reposition your finger");
++            }
++          set_enroll_result_message (self, ENROLL_STATE_SUCCESS, message);
+ 
+           self->enroll_stage_passed_id =
+             g_timeout_add (750, stage_passed_timeout_cb, self);
+@@ -1047,6 +1060,8 @@
+       start_enrollment (self, finger_id);
+       return;
+     }
++  cc_fingerprint_target_set_feedback (self->target,
++                                      _("Place your finger on the circle"), FALSE);
+   self->pending_finger = g_strdup (finger_id);
+   g_signal_connect_object (self->target, "cancelled", G_CALLBACK (target_cancelled),
+                            self, G_CONNECT_SWAPPED);

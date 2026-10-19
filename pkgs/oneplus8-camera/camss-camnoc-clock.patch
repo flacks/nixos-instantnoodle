@@ -1,0 +1,30 @@
+From 391d06f33049d16cbb0249fb52f221d950752a28 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 07:29:38 -0400
+Subject: [PATCH] media: qcom: camss: scale the CAMNOC source clock for VFE
+
+SM8250 exposes the rate table on camnoc_axi_src, while the camnoc_axi
+branch has no rates. Include the source in the VFE clock matching so the
+existing pixel-rate calculation can select a suitable rate. Without it
+the source remains at 19.2 MHz during a 4000x3000 RAW10 capture.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/platform/qcom/camss/camss-vfe.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index 2ee4f9a..cbec7b2 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -918,6 +918,7 @@ static int vfe_match_clock_names(struct vfe_device *vfe,
+ 		!strcmp(clock->name, vfe_lite_name) ||
+ 		!strcmp(clock->name, "vfe_lite") ||
+ 		!strcmp(clock->name, "camnoc_axi") ||
++		!strcmp(clock->name, "camnoc_axi_src") ||
+ 		!strcmp(clock->name, "camnoc_rt_axi"));
+ }
+ 
+-- 
+2.55.0
+

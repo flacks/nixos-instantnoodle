@@ -1,0 +1,811 @@
+From d6c03c7c040bdf0295b24fb8b9cb9271c45a86c8 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 4 Oct 2026 15:10:23 -0400
+Subject: [PATCH] ims: release owned bearers on orderly shutdown
+
+Track successful CreateBearer replies against the unique ModemManager owner. Drain in-flight operations before disconnecting and deleting those paths. Preserve a service-owned crash marker when cleanup cannot be established.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ main.c           |  85 ++++++++++----
+ qvd-connection.c |  37 +++++-
+ qvd-connection.h |   2 +
+ qvd-modem.c      | 286 ++++++++++++++++++++++++++++++++++++-----------
+ qvd-modem.h      |   1 +
+ qvd-server.c     |  53 ++++++---
+ qvd-server.h     |   1 +
+ 7 files changed, 358 insertions(+), 107 deletions(-)
+
+diff --git a/main.c b/main.c
+index 0bd584e..dc3b7ea 100644
+--- a/main.c
++++ b/main.c
+@@ -3,39 +3,86 @@
+  * Copyright (c) 2024, Richard Acayan. All rights reserved.
+  */
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <glib.h>
++#include <glib-unix.h>
++#include <signal.h>
++#include <unistd.h>
+ 
+ #include "qvd-modem.h"
+ #include "qvd-server.h"
+ 
++static gboolean stop_loop(gpointer data)
++{
++	g_main_loop_quit(data);
++	return G_SOURCE_CONTINUE;
++}
++
+ int main(void)
+ {
+-	GMainLoop *loop;
++	GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+ 	GError *err = NULL;
+-	QVDModem *modem;
+-	QVDServer *server;
++	QVDModem *modem = NULL;
++	QVDServer *server = NULL;
++	const gchar *state = g_getenv("QVD_STATE_DIRECTORY");
++	guint term, interrupt;
++	int dir = -1, marker = -1, result = 1;
++	gboolean clean = TRUE;
+ 
+-	g_info("81voltd starting\n");
++	/* Optional service-owned crash marker. Never guess which existing bearer
++	 * belongs to a dead process. /run clears this state on a fresh boot. */
++	if (state != NULL) {
++		dir = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++		if (dir < 0) {
++			g_printerr("Cannot open IMS state directory\n");
++			goto out;
++		}
++		marker = openat(dir, "unclean", O_WRONLY | O_CREAT | O_EXCL |
++				O_NOFOLLOW | O_CLOEXEC, 0600);
++		if (marker < 0) {
++			g_printerr("Previous IMS ownership was not released; refusing startup\n");
++			goto out;
++		}
++		close(marker);
++	}
+ 
++	term = g_unix_signal_add(SIGTERM, stop_loop, loop);
++	interrupt = g_unix_signal_add(SIGINT, stop_loop, loop);
+ 	modem = qvd_modem_new(&err);
+-	if (err != NULL) {
+-		g_printerr("Failed to create connection manager: %s\n", err->message);
+-		g_error_free(err);
+-		return 1;
++	if (modem == NULL) {
++		g_printerr("Failed to create IMS connection manager\n");
++		goto shutdown;
+ 	}
+-
+ 	server = qvd_server_new(modem, &err);
+-	if (err != NULL) {
+-		g_printerr("Failed to create IMSD server: %s\n", err->message);
+-		g_error_free(err);
+-		return 1;
++	if (server == NULL) {
++		g_printerr("Failed to create IMSD server\n");
++		goto shutdown;
+ 	}
+-
+-	loop = g_main_loop_new(NULL, FALSE);
+ 	g_main_loop_run(loop);
++	result = 0;
+ 
+-	g_object_unref(server);
+-	g_object_unref(modem);
+-
+-	return 0;
++shutdown:
++	if (server != NULL)
++		qvd_server_stop(server);
++	if (modem != NULL)
++		clean = qvd_modem_shutdown(modem);
++	g_clear_object(&server);
++	g_clear_object(&modem);
++	g_source_remove(term);
++	g_source_remove(interrupt);
++	if (clean && dir >= 0) {
++		if (unlinkat(dir, "unclean", 0) != 0)
++			clean = FALSE;
++	}
++	if (!clean) {
++		g_printerr("IMS ownership cleanup incomplete\n");
++		result = 1;
++	}
++out:
++	g_clear_error(&err);
++	if (dir >= 0)
++		close(dir);
++	g_main_loop_unref(loop);
++	return result;
+ }
+diff --git a/qvd-connection.c b/qvd-connection.c
+index 1147409..783149e 100644
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -22,6 +22,8 @@ struct _QVDConnection {
+ 	MMBearerIpFamily ip_type;
+ 	gchar *addr;
+ 	gboolean requested;
++	gboolean stopping;
++	guint operations;
+ 
+ 	guint32 sub_id, conn_id;
+ 	guint8 local_id;
+@@ -70,7 +72,10 @@ static void qvd_connection_dispose(GObject *obj)
+ 	if (conn->addr != NULL)
+ 		g_free(g_steal_pointer(&conn->addr));
+ 
++	if (conn->bearer != NULL)
++		g_signal_handlers_disconnect_by_data(conn->bearer, conn);
+ 	g_clear_object(&conn->bearer);
++	G_OBJECT_CLASS(qvd_connection_parent_class)->dispose(obj);
+ }
+ 
+ QVDConnection *qvd_connection_new(MMBearerIpFamily ip_type)
+@@ -123,6 +128,7 @@ static void try_notify_address(QVDConnection *conn,
+ 
+ 	if (g_strcmp0(addr, conn->addr)) {
+ 		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, ip_type, addr);
++		g_free(conn->addr);
+ 		conn->addr = addr;
+ 	} else {
+ 		g_free(addr);
+@@ -152,6 +158,7 @@ static void on_connect(GObject *obj, GAsyncResult *res, gpointer data)
+ 		g_clear_error(&err);
+ 	}
+ 
++	conn->operations--;
+ 	g_object_unref(conn);
+ }
+ 
+@@ -159,10 +166,14 @@ void qvd_connection_connect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+ 
++	if (conn->stopping)
++		return;
+ 	conn->requested = TRUE;
+ 
+-	if (conn->bearer != NULL)
++	if (conn->bearer != NULL) {
++		conn->operations++;
+ 		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++	}
+ }
+ 
+ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+@@ -177,18 +188,21 @@ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+ 		g_clear_error(&err);
+ 	}
+ 
++	conn->operations--;
+ 	g_object_unref(conn);
+ }
+ 
+ void qvd_connection_disconnect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+-	g_assert(conn->bearer != NULL);
+-
++	if (conn->stopping)
++		return;
+ 	conn->requested = FALSE;
+ 
+-	if (conn->bearer != NULL)
++	if (conn->bearer != NULL) {
++		conn->operations++;
+ 		mm_bearer_disconnect(conn->bearer, NULL, on_disconnect, g_object_ref(conn));
++	}
+ }
+ 
+ static void on_bearer_properties_changed(GDBusProxy* bearer,
+@@ -216,6 +230,17 @@ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer)
+ 	g_signal_connect(bearer, "g-properties-changed",
+ 			 G_CALLBACK(on_bearer_properties_changed), conn);
+ 
+-	if (conn->requested)
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, conn);
++	if (conn->requested && !conn->stopping)
++		qvd_connection_connect(conn);
++}
++
++void qvd_connection_quiesce(QVDConnection *conn)
++{
++	conn->stopping = TRUE;
++	conn->requested = FALSE;
++}
++
++gboolean qvd_connection_is_busy(QVDConnection *conn)
++{
++	return conn->operations != 0;
+ }
+diff --git a/qvd-connection.h b/qvd-connection.h
+index 2cf7f15..741cdb6 100644
+--- a/qvd-connection.h
++++ b/qvd-connection.h
+@@ -28,6 +28,8 @@ void qvd_connection_set_handles(QVDConnection *conn,
+ 
+ void qvd_connection_connect(QVDConnection *conn);
+ void qvd_connection_disconnect(QVDConnection *conn);
++void qvd_connection_quiesce(QVDConnection *conn);
++gboolean qvd_connection_is_busy(QVDConnection *conn);
+ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer);
+ 
+ G_END_DECLS
+diff --git a/qvd-modem.c b/qvd-modem.c
+index efee61f..093b6ae 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -27,6 +27,10 @@ struct _QVDModem {
+ 	MMModem *modem;
+ 	GHashTable *bearers;
+ 	GPtrArray *pending_bearers;
++	GPtrArray *owned_bearers;
++	guint creating;
++	gboolean stopping;
++	gboolean uncertain_create;
+ };
+ 
+ struct qvd_pending_bearer {
+@@ -34,6 +38,41 @@ struct qvd_pending_bearer {
+ 	GTask *task;
+ };
+ 
++/* Only successful CreateBearer replies establish ownership. Pin the unique
++ * D-Bus owner so a replacement ModemManager cannot inherit stale paths. */
++struct qvd_owned_bearer {
++	gchar *owner;
++	gchar *modem;
++	gchar *path;
++	QVDConnection *conn;
++};
++
++struct qvd_create_data {
++	QVDConnection *conn;
++	struct qvd_owned_bearer *owned;
++};
++
++static void owned_bearer_free(gpointer data)
++{
++	struct qvd_owned_bearer *owned = data;
++
++	g_free(owned->owner);
++	g_free(owned->modem);
++	g_free(owned->path);
++	g_clear_object(&owned->conn);
++	g_free(owned);
++}
++
++static void create_data_free(gpointer data)
++{
++	struct qvd_create_data *create = data;
++
++	g_clear_object(&create->conn);
++	if (create->owned != NULL)
++		owned_bearer_free(create->owned);
++	g_free(create);
++}
++
+ struct qvd_bearer_config {
+ 	MMBearerIpFamily ip_type;
+ 	gchar apn[256];
+@@ -97,20 +136,32 @@ static void qvd_modem_init(QVDModem *self)
+ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	GTask *task = G_TASK(data);
+-	QVDConnection *conn;
++	QVDModem *ctx = g_task_get_source_object(task);
++	struct qvd_create_data *create = g_task_get_task_data(task);
+ 	GError *err = NULL;
+ 	MMBearer *bearer;
+ 
++	ctx->creating--;
++
+ 	bearer = mm_modem_create_bearer_finish(MM_MODEM(obj), res, &err);
+ 	if (err != NULL) {
++		/* A timeout/lost reply does not prove that the remote create failed. */
++		if (!g_dbus_error_is_remote_error(err) ||
++		    g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
++		    g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT))
++			ctx->uncertain_create = TRUE;
+ 		g_printerr("Failed to create bearer: %s\n", err->message);
+ 		g_task_return_error(task, err);
+ 		goto err;
+ 	}
+ 
+-	conn = QVD_CONNECTION(g_task_get_task_data(task));
+-
+-	qvd_connection_set_bearer(conn, bearer);
++	create->owned->path = g_strdup(mm_bearer_get_path(bearer));
++	create->owned->conn = g_object_ref(create->conn);
++	g_ptr_array_add(ctx->owned_bearers, g_steal_pointer(&create->owned));
++	if (ctx->stopping)
++		qvd_connection_quiesce(create->conn);
++	qvd_connection_set_bearer(create->conn, bearer);
++	g_object_unref(bearer);
+ 
+ 	g_task_return_boolean(task, TRUE);
+ 
+@@ -118,73 +169,58 @@ err:
+ 	g_object_unref(task);
+ }
+ 
+-static gboolean is_bearer_listed(QVDConnection *conn, GVariant *bearers)
+-{
+-	GVariantIter *iter;
+-	gchar *path;
+-	const gchar *conn_path;
+-	gboolean matched = FALSE;
+-
+-	conn_path = qvd_connection_get_path(conn);
+-	if (conn_path == NULL)
+-		return TRUE;
+-
+-	g_variant_get(bearers, "ao", &iter);
+-
+-	while (g_variant_iter_loop(iter, "o", &path)) {
+-		if (!strcmp(path, conn_path)) {
+-			matched = TRUE;
+-			g_free(path);
+-			break;
+-		}
+-	}
+-
+-	g_variant_iter_free(iter);
+-
+-	return matched;
+-}
+-
+ static void on_modem_props_changed(GDBusProxy *modem,
+ 				   GVariant *changed,
+ 				   char **invalidated,
+ 				   gpointer data)
+ {
+-	struct qvd_bearer_config *config;
+ 	QVDModem *ctx = QVD_MODEM(data);
+-	QVDConnection *conn;
+-	GHashTableIter tracked_bearers;
+-	GVariantIter *props;
+-	gpointer k, v;
+-	GVariant *prop;
+-	gchar *name;
+-
+-	g_variant_get(changed, "a{sv}", &props);
+-	while (g_variant_iter_loop(props, "{sv}", &name, &prop)) {
+-		if (!strcmp(name, "Bearers"))
+-			break;
+-	}
++	g_autoptr(GVariant) paths = NULL;
++	GHashTableIter iter;
++	gpointer key, value;
+ 
+-	g_variant_iter_free(props);
+-
+-	if (name == NULL || prop == NULL)
++	if (ctx->stopping)
+ 		return;
+-
+-	g_free(name);
+-
+-	g_hash_table_iter_init(&tracked_bearers, ctx->bearers);
+-	while (g_hash_table_iter_next(&tracked_bearers, &k, &v)) {
+-		config = k;
+-		conn = QVD_CONNECTION(v);
+-
+-		if (!is_bearer_listed(conn, prop)) {
++	paths = g_variant_lookup_value(changed, "Bearers", G_VARIANT_TYPE("ao"));
++	if (paths == NULL)
++		return;
++	g_hash_table_iter_init(&iter, ctx->bearers);
++	while (g_hash_table_iter_next(&iter, &key, &value)) {
++		struct qvd_bearer_config *config = key;
++		const gchar *expected = qvd_connection_get_path(value);
++		GVariantIter listed;
++		const gchar *path;
++		gboolean found = FALSE;
++
++		if (expected == NULL)
++			continue;
++		g_variant_iter_init(&listed, paths);
++		while (g_variant_iter_loop(&listed, "&o", &path))
++			found |= g_str_equal(path, expected);
++		if (!found) {
+ 			g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0,
+-				      QVD_CONNECTION(v), config->ip_type, NULL);
+-			g_hash_table_iter_remove(&tracked_bearers);
+-			g_warning("Bearer removed remotely");
++				      value, config->ip_type, NULL);
++			g_hash_table_iter_remove(&iter);
+ 		}
+ 	}
++}
+ 
+-	g_variant_unref(prop);
++static void create_bearer(QVDModem *ctx, MMBearerProperties *props, GTask *task)
++{
++	struct qvd_create_data *create = g_task_get_task_data(task);
++	gchar *owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(ctx->modem));
++
++	if (owner == NULL) {
++		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED,
++				       "ModemManager is unavailable");
++		g_object_unref(task);
++		return;
++	}
++	create->owned = g_new0(struct qvd_owned_bearer, 1);
++	create->owned->owner = owner;
++	create->owned->modem = g_strdup(mm_modem_get_path(ctx->modem));
++	ctx->creating++;
++	mm_modem_create_bearer(ctx->modem, props, NULL, create_bearer_ready, task);
+ }
+ 
+ static void on_object_added(QVDConnection *conn,
+@@ -198,7 +234,9 @@ static void on_object_added(QVDConnection *conn,
+ 	gboolean is_qrtr = FALSE;
+ 	QVDModem *ctx = QVD_MODEM(data);
+ 
+-	modem = mm_object_get_modem(MM_OBJECT(object));
++	if (ctx->stopping)
++		return;
++	modem = mm_object_peek_modem(MM_OBJECT(object));
+ 	if (modem == NULL)
+ 		return;
+ 
+@@ -214,13 +252,15 @@ static void on_object_added(QVDConnection *conn,
+ 
+ 	if (is_qrtr) {
+ 		g_info("New ModemManager QRTR modem detected: path: %s\n", mm_modem_get_path(modem));
++		if (ctx->modem != NULL)
++			return;
+ 		ctx->modem = g_object_ref(modem);
+ 		g_signal_connect(modem, "g-properties-changed",
+ 				 G_CALLBACK(on_modem_props_changed), ctx);
+ 
+ 		for (i = 0; i < ctx->pending_bearers->len; i++) {
+ 			pending = ctx->pending_bearers->pdata[i];
+-			mm_modem_create_bearer(ctx->modem, pending->props, NULL, create_bearer_ready, pending->task);
++			create_bearer(ctx, pending->props, pending->task);
+ 			g_object_unref(pending->props);
+ 		}
+ 
+@@ -248,6 +288,8 @@ static void on_object_removed(QVDConnection *conn,
+ 	QVDModem *ctx = QVD_MODEM(data);
+ 	const gchar *removed_path, *path;
+ 
++	if (ctx->stopping || ctx->modem == NULL)
++		return;
+ 	removed_path = mm_object_get_path(MM_OBJECT(object));
+ 	path = mm_modem_get_path(ctx->modem);
+ 
+@@ -259,6 +301,7 @@ static void on_object_removed(QVDConnection *conn,
+ 
+ 	g_hash_table_foreach(ctx->bearers, send_bearer_disconnected, ctx);
+ 	g_hash_table_remove_all(ctx->bearers);
++	g_signal_handlers_disconnect_by_data(ctx->modem, ctx);
+ 	g_clear_object(&ctx->modem);
+ }
+ 
+@@ -270,7 +313,7 @@ static void find_modem(gpointer memb, gpointer data)
+ 	guint n_ports = 0, i;
+ 	gboolean is_qrtr = FALSE;
+ 
+-	modem = mm_object_get_modem(memb);
++	modem = mm_object_peek_modem(memb);
+ 	if (modem == NULL)
+ 		return;
+ 
+@@ -340,6 +383,7 @@ static gboolean qvd_modem_initable_init(GInitable *initable,
+ 	ctx->bearers = g_hash_table_new_full(qvd_bearer_config_hash, qvd_bearer_config_equal,
+ 					     g_free, g_object_unref);
+ 	ctx->pending_bearers = g_ptr_array_new_full(0, g_free);
++	ctx->owned_bearers = g_ptr_array_new_with_free_func(owned_bearer_free);
+ 
+ 	return TRUE;
+ }
+@@ -354,8 +398,16 @@ static void qvd_modem_dispose(GObject *obj)
+ 	if (ctx->pending_bearers != NULL)
+ 		g_ptr_array_unref(g_steal_pointer(&ctx->pending_bearers));
+ 
++	if (ctx->owned_bearers != NULL)
++		g_ptr_array_unref(g_steal_pointer(&ctx->owned_bearers));
++	if (ctx->modem != NULL)
++		g_signal_handlers_disconnect_by_data(ctx->modem, ctx);
++	if (ctx->manager != NULL)
++		g_signal_handlers_disconnect_by_data(ctx->manager, ctx);
++	g_clear_object(&ctx->modem);
+ 	g_clear_object(&ctx->manager);
+ 	g_clear_object(&ctx->dbus);
++	G_OBJECT_CLASS(qvd_modem_parent_class)->dispose(obj);
+ }
+ 
+ QVDModem *qvd_modem_new(GError **err)
+@@ -405,10 +457,17 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 	GTask *task;
+ 	QVDConnection *conn;
+ 	MMBearerProperties *props;
++	struct qvd_create_data *create;
+ 
+ 	g_assert(ctx != NULL);
+ 
+ 	task = g_task_new(ctx, cancellable, cb, data);
++	if (ctx->stopping) {
++		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED,
++				       "IMS is stopping");
++		g_object_unref(task);
++		return NULL;
++	}
+ 
+ 	conf = g_malloc(sizeof(struct qvd_bearer_config));
+ 	conf->ip_type = ip_family;
+@@ -431,7 +490,9 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 		if (profile_idx_3gpp != 0xffff)
+ 			mm_bearer_properties_set_profile_id(props, profile_idx_3gpp);
+ 
+-		g_task_set_task_data(task, conn, NULL);
++		create = g_new0(struct qvd_create_data, 1);
++		create->conn = g_object_ref(conn);
++		g_task_set_task_data(task, create, create_data_free);
+ 
+ 		if (ctx->modem == NULL) {
+ 			g_warning("Deferring connection until ModemManager QRTR modem can be detected\n");
+@@ -442,14 +503,111 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 			g_ptr_array_add(ctx->pending_bearers, pending);
+ 		} else {
+-			mm_modem_create_bearer(ctx->modem, props, NULL, create_bearer_ready, task);
++			create_bearer(ctx, props, task);
+ 			g_object_unref(props);
+ 		}
+ 	} else {
+ 		conn = g_hash_table_lookup(ctx->bearers, conf);
+ 		g_task_return_boolean(task, true);
++		g_object_unref(task);
+ 		g_free(conf);
+ 	}
+ 
+ 	return g_object_ref(conn);
+ }
++
++static gboolean remote_absent(const GError *error)
++{
++	return g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
++	       g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
++	       g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT);
++}
++
++static gboolean release_owned(QVDModem *ctx, struct qvd_owned_bearer *owned,
++			      gint64 deadline)
++{
++	g_autoptr(GVariant) reply = NULL;
++	g_autoptr(GError) error = NULL;
++	gint64 remaining = (deadline - g_get_monotonic_time()) / 1000;
++
++	if (remaining <= 0)
++		return FALSE;
++	reply = g_dbus_connection_call_sync(ctx->dbus, owned->owner, owned->path,
++		"org.freedesktop.ModemManager1.Bearer", "Disconnect", NULL, NULL,
++		G_DBUS_CALL_FLAGS_NO_AUTO_START, MIN(remaining, 30000), NULL, &error);
++	if (reply == NULL && !remote_absent(error)) {
++		g_warning("Could not disconnect an owned IMS bearer: domain %s, code %d",
++			  g_quark_to_string(error->domain), error->code);
++		return FALSE;
++	}
++	g_clear_pointer(&reply, g_variant_unref);
++	g_clear_error(&error);
++	remaining = (deadline - g_get_monotonic_time()) / 1000;
++	if (remaining <= 0)
++		return FALSE;
++	reply = g_dbus_connection_call_sync(ctx->dbus, owned->owner, owned->modem,
++		"org.freedesktop.ModemManager1.Modem", "DeleteBearer",
++		g_variant_new("(o)", owned->path), NULL,
++		G_DBUS_CALL_FLAGS_NO_AUTO_START, MIN(remaining, 5000), NULL, &error);
++	if (reply == NULL) {
++		g_autofree gchar *name = g_dbus_error_get_remote_error(error);
++
++		return remote_absent(error) ||
++		       g_strcmp0(name, "org.freedesktop.ModemManager1.Error.Core.NotFound") == 0;
++	}
++	return TRUE;
++}
++
++gboolean qvd_modem_shutdown(QVDModem *ctx)
++{
++	gint64 deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
++	GHashTableIter iter;
++	gpointer value;
++	gboolean busy, success = TRUE;
++	guint i;
++
++	ctx->stopping = TRUE;
++	for (i = 0; i < ctx->pending_bearers->len; i++) {
++		struct qvd_pending_bearer *pending = ctx->pending_bearers->pdata[i];
++
++		g_task_return_new_error(pending->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++				       "IMS is stopping before modem discovery");
++		g_object_unref(pending->task);
++		g_object_unref(pending->props);
++	}
++	g_ptr_array_set_size(ctx->pending_bearers, 0);
++
++	/* Settle requests already handed to ModemManager. Cancelling a D-Bus call
++	 * cannot undo a remote CreateBearer or Connect that is already executing. */
++	do {
++		busy = ctx->creating != 0;
++		g_hash_table_iter_init(&iter, ctx->bearers);
++		while (g_hash_table_iter_next(&iter, NULL, &value)) {
++			qvd_connection_quiesce(value);
++			busy |= qvd_connection_is_busy(value);
++		}
++		for (i = 0; i < ctx->owned_bearers->len; i++) {
++			struct qvd_owned_bearer *owned = ctx->owned_bearers->pdata[i];
++
++			qvd_connection_quiesce(owned->conn);
++			busy |= qvd_connection_is_busy(owned->conn);
++		}
++		if (!busy)
++			break;
++		if (g_get_monotonic_time() >= deadline)
++			return FALSE;
++		g_main_context_iteration(NULL, FALSE);
++		g_usleep(1000);
++	} while (TRUE);
++
++	/* Deliver completion callbacks while the stopped server is still alive. */
++	while (g_main_context_pending(NULL)) {
++		if (g_get_monotonic_time() >= deadline)
++			return FALSE;
++		g_main_context_iteration(NULL, FALSE);
++	}
++	deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
++	for (i = 0; i < ctx->owned_bearers->len; i++)
++		success &= release_owned(ctx, ctx->owned_bearers->pdata[i], deadline);
++	return success && !ctx->uncertain_create;
++}
+diff --git a/qvd-modem.h b/qvd-modem.h
+index 75b07da..3220eda 100644
+--- a/qvd-modem.h
++++ b/qvd-modem.h
+@@ -18,6 +18,7 @@ G_BEGIN_DECLS
+ G_DECLARE_FINAL_TYPE(QVDModem, qvd_modem, QVD, MODEM, GObject)
+ 
+ QVDModem *qvd_modem_new(GError **err);
++gboolean qvd_modem_shutdown(QVDModem *ctx);
+ 
+ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 					const gchar *apn,
+diff --git a/qvd-server.c b/qvd-server.c
+index ba7500b..596e336 100644
+--- a/qvd-server.c
++++ b/qvd-server.c
+@@ -55,6 +55,7 @@ struct _QVDServer {
+ 	char *outbuf;
+ 
+ 	guint16 ind_txn;
++	gboolean stopping;
+ };
+ 
+ static void qvd_server_initable_iface_init(GInitableIface *iface);
+@@ -62,6 +63,7 @@ static gboolean qvd_server_initable_init(GInitable *initable,
+ 					 GCancellable *cancellable,
+ 					 GError **out_err);
+ static void qvd_server_dispose(GObject *obj);
++static void nullable_object_unref(gpointer object);
+ 
+ static gboolean receive_message(GSocket *sock, GIOCondition cond, gpointer data);
+ 
+@@ -120,7 +122,7 @@ static gboolean qvd_server_initable_init(GInitable *initable,
+ 	g_source_set_callback(server->source, G_SOURCE_FUNC(receive_message), server, NULL);
+ 	g_source_attach(server->source, NULL);
+ 
+-	server->conns = g_ptr_array_new_full(0, g_object_unref);
++	server->conns = g_ptr_array_new_full(0, nullable_object_unref);
+ 	server->clients = g_hash_table_new_full(g_int_hash, g_int_equal, g_free, NULL);
+ 
+ 	ret = qrtr_new_server(fd, 770, 1, 0);
+@@ -133,29 +135,38 @@ static gboolean qvd_server_initable_init(GInitable *initable,
+ 	return TRUE;
+ }
+ 
+-static void qvd_server_dispose(GObject *obj)
++void qvd_server_stop(QVDServer *server)
+ {
+-	QVDServer *server = QVD_SERVER(obj);
+-	GSource *src;
+-
+-	if (server->clients != NULL)
+-		g_hash_table_destroy(g_steal_pointer(&server->clients));
+-
+-	if (server->conns != NULL)
+-		g_ptr_array_unref(g_steal_pointer(&server->conns));
+-
++	server->stopping = TRUE;
+ 	if (server->source != NULL) {
+-		src = g_steal_pointer(&server->source);
+-		g_source_destroy(src);
+-		g_source_unref(src);
++		g_source_destroy(server->source);
++		g_clear_pointer(&server->source, g_source_unref);
++	}
++	if (server->modem != NULL && server->modem_sig != 0) {
++		g_signal_handler_disconnect(server->modem, server->modem_sig);
++		server->modem_sig = 0;
+ 	}
++	if (server->sock != NULL)
++		g_socket_close(server->sock, NULL);
++}
++
++static void nullable_object_unref(gpointer object)
++{
++	if (object != NULL)
++		g_object_unref(object);
++}
+ 
+-	if (server->outbuf != NULL)
+-		g_free(g_steal_pointer(&server->outbuf));
++static void qvd_server_dispose(GObject *obj)
++{
++	QVDServer *server = QVD_SERVER(obj);
+ 
+-	// Close the socket and decrease the modem reference counter.
++	qvd_server_stop(server);
++	g_clear_pointer(&server->clients, g_hash_table_destroy);
++	g_clear_pointer(&server->conns, g_ptr_array_unref);
++	g_clear_pointer(&server->outbuf, g_free);
+ 	g_clear_object(&server->sock);
+ 	g_clear_object(&server->modem);
++	G_OBJECT_CLASS(qvd_server_parent_class)->dispose(obj);
+ }
+ 
+ QVDServer *qvd_server_new(QVDModem *modem, GError **out_err)
+@@ -245,6 +256,10 @@ static void on_connection_opened(GObject *obj, GAsyncResult *res, gpointer data)
+ 	gboolean success;
+ 
+ 	success = qvd_modem_get_connection_finish(QVD_MODEM(obj), res, &err);
++	if (connect_data->server->stopping) {
++		g_clear_error(&err);
++		goto err;
++	}
+ 	if (!success) {
+ 		g_printerr("IMSD Start Connection: failed to create bearer: %s\n", err->message);
+ 		encode_error(connect_data->msg, 1);
+@@ -254,7 +269,7 @@ static void on_connection_opened(GObject *obj, GAsyncResult *res, gpointer data)
+ 	qvd_connection_connect(connect_data->conn);
+ 
+ 	register_connection(connect_data->server,
+-			    connect_data->conn,
++			    g_object_ref(connect_data->conn),
+ 			    connect_data->connection_id,
+ 			    connect_data->subscription_id);
+ 
+@@ -275,6 +290,8 @@ static void on_connection_opened(GObject *obj, GAsyncResult *res, gpointer data)
+ 	}
+ 
+ err:
++	g_clear_error(&err);
++	g_clear_object(&connect_data->conn);
+ 	g_object_unref(connect_data->server);
+ 	g_object_unref(connect_data->msg);
+ 	g_free(connect_data);
+diff --git a/qvd-server.h b/qvd-server.h
+index 74d5b2b..5a34364 100644
+--- a/qvd-server.h
++++ b/qvd-server.h
+@@ -18,6 +18,7 @@ G_DECLARE_FINAL_TYPE(QVDServer, qvd_server, QVD, SERVER, GObject)
+ 
+ QVDServer *qvd_server_new(QVDModem *modem, GError **err);
+ 
++void qvd_server_stop(QVDServer *server);
+ void qvd_server_set_modem(QVDServer *server, QVDModem *modem);
+ 
+ G_END_DECLS
+-- 
+2.55.0
+

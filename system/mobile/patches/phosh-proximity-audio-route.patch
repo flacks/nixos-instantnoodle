@@ -1,0 +1,140 @@
+Subject: [PATCH] proximity: follow the active audio route during calls
+
+A call on loudspeakers or a headset must not blank when a hand covers the
+proximity sensor. Only claim proximity for a known earpiece port, using
+Phosh's existing audio manager. Reconcile on default sink, port and server
+state changes, including immediate unblanking while sensor release is
+pending. An unavailable or unknown output keeps the display accessible.
+
+--- a/src/proximity.c
++++ b/src/proximity.c
+@@ -9,6 +9,8 @@
+ #define G_LOG_DOMAIN "phosh-proximity"
+ 
+ #include "phosh-config.h"
++#include "audio-manager.h"
++#include "gvc-mixer-control.h"
+ #include "fader.h"
+ #include "proximity.h"
+ #include "shell-priv.h"
+@@ -44,6 +46,9 @@
+   PhoshSensorProxyManager *sensor_proxy_manager;
+   PhoshCallsManager *calls_manager;
+   PhoshFader *fader;
++  PhoshAudioManager *audio_manager;
++  GvcMixerControl *mixer;
++  GvcMixerStream *output;
+ 
+   GCancellable *cancel;
+ } PhoshProximity;
+@@ -176,6 +181,52 @@
+ }
+ 
+ 
++/* Only a known receiver route needs protection against touching the display
++ * with one's face. Speakers, headsets and unavailable routes must stay usable. */
++static void
++update_claim (PhoshProximity *self)
++{
++  const GvcMixerStreamPort *port = NULL;
++  gboolean receiver = FALSE;
++  gboolean active;
++
++  if (gvc_mixer_control_get_state (self->mixer) == GVC_STATE_READY && self->output)
++    port = gvc_mixer_stream_get_port (self->output);
++
++  if (port)
++    receiver = g_strcmp0 (port->port, "[Out] Earpiece") == 0 ||
++               g_strcmp0 (port->port, "analog-output-earpiece") == 0;
++
++  active = !!phosh_calls_manager_get_active_call_handle (self->calls_manager);
++  phosh_proximity_claim_proximity (self, active && receiver);
++}
++
++
++static void
++on_output_port_changed (GvcMixerStream *stream, GParamSpec *pspec, PhoshProximity *self)
++{
++  update_claim (self);
++}
++
++
++static void
++on_output_changed (GvcMixerControl *mixer, guint id, PhoshProximity *self)
++{
++  GvcMixerStream *output = NULL;
++
++  if (gvc_mixer_control_get_state (mixer) == GVC_STATE_READY)
++    output = gvc_mixer_control_get_default_sink (mixer);
++
++  if (self->output)
++    g_signal_handlers_disconnect_by_data (self->output, self);
++  g_set_object (&self->output, output);
++  if (self->output)
++    g_signal_connect_object (self->output, "notify::port",
++                             G_CALLBACK (on_output_port_changed), self, 0);
++  update_claim (self);
++}
++
++
+ static void
+ on_has_proximity_changed (PhoshProximity          *self,
+                           GParamSpec              *pspec,
+@@ -188,11 +239,7 @@
+ 
+   g_debug ("Found %s proximity sensor", has_proximity ? "a" : "no");
+ 
+-  /* If the proxy went a way we always unclaim but only claim on ongoing calls: */
+-  if (!phosh_calls_manager_get_active_call_handle (self->calls_manager) && has_proximity)
+-    return;
+-
+-  phosh_proximity_claim_proximity (self, has_proximity);
++  update_claim (self);
+ }
+ 
+ 
+@@ -201,13 +248,10 @@
+                                       GParamSpec        *pspec,
+                                       PhoshCallsManager *calls_manager)
+ {
+-  gboolean active;
+-
+   g_return_if_fail (PHOSH_IS_PROXIMITY (self));
+   g_return_if_fail (PHOSH_IS_CALLS_MANAGER (calls_manager));
+ 
+-  active = !!phosh_calls_manager_get_active_call_handle (self->calls_manager);
+-  phosh_proximity_claim_proximity (self, active);
++  update_claim (self);
+ }
+ 
+ 
+@@ -289,6 +333,14 @@
+ {
+   PhoshProximity *self = PHOSH_PROXIMITY (object);
+ 
++  self->audio_manager = g_object_ref (phosh_audio_manager_get_default ());
++  self->mixer = phosh_audio_manager_get_mixer_control (self->audio_manager);
++  g_signal_connect_object (self->mixer, "default-sink-changed",
++                           G_CALLBACK (on_output_changed), self, 0);
++  g_signal_connect_object (self->mixer, "state-changed",
++                           G_CALLBACK (on_output_changed), self, 0);
++  on_output_changed (self->mixer, 0, self);
++
+   g_signal_connect_swapped (self->calls_manager,
+                             "notify::active-call",
+                             G_CALLBACK (on_calls_manager_active_call_changed),
+@@ -330,6 +382,14 @@
+                                            self);
+      g_clear_object (&self->calls_manager);
+   }
++
++  if (self->output)
++    g_signal_handlers_disconnect_by_data (self->output, self);
++  g_clear_object (&self->output);
++  if (self->mixer)
++    g_signal_handlers_disconnect_by_data (self->mixer, self);
++  self->mixer = NULL;
++  g_clear_object (&self->audio_manager);
+ 
+   g_clear_pointer (&self->fader, phosh_cp_widget_destroy);
+   G_OBJECT_CLASS (phosh_proximity_parent_class)->dispose (object);

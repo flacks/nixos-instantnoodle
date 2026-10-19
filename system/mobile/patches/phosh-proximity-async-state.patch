@@ -1,0 +1,159 @@
+Subject: [PATCH] proximity: reconcile asynchronous claims with current call state
+
+A call can terminate before ClaimProximity returns. The release path sees
+claimed=false and does nothing, then the late reply leaves the proximity
+fader enabled with no active call. The opposite race loses the claim when
+a new call starts during ReleaseProximity.
+
+Keep the desired state separate from the completed state and serialize
+requests. Reconcile after each successful reply, hide the fader immediately
+when the call ends, and refresh an already-near sensor when a claim completes.
+Hold a reference across each asynchronous call. Failed operations remain
+retryable on later state changes without creating an automatic retry loop.
+
+--- a/src/proximity.c
++++ b/src/proximity.c
+@@ -39,6 +39,8 @@
+   GObject parent;
+ 
+   gboolean claimed;
++  gboolean want_claim;
++  gboolean claim_pending;
+   PhoshSensorProxyManager *sensor_proxy_manager;
+   PhoshCallsManager *calls_manager;
+   PhoshFader *fader;
+@@ -47,6 +49,11 @@
+ } PhoshProximity;
+ 
+ G_DEFINE_TYPE (PhoshProximity, phosh_proximity, G_TYPE_OBJECT);
++
++static void phosh_proximity_claim_proximity (PhoshProximity *self, gboolean claim);
++static void on_proximity_near_changed (PhoshProximity          *self,
++                                      GParamSpec              *pspec,
++                                      PhoshSensorProxyManager *sensor);
+ 
+ 
+ static void
+@@ -79,8 +86,9 @@
+ static void
+ on_proximity_claimed (PhoshSensorProxyManager *sensor_proxy_manager,
+                       GAsyncResult            *res,
+-                      PhoshProximity          *self)
+-{
++                      gpointer                 user_data)
++{
++  g_autoptr (PhoshProximity) self = user_data;
+   g_autoptr (GError) err = NULL;
+   gboolean success;
+ 
+@@ -89,6 +97,7 @@
+   success = phosh_dbus_sensor_proxy_call_claim_proximity_finish (
+     PHOSH_DBUS_SENSOR_PROXY (sensor_proxy_manager),
+     res, &err);
++  self->claim_pending = FALSE;
+ 
+   if (success == FALSE) {
+     phosh_async_error_warn (err, "Failed to claim proximity sensor");
+@@ -100,14 +109,18 @@
+ 
+   g_debug ("Claimed proximity sensor");
+   self->claimed = TRUE;
++
++  /* The call may have ended while the claim was pending. */
++  phosh_proximity_claim_proximity (self, self->want_claim);
+ }
+ 
+ 
+ static void
+ on_proximity_released (PhoshSensorProxyManager *sensor_proxy_manager,
+                        GAsyncResult            *res,
+-                       PhoshProximity          *self)
+-{
++                       gpointer                 user_data)
++{
++  g_autoptr (PhoshProximity) self = user_data;
+   g_autoptr (GError) err = NULL;
+   gboolean success;
+ 
+@@ -116,40 +129,49 @@
+   success = phosh_dbus_sensor_proxy_call_release_proximity_finish (
+     PHOSH_DBUS_SENSOR_PROXY(sensor_proxy_manager),
+     res, &err);
++  self->claim_pending = FALSE;
+ 
+   if (success == FALSE) {
+-    if (!phosh_async_error_warn (err, "Failed to release proximity sensor")) {
+-      /* If not canceled hide fader */
+-      hide_fader (self);
+-    }
++    if (!phosh_async_error_warn (err, "Failed to release proximity sensor"))
++      on_proximity_near_changed (self, NULL, self->sensor_proxy_manager);
+     return;
+   }
+ 
+   g_debug ("Released proximity sensor");
+   self->claimed = FALSE;
+ 
+-  hide_fader (self);
++  /* A new call may have started while the release was pending. */
++  phosh_proximity_claim_proximity (self, self->want_claim);
+ }
+ 
+ 
+ static void
+ phosh_proximity_claim_proximity (PhoshProximity *self, gboolean claim)
+ {
+-  if (claim == self->claimed)
+-    return;
+-
+-  if (claim) {
++  self->want_claim = claim && phosh_dbus_sensor_proxy_get_has_proximity (
++    PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager));
++
++  /* Stop covering the display as soon as the call ends, without waiting for
++   * the sensor service. Also handle an already-near sensor on a new claim. */
++  on_proximity_near_changed (self, NULL, self->sensor_proxy_manager);
++
++  if (self->claim_pending || self->want_claim == self->claimed)
++    return;
++
++  /* Serialize requests and reconcile the latest intent when each completes. */
++  self->claim_pending = TRUE;
++  if (self->want_claim) {
+     phosh_dbus_sensor_proxy_call_claim_proximity (
+       PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager),
+       self->cancel,
+       (GAsyncReadyCallback)on_proximity_claimed,
+-      self);
++      g_object_ref (self));
+   } else {
+     phosh_dbus_sensor_proxy_call_release_proximity (
+       PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager),
+       self->cancel,
+       (GAsyncReadyCallback)on_proximity_released,
+-      self);
++      g_object_ref (self));
+   }
+ }
+ 
+@@ -186,7 +208,6 @@
+ 
+   active = !!phosh_calls_manager_get_active_call_handle (self->calls_manager);
+   phosh_proximity_claim_proximity (self, active);
+-  /* TODO: if call is over wait until we hit the threshold */
+ }
+ 
+ 
+@@ -199,8 +220,10 @@
+   PhoshShell *shell = phosh_shell_get_default ();
+   PhoshMonitor *monitor = phosh_shell_get_builtin_monitor (shell);
+ 
+-  if (!self->claimed)
+-    return;
++  if (!self->claimed || !self->want_claim) {
++    hide_fader (self);
++    return;
++  }
+ 
+   near = phosh_dbus_sensor_proxy_get_proximity_near (
+     PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager));

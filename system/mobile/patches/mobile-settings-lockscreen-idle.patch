@@ -1,0 +1,114 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] lockscreen: expose independent live dim and screen-off delays
+
+Bind the optional Phosh lock-screen idle settings. Explain disabled or
+skipped dimming without silently changing the selected delays.
+
+--- a/src/ms-lockscreen-panel.c
++++ b/src/ms-lockscreen-panel.c
+@@ -43,4 +43,8 @@
+   AdwToastOverlay *toast_overlay;
+   AdwToast        *toast;
++
++  GtkWidget       *idle_group;
++  AdwSpinRow      *dim_timeout_row;
++  AdwSpinRow      *idle_timeout_row;
+ };
+ 
+@@ -95,4 +99,25 @@
+ 
+ static void
++on_idle_timeout_changed (MsLockscreenPanel *self)
++{
++  double timeout = adw_spin_row_get_value (self->idle_timeout_row);
++  double dim_timeout = adw_spin_row_get_value (self->dim_timeout_row);
++  const char *dim_subtitle;
++
++  if (dim_timeout == 0)
++    dim_subtitle = _("Dimming disabled");
++  else if (timeout > 0 && dim_timeout >= timeout)
++    dim_subtitle = _("Dimming is skipped; choose a shorter delay than screen-off");
++  else
++    dim_subtitle = _("Seconds of inactivity before dimming");
++
++  adw_action_row_set_subtitle (ADW_ACTION_ROW (self->dim_timeout_row), dim_subtitle);
++  adw_action_row_set_subtitle (ADW_ACTION_ROW (self->idle_timeout_row),
++                              timeout == 0 ? _("Use the normal screen timeout") :
++                              _("Seconds of inactivity before turning off"));
++}
++
++
++static void
+ ms_lockscreen_panel_finalize (GObject *object)
+ {
+@@ -117,4 +142,7 @@
+                                                "/mobi/phosh/MobileSettings/ui/ms-lockscreen-panel.ui");
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, lock_delay_adjustment);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, idle_group);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, dim_timeout_row);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, idle_timeout_row);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, require_unlock_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, shuffle_switch);
+@@ -159,4 +187,19 @@
+                                 ms_bool_to_picture_mode,
+                                 NULL, NULL);
++
++  found = ms_schema_bind_property ("mobi.phosh.shell.lockscreen", "idle-timeout",
++                                   G_OBJECT (self->idle_timeout_row), "value",
++                                   G_SETTINGS_BIND_DEFAULT);
++  found &= ms_schema_bind_property ("mobi.phosh.shell.lockscreen", "dim-timeout",
++                                    G_OBJECT (self->dim_timeout_row), "value",
++                                    G_SETTINGS_BIND_DEFAULT);
++  gtk_widget_set_visible (self->idle_group, found);
++  if (found) {
++    g_signal_connect_object (self->idle_timeout_row, "notify::value",
++                             G_CALLBACK (on_idle_timeout_changed), self, G_CONNECT_SWAPPED);
++    g_signal_connect_object (self->dim_timeout_row, "notify::value",
++                             G_CALLBACK (on_idle_timeout_changed), self, G_CONNECT_SWAPPED);
++    on_idle_timeout_changed (self);
++  }
+ }
+ 
+--- a/src/ui/ms-lockscreen-panel.ui
++++ b/src/ui/ms-lockscreen-panel.ui
+@@ -45,4 +45,40 @@
+                     </child>
+ 
++                  </object>
++                </child>
++
++                <child>
++                  <object class="AdwPreferencesGroup" id="idle_group">
++                    <property name="title" translatable="yes">Lock-screen display</property>
++                    <property name="description" translatable="yes">Touching the screen restarts both timers</property>
++                    <property name="visible">False</property>
++                    <child>
++                      <object class="AdwSpinRow" id="dim_timeout_row">
++                        <property name="title" translatable="yes">Dim delay</property>
++                        <property name="numeric">True</property>
++                        <property name="adjustment">
++                          <object class="GtkAdjustment">
++                            <property name="lower">0</property>
++                            <property name="upper">3600</property>
++                            <property name="step-increment">1</property>
++                            <property name="page-increment">10</property>
++                          </object>
++                        </property>
++                      </object>
++                    </child>
++                    <child>
++                      <object class="AdwSpinRow" id="idle_timeout_row">
++                        <property name="title" translatable="yes">Screen-off delay</property>
++                        <property name="numeric">True</property>
++                        <property name="adjustment">
++                          <object class="GtkAdjustment">
++                            <property name="lower">0</property>
++                            <property name="upper">3600</property>
++                            <property name="step-increment">1</property>
++                            <property name="page-increment">10</property>
++                          </object>
++                        </property>
++                      </object>
++                    </child>
+                   </object>
+                 </child>

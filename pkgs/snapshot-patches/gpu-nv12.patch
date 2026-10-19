@@ -1,0 +1,97 @@
+Subject: [PATCH] aperture: add opt-in GPU NV12 output for hardware encoding
+
+Keep NV12 through the recording filter so Venus receives the GPU's chroma
+layout without CPU interleaving. Retain I420 until device qualification.
+Exercise source format and size in the existing hardware recording fixture.
+
+diff --git a/aperture/src/gpu_crop.rs b/aperture/src/gpu_crop.rs
+index 7e0af33..2ad0b3d 100644
+--- a/aperture/src/gpu_crop.rs
++++ b/aperture/src/gpu_crop.rs
+@@ -14,6 +14,14 @@ use crate::focus_geometry::{Rect, Step};
+ // Limited-range BT.709 matrix with the software ISP's sRGB tone response.
+ pub(crate) const YUV_COLORIMETRY: &str = "2:3:7:1";
+ 
++pub(crate) fn yuv_format() -> gst_video::VideoFormat {
++    if std::env::var("APERTURE_GL_NV12").as_deref() == Ok("1") {
++        gst_video::VideoFormat::Nv12
++    } else {
++        gst_video::VideoFormat::I420
++    }
++}
++
+ #[derive(Clone, Debug)]
+ struct Geometry {
+     input: VideoInfo,
+@@ -84,9 +92,10 @@ impl GpuCrop {
+         let gpu_yuv = std::env::var_os("APERTURE_GL_YUV").is_some();
+         let mut elements = vec![input_caps, upload, color, shader.clone(), gl_caps];
+         if gpu_yuv {
+-            // Select one explicit planar layout before download negotiation.
+-            // I420 reaches capture without a full-frame CPU color conversion;
++            // Select one explicit YUV layout before download negotiation.
++            // YUV reaches capture without a full-frame CPU color conversion;
+             // the preview branch can negotiate its own display format.
++            let format = yuv_format().to_str();
+             elements.push(gst::ElementFactory::make("glcolorconvert").build()?);
+             elements.push(
+                 gst::ElementFactory::make("capsfilter")
+@@ -96,7 +105,7 @@ impl GpuCrop {
+                         // the software ISP's sRGB transfer function. glcolorconvert
+                         // changes the matrix, not the RGB tone response.
+                         format!(
+-                            "video/x-raw(memory:GLMemory),format=I420,colorimetry={YUV_COLORIMETRY}"
++                            "video/x-raw(memory:GLMemory),format={format},colorimetry={YUV_COLORIMETRY}"
+                         )
+                         .parse::<gst::Caps>()
+                         .unwrap(),
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 5fbb677..df8eb3e 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1878,6 +1878,11 @@ impl Viewfinder {
+             // negotiation. V4L2's default BT.601 fixation changes the tags
+             // without a corresponding transfer-function conversion.
+             video_caps = video_caps.field("colorimetry", crate::gpu_crop::YUV_COLORIMETRY);
++            if crate::gpu_crop::yuv_format() == gst_video::VideoFormat::Nv12 {
++                // Keep GPU NV12 through the recording filter, avoiding an
++                // intermediate planar conversion before the hardware encoder.
++                video_caps = video_caps.format(gst_video::VideoFormat::Nv12);
++            }
+         }
+         if let Some(size) =
+             caps.and_then(|caps| crate::utils::caps::video_mode(caps, &self.video_resolution()))
+@@ -2698,6 +2703,15 @@ mod tests {
+                 "NV12"
+             );
+             let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
++            let raw_source = wrapper.property::<gst::Element>("video-source");
++            let source_caps = raw_source
++                .static_pad("src")
++                .unwrap()
++                .current_caps()
++                .unwrap();
++            let source_info = gst_video::VideoInfo::from_caps(&source_caps).unwrap();
++            assert_eq!(source_info.format(), crate::gpu_crop::yuv_format());
++            assert_eq!((source_info.width(), source_info.height()), (1920, 1080));
+             assert_eq!(
+                 input_info.colorimetry().transfer(),
+                 gst_video::VideoTransferFunction::Srgb
+@@ -2707,7 +2721,7 @@ mod tests {
+                 gst_video::VideoColorMatrix::Bt709
+             );
+             eprintln!(
+-                "VENUS rate={rate} controls={controls} input={input_caps} output={encoded_caps}"
++                "VENUS rate={rate} controls={controls} source={source_caps} input={input_caps} output={encoded_caps}"
+             );
+             for zoom in [1.0, 1.13, 3.13, 1.53, 2.05, 1.0] {
+                 view.set_zoom(zoom);
+@@ -2902,7 +2916,7 @@ mod tests {
+                     gst_video::VideoTransferFunction::Srgb,
+                     "GPU conversion must preserve the camera's sRGB tone response"
+                 );
+-                if info.format() != gst_video::VideoFormat::I420 {
++                if info.format() != crate::gpu_crop::yuv_format() {
+                     bin.set_state(gst::State::Null).unwrap();
+                     panic!("GPU YUV must reach the capture source without CPU conversion: {caps}");
+                 }

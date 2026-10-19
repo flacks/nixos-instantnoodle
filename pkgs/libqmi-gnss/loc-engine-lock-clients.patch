@@ -1,0 +1,290 @@
+--- a/data/qmi-service-loc.json
++++ b/data/qmi-service-loc.json
+@@ -823,7 +823,12 @@
+                      "type"          : "TLV",
+                      "since"         : "1.28",
+                      "format"        : "guint32",
+-                     "public-format" : "QmiLocLockType" } ],
++                     "public-format" : "QmiLocLockType" },
++                   { "name"          : "Lock Clients",
++                     "id"            : "0x11",
++                     "type"          : "TLV",
++                     "since"         : "1.38",
++                     "format"        : "guint64" } ],
+      "output"  : [ { "common-ref" : "Operation Result" } ] },
+ 
+   {  "name"    : "Set Engine Lock",
+@@ -855,7 +860,12 @@
+                      "type"          : "TLV",
+                      "since"         : "1.28",
+                      "format"        : "guint32",
+-                     "public-format" : "QmiLocLockType" } ] },
++                     "public-format" : "QmiLocLockType" },
++                   { "name"          : "Lock Clients",
++                     "id"            : "0x12",
++                     "type"          : "TLV",
++                     "since"         : "1.38",
++                     "format"        : "guint64" } ] },
+ 
+   // *********************************************************************************
+ 
+--- a/src/libqmi-glib/qmi-flags64-loc.h
++++ b/src/libqmi-glib/qmi-flags64-loc.h
+@@ -29,6 +29,23 @@
+ #endif
+ 
+ #include <glib.h>
++
++/**
++ * QmiLocLockClient:
++ * @QMI_LOC_LOCK_CLIENT_AFW: Block application framework requests.
++ * @QMI_LOC_LOCK_CLIENT_NFW: Block non-framework requests.
++ * @QMI_LOC_LOCK_CLIENT_PRIVILEGED: Block privileged requests.
++ *
++ * Clients blocked by the location engine. When supplied, this mask takes
++ * precedence over the legacy lock type.
++ *
++ * Since: 1.38
++ */
++typedef enum { /*< since=1.38 >*/
++    QMI_LOC_LOCK_CLIENT_AFW        = 1 << 0,
++    QMI_LOC_LOCK_CLIENT_NFW        = 1 << 1,
++    QMI_LOC_LOCK_CLIENT_PRIVILEGED = 1 << 2,
++} QmiLocLockClient;
+ 
+ /**
+  * QmiLocEventRegistrationFlag:
+--- a/src/qmicli/qmicli-loc.c
++++ b/src/qmicli/qmicli-loc.c
+@@ -1211,11 +1211,26 @@
+ {
+     QmiLocIndicationStatus  status;
+     QmiLocLockType          type;
++    guint64                clients;
+     g_autoptr(GError)       error = NULL;
+ 
+     if (!qmi_indication_loc_get_engine_lock_output_get_indication_status (output, &status, &error)) {
+         g_printerr ("error: couldn't get engine lock %s\n", error->message);
+         operation_shutdown (FALSE);
++        return;
++    }
++
++    if (status != QMI_LOC_INDICATION_STATUS_SUCCESS) {
++        g_printerr ("error: couldn't get engine lock: %s\n", qmi_loc_indication_status_get_string (status));
++        operation_shutdown (FALSE);
++        return;
++    }
++
++    if (qmi_indication_loc_get_engine_lock_output_get_lock_clients (output, &clients, NULL)) {
++        g_autofree gchar *str = qmi_loc_lock_client_build_string_from_mask (clients);
++
++        g_print ("Successfully retrieved engine lock clients: %s (0x%016" G_GINT64_MODIFIER "x)\n", str ? str : (clients ? "unknown" : "none"), clients);
++        operation_shutdown (TRUE);
+         return;
+     }
+ 
+--- a/src/libqmi-glib/test/test-fixture.c
++++ b/src/libqmi-glib/test/test-fixture.c
+@@ -32,7 +32,10 @@
+     QMI_SERVICE_WDS,
+ #endif
+ #if defined HAVE_QMI_SERVICE_PDS
+-    QMI_SERVICE_PDS
++    QMI_SERVICE_PDS,
++#endif
++#if defined HAVE_QMI_SERVICE_LOC
++    QMI_SERVICE_LOC,
+ #endif
+ };
+ 
+--- a/src/libqmi-glib/test/test-generated.c
++++ b/src/libqmi-glib/test/test-generated.c
+@@ -1312,12 +1312,109 @@
+ 
+ /*****************************************************************************/
+ 
++#if defined HAVE_QMI_MESSAGE_LOC_REGISTER_EVENTS
++static void
++loc_register_afw_ready (QmiClientLoc *client, GAsyncResult *res, TestFixture *fixture)
++{
++    g_autoptr(QmiMessageLocRegisterEventsOutput) output = NULL;
++    g_autoptr(GError) error = NULL;
++
++    output = qmi_client_loc_register_events_finish (client, res, &error);
++    g_assert_no_error (error);
++    g_assert_nonnull (output);
++    g_assert_true (qmi_message_loc_register_events_output_get_result (output, &error));
++    g_assert_no_error (error);
++    test_fixture_loop_stop (fixture);
++}
++
++static void
++test_generated_loc_register_afw (TestFixture *fixture)
++{
++    /* Qualcomm IDL: event mask is TLV 0x01/u64, AFW type is TLV 0x11/u32. */
++    const guint8 expected[] = {
++        0x01, 0x1e, 0x00, 0x00, 0x10, 0x01,
++        0x00, 0x01, 0x00, 0x21, 0x00, 0x12, 0x00,
++        0x11, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
++        0x01, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
++    const guint8 response[] = {
++        0x01, 0x13, 0x00, 0x80, 0x10, 0x01,
++        0x02, 0x01, 0x00, 0x21, 0x00, 0x07, 0x00,
++        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
++    g_autoptr(QmiMessageLocRegisterEventsInput) input = qmi_message_loc_register_events_input_new ();
++    g_autoptr(GError) error = NULL;
++
++    g_assert_true (qmi_message_loc_register_events_input_set_event_registration_mask (input, QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA, &error));
++    g_assert_no_error (error);
++    g_assert_true (qmi_message_loc_register_events_input_set_client_type (input, QMI_LOC_CLIENT_TYPE_AFW, &error));
++    g_assert_no_error (error);
++    test_port_context_set_command (fixture->ctx, expected, sizeof (expected), response, sizeof (response),
++                                   fixture->service_info[QMI_SERVICE_LOC].transaction_id++);
++    qmi_client_loc_register_events (QMI_CLIENT_LOC (fixture->service_info[QMI_SERVICE_LOC].client), input, 3, NULL,
++                                    (GAsyncReadyCallback) loc_register_afw_ready, fixture);
++    test_fixture_loop_run (fixture);
++}
++#endif
++
++#if defined HAVE_QMI_MESSAGE_LOC_SET_ENGINE_LOCK
++
++static void
++loc_set_lock_clients_ready (QmiClientLoc *client, GAsyncResult *res, TestFixture *fixture)
++{
++    g_autoptr(QmiMessageLocSetEngineLockOutput) output = NULL;
++    g_autoptr(GError) error = NULL;
++
++    output = qmi_client_loc_set_engine_lock_finish (client, res, &error);
++    g_assert_no_error (error);
++    g_assert_nonnull (output);
++    g_assert_true (qmi_message_loc_set_engine_lock_output_get_result (output, &error));
++    g_assert_no_error (error);
++    test_fixture_loop_stop (fixture);
++}
++
++static void
++test_generated_loc_set_lock_clients (TestFixture *fixture)
++{
++    /* Legacy Lock Type is mandatory; the optional u64 mask overrides it. */
++    const guint8 expected[] = {
++        0x01, 0x1e, 0x00, 0x00, 0x10, 0x01,
++        0x00, 0x01, 0x00, 0x3a, 0x00, 0x12, 0x00,
++        0x11, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++        0x01, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00
++    };
++    const guint8 response[] = {
++        0x01, 0x13, 0x00, 0x80, 0x10, 0x01,
++        0x02, 0x01, 0x00, 0x3a, 0x00, 0x07, 0x00,
++        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
++    g_autoptr(QmiMessageLocSetEngineLockInput) input = qmi_message_loc_set_engine_lock_input_new ();
++    g_autoptr(GError) error = NULL;
++
++    g_assert_true (qmi_message_loc_set_engine_lock_input_set_lock_type (input, QMI_LOC_LOCK_TYPE_MT, &error));
++    g_assert_no_error (error);
++    g_assert_true (qmi_message_loc_set_engine_lock_input_set_lock_clients (input, QMI_LOC_LOCK_CLIENT_NFW | (G_GUINT64_CONSTANT (1) << 40), &error));
++    g_assert_no_error (error);
++    test_port_context_set_command (fixture->ctx, expected, sizeof (expected), response, sizeof (response),
++                                   fixture->service_info[QMI_SERVICE_LOC].transaction_id++);
++    qmi_client_loc_set_engine_lock (QMI_CLIENT_LOC (fixture->service_info[QMI_SERVICE_LOC].client), input, 3, NULL,
++                                    (GAsyncReadyCallback) loc_set_lock_clients_ready, fixture);
++    test_fixture_loop_run (fixture);
++}
++#endif
++
+ int main (int argc, char **argv)
+ {
+     g_test_init (&argc, &argv, NULL);
+ 
+     /* Test the setup/teardown test methods */
+     TEST_ADD ("/libqmi-glib/generated/core", test_generated_core);
++#if defined HAVE_QMI_MESSAGE_LOC_REGISTER_EVENTS
++    TEST_ADD ("/libqmi-glib/generated/loc/register-afw", test_generated_loc_register_afw);
++#endif
++#if defined HAVE_QMI_MESSAGE_LOC_SET_ENGINE_LOCK
++    TEST_ADD ("/libqmi-glib/generated/loc/set-lock-clients", test_generated_loc_set_lock_clients);
++#endif
+ 
+ #if defined HAVE_QMI_MESSAGE_DMS_GET_IDS
+     TEST_ADD ("/libqmi-glib/generated/dms/get-ids", test_generated_dms_get_ids);
+--- a/src/libqmi-glib/test/test-message.c
++++ b/src/libqmi-glib/test/test-message.c
+@@ -1733,9 +1733,76 @@
+ 
+ /*****************************************************************************/
+ 
++#if defined HAVE_QMI_INDICATION_LOC_GET_ENGINE_LOCK
++static void
++test_loc_engine_lock_clients (gconstpointer data)
++{
++    /* Actual SDX55 response; also exercise an unknown bit above bit 31. */
++    guint8 raw[] = {
++        0x01, 0x1e, 0x00, 0x00, 0x10, 0x01,
++        0x04, 0x01, 0x00, 0x3b, 0x00, 0x12, 0x00,
++        0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x12, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
++    g_autoptr(GByteArray) buffer = g_byte_array_new ();
++    g_autoptr(QmiMessage) message = NULL;
++    g_autoptr(QmiIndicationLocGetEngineLockOutput) output = NULL;
++    g_autoptr(GError) error = NULL;
++    guint64 clients;
++    QmiLocLockType legacy;
++
++    if (data)
++        raw[28] = 0x01; /* Bit 40 of TLV 0x12 must survive decoding. */
++    g_byte_array_append (buffer, raw, sizeof (raw));
++    message = qmi_message_new_from_raw (buffer, &error);
++    g_assert_no_error (error);
++    g_assert_nonnull (message);
++    output = qmi_indication_loc_get_engine_lock_indication_parse (message, &error);
++    g_assert_no_error (error);
++    g_assert_nonnull (output);
++    g_assert_true (qmi_indication_loc_get_engine_lock_output_get_lock_clients (output, &clients, &error));
++    g_assert_no_error (error);
++    g_assert_cmpuint (clients, ==, (QMI_LOC_LOCK_CLIENT_AFW | QMI_LOC_LOCK_CLIENT_NFW |
++                                   (data ? (G_GUINT64_CONSTANT (1) << 40) : 0)));
++    g_assert_false (qmi_indication_loc_get_engine_lock_output_get_lock_type (output, &legacy, NULL));
++}
++
++static void
++test_loc_engine_lock_legacy (void)
++{
++    const guint8 raw[] = {
++        0x01, 0x1a, 0x00, 0x80, 0x10, 0x01,
++        0x04, 0x01, 0x00, 0x3b, 0x00, 0x0e, 0x00,
++        0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x10, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00
++    };
++    g_autoptr(GByteArray) buffer = g_byte_array_new ();
++    g_autoptr(QmiMessage) message = NULL;
++    g_autoptr(QmiIndicationLocGetEngineLockOutput) output = NULL;
++    g_autoptr(GError) error = NULL;
++    guint64 clients;
++    QmiLocLockType legacy;
++
++    g_byte_array_append (buffer, raw, sizeof (raw));
++    message = qmi_message_new_from_raw (buffer, &error);
++    g_assert_no_error (error);
++    output = qmi_indication_loc_get_engine_lock_indication_parse (message, &error);
++    g_assert_no_error (error);
++    g_assert_true (qmi_indication_loc_get_engine_lock_output_get_lock_type (output, &legacy, &error));
++    g_assert_no_error (error);
++    g_assert_cmpint (legacy, ==, QMI_LOC_LOCK_TYPE_ALL);
++    g_assert_false (qmi_indication_loc_get_engine_lock_output_get_lock_clients (output, &clients, NULL));
++}
++#endif
++
+ int main (int argc, char **argv)
+ {
+     g_test_init (&argc, &argv, NULL);
++#if defined HAVE_QMI_INDICATION_LOC_GET_ENGINE_LOCK
++    g_test_add_data_func ("/libqmi-glib/message/loc/lock-clients", NULL, test_loc_engine_lock_clients);
++    g_test_add_data_func ("/libqmi-glib/message/loc/lock-clients-unknown-bit", GINT_TO_POINTER (1), test_loc_engine_lock_clients);
++    g_test_add_func ("/libqmi-glib/message/loc/lock-legacy", test_loc_engine_lock_legacy);
++#endif
+ 
+     g_test_add_func ("/libqmi-glib/message/parse/wrong-qmux",            test_message_parse_wrong_qmux);
+     g_test_add_func ("/libqmi-glib/message/parse/tiny",                  test_message_parse_tiny);

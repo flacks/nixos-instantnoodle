@@ -1,0 +1,1540 @@
+From 1bdceee117f6711ed2cb4e2aa6702d183f8c06bf Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 19:17:06 -0400
+Subject: [PATCH] Add asynchronous tap focus with a sensor-aligned indicator
+
+---
+ aperture/src/focus.rs                    | 276 ++++++++++++++
+ aperture/src/focus_geometry.rs           | 458 +++++++++++++++++++++++
+ aperture/src/focus_pipeline.rs           | 138 +++++++
+ aperture/src/lib.rs                      |   4 +
+ aperture/src/orientation.rs              |  21 ++
+ aperture/src/viewfinder.rs               | 405 ++++++++++++++++++++
+ aperture/tests/fixtures/camera-state.txt |   1 +
+ src/widgets/camera.rs                    |  56 +++
+ 8 files changed, 1359 insertions(+)
+ create mode 100644 aperture/src/focus.rs
+ create mode 100644 aperture/src/focus_geometry.rs
+ create mode 100644 aperture/src/focus_pipeline.rs
+ create mode 100644 aperture/tests/fixtures/camera-state.txt
+
+diff --git a/aperture/src/focus.rs b/aperture/src/focus.rs
+new file mode 100644
+index 0000000..588ec00
+--- /dev/null
++++ b/aperture/src/focus.rs
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++use gst::prelude::*;
++use gtk::glib;
++
++use crate::focus_geometry::SensorRect;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
++#[enum_type(name = "ApertureFocusState")]
++pub enum FocusState {
++    #[default]
++    Idle,
++    Searching,
++    Focused,
++    Failed,
++}
++
++#[derive(Debug)]
++pub(crate) struct Readback {
++    pub selection: u64,
++    pub stream: u64,
++    pub cookie: u64,
++    pub crop: SensorRect,
++    pub metadata: gst::Structure,
++}
++
++pub(crate) fn rectangle(s: &gst::StructureRef) -> Option<SensorRect> {
++    let rect = SensorRect {
++        x: s.get("x").ok()?,
++        y: s.get("y").ok()?,
++        width: s.get("width").ok()?,
++        height: s.get("height").ok()?,
++    };
++    rect.rect()?;
++    Some(rect)
++}
++
++pub(crate) fn supported(source: &gst::Element) -> bool {
++    let Some(property) = source.find_property("camera-state") else {
++        return false;
++    };
++    let Some(signal) = glib::subclass::SignalId::lookup("set-camera-controls", source.type_())
++    else {
++        return false;
++    };
++    let query = signal.query();
++    property.value_type() == gst::Structure::static_type()
++        && query.return_type() == bool::static_type().into()
++        && query.param_types()
++            == [
++                u64::static_type().into(),
++                u64::static_type().into(),
++                u64::static_type().into(),
++                gst::Structure::static_type().into(),
++            ]
++}
++
++impl Readback {
++    pub fn read(source: &gst::Element) -> Option<Self> {
++        if !supported(source) {
++            return None;
++        }
++        Self::parse(&source.property::<gst::Structure>("camera-state"))
++    }
++
++    fn parse(state: &gst::StructureRef) -> Option<Self> {
++        if !state.get::<bool>("can-control").ok()? {
++            return None;
++        }
++        let controls = state.get::<gst::Structure>("controls").ok()?;
++        for (name, labels) in [
++            ("AfMode", &["AfModeAuto", "AfModeContinuous"][..]),
++            ("AfMetering", &["AfMeteringWindows", "AfMeteringAuto"][..]),
++            ("AfTrigger", &["AfTriggerStart"][..]),
++        ] {
++            let control = controls.get::<gst::Structure>(name).ok()?;
++            if control.get::<&str>("type").ok()? != "int" {
++                return None;
++            }
++            let actual = control.get::<gst::Structure>("labels").ok()?;
++            for label in labels {
++                actual.get::<i32>(*label).ok()?;
++            }
++        }
++        if controls
++            .get::<gst::Structure>("AfWindows")
++            .ok()?
++            .get::<&str>("type")
++            .ok()?
++            != "rectangles"
++        {
++            return None;
++        }
++        let result = state.get::<gst::Structure>("result").ok()?;
++        if !result.get::<bool>("active").ok()? || !result.get::<bool>("valid").ok()? {
++            return None;
++        }
++        let selection = state.get::<u64>("selection-generation").ok()?;
++        let stream = result.get::<u64>("stream-generation").ok()?;
++        if selection == 0 || stream == 0 {
++            return None;
++        }
++        let metadata = result.get::<gst::Structure>("metadata").ok()?;
++        let crop = rectangle(metadata.get::<gst::Structure>("ScalerCrop").ok()?.as_ref())?;
++        Some(Self {
++            selection,
++            stream,
++            crop,
++            metadata,
++            cookie: result.get("cookie").ok()?,
++        })
++    }
++
++    pub fn start(&self, source: &gst::Element, cookie: u64, region: SensorRect) -> bool {
++        let rectangle = gst::Structure::builder("rectangle")
++            .field("x", region.x)
++            .field("y", region.y)
++            .field("width", region.width)
++            .field("height", region.height)
++            .build();
++        let controls = gst::Structure::builder("controls")
++            .field("AfMode", "AfModeAuto")
++            .field("AfMetering", "AfMeteringWindows")
++            .field("AfTrigger", "AfTriggerStart")
++            .field("AfWindows", gst::Array::new([rectangle]))
++            .build();
++        source.emit_by_name(
++            "set-camera-controls",
++            &[&self.selection, &self.stream, &cookie, &controls],
++        )
++    }
++
++    pub fn restore(&self, source: &gst::Element, cookie: u64) -> bool {
++        let controls = gst::Structure::builder("controls")
++            .field("AfMode", "AfModeContinuous")
++            .field("AfMetering", "AfMeteringAuto")
++            .field("AfWindows", gst::Array::new([] as [gst::Structure; 0]))
++            .build();
++        source.emit_by_name(
++            "set-camera-controls",
++            &[&self.selection, &self.stream, &cookie, &controls],
++        )
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Request {
++    pub selection: u64,
++    pub stream: u64,
++    pub cookie: u64,
++    pub region: SensorRect,
++}
++
++impl Request {
++    pub fn status(self, state: &Readback) -> Option<FocusState> {
++        if self.selection != state.selection || self.stream != state.stream {
++            return None;
++        }
++        if self.cookie != state.cookie {
++            return Some(FocusState::Searching);
++        }
++        let windows = state.metadata.get::<gst::Array>("AfWindows").ok()?;
++        if windows.len() != 1
++            || rectangle(windows[0].get::<gst::Structure>().ok()?.as_ref())? != self.region
++            || state.metadata.get::<i32>("AfMode").ok()? != 1
++            || state.metadata.get::<i32>("AfMetering").ok()? != 1
++        {
++            return Some(FocusState::Failed);
++        }
++        // Standard libcamera AfState values; this is completed-request metadata.
++        match state.metadata.get::<i32>("AfState").ok()? {
++            0 | 1 => Some(FocusState::Searching),
++            2 => Some(FocusState::Focused),
++            3 => Some(FocusState::Failed),
++            _ => None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_real_pipewire_adapter_snapshot() {
++        gst::init().unwrap();
++        // Captured from the source adapter on 2026-09-27. Contains only control
++        // descriptors and request metadata, with no images or hardware identifiers.
++        let mut snapshot = include_str!("../tests/fixtures/camera-state.txt")
++            .trim()
++            .parse::<gst::Structure>()
++            .unwrap();
++        let state = Readback::parse(&snapshot).expect("real adapter snapshot");
++        assert_eq!(
++            state.crop,
++            SensorRect {
++                x: 8,
++                y: 0,
++                width: 7984,
++                height: 6000
++            }
++        );
++        snapshot.set("can-control", false);
++        assert!(Readback::parse(&snapshot).is_none());
++        snapshot.set("can-control", true);
++        let mut controls = snapshot.get::<gst::Structure>("controls").unwrap();
++        controls.remove_field("AfWindows");
++        snapshot.set("controls", controls);
++        assert!(Readback::parse(&snapshot).is_none());
++    }
++
++    #[test]
++    fn result_must_match_request_identity_and_region() {
++        gst::init().unwrap();
++        let region = SensorRect {
++            x: 8,
++            y: 4,
++            width: 800,
++            height: 600,
++        };
++        let rect = gst::Structure::builder("rectangle")
++            .field("x", 8_i32)
++            .field("y", 4_i32)
++            .field("width", 800_u32)
++            .field("height", 600_u32)
++            .build();
++        let request = Request {
++            selection: 5,
++            stream: 6,
++            cookie: 7,
++            region,
++        };
++        let mut state = Readback {
++            selection: 5,
++            stream: 6,
++            cookie: 0,
++            crop: region,
++            metadata: gst::Structure::builder("metadata")
++                .field("AfState", 2_i32)
++                .field("AfMode", 1_i32)
++                .field("AfMetering", 1_i32)
++                .field("AfWindows", gst::Array::new([rect]))
++                .build(),
++        };
++        assert_eq!(request.status(&state), Some(FocusState::Searching));
++        state.cookie = 7;
++        assert_eq!(request.status(&state), Some(FocusState::Focused));
++        state.metadata.set("AfState", 3_i32);
++        assert_eq!(request.status(&state), Some(FocusState::Failed));
++        state
++            .metadata
++            .set("AfWindows", gst::Array::new([] as [gst::Structure; 0]));
++        assert_eq!(request.status(&state), Some(FocusState::Failed));
++        state.stream += 1;
++        assert_eq!(request.status(&state), None);
++        state.stream -= 1;
++        state.selection += 1;
++        assert_eq!(request.status(&state), None);
++    }
++
++    #[test]
++    fn unsupported_source_and_incomplete_snapshot_are_unavailable() {
++        gst::init().unwrap();
++        let source = gst::ElementFactory::make("videotestsrc").build().unwrap();
++        assert!(!supported(&source));
++        assert!(Readback::read(&source).is_none());
++        assert!(
++            Readback::parse(
++                &gst::Structure::builder("camera-state")
++                    .field("can-control", true)
++                    .build()
++            )
++            .is_none()
++        );
++    }
++}
+diff --git a/aperture/src/focus_geometry.rs b/aperture/src/focus_geometry.rs
+new file mode 100644
+index 0000000..e41da17
+--- /dev/null
++++ b/aperture/src/focus_geometry.rs
+@@ -0,0 +1,458 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Geometry between displayed pixels and the selected camera's native crop.
++//! Each step describes what was actually negotiated, in source-to-screen order.
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Point {
++    pub x: f64,
++    pub y: f64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Rect {
++    pub x: f64,
++    pub y: f64,
++    pub width: f64,
++    pub height: f64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct SensorRect {
++    pub x: i32,
++    pub y: i32,
++    pub width: u32,
++    pub height: u32,
++}
++
++/// A crop/scale step. Input is the retained source rectangle, output is its
++/// destination rectangle. Areas outside output contain no camera pixels.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Step {
++    pub input: Rect,
++    pub output: Rect,
++}
++
++#[derive(Debug)]
++pub(crate) struct Mapping {
++    pub sensor: SensorRect,
++    pub steps: Vec<Step>,
++    /// Complete unrotated preview canvas, including any scaler borders.
++    pub frame: Rect,
++    pub orientation: crate::orientation::Orientation,
++    pub mirrored: bool,
++    /// Allocation occupied by the oriented image, excluding GtkPicture bars.
++    pub display: Rect,
++}
++
++impl Mapping {
++    /// Project the actual sensor window for the focus indicator. Recompute
++    /// after zoom or rotation, so the indicator remains attached to the scene.
++    pub fn project(&self, region: SensorRect) -> Option<Rect> {
++        if !self.frame.valid() || !self.display.valid() || self.steps.is_empty() {
++            return None;
++        }
++        let mut area = region.rect()?.intersection(self.sensor.rect()?)?;
++        for step in &self.steps {
++            if !step.input.valid() || !step.output.valid() {
++                return None;
++            }
++            area = area.intersection(step.input)?.transformed(|p| Point {
++                x: step.output.x + (p.x - step.input.x) * step.output.width / step.input.width,
++                y: step.output.y + (p.y - step.input.y) * step.output.height / step.input.height,
++            })?;
++        }
++        area.intersection(self.frame)?
++            .transformed(|p| {
++                let (x, y) = self.orientation.forward_point(
++                    (p.x - self.frame.x) / self.frame.width,
++                    (p.y - self.frame.y) / self.frame.height,
++                );
++                Point {
++                    x: self.display.x
++                        + (if self.mirrored { 1.0 - x } else { x }) * self.display.width,
++                    y: self.display.y + y * self.display.height,
++                }
++            })?
++            .intersection(self.display)
++    }
++
++    pub fn region(&self, point: Point, radius: f64) -> Option<SensorRect> {
++        let sensor = self.sensor.rect()?;
++        if !radius.is_finite()
++            || radius <= 0.0
++            || self.steps.is_empty()
++            || !self.frame.valid()
++            || !self.display.contains(point)
++            || point.x == self.display.x + self.display.width
++            || point.y == self.display.y + self.display.height
++            || self
++                .steps
++                .iter()
++                .any(|step| !step.input.valid() || !step.output.valid())
++        {
++            return None;
++        }
++        let mut area = Rect {
++            x: point.x - radius,
++            y: point.y - radius,
++            width: radius * 2.0,
++            height: radius * 2.0,
++        }
++        .intersection(self.display)?;
++        let to_frame = |point: Point| {
++            let x = (point.x - self.display.x) / self.display.width;
++            let y = (point.y - self.display.y) / self.display.height;
++            let x = if self.mirrored { 1.0 - x } else { x };
++            let (x, y) = self.orientation.inverse_point(x, y);
++            Point {
++                x: self.frame.x + x * self.frame.width,
++                y: self.frame.y + y * self.frame.height,
++            }
++        };
++        let mut point = to_frame(point);
++        area = area.transformed(to_frame)?;
++        for step in self.steps.iter().rev() {
++            if !step.output.contains(point) {
++                return None;
++            }
++            area = area
++                .intersection(step.output)?
++                .transformed(|p| step.inverse(p))?;
++            point = step.inverse(point);
++        }
++        if !sensor.contains(point) {
++            return None;
++        }
++        area = area.intersection(sensor)?;
++        // Round outwards to retain the selected pixels, then clip to the
++        // integer native crop. f64 represents all supported integer bounds.
++        let left = snap_integer(area.x).floor().max(sensor.x) as i64;
++        let top = snap_integer(area.y).floor().max(sensor.y) as i64;
++        let right = snap_integer(area.x + area.width)
++            .ceil()
++            .min(sensor.x + sensor.width) as i64;
++        let bottom = snap_integer(area.y + area.height)
++            .ceil()
++            .min(sensor.y + sensor.height) as i64;
++        Some(SensorRect {
++            x: left.try_into().ok()?,
++            y: top.try_into().ok()?,
++            width: (right - left).try_into().ok().filter(|v| *v > 0)?,
++            height: (bottom - top).try_into().ok().filter(|v| *v > 0)?,
++        })
++    }
++}
++
++// Avoid an extra pixel caused only by floating-point rotation/scale roundoff.
++fn snap_integer(value: f64) -> f64 {
++    let nearest = value.round();
++    if (value - nearest).abs() <= 32.0 * f64::EPSILON * value.abs().max(1.0) {
++        nearest
++    } else {
++        value
++    }
++}
++
++impl SensorRect {
++    pub fn rect(self) -> Option<Rect> {
++        let rect = Rect {
++            x: f64::from(self.x),
++            y: f64::from(self.y),
++            width: f64::from(self.width),
++            height: f64::from(self.height),
++        };
++        (self.x >= 0 && self.y >= 0 && rect.valid()).then_some(rect)
++    }
++}
++
++impl Step {
++    fn inverse(self, point: Point) -> Point {
++        Point {
++            x: self.input.x + (point.x - self.output.x) * self.input.width / self.output.width,
++            y: self.input.y + (point.y - self.output.y) * self.input.height / self.output.height,
++        }
++    }
++}
++
++impl Rect {
++    fn valid(self) -> bool {
++        [
++            self.x,
++            self.y,
++            self.width,
++            self.height,
++            self.x + self.width,
++            self.y + self.height,
++        ]
++        .iter()
++        .all(|v| v.is_finite())
++            && self.width > 0.0
++            && self.height > 0.0
++    }
++
++    fn contains(self, point: Point) -> bool {
++        self.valid()
++            && point.x >= self.x
++            && point.x <= self.x + self.width
++            && point.y >= self.y
++            && point.y <= self.y + self.height
++    }
++
++    fn intersection(self, other: Self) -> Option<Self> {
++        if !self.valid() || !other.valid() {
++            return None;
++        }
++        let x = self.x.max(other.x);
++        let y = self.y.max(other.y);
++        let rect = Self {
++            x,
++            y,
++            width: (self.x + self.width).min(other.x + other.width) - x,
++            height: (self.y + self.height).min(other.y + other.height) - y,
++        };
++        rect.valid().then_some(rect)
++    }
++
++    fn transformed(self, f: impl Fn(Point) -> Point) -> Option<Self> {
++        let points = [
++            f(Point {
++                x: self.x,
++                y: self.y,
++            }),
++            f(Point {
++                x: self.x + self.width,
++                y: self.y,
++            }),
++            f(Point {
++                x: self.x,
++                y: self.y + self.height,
++            }),
++            f(Point {
++                x: self.x + self.width,
++                y: self.y + self.height,
++            }),
++        ];
++        if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
++            return None;
++        }
++        let x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
++        let y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
++        let rect = Self {
++            x,
++            y,
++            width: points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) - x,
++            height: points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) - y,
++        };
++        rect.valid().then_some(rect)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::orientation::Orientation;
++
++    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
++        Rect {
++            x,
++            y,
++            width,
++            height,
++        }
++    }
++
++    fn mapping(tag: &str, mirrored: bool) -> Mapping {
++        Mapping {
++            sensor: SensorRect {
++                x: 8,
++                y: 4,
++                width: 800,
++                height: 600,
++            },
++            steps: vec![Step {
++                input: rect(8.0, 4.0, 800.0, 600.0),
++                output: rect(0.0, 0.0, 400.0, 300.0),
++            }],
++            frame: rect(0.0, 0.0, 400.0, 300.0),
++            orientation: Orientation::parse(tag).unwrap(),
++            mirrored,
++            display: rect(10.0, 20.0, 400.0, 300.0),
++        }
++    }
++
++    #[test]
++    fn native_crop_offset_and_widget_offset_are_preserved() {
++        assert_eq!(
++            mapping("rotate-0", false).region(Point { x: 110.0, y: 95.0 }, 10.0),
++            Some(SensorRect {
++                x: 188,
++                y: 134,
++                width: 40,
++                height: 40
++            })
++        );
++    }
++
++    #[test]
++    fn all_rotations_reflections_and_selfie_mirroring_select_same_scene() {
++        // An off-centre marker at native (208, 454), i.e. normalized (1/4, 3/4).
++        // These expected display positions are independent of the inverse code.
++        for (tag, x, y) in [
++            ("rotate-0", 0.25, 0.75),
++            ("rotate-90", 0.25, 0.25),
++            ("rotate-180", 0.75, 0.25),
++            ("rotate-270", 0.75, 0.75),
++            ("flip-rotate-0", 0.75, 0.75),
++            ("flip-rotate-90", 0.25, 0.75),
++            ("flip-rotate-180", 0.25, 0.25),
++            ("flip-rotate-270", 0.75, 0.25),
++        ] {
++            for mirrored in [false, true] {
++                let mut m = mapping(tag, mirrored);
++                let quarter_turn = tag.ends_with("90") || tag.ends_with("270");
++                if quarter_turn {
++                    m.display = rect(10.0, 20.0, 300.0, 400.0);
++                }
++                let x = if mirrored { 1.0 - x } else { x };
++                let r = m
++                    .region(
++                        Point {
++                            x: m.display.x + x * m.display.width,
++                            y: m.display.y + y * m.display.height,
++                        },
++                        10.0,
++                    )
++                    .unwrap();
++                assert_eq!(
++                    r,
++                    SensorRect {
++                        x: 188,
++                        y: 434,
++                        width: 40,
++                        height: 40
++                    },
++                    "{tag}, mirrored {mirrored}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn zoom_and_two_letterboxes_map_to_native_region() {
++        let mut m = mapping("rotate-0", false);
++        // Full field scaled into 400 x 400 with 50 px bars, then centre crop
++        // [100, 100, 200, 200] (2x digital zoom), scaled back to 400 x 400.
++        m.steps[0].output = rect(0.0, 50.0, 400.0, 300.0);
++        m.steps.push(Step {
++            input: rect(100.0, 100.0, 200.0, 200.0),
++            output: rect(0.0, 0.0, 400.0, 400.0),
++        });
++        m.frame = rect(0.0, 0.0, 400.0, 400.0);
++        m.display = rect(10.0, 120.0, 400.0, 400.0);
++        assert_eq!(
++            m.region(Point { x: 110.0, y: 220.0 }, 10.0),
++            Some(SensorRect {
++                x: 298,
++                y: 194,
++                width: 20,
++                height: 20
++            })
++        );
++        assert!(m.region(Point { x: 210.0, y: 100.0 }, 10.0).is_none());
++    }
++
++    #[test]
++    fn taps_in_scaler_borders_are_rejected_and_regions_clip_to_visible_pixels() {
++        let mut m = mapping("rotate-0", false);
++        m.steps[0].output = rect(50.0, 0.0, 300.0, 300.0);
++        // The last step's full canvas includes bars outside the previous output.
++        m.steps.push(Step {
++            input: rect(0.0, 0.0, 400.0, 300.0),
++            output: rect(0.0, 0.0, 400.0, 300.0),
++        });
++        assert!(m.region(Point { x: 30.0, y: 170.0 }, 10.0).is_none());
++        let r = m.region(Point { x: 61.0, y: 170.0 }, 10.0).unwrap();
++        assert_eq!(r.x, 8);
++        assert_eq!(r.width, 30);
++        assert_eq!((r.y, r.height), (284, 40));
++    }
++
++    #[test]
++    fn small_edges_do_not_wrap_or_generate_empty_windows() {
++        let m = mapping("rotate-0", false);
++        assert_eq!(
++            m.region(Point { x: 10.0, y: 20.0 }, 0.1),
++            Some(SensorRect {
++                x: 8,
++                y: 4,
++                width: 1,
++                height: 1
++            })
++        );
++        let r = m.region(Point { x: 409.9, y: 319.9 }, 10.0).unwrap();
++        assert_eq!(r.x + r.width as i32, 808);
++        assert_eq!(r.y + r.height as i32, 604);
++        assert!(m.region(Point { x: 410.0, y: 320.0 }, 10.0).is_none());
++    }
++
++    #[test]
++    fn rotated_outer_edges_remain_selectable() {
++        for tag in [
++            "rotate-0",
++            "rotate-90",
++            "rotate-180",
++            "rotate-270",
++            "flip-rotate-90",
++        ] {
++            for mirrored in [false, true] {
++                let m = mapping(tag, mirrored);
++                assert!(m.region(Point { x: 10.0, y: 20.0 }, 10.0).is_some());
++            }
++        }
++    }
++
++    #[test]
++    fn indicator_tracks_native_region_when_rotated_mirrored_or_zoomed() {
++        for tag in [
++            "rotate-0",
++            "rotate-90",
++            "rotate-180",
++            "rotate-270",
++            "flip-rotate-90",
++        ] {
++            for mirrored in [false, true] {
++                let mut m = mapping(tag, mirrored);
++                let point = Point { x: 210.0, y: 170.0 };
++                let region = m.region(point, 24.0).unwrap();
++                let projected = m.project(region).unwrap();
++                assert!((projected.width - 48.0).abs() < 1.0);
++                assert!((projected.height - 48.0).abs() < 1.0);
++                assert!(projected.contains(point));
++                m.steps.push(Step {
++                    input: rect(100.0, 75.0, 200.0, 150.0),
++                    output: m.frame,
++                });
++                let zoomed = m.project(region).unwrap();
++                assert!((zoomed.width - 96.0).abs() < 2.0);
++                assert!((zoomed.height - 96.0).abs() < 2.0);
++                assert!(zoomed.contains(point));
++            }
++        }
++    }
++
++    #[test]
++    fn invalid_geometry_and_nonfinite_input_fail_closed() {
++        let mut m = mapping("rotate-0", false);
++        let p = Point { x: 210.0, y: 170.0 };
++        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
++            assert!(m.region(Point { x: bad, y: p.y }, 10.0).is_none());
++            assert!(m.region(p, bad).is_none());
++        }
++        assert!(m.region(p, 0.0).is_none());
++        m.steps[0].input.width = -1.0;
++        assert!(m.region(p, 10.0).is_none());
++        m.steps.clear();
++        assert!(m.region(p, 10.0).is_none());
++    }
++}
+diff --git a/aperture/src/focus_pipeline.rs b/aperture/src/focus_pipeline.rs
+new file mode 100644
+index 0000000..d5b5179
+--- /dev/null
++++ b/aperture/src/focus_pipeline.rs
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Read the negotiated transforms of Aperture's own camerabin pipeline.
++//! Missing or changing geometry disables a tap; no source-size guess is used.
++
++use gst::prelude::*;
++use gst_video::VideoInfo;
++
++use crate::focus_geometry::{Rect, SensorRect, Step};
++
++fn info(element: &gst::Element, pad: &str) -> Option<VideoInfo> {
++    let caps = element.static_pad(pad)?.current_caps()?;
++    VideoInfo::from_caps(&caps).ok()
++}
++
++fn frame(info: &VideoInfo) -> Rect {
++    Rect {
++        x: 0.0,
++        y: 0.0,
++        width: f64::from(info.width()),
++        height: f64::from(info.height()),
++    }
++}
++
++fn same_shape(a: &VideoInfo, b: &VideoInfo) -> bool {
++    a.width() == b.width() && a.height() == b.height() && a.par() == b.par()
++}
++
++/// Match videoscale's integer destination rectangle, including asymmetric
++/// one-pixel borders and pixel aspect ratio. Reject custom converter geometry.
++fn scale(element: &gst::Element) -> Option<(Step, VideoInfo, VideoInfo)> {
++    let input = info(element, "sink")?;
++    let output = info(element, "src")?;
++    if element
++        .property::<Option<gst::Structure>>("converter-config")
++        .is_some()
++    {
++        return None;
++    }
++    let mut destination = frame(&output);
++    if element.property::<bool>("add-borders") {
++        // u128 retains exact arithmetic even for large negotiated fractions.
++        let numerator = u128::from(input.width())
++            * u128::try_from(input.par().numer()).ok()?
++            * u128::try_from(output.par().denom()).ok()?;
++        let denominator = u128::from(input.height())
++            * u128::try_from(input.par().denom()).ok()?
++            * u128::try_from(output.par().numer()).ok()?;
++        if numerator == 0 || denominator == 0 {
++            return None;
++        }
++        let height = u128::from(output.width()) * denominator / numerator;
++        if height <= u128::from(output.height()) {
++            let height = u32::try_from(height).ok()?;
++            destination.y = f64::from((output.height() - height) / 2);
++            destination.height = f64::from(height);
++        } else {
++            let width =
++                u32::try_from(u128::from(output.height()) * numerator / denominator).ok()?;
++            destination.x = f64::from(output.width().checked_sub(width)? / 2);
++            destination.width = f64::from(width);
++        }
++    }
++    Some((
++        Step {
++            input: frame(&input),
++            output: destination,
++        },
++        input,
++        output,
++    ))
++}
++
++fn crop(element: &gst::Element) -> Option<(Step, VideoInfo, VideoInfo)> {
++    let input = info(element, "sink")?;
++    let output = info(element, "src")?;
++    let left = u32::try_from(element.property::<i32>("left")).ok()?;
++    let top = u32::try_from(element.property::<i32>("top")).ok()?;
++    let right = u32::try_from(element.property::<i32>("right")).ok()?;
++    let bottom = u32::try_from(element.property::<i32>("bottom")).ok()?;
++    if input.width().checked_sub(left)?.checked_sub(right)? != output.width()
++        || input.height().checked_sub(top)?.checked_sub(bottom)? != output.height()
++        || input.par() != output.par()
++    {
++        return None;
++    }
++    Some((
++        Step {
++            input: Rect {
++                x: f64::from(left),
++                y: f64::from(top),
++                ..frame(&output)
++            },
++            output: frame(&output),
++        },
++        input,
++        output,
++    ))
++}
++
++/// These names belong to the camerabin we create, not to a device or a global
++/// registry. Tests exercise the real wrapper and viewfinder bins. If their
++/// internal layout changes, focusing stays unavailable until adapted.
++pub(crate) fn steps(
++    bin: &gst::Bin,
++    source: &gst::Element,
++    sensor: SensorRect,
++) -> Option<(Vec<Step>, Rect)> {
++    let mut previous = info(source, "src")?;
++    let mut result = vec![Step {
++        input: sensor.rect()?,
++        output: frame(&previous),
++    }];
++    for (name, is_crop) in [
++        ("aperture-preview-scale", false),
++        ("src-crop", true),
++        ("zoom-videocrop", true),
++        ("zoom-videoscale", false),
++        ("vfbin-videoscale", false),
++    ] {
++        let element = bin.by_name(name)?;
++        let factory = element.factory()?;
++        if factory.name() != if is_crop { "videocrop" } else { "videoscale" } {
++            return None;
++        }
++        let (step, input, output) = if is_crop {
++            crop(&element)?
++        } else {
++            scale(&element)?
++        };
++        if !same_shape(&previous, &input) {
++            return None;
++        }
++        result.push(step);
++        previous = output;
++    }
++    Some((result, frame(&previous)))
++}
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 39b8749..70fbee1 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -23,6 +23,9 @@ mod code_detector;
+ mod device_provider;
+ mod enums;
+ mod error;
++mod focus;
++mod focus_geometry;
++mod focus_pipeline;
+ mod orientation;
+ mod pipeline_tee;
+ mod utils;
+@@ -32,6 +35,7 @@ pub use camera::Camera;
+ pub use device_provider::DeviceProvider;
+ pub use enums::{CameraLocation, VideoFormat, ViewfinderState};
+ pub use error::{CaptureError, PipewireError, ProviderError};
++pub use focus::FocusState;
+ pub(crate) use pipeline_tee::PipelineTee;
+ pub use utils::{is_h264_encoding_supported, is_hardware_encoding_supported};
+ pub use viewfinder::Viewfinder;
+diff --git a/aperture/src/orientation.rs b/aperture/src/orientation.rs
+index 39045d1..e415223 100644
+--- a/aperture/src/orientation.rs
++++ b/aperture/src/orientation.rs
+@@ -38,6 +38,27 @@ impl Orientation {
+         }
+     }
+ 
++    pub fn forward_point(self, x: f64, y: f64) -> (f64, f64) {
++        let x = if self.reflected { 1.0 - x } else { x };
++        match self.turns {
++            0 => (x, y),
++            1 => (1.0 - y, x),
++            2 => (1.0 - x, 1.0 - y),
++            _ => (y, 1.0 - x),
++        }
++    }
++
++    /// Undo the image transform for a normalized point in the oriented frame.
++    pub fn inverse_point(self, x: f64, y: f64) -> (f64, f64) {
++        let (x, y) = match self.turns {
++            0 => (x, y),
++            1 => (y, 1.0 - x),
++            2 => (1.0 - x, 1.0 - y),
++            _ => (1.0 - y, x),
++        };
++        (if self.reflected { 1.0 - x } else { x }, y)
++    }
++
+     pub fn tag(self) -> &'static str {
+         match (self.reflected, self.turns) {
+             (false, 0) => "rotate-0",
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 63a85e0..e807ec1 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
++use crate::focus::{FocusState, Readback, Request};
++use crate::focus_geometry::{Mapping, Point, Rect};
+ use crate::orientation::Orientation;
+ use std::path::Path;
+ use std::path::PathBuf;
+@@ -90,6 +92,15 @@ mod imp {
+ 
+         pub timeout_handler: RefCell<Option<glib::SourceId>>,
+ 
++        #[property(get, explicit_notify, default)]
++        pub focus_state: Cell<FocusState>,
++        pub focus_request: Cell<Option<Request>>,
++        pub focus_cookie: Cell<u64>,
++        pub focus_started: Cell<Option<std::time::Instant>>,
++        pub focus_finished: Cell<Option<std::time::Instant>>,
++        pub focus_timer: RefCell<Option<glib::SourceId>>,
++        pub focus_listener: RefCell<Option<(gst::Element, glib::SignalHandlerId)>>,
++
+         pub picture: gtk::Picture,
+         pub offload: gtk::GraphicsOffload,
+     }
+@@ -130,6 +141,7 @@ mod imp {
+             if let Some(bin) = self.camerabin.get() {
+                 bin.set_property("zoom", value as f32);
+             }
++            self.obj().queue_draw();
+             self.obj().notify_zoom();
+         }
+ 
+@@ -459,6 +471,10 @@ mod imp {
+         }
+ 
+         fn dispose(&self) {
++            self.obj().clear_focus(false);
++            if let Some((source, handler)) = self.focus_listener.take() {
++                source.disconnect(handler);
++            }
+             if self.is_recording_video.borrow().is_some()
+                 && let Err(err) = self.obj().stop_recording()
+             {
+@@ -519,6 +535,7 @@ mod imp {
+             } else {
+                 self.parent_snapshot(snapshot);
+             }
++            self.obj().snapshot_focus(snapshot);
+         }
+     }
+ }
+@@ -635,6 +652,259 @@ impl Viewfinder {
+         }
+     }
+ 
++    fn focus_mapping(&self, state: &Readback) -> Option<Mapping> {
++        let imp = self.imp();
++        if !imp.camera_is_raw.get() {
++            return None;
++        }
++        let source = imp.camera_element.borrow();
++        let (steps, frame) = crate::focus_pipeline::steps(
++            imp.camerabin().downcast_ref()?,
++            source.as_ref()?,
++            state.crop,
++        )?;
++        let bounds = imp.picture.compute_bounds(self)?;
++        let aspect = imp.picture.paintable()?.intrinsic_aspect_ratio();
++        if !aspect.is_finite() || aspect <= 0.0 {
++            return None;
++        }
++        let width = f64::from(bounds.width()).min(f64::from(bounds.height()) * aspect);
++        let height = width / aspect;
++        let mut x = f64::from(bounds.x()) + (f64::from(bounds.width()) - width) / 2.0;
++        if imp.is_front_camera.get() {
++            x = f64::from(self.width()) - x - width;
++        }
++        Some(Mapping {
++            sensor: state.crop,
++            steps,
++            frame,
++            orientation: self.capture_orientation().or(imp.input_orientation.get())?,
++            mirrored: imp.is_front_camera.get(),
++            display: Rect {
++                x,
++                y: f64::from(bounds.y()) + (f64::from(bounds.height()) - height) / 2.0,
++                width,
++                height,
++            },
++        })
++    }
++
++    /// Start an asynchronous focus search at a viewfinder-local position.
++    /// Unsupported sources, controls, borders and stale streams reject the tap.
++    pub fn focus_at(&self, x: f64, y: f64) -> bool {
++        let imp = self.imp();
++        if self.state() != ViewfinderState::Ready
++            || imp.is_taking_picture.get()
++            || imp.camerabin().current_state() != gst::State::Playing
++        {
++            return false;
++        }
++        let Some(source) = imp.camera_element.borrow().clone() else {
++            return false;
++        };
++        let Some(state) = Readback::read(&source) else {
++            return false;
++        };
++        let Some(region) = self
++            .focus_mapping(&state)
++            .and_then(|m| m.region(Point { x, y }, 24.0))
++        else {
++            return false;
++        };
++        let cookie = self.next_focus_cookie();
++        if !state.start(&source, cookie, region) {
++            return false;
++        }
++        log::debug!(
++            "Tap focus requested: selection {}, stream {}, cookie {cookie}, window {region:?}",
++            state.selection,
++            state.stream
++        );
++        self.clear_focus(false);
++        imp.focus_request.set(Some(Request {
++            selection: state.selection,
++            stream: state.stream,
++            cookie,
++            region,
++        }));
++        imp.focus_started.set(Some(std::time::Instant::now()));
++        self.set_focus_state(FocusState::Searching);
++        let timer = glib::timeout_add_local(
++            std::time::Duration::from_millis(100),
++            glib::clone!(
++                #[weak(rename_to = obj)]
++                self,
++                #[upgrade_or]
++                glib::ControlFlow::Break,
++                move || {
++                    let imp = obj.imp();
++                    let done = imp
++                        .focus_finished
++                        .get()
++                        .is_some_and(|t| t.elapsed().as_secs_f64() >= 2.0);
++                    if done || imp.focus_request.get().is_none() {
++                        imp.focus_timer.take();
++                        obj.clear_focus(true);
++                        return glib::ControlFlow::Break;
++                    }
++                    if obj.focus_state() == FocusState::Searching
++                        && imp
++                            .focus_started
++                            .get()
++                            .is_some_and(|t| t.elapsed().as_secs() >= 20)
++                    {
++                        obj.set_focus_state(FocusState::Failed);
++                    }
++                    obj.queue_draw();
++                    glib::ControlFlow::Continue
++                }
++            ),
++        );
++        imp.focus_timer.replace(Some(timer));
++        true
++    }
++
++    fn next_focus_cookie(&self) -> u64 {
++        let previous = self.imp().focus_cookie.get();
++        let previous = if previous == 0 {
++            // Correlation across concurrent camera clients; not a security token.
++            ((u64::from(glib::random_int()) << 32) | u64::from(glib::random_int()))
++                & i64::MAX as u64
++        } else {
++            previous
++        };
++        let cookie = previous
++            .checked_add(1)
++            .filter(|v| *v <= i64::MAX as u64)
++            .unwrap_or(1);
++        self.imp().focus_cookie.set(cookie);
++        cookie
++    }
++
++    fn set_focus_state(&self, state: FocusState) {
++        let imp = self.imp();
++        if state != imp.focus_state.replace(state) {
++            log::debug!("Tap focus state: {state:?}");
++            if matches!(state, FocusState::Focused | FocusState::Failed) {
++                imp.focus_finished.set(Some(std::time::Instant::now()));
++            }
++            self.notify_focus_state();
++            self.queue_draw();
++        }
++    }
++
++    fn clear_focus(&self, restore: bool) {
++        let imp = self.imp();
++        if let Some(timer) = imp.focus_timer.take() {
++            timer.remove();
++        }
++        if let Some(request) = imp.focus_request.take()
++            && restore
++            && let Some(source) = imp.camera_element.borrow().as_ref()
++            && let Some(state) = Readback::read(source)
++            && state.selection == request.selection
++            && state.stream == request.stream
++            && state.cookie == request.cookie
++        {
++            state.restore(source, self.next_focus_cookie());
++        }
++        imp.focus_started.set(None);
++        imp.focus_finished.set(None);
++        self.set_focus_state(FocusState::Idle);
++    }
++
++    fn connect_focus_source(&self, source: &gst::Element) {
++        if !crate::focus::supported(source) {
++            return;
++        }
++        let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let weak: glib::SendWeakRef<Self> = self.downgrade().into();
++        let handler = source.connect_notify(Some("camera-state"), move |source, _| {
++            if pending.swap(true, Ordering::AcqRel) {
++                return;
++            }
++            let pending = pending.clone();
++            let weak = weak.clone();
++            let source = source.downgrade();
++            glib::idle_add_once(move || {
++                pending.store(false, Ordering::Release);
++                let (Some(obj), Some(source)) = (weak.upgrade(), source.upgrade()) else {
++                    return;
++                };
++                if obj.imp().camera_element.borrow().as_ref() != Some(&source) {
++                    return;
++                }
++                let Some(request) = obj.imp().focus_request.get() else {
++                    return;
++                };
++                // Capture renegotiation can pause the stream briefly. Explicit
++                // stop/switch clears it; otherwise retain the request until a
++                // new generation or its bounded deadline resolves the pause.
++                let Some(state) = Readback::read(&source) else {
++                    return;
++                };
++                match request.status(&state) {
++                    Some(state) if obj.focus_state() == FocusState::Searching => {
++                        obj.set_focus_state(state)
++                    }
++                    Some(_) => (),
++                    None => obj.clear_focus(false),
++                }
++            });
++        });
++        self.imp()
++            .focus_listener
++            .replace(Some((source.clone(), handler)));
++    }
++
++    fn snapshot_focus(&self, snapshot: &gtk::Snapshot) {
++        let imp = self.imp();
++        let Some(request) = imp.focus_request.get() else {
++            return;
++        };
++        let Some(source) = imp.camera_element.borrow().clone() else {
++            return;
++        };
++        let Some(state) = Readback::read(&source) else {
++            return;
++        };
++        if state.selection != request.selection || state.stream != request.stream {
++            return;
++        }
++        let Some(bounds) = self
++            .focus_mapping(&state)
++            .and_then(|m| m.project(request.region))
++        else {
++            return;
++        };
++        let alpha = imp
++            .focus_finished
++            .get()
++            .map(|t| ((2.0 - t.elapsed().as_secs_f32()) / 0.5).clamp(0.0, 1.0))
++            .unwrap_or(1.0);
++        let color = match self.focus_state() {
++            FocusState::Focused => gdk::RGBA::new(0.5, 1.0, 0.5, alpha),
++            FocusState::Failed => gdk::RGBA::new(1.0, 0.7, 0.3, alpha),
++            _ => gdk::RGBA::new(1.0, 1.0, 1.0, alpha),
++        };
++        let rect = graphene::Rect::new(
++            bounds.x as f32,
++            bounds.y as f32,
++            bounds.width as f32,
++            bounds.height as f32,
++        );
++        let outline = gtk::gsk::RoundedRect::from_rect(rect, 3.0);
++        snapshot.append_outset_shadow(
++            &outline,
++            &gdk::RGBA::new(0.0, 0.0, 0.0, alpha * 0.7),
++            0.0,
++            0.0,
++            1.0,
++            2.0,
++        );
++        snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
++    }
++
+     /// Takes a picture.
+     ///
+     /// The recording will be saved to `location`. This method throws an error
+@@ -877,6 +1147,7 @@ impl Viewfinder {
+     ///
+     /// A black frame will be shown after this methods has been called.
+     pub fn stop_stream(&self) {
++        self.clear_focus(false);
+         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
+             log::error!("Could not pause camerabin: {err}");
+             self.imp().set_state(ViewfinderState::Error);
+@@ -1289,6 +1560,7 @@ impl Viewfinder {
+             // ISP. Smaller raw-source outputs can be sensor crops, not scales.
+             // This also avoids decodebin3 pinning the still capture size.
+             let scale = gst::ElementFactory::make("videoscale")
++                .name("aperture-preview-scale")
+                 .property("add-borders", true)
+                 .build()?;
+             bin.add(&scale)?;
+@@ -1389,7 +1661,11 @@ impl Viewfinder {
+         {
+             camera.reconfigure(&element)?;
+         } else {
++            if let Some((source, handler)) = imp.focus_listener.take() {
++                source.disconnect(handler);
++            }
+             let element = camera.create_element()?;
++            self.connect_focus_source(&element);
+             let (wrapper, capsfilter) = self.create_camera_element(&element, raw_only)?;
+             imp.camerabin().set_property("camera-source", &wrapper);
+             imp.camera_element.replace(Some(element));
+@@ -1608,10 +1884,139 @@ mod tests {
+         pipeline.set_state(gst::State::Null).unwrap();
+     }
+ 
++    fn focus_mapping_matches_rendered_pixels() {
++        use crate::focus_geometry::{Mapping, Point, Rect, SensorRect};
++        let view = Viewfinder::new();
++        let source = gst::ElementFactory::make("appsrc")
++            .property("is-live", true)
++            .property("format", gst::Format::Time)
++            .build()
++            .unwrap();
++        let caps: gst::Caps =
++            "video/x-raw,format=RGB,width=400,height=300,framerate=15/1,pixel-aspect-ratio=1/1"
++                .parse()
++                .unwrap();
++        source.set_property("caps", &caps);
++        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        filter.set_property("caps", &caps);
++        let sink = gst::ElementFactory::make("appsink")
++            .property("sync", false)
++            .property("max-buffers", 1_u32)
++            .property("drop", true)
++            .build()
++            .unwrap();
++        let bin = view.imp().camerabin();
++        bin.set_property("camera-source", &wrapper);
++        bin.set_property("viewfinder-sink", &sink);
++        bin.set_property(
++            "viewfinder-caps",
++            "video/x-raw,format=RGB,width=400,height=400,pixel-aspect-ratio=1/1"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        bin.set_state(gst::State::Playing).unwrap();
++        let mut pixels_in = Vec::with_capacity(400 * 300 * 3);
++        for y in 0..300 {
++            for x in 0..400 {
++                pixels_in.extend_from_slice(&[(x * 255 / 399) as u8, (y * 255 / 299) as u8, 199]);
++            }
++        }
++        let mut sequence = 0_u64;
++        for zoom in [1.0_f64, 2.0, 3.3, 1.0] {
++            view.set_zoom(zoom);
++            // Give crop renegotiation a complete frame before reading geometry.
++            for _ in 0..3 {
++                let mut buffer = gst::Buffer::from_mut_slice(pixels_in.clone());
++                buffer
++                    .get_mut()
++                    .unwrap()
++                    .set_pts(gst::ClockTime::from_mseconds(sequence * 67));
++                buffer
++                    .get_mut()
++                    .unwrap()
++                    .set_duration(gst::ClockTime::from_mseconds(67));
++                sequence += 1;
++                assert!(
++                    source
++                        .emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer])
++                        .into_result()
++                        .is_ok()
++                );
++                let output = sample(&sink);
++                let sensor = SensorRect {
++                    x: 8,
++                    y: 4,
++                    width: 800,
++                    height: 600,
++                };
++                let (steps, frame) =
++                    crate::focus_pipeline::steps(bin.downcast_ref().unwrap(), &source, sensor)
++                        .expect("complete negotiated camera geometry");
++                let mapping = Mapping {
++                    sensor,
++                    steps,
++                    frame,
++                    orientation: Orientation::parse("rotate-0").unwrap(),
++                    mirrored: false,
++                    display: Rect {
++                        x: 0.0,
++                        y: 0.0,
++                        width: 400.0,
++                        height: 400.0,
++                    },
++                };
++                let output = pixels(&output);
++                assert_eq!(output.len(), 400 * 400 * 3);
++                for (x, y) in [(120, 140), (270, 150), (140, 270), (280, 260)] {
++                    let region = mapping
++                        .region(
++                            Point {
++                                x: x as f64 + 0.5,
++                                y: y as f64 + 0.5,
++                            },
++                            0.2,
++                        )
++                        .unwrap();
++                    let native_x = f64::from(region.x - 8) + f64::from(region.width) / 2.0;
++                    let native_y = f64::from(region.y - 4) + f64::from(region.height) / 2.0;
++                    let expected = [native_x * 255.0 / 800.0, native_y * 255.0 / 600.0];
++                    for channel in 0..2 {
++                        let actual = f64::from(output[(y * 400 + x) * 3 + channel]);
++                        assert!(
++                            (actual - expected[channel]).abs() < 3.0,
++                            "zoom {zoom}, pixel ({x}, {y}), channel {channel}: {actual}, expected {} for {region:?}",
++                            expected[channel]
++                        );
++                    }
++                }
++                if zoom == 1.0 {
++                    assert!(mapping.region(Point { x: 200.0, y: 20.0 }, 10.0).is_none());
++                    assert!(output[(20 * 400 + 200) * 3..][..3].iter().all(|v| *v == 0));
++                }
++            }
++        }
++        bin.set_state(gst::State::Null).unwrap();
++        assert!(bin.state(Some(gst::ClockTime::from_seconds(5))).0.is_ok());
++        assert!(
++            crate::focus_pipeline::steps(
++                bin.downcast_ref().unwrap(),
++                &source,
++                SensorRect {
++                    x: 8,
++                    y: 4,
++                    width: 800,
++                    height: 600
++                }
++            )
++            .is_none()
++        );
++    }
++
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
+         paintable_orientation_preserves_frame_shape();
++        focus_mapping_matches_rendered_pixels();
+         let view = Viewfinder::new();
+         view.imp().rotate_with_display.set(true);
+         view.set_disable_audio_recording(true);
+diff --git a/aperture/tests/fixtures/camera-state.txt b/aperture/tests/fixtures/camera-state.txt
+new file mode 100644
+index 0000000..71a82fc
+--- /dev/null
++++ b/aperture/tests/fixtures/camera-state.txt
+@@ -0,0 +1 @@
++pipewire-camera-state, selection-generation=(guint64)4, revision=(guint64)26, target-serial=(guint64)729, can-control=(boolean)true, controls=(structure)"camera-controls\,\ libcamera.control-cookie\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)libcamera.control-cookie\\\,\\\ type\\\=\\\(string\\\)cookie\\\;\"\,\ AfMetering\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)AfMetering\\\,\\\ id\\\=\\\(uint\\\)16777252\\\,\\\ type\\\=\\\(string\\\)int\\\,\\\ choice\\\=\\\(uint\\\)3\\\,\\\ values\\\=\\\(int\\\)\\\<\\\ 0\\\,\\\ 0\\\,\\\ 1\\\ \\\>\\\,\\\ labels\\\=\\\(structure\\\)\\\"enum-labels\\\\\\\,\\\\\\\ AfMeteringAuto\\\\\\\=\\\\\\\(int\\\\\\\)0\\\\\\\,\\\\\\\ AfMeteringWindows\\\\\\\=\\\\\\\(int\\\\\\\)1\\\\\\\;\\\"\\\;\"\,\ AfTrigger\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)AfTrigger\\\,\\\ id\\\=\\\(uint\\\)16777254\\\,\\\ type\\\=\\\(string\\\)int\\\,\\\ choice\\\=\\\(uint\\\)3\\\,\\\ values\\\=\\\(int\\\)\\\<\\\ 0\\\,\\\ 0\\\,\\\ 1\\\ \\\>\\\,\\\ labels\\\=\\\(structure\\\)\\\"enum-labels\\\\\\\,\\\\\\\ AfTriggerStart\\\\\\\=\\\\\\\(int\\\\\\\)0\\\\\\\,\\\\\\\ AfTriggerCancel\\\\\\\=\\\\\\\(int\\\\\\\)1\\\\\\\;\\\"\\\;\"\,\ AfMode\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)AfMode\\\,\\\ id\\\=\\\(uint\\\)16777249\\\,\\\ type\\\=\\\(string\\\)int\\\,\\\ choice\\\=\\\(uint\\\)3\\\,\\\ values\\\=\\\(int\\\)\\\<\\\ 2\\\,\\\ 0\\\,\\\ 1\\\,\\\ 2\\\ \\\>\\\,\\\ labels\\\=\\\(structure\\\)\\\"enum-labels\\\\\\\,\\\\\\\ AfModeManual\\\\\\\=\\\\\\\(int\\\\\\\)0\\\\\\\,\\\\\\\ AfModeAuto\\\\\\\=\\\\\\\(int\\\\\\\)1\\\\\\\,\\\\\\\ AfModeContinuous\\\\\\\=\\\\\\\(int\\\\\\\)2\\\\\\\;\\\"\\\;\"\,\ Saturation\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)Saturation\\\,\\\ id\\\=\\\(uint\\\)131075\\\,\\\ type\\\=\\\(string\\\)float\\\,\\\ choice\\\=\\\(uint\\\)1\\\,\\\ values\\\=\\\(float\\\)\\\<\\\ 1\\\,\\\ 0\\\,\\\ 2\\\ \\\>\\\;\"\,\ AfWindows\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)AfWindows\\\,\\\ id\\\=\\\(uint\\\)16777253\\\,\\\ type\\\=\\\(string\\\)rectangles\\\;\"\,\ Contrast\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)Contrast\\\,\\\ id\\\=\\\(uint\\\)131074\\\,\\\ type\\\=\\\(string\\\)float\\\,\\\ choice\\\=\\\(uint\\\)1\\\,\\\ values\\\=\\\(float\\\)\\\<\\\ 1\\\,\\\ 0\\\,\\\ 2\\\ \\\>\\\;\"\,\ Gamma\=\(structure\)\"control-info\\\,\\\ name\\\=\\\(string\\\)Gamma\\\,\\\ id\\\=\\\(uint\\\)16777261\\\,\\\ type\\\=\\\(string\\\)float\\\,\\\ choice\\\=\\\(uint\\\)1\\\,\\\ values\\\=\\\(float\\\)\\\<\\\ 2.2000000476837158\\\,\\\ 0.10000000149011612\\\,\\\ 10\\\ \\\>\\\;\"\;", result=(structure)"camera-metadata\,\ active\=\(boolean\)true\,\ valid\=\(boolean\)true\,\ stream-generation\=\(guint64\)3\,\ frame\=\(uint\)0\,\ cookie\=\(guint64\)0\,\ metadata\=\(structure\)\"metadata\\\,\\\ ScalerCrop\\\=\\\(structure\\\)\\\"rectangle\\\\\\\,\\\\\\\ x\\\\\\\=\\\\\\\(int\\\\\\\)8\\\\\\\,\\\\\\\ y\\\\\\\=\\\\\\\(int\\\\\\\)0\\\\\\\,\\\\\\\ width\\\\\\\=\\\\\\\(uint\\\\\\\)7984\\\\\\\,\\\\\\\ height\\\\\\\=\\\\\\\(uint\\\\\\\)6000\\\\\\\;\\\"\\\,\\\ AfMode\\\=\\\(int\\\)2\\\,\\\ AfMetering\\\=\\\(int\\\)0\\\,\\\ AfWindows\\\=\\\(int\\\)\\\<\\\ \\\ \\\>\\\,\\\ AfState\\\=\\\(int\\\)1\\\;\"\;";
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index c055230..abd0681 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -237,6 +237,54 @@ mod imp {
+                 }
+             ));
+             self.preview_overlay.add_controller(zoom_gesture);
++            let focus_gesture = gtk::GestureClick::new();
++            focus_gesture.set_button(1);
++            // Bubble after child controls. Pinch claims and cancels this gesture;
++            // a focus tap must not also activate the shutter or a menu button.
++            focus_gesture.connect_released(glib::clone!(
++                #[weak]
++                obj,
++                move |gesture, count, x, y| {
++                    if count != 1 {
++                        return;
++                    }
++                    let imp = obj.imp();
++                    let mut target = imp.preview_overlay.pick(x, y, gtk::PickFlags::DEFAULT);
++                    while let Some(widget) = target {
++                        if widget.is::<gtk::Button>() || widget.is::<gtk::MenuButton>() {
++                            return;
++                        }
++                        if widget == *imp.preview_overlay.upcast_ref::<gtk::Widget>() {
++                            break;
++                        }
++                        target = widget.parent();
++                    }
++                    if let Some(point) = imp.preview_overlay.compute_point(
++                        &*imp.viewfinder,
++                        &gtk::graphene::Point::new(x as f32, y as f32),
++                    ) && imp
++                        .viewfinder
++                        .focus_at(f64::from(point.x()), f64::from(point.y()))
++                    {
++                        gesture.set_state(gtk::EventSequenceState::Claimed);
++                    }
++                }
++            ));
++            self.preview_overlay.add_controller(focus_gesture);
++            self.viewfinder.connect_focus_state_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |viewfinder| {
++                    let message = match viewfinder.focus_state() {
++                        aperture::FocusState::Searching => gettext("Focusing"),
++                        aperture::FocusState::Focused => gettext("Focus set"),
++                        aperture::FocusState::Failed => gettext("Could not focus here"),
++                        aperture::FocusState::Idle => return,
++                    };
++                    obj.announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
++                }
++            ));
++
+             self.zoom_reset.connect_clicked(glib::clone!(
+                 #[weak]
+                 obj,
+@@ -915,12 +963,16 @@ mod tests {
+             .expect("a mapped preview input target");
+         let mut route = Some(target);
+         let mut pinch_on_route = false;
++        let mut focus_on_route = false;
+         while let Some(widget) = route {
+             let controllers = widget.observe_controllers();
+             for index in 0..controllers.n_items() {
+                 if controllers.item(index).unwrap().is::<gtk::GestureZoom>() {
+                     pinch_on_route = true;
+                 }
++                if controllers.item(index).unwrap().is::<gtk::GestureClick>() {
++                    focus_on_route = true;
++                }
+             }
+             route = widget.parent();
+         }
+@@ -928,6 +980,10 @@ mod tests {
+             pinch_on_route,
+             "preview touch target bypasses the pinch controller"
+         );
++        assert!(
++            focus_on_route,
++            "preview touch target bypasses the focus controller"
++        );
+         let reset_point = imp
+             .zoom_reset
+             .compute_point(

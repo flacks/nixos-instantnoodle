@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* No media endpoint: C-PHY streaming is a separate bring-up step. */
+/ {
+	fragment@0 {
+		target-path = "/soc@0/pinctrl@f100000";
+		__overlay__ {
+			camera_rear_probe_default: camera-rear-probe-default-state {
+				clock-pins {
+					pins = "gpio94";
+					function = "cam_mclk";
+					drive-strength = <2>;
+					bias-disable;
+				};
+
+				control-pins {
+					pins = "gpio145", "gpio26";
+					function = "gpio";
+					drive-strength = <2>;
+					bias-disable;
+				};
+
+				vana2-pins {
+					pins = "gpio156";
+					function = "gpio";
+					drive-strength = <16>;
+					bias-disable;
+					output-low;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc@0/cci@ac4f000";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			i2c-bus@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				camera@1a {
+					compatible = "oneplus,instantnoodle-imx586-probe";
+					reg = <0x1a>;
+					clocks = <&camera_base_camcc 73>;
+					assigned-clocks = <&camera_base_camcc 73>;
+					assigned-clock-rates = <19200000>;
+					reset-gpios = <&camera_base_tlmm 145 1>;
+					vana-gpios = <&camera_base_tlmm 26 0>;
+					vana2-gpios = <&camera_base_tlmm 156 0>;
+					vana-supply = <&camera_base_rear_vana>;
+					bob-supply = <&camera_base_bob>;
+					vaf-supply = <&camera_base_rear_vaf>;
+					vdig-supply = <&camera_base_rear_vdig>;
+					vdig2-supply = <&camera_base_rear_vdig2>;
+					vio-supply = <&camera_base_vio>;
+					pinctrl-names = "default";
+					pinctrl-0 = <&camera_rear_probe_default>;
+				};
+			};
+		};
+	};
+};

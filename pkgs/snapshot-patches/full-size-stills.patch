@@ -1,0 +1,130 @@
+From 45b760fa22644ebc8cb81a902520e3367bf71f69 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 14:16:30 -0400
+Subject: [PATCH] aperture: request the full advertised size for still images
+
+Keep the existing preview mode preference, but set image-capture-caps to
+the largest discrete sensor output. This allows the camera source to
+renegotiate for stills instead of saving the 1080p, 16:9 viewfinder
+crop. Leave caps unfixed when discrete sizes are unavailable.
+---
+ aperture/src/utils.rs      | 71 ++++++++++++++++++++++++++++++++++++++
+ aperture/src/viewfinder.rs | 13 +++++++
+ 2 files changed, 84 insertions(+)
+
+diff --git a/aperture/src/utils.rs b/aperture/src/utils.rs
+index 72ab13b..e568a64 100644
+--- a/aperture/src/utils.rs
++++ b/aperture/src/utils.rs
+@@ -86,6 +86,18 @@ pub(crate) mod caps {
+             .or(best_size_fallback)
+     }
+ 
++    /// Select the largest advertised discrete size for still photography.
++    /// Preview preferences (1080p and 16:9) should not crop saved photos.
++    pub(crate) fn largest_mode(caps: &gst::Caps) -> Option<Size> {
++        caps.iter()
++            .filter_map(|cap| {
++                let width = cap.get::<i32>("width").ok()?;
++                let height = cap.get::<i32>("height").ok()?;
++                (width > 0 && height > 0).then_some(Size { width, height })
++            })
++            .max_by_key(|size| (i64::from(size.width) * i64::from(size.height), size.width))
++    }
++
+     fn best_resolution_for_fps(caps: &gst::Caps, framerate: gst::Fraction) -> gst::Caps {
+         let fixed_caps = crate::SUPPORTED_ENCODINGS
+             .iter()
+@@ -197,6 +209,65 @@ pub fn is_hardware_encoding_supported(format: crate::VideoFormat) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_still_mode_preserves_full_sensor_aspect() {
++        gst::init().unwrap();
++        let caps = gst::Caps::from_iter([(1920, 1080), (2320, 1748)].map(|(w, h)| {
++            gst::Structure::builder("video/x-raw")
++                .field("width", w)
++                .field("height", h)
++                .build()
++        }));
++        assert_eq!(
++            caps::best_mode(&caps),
++            Some(Size {
++                width: 1920,
++                height: 1080
++            })
++        );
++        assert_eq!(
++            caps::largest_mode(&caps),
++            Some(Size {
++                width: 2320,
++                height: 1748
++            })
++        );
++    }
++
++    #[test]
++    fn test_still_mode_ignores_unfixed_or_invalid_sizes() {
++        gst::init().unwrap();
++        let caps = gst::Caps::from_iter([
++            gst::Structure::builder("video/x-raw")
++                .field("width", gst::IntRange::<i32>::new(1, 4096))
++                .field("height", 3000)
++                .build(),
++            gst::Structure::builder("video/x-raw")
++                .field("width", 0)
++                .field("height", 3000)
++                .build(),
++        ]);
++        assert_eq!(caps::largest_mode(&caps), None);
++    }
++
++    #[test]
++    fn test_still_mode_selects_area_without_overflow() {
++        gst::init().unwrap();
++        let caps = gst::Caps::from_iter([(50_000, 50_000), (60_000, 100)].map(|(w, h)| {
++            gst::Structure::builder("video/x-raw")
++                .field("width", w)
++                .field("height", h)
++                .build()
++        }));
++        assert_eq!(
++            caps::largest_mode(&caps),
++            Some(Size {
++                width: 50_000,
++                height: 50_000
++            })
++        );
++    }
++
+     #[test]
+     fn test_is_infrared() {
+         gst::init().expect("Failed to initialize gst");
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 0cdc0f5..e6f7fef 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1216,6 +1216,19 @@ impl Viewfinder {
+             capsfilter.set_property("caps", &caps);
+         }
+ 
++        let mut image_caps = gst::Caps::builder("video/x-raw");
++        if let Some(size) = camera
++            .caps()
++            .as_ref()
++            .and_then(crate::utils::caps::largest_mode)
++        {
++            image_caps = image_caps
++                .field("width", size.width)
++                .field("height", size.height);
++        }
++        imp.camerabin()
++            .set_property("image-capture-caps", image_caps.build());
++
+         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
+         imp.is_front_camera.set(is_front_camera);
+ 
+-- 
+2.55.0
+

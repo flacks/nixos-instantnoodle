@@ -1,0 +1,189 @@
+From 144478aba0ac64aa7468fb42162da848f57282f7 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 4 Oct 2026 14:35:57 -0400
+Subject: [PATCH] net: qrtr: qualify service-addressed data delivery
+
+Diagnostic only. The SDX55 sends a version 3 type 8 packet with service
+and encoded instance in the destination fields. Permit delivery only to
+one matching socket that explicitly advertised to this remote endpoint
+through the CAP_NET_ADMIN-checked direct announcement path.
+
+Keep payload and source addresses unchanged. Reject ambiguous listeners,
+confirmed named packets and unregistered names. Withdrawal, socket close
+and failed announcements revoke delivery. This does not implement remote
+routing or claim general multicast support.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ net/qrtr/af_qrtr.c | 99 ++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 96 insertions(+), 3 deletions(-)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 755faff..d71bfbc 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -91,6 +91,10 @@ struct qrtr_sock {
+ 	struct sock sk;
+ 	struct sockaddr_qrtr us;
+ 	struct sockaddr_qrtr peer;
++	/* Protect the direct-announcement name and remote endpoint pair. */
++	spinlock_t named_lock;
++	u64 named_service;
++	u32 named_node;
+ };
+ 
+ static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
+@@ -420,6 +424,38 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
+ 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
+ }
+ 
++/* Diagnostic named-data delivery for one privileged direct announcer. */
++static struct qrtr_sock *qrtr_named_port_lookup(u32 node, u32 service,
++						u32 instance)
++{
++	u64 name = (u64)instance << 32 | service;
++	struct qrtr_sock *found = NULL;
++	struct qrtr_sock *ipc;
++	unsigned long index;
++	unsigned long flags;
++	bool matches;
++
++	rcu_read_lock();
++	xa_for_each(&qrtr_ports, index, ipc) {
++		spin_lock_irqsave(&ipc->named_lock, flags);
++		matches = ipc->named_service == name &&
++			  ipc->named_node == node;
++		spin_unlock_irqrestore(&ipc->named_lock, flags);
++		if (!matches)
++			continue;
++		if (found) {
++			sock_put(&found->sk);
++			found = NULL;
++			break;
++		}
++		sock_hold(&ipc->sk);
++		found = ipc;
++	}
++	rcu_read_unlock();
++
++	return found;
++}
++
+ /**
+  * qrtr_endpoint_post() - post incoming data
+  * @ep: endpoint handle
+@@ -438,6 +474,7 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	struct qrtr_cb *cb;
+ 	const char *reason = "header";
+ 	bool decoded = false;
++	bool named;
+ 	size_t size = 0;
+ 	unsigned int ver;
+ 	size_t hdrlen;
+@@ -510,8 +547,15 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	    size < sizeof(struct qrtr_ctrl_pkt))
+ 		goto err;
+ 
++	/* Wire version 3 uses type 8 for service/instance addressed data.
++	 * This diagnostic accepts only unconfirmed packets for an explicitly
++	 * advertised privileged socket; ordinary socket routing is unchanged.
++	 */
++	named = ver == QRTR_PROTO_VER_2 && cb->type == QRTR_TYPE_EXIT &&
++		cb->dst_port != QRTR_PORT_CTRL && cb->dst_node &&
++		!cb->confirm_rx;
+ 	reason = "type";
+-	if (cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
++	if (!named && cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
+ 	    cb->type != QRTR_TYPE_RESUME_TX)
+ 		goto err;
+ 
+@@ -530,10 +574,21 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+ 		qrtr_tx_resume(node, skb);
+ 	} else {
+-		reason = "no local port";
+-		ipc = qrtr_port_lookup(cb->dst_port);
++		if (named) {
++			reason = "no unique named port";
++			ipc = qrtr_named_port_lookup(node->nid, cb->dst_node,
++						     cb->dst_port);
++		} else {
++			reason = "no local port";
++			ipc = qrtr_port_lookup(cb->dst_port);
++		}
+ 		if (!ipc)
+ 			goto err;
++		if (named) {
++			cb->type = QRTR_TYPE_DATA;
++			cb->dst_node = ipc->us.sq_node;
++			cb->dst_port = ipc->us.sq_port;
++		}
+ 
+ 		reason = "socket queue";
+ 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
+@@ -933,6 +988,27 @@ static int qrtr_remote_server_type(struct sk_buff *skb,
+ 	return type;
+ }
+ 
++static int qrtr_named_port_register(struct qrtr_sock *ipc, u32 node,
++				    const struct qrtr_ctrl_pkt *pkt, u32 type)
++{
++	u64 name = (u64)le32_to_cpu(pkt->server.instance) << 32 |
++		   le32_to_cpu(pkt->server.service);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&ipc->named_lock, flags);
++	if (ipc->named_service &&
++	    (ipc->named_service != name || ipc->named_node != node)) {
++		ret = -EBUSY;
++	} else {
++		ipc->named_node = node;
++		ipc->named_service = type == QRTR_TYPE_NEW_SERVER ? name : 0;
++	}
++	spin_unlock_irqrestore(&ipc->named_lock, flags);
++
++	return ret;
++}
++
+ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
+ {
+ 	DECLARE_SOCKADDR(struct sockaddr_qrtr *, addr, msg->msg_name);
+@@ -1029,10 +1105,24 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
+ 			goto out_node;
+ 		}
+ 		qrtr_type = cpu_to_le32(rc);
++		rc = qrtr_named_port_register(ipc, node->nid,
++					      (void *)skb->data, rc);
++		if (rc) {
++			kfree_skb(skb);
++			goto out_node;
++		}
+ 	}
+ 
+ 	type = le32_to_cpu(qrtr_type);
+ 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
++	if (rc < 0 && node && addr->sq_port == QRTR_PORT_CTRL &&
++	    ipc->us.sq_port != QRTR_PORT_CTRL) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&ipc->named_lock, flags);
++		ipc->named_service = 0;
++		spin_unlock_irqrestore(&ipc->named_lock, flags);
++	}
+ 	if (rc >= 0)
+ 		rc = len;
+ 
+@@ -1327,6 +1417,9 @@ static int qrtr_create(struct net *net, struct socket *sock,
+ 	sock->ops = &qrtr_proto_ops;
+ 
+ 	ipc = qrtr_sk(sk);
++	spin_lock_init(&ipc->named_lock);
++	ipc->named_service = 0;
++	ipc->named_node = 0;
+ 	ipc->us.sq_family = AF_QIPCRTR;
+ 	ipc->us.sq_node = qrtr_local_nid;
+ 	ipc->us.sq_port = 0;
+-- 
+2.55.0
+

@@ -1,0 +1,86 @@
+{ inputs, self }:
+let
+  pkgs = import inputs.nixpkgs { system = "x86_64-linux"; };
+  base = self.lib.mkBase {
+    hostName = "phone";
+    modules = [
+      ({ pkgs, ... }: {
+        networking.hostName = "phone";
+        mobile.chimera.rootfs = {
+          label = "PHONE_TEST";
+          partitionID = "00000000-0000-4000-8000-000000000000";
+        };
+        # Evaluation fixtures only; these packages contain no firmware.
+        mobile.oneplus8.firmware = {
+          modem = pkgs.emptyDirectory;
+          runtime = pkgs.emptyDirectory;
+          sensors = pkgs.emptyDirectory;
+        };
+      })
+    ];
+  };
+  alternativeUser = self.lib.mkBase {
+    hostName = "operator-test";
+    modules = [
+      ({ pkgs, ... }: {
+        mobile.chimera.rootfs = {
+          label = "PHONE_TEST";
+          partitionID = "00000000-0000-4000-8000-000000000000";
+        };
+        mobile.oneplus8.firmware = {
+          modem = pkgs.emptyDirectory;
+          runtime = pkgs.emptyDirectory;
+          sensors = pkgs.emptyDirectory;
+        };
+        mobile.oneplus8.operator.user = "owner";
+        users.users.owner.uid = 1001;
+        mobile.oneplus8.voiceRuntime.enable = true;
+      })
+    ];
+  };
+  c = base.config;
+  contract = {
+    hostname = c.networking.hostName;
+    user = c.services.xserver.desktopManager.phosh.user;
+    system = base.pkgs.stdenv.hostPlatform.system;
+    dailyApps = c.mobile.oneplus8.apps.daily.enable;
+    android = c.mobile.androidApps.enable;
+    password = c.users.users.mobile.initialPassword;
+    keys = c.users.users.mobile.openssh.authorizedKeys.keys;
+    phoshRestartsOnSwitch = c.systemd.services.phosh.restartIfChanged;
+    kernel = builtins.unsafeDiscardStringContext c.mobile.boot.stage-1.kernel.package.drvPath;
+  };
+in
+{
+  module-contract =
+    assert contract.user == "mobile";
+    assert contract.system == "aarch64-linux";
+    assert !contract.dailyApps && !contract.android;
+    assert contract.password == null && contract.keys == [ ];
+    assert !contract.phoshRestartsOnSwitch;
+    pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
+  operator-session =
+    let
+      notification = alternativeUser.config.systemd.services.oneplus8-voice-unavailable.serviceConfig;
+    in
+    assert alternativeUser.config.services.xserver.desktopManager.phosh.user == "owner";
+    assert notification.User == "owner";
+    assert builtins.match ".*id -u.*" notification.ExecStart.text != null;
+    assert builtins.match ".*run/user/1000.*" notification.ExecStart.text == null;
+    pkgs.writeText "instantnoodle-operator-session.json" (
+      builtins.toJSON {
+        user = notification.User;
+        uid = alternativeUser.config.users.users.owner.uid;
+        runtimeUid = builtins.match ".*id -u.*" notification.ExecStart.text != null;
+      }
+    );
+  source-boundaries =
+    pkgs.runCommand "instantnoodle-source-boundaries"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+      }
+      ''
+        python3 ${./source-boundaries.py} ${../.}
+        touch "$out"
+      '';
+}

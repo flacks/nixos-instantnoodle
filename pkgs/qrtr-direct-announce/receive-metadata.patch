@@ -1,0 +1,81 @@
+From cf42aaac990ce5a67848f40fe5881612ee505da3 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 4 Oct 2026 14:35:57 -0400
+Subject: [PATCH] net: qrtr: report receive rejection header metadata
+
+Diagnostic only: distinguish malformed framing from a missing local
+socket without logging application payloads. The debug site is disabled
+by default and rate limited when enabled through dynamic debug.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ net/qrtr/af_qrtr.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 0c77331..755faff 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -436,7 +436,9 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	struct qrtr_sock *ipc;
+ 	struct sk_buff *skb;
+ 	struct qrtr_cb *cb;
+-	size_t size;
++	const char *reason = "header";
++	bool decoded = false;
++	size_t size = 0;
+ 	unsigned int ver;
+ 	size_t hdrlen;
+ 
+@@ -493,17 +495,22 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 		goto err;
+ 	}
+ 
++	decoded = true;
++
+ 	if (cb->dst_port == QRTR_PORT_CTRL_LEGACY)
+ 		cb->dst_port = QRTR_PORT_CTRL;
+ 
++	reason = "size";
+ 	if (!size || size > len || len != ALIGN(size, 4) + hdrlen)
+ 		goto err;
+ 
++	reason = "control length";
+ 	if ((cb->type == QRTR_TYPE_NEW_SERVER ||
+ 	     cb->type == QRTR_TYPE_RESUME_TX) &&
+ 	    size < sizeof(struct qrtr_ctrl_pkt))
+ 		goto err;
+ 
++	reason = "type";
+ 	if (cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
+ 	    cb->type != QRTR_TYPE_RESUME_TX)
+ 		goto err;
+@@ -523,10 +530,12 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+ 		qrtr_tx_resume(node, skb);
+ 	} else {
++		reason = "no local port";
+ 		ipc = qrtr_port_lookup(cb->dst_port);
+ 		if (!ipc)
+ 			goto err;
+ 
++		reason = "socket queue";
+ 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
+ 			qrtr_port_put(ipc);
+ 			goto err;
+@@ -538,6 +547,12 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	return 0;
+ 
+ err:
++	if (decoded)
++		pr_debug_ratelimited("rx reject %s: ver %u type %u src %u:%u dst %u:%u len %zu size %zu confirm %u\n",
++				     reason, ver, cb->type,
++				     cb->src_node, cb->src_port,
++				     cb->dst_node, cb->dst_port,
++				     len, size, cb->confirm_rx);
+ 	kfree_skb(skb);
+ 	return -EINVAL;
+ 
+-- 
+2.55.0
+

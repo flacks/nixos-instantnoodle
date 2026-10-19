@@ -1,0 +1,30 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] modem: allow slower startup of physically detected eUICCs
+
+An SDX55 with a sysmoEUICC1-C2G reports a physical SIM before its primary
+GW provisioning session is ready. The existing 30 retries expire just
+before the session activates, leaving the modem failed until reprobed.
+
+Allow 45 readiness retries for an already detected SIM. The interval and
+empty-slot budget stay unchanged, and initialization proceeds immediately
+when the card becomes ready. PIN/PUK checks and final failure remain intact.
+
+--- a/src/mm-iface-modem.c
++++ b/src/mm-iface-modem.c
+@@ -586,12 +586,11 @@
+ /* Helper method to load unlock required, considering retries */
+ 
+ /* If a SIM is known to exist, for e.g. if it was created during load_sim_slots,
+- * persist a few more times before giving up on the SIM to be ready. There
+- * are modems on which the SIM takes more than 15s to be ready, luckily,
+- * they happen to be QMI modems where the SIM's iccid in load_sim_slots
+- * lets us know that there is a sim */
++ * persist longer before giving up on SIM readiness. A physically present eUICC
++ * may take over 60s to activate its primary session. QMI modems can identify
++ * the physical SIM through its ICCID in load_sim_slots before it is ready. */
+ #define MAX_UNLOCK_REQUIRED_RETRIES_NO_SIM     7
+-#define MAX_UNLOCK_REQUIRED_RETRIES_SIM_EXISTS 30
++#define MAX_UNLOCK_REQUIRED_RETRIES_SIM_EXISTS 45
+ 
+ /* Time between retries */
+ #define UNLOAD_REQUIRED_RETRY_TIMEOUT_SECS 2

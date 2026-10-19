@@ -1,0 +1,33 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bus: mhi: pci_generic: notify embedded SDX55 before link removal
+
+Stock SM8250 MHI shutdown requests PCI D3hot before the parent powers off
+the link. The generic remove callback only shuts down MHI and releases its
+controller. On the embedded SDX55, the following parent removal produces
+an unexpected D3cold with a pending SYSERR in the modem failure reason.
+
+Compare the stock boundary by requesting D3hot after controller teardown
+for the embedded SDX55 profile only. Log the resulting power state and
+error so a successful API call cannot stand in for hardware qualification.
+This diagnostic patch does not enable automatic recovery or change other
+controller profiles.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1485,6 +1485,14 @@
+ 		mhi_soc_reset(mhi_cntrl);
+ 
+ 	mhi_unregister_controller(mhi_cntrl);
++
++	/* Notify the embedded modem before its parent cuts the PCI link. */
++	if (mhi_pdev->info == &mhi_embedded_sdx55_info) {
++		int ret = pci_set_power_state(pdev, PCI_D3hot);
++
++		dev_info(&pdev->dev, "Embedded shutdown PCI state=%s result=%d\n",
++			 pci_power_name(pdev->current_state), ret);
++	}
+ }
+ 
+ static void mhi_pci_shutdown(struct pci_dev *pdev)

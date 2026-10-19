@@ -1,0 +1,782 @@
+diff --git a/aperture/src/focus_pipeline.rs b/aperture/src/focus_pipeline.rs
+index 14c520d..b22d694 100644
+--- a/aperture/src/focus_pipeline.rs
++++ b/aperture/src/focus_pipeline.rs
+@@ -111,6 +111,19 @@ pub(crate) fn steps(
+         input: sensor.rect()?,
+         output: frame(&previous),
+     }];
++    let native = bin
++        .by_name("aperture-native-source")?
++        .downcast::<crate::native_zoom_source::NativeZoomSource>()
++        .ok()?;
++    let gpu = native.has_gpu();
++    if gpu {
++        let (step, input, output) = native.gpu_geometry()?;
++        if !same_shape(&previous, &input) {
++            return None;
++        }
++        result.push(step);
++        previous = output;
++    }
+     for (name, is_crop) in [
+         ("aperture-native-zoom", true),
+         ("aperture-preview-scale", false),
+@@ -118,7 +131,10 @@ pub(crate) fn steps(
+         ("zoom-videocrop", true),
+         ("zoom-videoscale", false),
+         ("vfbin-videoscale", false),
+-    ] {
++    ]
++    .into_iter()
++    .skip(if gpu { 2 } else { 0 })
++    {
+         let element = bin.by_name(name)?;
+         let factory = element.factory()?;
+         if factory.name() != if is_crop { "videocrop" } else { "videoscale" } {
+diff --git a/aperture/src/gpu_crop.glsl b/aperture/src/gpu_crop.glsl
+new file mode 100644
+index 0000000..7f37145
+--- /dev/null
++++ b/aperture/src/gpu_crop.glsl
+@@ -0,0 +1,15 @@
++#ifdef GL_ES
++precision highp float;
++#endif
++uniform sampler2D tex;
++uniform float source_x, source_y, source_w, source_h;
++uniform float target_x, target_y, target_w, target_h;
++varying vec2 v_texcoord;
++
++void main() {
++    vec2 position = (v_texcoord - vec2(target_x, target_y)) / vec2(target_w, target_h);
++    if (any(lessThan(position, vec2(0.0))) || any(greaterThanEqual(position, vec2(1.0))))
++        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
++    else
++        gl_FragColor = texture2D(tex, vec2(source_x, source_y) + position * vec2(source_w, source_h));
++}
+diff --git a/aperture/src/gpu_crop.rs b/aperture/src/gpu_crop.rs
+new file mode 100644
+index 0000000..46de694
+--- /dev/null
++++ b/aperture/src/gpu_crop.rs
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Source-resolution crop and negotiated resize in one GPU pass.
++//! The linear allocation adapter requires the GL output synchronization fix.
++
++use std::sync::Mutex;
++
++use gst::prelude::*;
++use gst_video::VideoInfo;
++use gtk::glib;
++
++use crate::focus_geometry::{Rect, Step};
++
++#[derive(Clone, Debug)]
++struct Geometry {
++    input: VideoInfo,
++    output: VideoInfo,
++    step: Step,
++}
++
++#[derive(Debug)]
++pub(crate) struct GpuCrop {
++    pub bin: gst::Bin,
++    pub shader: gst::Element,
++    geometry: Mutex<Option<Geometry>>,
++    elements: Vec<gst::Element>,
++}
++
++fn info(element: &gst::Element, pad: &str) -> Option<VideoInfo> {
++    let caps = element.static_pad(pad)?.current_caps()?;
++    VideoInfo::from_caps(&caps).ok()
++}
++
++fn same_shape(a: &VideoInfo, b: &VideoInfo) -> bool {
++    a.width() == b.width() && a.height() == b.height() && a.par() == b.par()
++}
++
++impl GpuCrop {
++    pub fn new(render_node: &str) -> Result<Self, glib::BoolError> {
++        let bin = gst::Bin::builder().name("aperture-gpu-source").build();
++        // A source that omits PAR must not fixate the shader's unrestricted
++        // fraction range to 1 / i32::MAX. Prefer square pixels, retaining a
++        // second alternative for sources with an explicit non-square PAR.
++        let input_caps = gst::ElementFactory::make("capsfilter")
++            .name("aperture-gpu-input")
++            .property(
++                "caps",
++                "video/x-raw(ANY),pixel-aspect-ratio=1/1; \
++                 video/x-raw(ANY),pixel-aspect-ratio=[1/2147483647,2147483647/1]"
++                    .parse::<gst::Caps>()
++                    .unwrap(),
++            )
++            .build()?;
++        let upload = gst::ElementFactory::make("glupload").build()?;
++        let color = gst::ElementFactory::make("glcolorconvert").build()?;
++        let shader = gst::ElementFactory::make("glshader")
++            .name("aperture-gpu-zoom")
++            .property("fragment", include_str!("gpu_crop.glsl"))
++            .build()?;
++        let gl_caps = gst::ElementFactory::make("capsfilter")
++            .property(
++                "caps",
++                "video/x-raw(memory:GLMemory),format=RGBA,pixel-aspect-ratio=1/1"
++                    .parse::<gst::Caps>()
++                    .unwrap(),
++            )
++            .build()?;
++        let download = gst::ElementFactory::make("gldownload").build()?;
++        let linear = gst::ElementFactory::make("aperturelinear")
++            .property("render-node", render_node)
++            // Keep the MSM cache-mode experiment opt-in until its capture
++            // transitions and live recording have been checked on the device.
++            .property(
++                "cpu-cached",
++                std::env::var_os("APERTURE_GL_CPU_CACHED").is_some(),
++            )
++            .build()?;
++        // Camerabin changes still-capture size synchronously. An extra queue
++        // here can deliver old-size frames after downstream caps have changed.
++        // Keep this chain synchronous; capture and preview own their queues.
++        let gpu_yuv = std::env::var_os("APERTURE_GL_YUV").is_some();
++        let mut elements = vec![input_caps, upload, color, shader.clone(), gl_caps];
++        if gpu_yuv {
++            // Select one explicit planar layout before download negotiation.
++            // I420 reaches capture without a full-frame CPU color conversion;
++            // the preview branch can negotiate its own display format.
++            elements.push(gst::ElementFactory::make("glcolorconvert").build()?);
++            elements.push(
++                gst::ElementFactory::make("capsfilter")
++                    .property(
++                        "caps",
++                        "video/x-raw(memory:GLMemory),format=I420,colorimetry=bt709"
++                            .parse::<gst::Caps>()
++                            .unwrap(),
++                    )
++                    .build()?,
++            );
++        }
++        elements.extend([download, linear]);
++        if !gpu_yuv {
++            // Preserve the existing RGBA path and downstream format selection.
++            elements.push(gst::ElementFactory::make("videoconvert").build()?);
++        }
++        bin.add_many(elements.iter())?;
++        bin.add_pad(&gst::GhostPad::with_target(
++            &elements.first().unwrap().static_pad("sink").unwrap(),
++        )?)?;
++        bin.add_pad(&gst::GhostPad::with_target(
++            &elements.last().unwrap().static_pad("src").unwrap(),
++        )?)?;
++        Ok(Self {
++            bin,
++            shader,
++            geometry: Mutex::new(None),
++            elements,
++        })
++    }
++
++    pub fn link(&self) -> Result<(), glib::BoolError> {
++        // Connect the input before linking the processing chain so forward
++        // queries can include the source's formats. Backward queries also
++        // require context-free linear DMA caps support in gldownload.
++        gst::Element::link_many(self.elements.iter())
++    }
++
++    pub fn clear(&self) {
++        self.geometry.lock().unwrap().take();
++    }
++
++    pub fn update(&self, zoom: f32) {
++        let Some(input) = info(&self.shader, "sink") else {
++            self.clear();
++            return;
++        };
++        let Some(output) = info(&self.shader, "src") else {
++            self.clear();
++            return;
++        };
++        let Some(geometry) = Geometry::new(input, output, zoom) else {
++            self.clear();
++            return;
++        };
++        let uniforms = geometry.uniforms();
++        self.shader.set_property("uniforms", uniforms);
++        *self.geometry.lock().unwrap() = Some(geometry);
++    }
++
++    pub fn applied_geometry(&self) -> Option<(Step, VideoInfo, VideoInfo)> {
++        let geometry = self.geometry.lock().unwrap().clone()?;
++        if !same_shape(&geometry.input, &info(&self.shader, "sink")?)
++            || !same_shape(&geometry.output, &info(&self.shader, "src")?)
++        {
++            return None;
++        }
++        Some((geometry.step, geometry.input, geometry.output))
++    }
++}
++
++impl Geometry {
++    fn new(input: VideoInfo, output: VideoInfo, zoom: f32) -> Option<Self> {
++        if !zoom.is_finite()
++            || !(1.0..=10.0).contains(&zoom)
++            || input.width() == 0
++            || input.height() == 0
++            || output.width() == 0
++            || output.height() == 0
++        {
++            return None;
++        }
++        let margin =
++            |size: u32| ((f64::from(size) - f64::from(size) / f64::from(zoom)) / 2.) as u32 & !1;
++        let left = margin(input.width());
++        let top = margin(input.height());
++        let width = input.width() - left * 2;
++        let height = input.height() - top * 2;
++        let numerator = u128::from(width)
++            * u128::try_from(input.par().numer()).ok()?
++            * u128::try_from(output.par().denom()).ok()?;
++        let denominator = u128::from(height)
++            * u128::try_from(input.par().denom()).ok()?
++            * u128::try_from(output.par().numer()).ok()?;
++        if numerator == 0 || denominator == 0 {
++            return None;
++        }
++        let mut target_width = output.width();
++        let target_height = u128::from(target_width) * denominator / numerator;
++        let target_height = if target_height <= u128::from(output.height()) {
++            u32::try_from(target_height).ok()?
++        } else {
++            target_width =
++                u32::try_from(u128::from(output.height()) * numerator / denominator).ok()?;
++            output.height()
++        };
++        if target_width == 0 || target_height == 0 {
++            return None;
++        }
++        let step = Step {
++            input: Rect {
++                x: f64::from(left),
++                y: f64::from(top),
++                width: f64::from(width),
++                height: f64::from(height),
++            },
++            output: Rect {
++                x: f64::from((output.width() - target_width) / 2),
++                y: f64::from((output.height() - target_height) / 2),
++                width: f64::from(target_width),
++                height: f64::from(target_height),
++            },
++        };
++        Some(Self {
++            input,
++            output,
++            step,
++        })
++    }
++
++    fn uniforms(&self) -> gst::Structure {
++        let source = self.step.input;
++        let target = self.step.output;
++        gst::Structure::builder("uniforms")
++            .field(
++                "source_x",
++                (source.x / f64::from(self.input.width())) as f32,
++            )
++            .field(
++                "source_y",
++                (source.y / f64::from(self.input.height())) as f32,
++            )
++            .field(
++                "source_w",
++                (source.width / f64::from(self.input.width())) as f32,
++            )
++            .field(
++                "source_h",
++                (source.height / f64::from(self.input.height())) as f32,
++            )
++            .field(
++                "target_x",
++                (target.x / f64::from(self.output.width())) as f32,
++            )
++            .field(
++                "target_y",
++                (target.y / f64::from(self.output.height())) as f32,
++            )
++            .field(
++                "target_w",
++                (target.width / f64::from(self.output.width())) as f32,
++            )
++            .field(
++                "target_h",
++                (target.height / f64::from(self.output.height())) as f32,
++            )
++            .build()
++    }
++}
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 4ddc9f1..433756e 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -26,6 +26,7 @@ mod error;
+ mod focus;
+ mod focus_geometry;
+ mod focus_pipeline;
++mod gpu_crop;
+ mod native_zoom_source;
+ mod orientation;
+ mod pipeline_tee;
+diff --git a/aperture/src/native_zoom_source.rs b/aperture/src/native_zoom_source.rs
+index 2e2dd68..40272bc 100644
+--- a/aperture/src/native_zoom_source.rs
++++ b/aperture/src/native_zoom_source.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::sync::{LazyLock, Mutex, OnceLock};
+ 
++use crate::gpu_crop::GpuCrop;
+ use gst::prelude::*;
+ use gst::subclass::prelude::*;
+ use gtk::glib;
+@@ -16,6 +17,7 @@ mod imp {
+         zoom: Mutex<f32>,
+         last_pts: Mutex<Option<gst::ClockTime>>,
+         pub crop: OnceLock<gst::Element>,
++        pub(super) gpu: OnceLock<GpuCrop>,
+     }
+ 
+     impl Default for NativeZoomSource {
+@@ -24,6 +26,7 @@ mod imp {
+                 zoom: Mutex::new(1.0),
+                 last_pts: Mutex::new(None),
+                 crop: OnceLock::new(),
++                gpu: OnceLock::new(),
+             }
+         }
+     }
+@@ -83,6 +86,9 @@ mod imp {
+             let result = self.parent_change_state(transition)?;
+             if transition == gst::StateChange::PausedToReady {
+                 self.reset_timestamps();
++                if let Some(gpu) = self.gpu.get() {
++                    gpu.clear();
++                }
+                 // A subsequent input can be smaller than the previous crop.
+                 // Start negotiation uncropped, then restore zoom from new caps.
+                 if let Some(crop) = self.crop.get() {
+@@ -122,6 +128,10 @@ mod imp {
+         }
+ 
+         pub fn update_crop(&self) {
++            if let Some(gpu) = self.gpu.get() {
++                gpu.update(*self.zoom.lock().unwrap());
++                return;
++            }
+             let Some(crop) = self.crop.get() else {
+                 return;
+             };
+@@ -156,11 +166,45 @@ glib::wrapper! {
+ 
+ impl NativeZoomSource {
+     pub fn new() -> Self {
+-        glib::Object::new()
++        glib::Object::builder()
++            .property("name", "aperture-native-source")
++            .build()
++    }
++
++    pub(crate) fn has_gpu(&self) -> bool {
++        self.imp().gpu.get().is_some()
++    }
++
++    pub(crate) fn gpu_geometry(
++        &self,
++    ) -> Option<(
++        crate::focus_geometry::Step,
++        gst_video::VideoInfo,
++        gst_video::VideoInfo,
++    )> {
++        self.imp().gpu.get()?.applied_geometry()
++    }
++
++    pub(crate) fn attach_gpu(&self, gpu: GpuCrop) {
++        let shader = gpu.shader.clone();
++        self.imp().gpu.set(gpu).unwrap();
++        self.attach_controls(&shader);
++        shader.static_pad("src").unwrap().connect_notify(
++            Some("caps"),
++            glib::clone!(
++                #[weak(rename_to = source)]
++                self,
++                move |_, _| source.imp().update_crop()
++            ),
++        );
+     }
+ 
+     pub fn attach_crop(&self, crop: &gst::Element) {
+         self.imp().crop.set(crop.clone()).unwrap();
++        self.attach_controls(crop);
++    }
++
++    fn attach_controls(&self, crop: &gst::Element) {
+         let sink = crop.static_pad("sink").unwrap();
+         sink.add_probe(
+             gst::PadProbeType::BUFFER
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index a6056db..e799561 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1611,16 +1611,31 @@ impl Viewfinder {
+             // Keep the source at full field of view and resize only after the
+             // ISP. Smaller raw-source outputs can be sensor crops, not scales.
+             // This also avoids decodebin3 pinning the still capture size.
+-            let scale = gst::ElementFactory::make("videoscale")
+-                .name("aperture-preview-scale")
+-                .property("add-borders", true)
+-                .build()?;
+-            let crop = gst::ElementFactory::make("videocrop")
+-                .name("aperture-native-zoom")
+-                .build()?;
+-            bin.add_many([&crop, &scale])?;
+-            gst::Element::link_many([&capsfilter, &crop, &scale, &capsfilter_post_decode])?;
+-            zoom_source.as_ref().unwrap().attach_crop(&crop);
++            let gpu = if std::env::var_os("APERTURE_GL_CROP").is_some() {
++                let render_node = std::env::var("APERTURE_GL_RENDER_NODE")
++                    .map_err(|_| glib::bool_error!("GPU crop needs a DRM render node"))?;
++                Some(crate::gpu_crop::GpuCrop::new(&render_node)?)
++            } else {
++                None
++            };
++            if let Some(gpu) = gpu {
++                bin.add(&gpu.bin)?;
++                capsfilter.link(&gpu.bin)?;
++                gpu.link()?;
++                gpu.bin.link(&capsfilter_post_decode)?;
++                zoom_source.as_ref().unwrap().attach_gpu(gpu);
++            } else {
++                let scale = gst::ElementFactory::make("videoscale")
++                    .name("aperture-preview-scale")
++                    .property("add-borders", true)
++                    .build()?;
++                let crop = gst::ElementFactory::make("videocrop")
++                    .name("aperture-native-zoom")
++                    .build()?;
++                bin.add_many([&crop, &scale])?;
++                gst::Element::link_many([&capsfilter, &crop, &scale, &capsfilter_post_decode])?;
++                zoom_source.as_ref().unwrap().attach_crop(&crop);
++            }
+         } else {
+             let decodebin3 = gst::ElementFactory::make("decodebin3").build()?;
+             bin.add(&decodebin3)?;
+@@ -1809,6 +1824,14 @@ impl Viewfinder {
+ 
+     fn configure_photo_capture(&self, caps: Option<&gst::Caps>) {
+         let mut image_caps = gst::Caps::builder("video/x-raw");
++        if std::env::var_os("APERTURE_GL_YUV").is_some() {
++            // JPEG's YCbCr representation does not carry our BT709 matrix and
++            // limited-range video samples. Convert occasional stills to RGB
++            // before JPEG encoding, preserving the direct I420 video path.
++            image_caps = image_caps
++                .field("format", "RGB")
++                .field("colorimetry", "sRGB");
++        }
+         if let Some(size) =
+             caps.and_then(|caps| crate::utils::caps::photo_mode(caps, &self.photo_resolution()))
+         {
+@@ -2052,6 +2075,72 @@ mod tests {
+             .to_vec()
+     }
+ 
++    // Compare geometry against an independent CPU color-conversion oracle.
++    // The opt-in I420 path introduces quantization and chroma subsampling; its
++    // RGB preview cannot be compared directly with the original RGB values.
++    // Uniform 2x2 blocks model each smooth-ramp sample and the aligned 2x2
++    // checkerboard. Compare color errors separately from crop coordinates.
++    fn capture_rgb_reference(rgb: [f64; 3]) -> [f64; 3] {
++        if std::env::var_os("APERTURE_GL_YUV").is_none() {
++            return rgb;
++        }
++        use gst_video::{VideoColorimetry, VideoConverter, VideoFormat, VideoFrameRef, VideoInfo};
++        let yuv_color: VideoColorimetry = "bt709".parse().unwrap();
++        let input = VideoInfo::builder(VideoFormat::Rgb, 2, 2)
++            .colorimetry(&"sRGB".parse().unwrap())
++            .build()
++            .unwrap();
++        let yuv = VideoInfo::builder(VideoFormat::I420, 2, 2)
++            .colorimetry(&yuv_color)
++            .build()
++            .unwrap();
++        let output = VideoInfo::builder(VideoFormat::Rgb, 2, 2)
++            .colorimetry(&VideoColorimetry::new(
++                gst_video::VideoColorRange::Range0_255,
++                gst_video::VideoColorMatrix::Rgb,
++                yuv_color.transfer(),
++                yuv_color.primaries(),
++            ))
++            .build()
++            .unwrap();
++        let mut buffer = gst::Buffer::with_size(input.size()).unwrap();
++        {
++            let mut map = buffer.get_mut().unwrap().map_writable().unwrap();
++            let pixel = rgb.map(|value| value.round().clamp(0.0, 255.0) as u8);
++            for row in map.chunks_exact_mut(input.stride()[0] as usize) {
++                row[..3].copy_from_slice(&pixel);
++                row[3..6].copy_from_slice(&pixel);
++            }
++        }
++        for (from, to) in [(&input, &yuv), (&yuv, &output)] {
++            let mut converted = gst::Buffer::with_size(to.size()).unwrap();
++            {
++                let source = VideoFrameRef::from_buffer_ref_readable(&buffer, from).unwrap();
++                let mut target =
++                    VideoFrameRef::from_buffer_ref_writable(converted.get_mut().unwrap(), to)
++                        .unwrap();
++                VideoConverter::new(from, to, None)
++                    .unwrap()
++                    .frame_ref(&source, &mut target);
++            }
++            buffer = converted;
++        }
++        let map = buffer.map_readable().unwrap();
++        [f64::from(map[0]), f64::from(map[1]), f64::from(map[2])]
++    }
++
++    fn capture_rgb_matches(actual: f64, reference: f64, channel: usize) -> bool {
++        let error = (actual - reference).abs();
++        if std::env::var_os("APERTURE_GL_YUV").is_none() {
++            return error < 3.0;
++        }
++        // The independent planar oracle bounds GPU-versus-CPU error at two
++        // 8-bit Y/U/V levels. Inverse limited-range BT709 amplifies this to
++        // ceil(2 * (1.164 + 1.793)) = 6 for R, 4 for G, and 7 for B.
++        // Do not apply the original RGB-only threshold after two conversions.
++        error <= [6.0, 4.0, 7.0][channel]
++    }
++
+     fn wait_for(bin: &gst::Element, name: &str) {
+         let deadline = Instant::now() + Duration::from_secs(15);
+         let bus = bin.bus().unwrap();
+@@ -2204,11 +2293,15 @@ mod tests {
+                         .unwrap();
+                     let native_x = f64::from(region.x - 8) + f64::from(region.width) / 2.0;
+                     let native_y = f64::from(region.y - 4) + f64::from(region.height) / 2.0;
+-                    let expected = [native_x * 255.0 / 800.0, native_y * 255.0 / 600.0];
++                    let expected = capture_rgb_reference([
++                        native_x * 255.0 / 800.0,
++                        native_y * 255.0 / 600.0,
++                        199.0,
++                    ]);
+                     for channel in 0..2 {
+                         let actual = f64::from(output[(y * 400 + x) * 3 + channel]);
+                         assert!(
+-                            (actual - expected[channel]).abs() < 3.0,
++                            capture_rgb_matches(actual, expected[channel], channel),
+                             "zoom {zoom}, pixel ({x}, {y}), channel {channel}: {actual}, expected {} for {region:?}",
+                             expected[channel]
+                         );
+@@ -2330,23 +2423,37 @@ mod tests {
+         let resized = pixels(&resized);
+         assert_eq!(resized.len(), 160 * 120 * 3);
+         for (x, y) in [(40, 30), (120, 90)] {
+-            let expected = [(120 + x / 2) * 255 / 319, (90 + y / 2) * 255 / 239];
++            let expected = capture_rgb_reference([
++                ((120 + x / 2) * 255 / 319) as f64,
++                ((90 + y / 2) * 255 / 239) as f64,
++                199.0,
++            ]);
+             for channel in 0..2 {
+                 assert!(
+-                    (i32::from(resized[(y * 160 + x) * 3 + channel]) - expected[channel] as i32)
+-                        .abs()
+-                        < 3,
+-                    "Zoom was not restored after the input size changed"
++                    capture_rgb_matches(
++                        f64::from(resized[(y * 160 + x) * 3 + channel]),
++                        expected[channel],
++                        channel,
++                    ),
++                    "Zoom pixel ({x}, {y}), channel {channel}: {}, expected {} after source resize",
++                    resized[(y * 160 + x) * 3 + channel],
++                    expected[channel]
+                 );
+             }
+         }
+         assert_eq!(output.len(), 160 * 120 * 3);
++        let dark = capture_rgb_reference([32.0; 3])[0] as u8;
++        let light = capture_rgb_reference([224.0; 3])[0] as u8;
+         let mean_error = output
+             .chunks_exact(3)
+             .enumerate()
+             .map(|(index, rgb)| {
+                 let (x, y) = (240 + index % 160, 180 + index / 160);
+-                let expected = if (x / 2 + y / 2) % 2 == 0 { 32 } else { 224 };
++                let expected = if (x / 2 + y / 2) % 2 == 0 {
++                    dark
++                } else {
++                    light
++                };
+                 u64::from(rgb[0].abs_diff(expected))
+             })
+             .sum::<u64>()
+@@ -2412,6 +2519,19 @@ mod tests {
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
+         let controls = Viewfinder::new();
++        if std::env::var_os("APERTURE_GL_CROP").is_some() {
++            let source = gst::ElementFactory::make("videotestsrc").build().unwrap();
++            let (wrapper, _) = controls.create_camera_element(&source, true).unwrap();
++            assert!(
++                wrapper
++                    .property::<gst::Element>("video-source")
++                    .downcast::<gst::Bin>()
++                    .unwrap()
++                    .by_name("aperture-gpu-zoom")
++                    .is_some(),
++                "GPU source must be selected"
++            );
++        }
+         assert!(controls.find_property("video-resolution").is_some());
+         assert!(controls.find_property("video-frame-rate").is_some());
+         recording_filter_scales_and_limits_real_frames();
+@@ -2421,6 +2541,9 @@ mod tests {
+         focus_mapping_matches_rendered_pixels();
+         let view = Viewfinder::new();
+         view.imp().rotate_with_display.set(true);
++        // This fixture validates capture geometry and lifecycle. Hardware
++        // codec qualification is a separate device test.
++        view.set_enable_hw_encoding(false);
+         view.set_disable_audio_recording(true);
+         view.set_video_format(VideoFormat::Vp8Webm);
+         let source = gst::ElementFactory::make("videotestsrc")
+@@ -2448,12 +2571,13 @@ mod tests {
+                 .parse::<gst::Caps>()
+                 .unwrap(),
+         );
+-        bin.set_property(
+-            "image-capture-caps",
+-            "video/x-raw,width=640,height=480"
+-                .parse::<gst::Caps>()
+-                .unwrap(),
+-        );
++        view.configure_photo_capture(Some(&filter.property::<gst::Caps>("caps")));
++        if std::env::var_os("APERTURE_GL_YUV").is_some() {
++            let photo_caps = bin.property::<gst::Caps>("image-capture-caps");
++            let photo_caps = photo_caps.structure(0).unwrap();
++            assert_eq!(photo_caps.get::<&str>("format").unwrap(), "RGB");
++            assert_eq!(photo_caps.get::<&str>("colorimetry").unwrap(), "sRGB");
++        }
+         bin.set_property(
+             "video-capture-caps",
+             "video/x-raw,width=320,height=240"
+@@ -2463,6 +2587,34 @@ mod tests {
+         bin.set_state(gst::State::Playing).unwrap();
+         let original = pixels(&sample(&sink));
+         assert_eq!(original.len(), 320 * 240 * 3);
++        let check_gpu_yuv = || {
++            if std::env::var_os("APERTURE_GL_YUV").is_none() {
++                return;
++            }
++            let raw_source = wrapper
++                .property::<gst::Element>("video-source")
++                .downcast::<gst::Bin>()
++                .unwrap();
++            let adapter = raw_source
++                .iterate_recurse()
++                .into_iter()
++                .map(Result::unwrap)
++                .find(|element| {
++                    element
++                        .factory()
++                        .is_some_and(|factory| factory.name() == "aperturelinear")
++                })
++                .expect("GPU allocation adapter must be present");
++            for element in [adapter, raw_source.upcast::<gst::Element>()] {
++                let caps = element.static_pad("src").unwrap().current_caps().unwrap();
++                let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
++                if info.format() != gst_video::VideoFormat::I420 {
++                    bin.set_state(gst::State::Null).unwrap();
++                    panic!("GPU YUV must reach the capture source without CPU conversion: {caps}");
++                }
++            }
++        };
++        check_gpu_yuv();
+         // Releasing a background camera must survive queued start requests.
+         view.start_stream();
+         view.set_property("stream-paused", true);
+@@ -2493,9 +2645,19 @@ mod tests {
+                 .push_event(gst::event::Tag::new(tags))
+         );
+         let context = glib::MainContext::default();
+-        while context.pending() {
+-            context.iteration(false);
++        let expected_orientation = Some(Orientation::parse("rotate-270").unwrap());
++        let deadline = Instant::now() + Duration::from_secs(2);
++        // A processing queue delivers the tag asynchronously. Wait for its
++        // observation before asserting the compositor-facing transformation.
++        while view.imp().input_orientation.get() != expected_orientation
++            && Instant::now() < deadline
++        {
++            while context.pending() {
++                context.iteration(false);
++            }
++            std::thread::sleep(Duration::from_millis(5));
+         }
++        assert_eq!(view.imp().input_orientation.get(), expected_orientation);
+         let paintable = view
+             .imp()
+             .sink_paintable
+@@ -2548,10 +2710,15 @@ mod tests {
+         bin.set_state(gst::State::Paused).unwrap();
+         assert!(bin.state(Some(gst::ClockTime::from_seconds(5))).0.is_ok());
+         let native = wrapper.property::<gst::Element>("video-source");
++        let scale_name = if std::env::var_os("APERTURE_GL_CROP").is_some() {
++            "aperture-gpu-zoom"
++        } else {
++            "aperture-preview-scale"
++        };
+         let scale = native
+             .downcast_ref::<gst::Bin>()
+             .unwrap()
+-            .by_name("aperture-preview-scale")
++            .by_name(scale_name)
+             .unwrap();
+         let scale_pad = scale.static_pad("src").unwrap();
+         let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+@@ -2814,6 +2981,7 @@ mod tests {
+                 sample(&sink);
+             }
+         }
++        check_gpu_yuv();
+         view.set_video_resolution("640x480");
+         view.set_video_frame_rate(30);
+         assert_eq!(bin.property::<gst::Caps>("video-capture-caps"), selected);
+@@ -2827,6 +2995,26 @@ mod tests {
+         assert_eq!((streams[0].width(), streams[0].height()), (320, 240));
+         assert_eq!(streams[0].par(), gst::Fraction::new(1, 1));
+         assert_eq!(streams[0].framerate(), gst::Fraction::new(15, 1));
++        for path in [&mp4, &selected_file] {
++            let decode = gst::parse::launch(&format!(
++                "filesrc location={} ! qtdemux ! h264parse ! openh264dec ! fakesink sync=false",
++                path.display()
++            ))
++            .unwrap()
++            .downcast::<gst::Pipeline>()
++            .unwrap();
++            decode.set_state(gst::State::Playing).unwrap();
++            let message = decode.bus().unwrap().timed_pop_filtered(
++                gst::ClockTime::from_seconds(10),
++                &[gst::MessageType::Eos, gst::MessageType::Error],
++            );
++            decode.set_state(gst::State::Null).unwrap();
++            let message = message.expect("Saved H.264 stream did not finish decoding");
++            assert!(
++                matches!(message.view(), gst::MessageView::Eos(_)),
++                "Saved H.264 stream failed to decode: {message:?}"
++            );
++        }
+         std::fs::remove_file(selected_file).unwrap();
+         std::fs::remove_file(mp4).unwrap();
+         std::fs::remove_file(photo).unwrap();

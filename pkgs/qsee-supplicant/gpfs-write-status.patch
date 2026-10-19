@@ -1,0 +1,50 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] gpfs: report write status without private data
+
+A trusted app can reject a write after the listener created a file. Report
+the requested and returned byte counts and status so that protocol failures
+can be distinguished from partial or rejected filesystem operations. Do
+not log paths, data, authentication tokens or template contents.
+
+--- a/src/gpfs.c
++++ b/src/gpfs.c
+@@ -123,7 +123,7 @@
+ 	response->count = count;
+ }
+ 
+-int qs_gpfs_dispatch(struct qs_store *store, void *buffer, size_t size)
++static int gpfs_dispatch(struct qs_store *store, void *buffer, size_t size)
+ {
+ 	struct qs_gpfs_path_request *path_request = buffer;
+ 	struct qs_gpfs_read_request *read_request = buffer;
+@@ -241,3 +241,30 @@
+ 	gp_reply(buffer, command, saved, saved ? 0 : length);
+ 	return 0;
+ }
++
++/* Report write outcomes without logging paths or private file contents. */
++int qs_gpfs_dispatch(struct qs_store *store, void *buffer, size_t size)
++{
++	const struct qs_gpfs_write_request *request = buffer;
++	const struct qs_gpfs_io_response *response = buffer;
++	uint32_t command = 0, requested = 0;
++	int32_t offset = 0;
++	bool write_request = false;
++	int rc;
++
++	if (buffer && size >= offsetof(struct qs_gpfs_write_request, data)) {
++		command = request->command;
++		write_request = command <= QS_GPFS_PERSIST_WRITE && command % 4 == 1;
++		if (write_request) {
++			requested = request->count;
++			offset = request->offset;
++		}
++	}
++	rc = gpfs_dispatch(store, buffer, size);
++	if (write_request)
++		fprintf(stderr,
++			"event=gpfs_write command=%u offset=%d requested=%u result=%d error=%d transferred=%u\n",
++			command, offset, requested, rc,
++			rc ? 0 : response->error, rc ? 0 : response->count);
++	return rc;
++}

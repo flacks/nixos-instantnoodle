@@ -1,0 +1,33 @@
+--- a/src/cui-call-display.c
++++ b/src/cui-call-display.c
+@@ -178,7 +178,15 @@
+   elapsed = cui_call_get_active_time (self->call);
+   duration = cui_call_format_duration (elapsed);
+ 
+-  gtk_label_set_label (self->status, duration);
++  if (cui_call_get_state (self->call) == CUI_CALL_STATE_HELD) {
++    g_autofree char *held_duration = NULL;
++
++    /* Translators: %s is the elapsed call duration, e.g. 01:23. */
++    held_duration = g_strdup_printf (_("Call held · %s"), duration);
++    gtk_label_set_label (self->status, held_duration);
++  } else {
++    gtk_label_set_label (self->status, duration);
++  }
+ }
+ 
+ 
+@@ -264,12 +272,12 @@
+   switch (state)
+   {
+   case CUI_CALL_STATE_ACTIVE:
++  case CUI_CALL_STATE_HELD:
+     set_pretty_time (self);
+     break;
+ 
+   case CUI_CALL_STATE_INCOMING:
+   case CUI_CALL_STATE_CALLING:
+-  case CUI_CALL_STATE_HELD:
+   case CUI_CALL_STATE_DISCONNECTED:
+     gtk_label_set_label (self->status, cui_call_state_to_string (state));
+     break;

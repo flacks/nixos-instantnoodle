@@ -1,0 +1,317 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] screensaver: give the locked display independent dim and blank delays
+
+Follow compositor input idle, independently of session auto-suspend. Retire
+private watches on unlock, blank, calls and modal authentication; keep dim
+ownership separate from GSD so repeated requests cannot lose brightness.
+
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -10,4 +10,6 @@
+ 
+ #include "screen-saver-manager.h"
++#include "brightness-manager.h"
++#include "calls-manager.h"
+ #include "session-presence.h"
+ #include "shell-priv.h"
+@@ -99,4 +101,9 @@
+ 
+   GCancellable          *cancel;
++
++  GSettings *lockscreen_settings;
++  PhoshBrightnessManager *brightness_manager;
++  struct ext_idle_notification_v1 *lockscreen_dim;
++  struct ext_idle_notification_v1 *lockscreen_blank;
+ } PhoshScreenSaverManager;
+ 
+@@ -110,4 +117,6 @@
+                            phosh_screen_saver_manager_screen_saver_iface_init));
+ 
++static void lockscreen_idle_configure (PhoshScreenSaverManager *self);
++
+ 
+ static void
+@@ -178,4 +187,94 @@
+      case that fails on the compositor side - we don't want to miss the screen lock */
+   arm_lock_delay_timer (self, active, lock);
++}
++
++
++static gboolean
++lockscreen_idle_enabled (PhoshScreenSaverManager *self)
++{
++  PhoshShell *shell = phosh_shell_get_default ();
++  PhoshCallsManager *calls = phosh_shell_get_calls_manager (shell);
++
++  return !self->active &&
++    phosh_lockscreen_manager_get_locked (self->lockscreen_manager) &&
++    g_list_model_get_n_items (G_LIST_MODEL (calls)) == 0 &&
++    /* Modal prompts and optical authentication own the display while busy.
++     * Ignore the ordinary navigation/lock state bits, including blanking.
++     */
++    !(phosh_shell_get_state (shell) & ~(PHOSH_STATE_LOCKED | PHOSH_STATE_BLANKED |
++                                      PHOSH_STATE_SETTINGS | PHOSH_STATE_OVERVIEW));
++}
++
++
++static void
++lockscreen_idle_clear (PhoshScreenSaverManager *self)
++{
++  g_clear_pointer (&self->lockscreen_dim, ext_idle_notification_v1_destroy);
++  g_clear_pointer (&self->lockscreen_blank, ext_idle_notification_v1_destroy);
++  if (self->brightness_manager)
++    phosh_brightness_manager_set_lockscreen_dimmed (self->brightness_manager, FALSE);
++}
++
++
++static void
++on_lockscreen_idle (void *data, struct ext_idle_notification_v1 *notification)
++{
++  PhoshScreenSaverManager *self = data;
++
++  if (!lockscreen_idle_enabled (self))
++    return;
++
++  if (notification == self->lockscreen_dim)
++    phosh_brightness_manager_set_lockscreen_dimmed (
++      self->brightness_manager, TRUE);
++  else if (notification == self->lockscreen_blank)
++    screen_saver_set_active (self, TRUE, FALSE);
++}
++
++
++static void
++on_lockscreen_activity (void *data, struct ext_idle_notification_v1 *notification)
++{
++  PhoshScreenSaverManager *self = data;
++
++  if (notification != self->lockscreen_dim && notification != self->lockscreen_blank)
++    return;
++
++  phosh_brightness_manager_set_lockscreen_dimmed (
++    self->brightness_manager, FALSE);
++}
++
++
++static const struct ext_idle_notification_v1_listener lockscreen_idle_listener = {
++  .idled = on_lockscreen_idle,
++  .resumed = on_lockscreen_activity,
++};
++
++
++static void
++lockscreen_idle_configure (PhoshScreenSaverManager *self)
++{
++  PhoshWayland *wl = phosh_wayland_get_default ();
++  struct ext_idle_notifier_v1 *notifier = phosh_wayland_get_ext_idle_notifier_v1 (wl);
++  guint timeout = g_settings_get_uint (self->lockscreen_settings, "idle-timeout");
++  guint dim_timeout = g_settings_get_uint (self->lockscreen_settings, "dim-timeout");
++
++  lockscreen_idle_clear (self);
++  if ((!timeout && !dim_timeout) || !self->primary_monitor || !lockscreen_idle_enabled (self))
++    return;
++
++  /* These compositor watches reset on real input, including keypad touches.
++   * Creating them on wake starts a fresh interval even after a long dark idle.
++   */
++  if (dim_timeout && (!timeout || dim_timeout < timeout)) {
++    self->lockscreen_dim = ext_idle_notifier_v1_get_idle_notification (
++      notifier, dim_timeout * 1000, phosh_wayland_get_wl_seat (wl));
++    ext_idle_notification_v1_add_listener (self->lockscreen_dim, &lockscreen_idle_listener, self);
++  }
++  if (timeout) {
++    self->lockscreen_blank = ext_idle_notifier_v1_get_idle_notification (
++      notifier, timeout * 1000, phosh_wayland_get_wl_seat (wl));
++    ext_idle_notification_v1_add_listener (self->lockscreen_blank, &lockscreen_idle_listener, self);
++  }
+ }
+ 
+@@ -412,4 +511,6 @@
+   g_return_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self));
+ 
++  lockscreen_idle_configure (self);
++
+   skeleton = G_DBUS_INTERFACE_SKELETON (self);
+ 
+@@ -490,4 +591,6 @@
+   g_return_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self));
+ 
++  lockscreen_idle_configure (self);
++
+   skeleton = G_DBUS_INTERFACE_SKELETON (self);
+   g_debug ("Signaling WakeUpScreen");
+@@ -546,4 +649,5 @@
+ 
+   locked = phosh_lockscreen_manager_get_locked (self->lockscreen_manager);
++  lockscreen_idle_configure (self);
+   if (self->logind_session_proxy) {
+     phosh_dbus_login_session_call_set_locked_hint (self->logind_session_proxy,
+@@ -672,4 +776,7 @@
+ 
+   unarm_lock_delay_timer (self, "dispose");
++  lockscreen_idle_clear (self);
++  g_clear_object (&self->lockscreen_settings);
++  g_clear_object (&self->brightness_manager);
+   g_clear_handle_id (&self->idle_id, g_source_remove);
+   g_clear_handle_id (&self->dbus_name_id, g_bus_unown_name);
+@@ -882,4 +989,5 @@
+ 
+   g_set_object (&self->primary_monitor, phosh_shell_get_primary_monitor (shell));
++  lockscreen_idle_configure (self);
+ 
+   if (self->primary_monitor == NULL) {
+@@ -957,4 +1065,17 @@
+   g_settings_bind (self->settings, "lock-enabled", self, "lock-enabled", G_SETTINGS_BIND_GET);
+   g_settings_bind (self->settings, "lock-delay", self, "lock-delay", G_SETTINGS_BIND_GET);
++
++  self->lockscreen_settings = g_settings_new ("mobi.phosh.shell.lockscreen");
++  self->brightness_manager = g_object_ref (
++    phosh_shell_get_brightness_manager (phosh_shell_get_default ()));
++  g_signal_connect_object (self->lockscreen_settings, "changed::idle-timeout",
++                           G_CALLBACK (lockscreen_idle_configure), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (self->lockscreen_settings, "changed::dim-timeout",
++                           G_CALLBACK (lockscreen_idle_configure), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (phosh_shell_get_calls_manager (phosh_shell_get_default ()),
++                           "items-changed", G_CALLBACK (lockscreen_idle_configure),
++                           self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (phosh_shell_get_default (), "notify::shell-state",
++                           G_CALLBACK (lockscreen_idle_configure), self, G_CONNECT_SWAPPED);
+ 
+   add_keybindings (self);
+--- a/src/brightness-manager.c
++++ b/src/brightness-manager.c
+@@ -66,4 +66,5 @@
+   GSettings      *settings_brightness;
+   gboolean        dimmed;
++  gboolean        lockscreen_dimmed;
+   struct {
+     gboolean enabled;
+@@ -117,5 +118,5 @@
+   next = self->transition.start + (self->transition.target - self->transition.start) * smooth;
+ 
+-  if (!self->auto_brightness.enabled) {
++  if (!self->auto_brightness.enabled || self->dimmed || self->lockscreen_dimmed) {
+     g_debug ("Brightness transition aborted");
+     goto end;
+@@ -151,4 +152,7 @@
+ 
+   g_clear_handle_id (&self->transition.id, g_source_remove);
++
++  if (self->dimmed || self->lockscreen_dimmed)
++    return;
+ 
+   self->transition.target = target;
+@@ -389,23 +393,15 @@
+ 
+ 
+-static gboolean
+-phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
+-                                             GDBusMethodInvocation *invocation,
+-                                             gboolean               arg_enable)
+-{
+-  PhoshBrightnessManager *self = PHOSH_BRIGHTNESS_MANAGER (object);
++static void
++set_dimming (PhoshBrightnessManager *self, gboolean enable)
++{
+   double target;
+ 
+-  g_debug ("Dimming: %s", arg_enable ? "enabled" : "disabled");
+-
+-  if (!self->backlight) {
+-    g_dbus_method_invocation_return_error (invocation,
+-                                           G_DBUS_ERROR,
+-                                           G_DBUS_ERROR_FILE_NOT_FOUND,
+-                                           "No backlight");
+-    return TRUE;
+-  }
+-
+-  if (arg_enable) {
++  if (!self->backlight)
++    return;
++
++  g_clear_handle_id (&self->transition.id, g_source_remove);
++
++  if (enable) {
+     double current = phosh_backlight_get_relative (self->backlight);
+ 
+@@ -427,5 +423,40 @@
+     phosh_backlight_set_relative (self->backlight, target);
+ 
+- done:
++  if (!enable && self->auto_brightness.enabled)
++    on_auto_brightness_changed (self);
++
++ done:;
++}
++
++
++void
++phosh_brightness_manager_set_lockscreen_dimmed (PhoshBrightnessManager *self, gboolean dimmed)
++{
++  gboolean was_dimmed = self->dimmed || self->lockscreen_dimmed;
++
++  self->lockscreen_dimmed = dimmed;
++  if (was_dimmed != (self->dimmed || self->lockscreen_dimmed))
++    set_dimming (self, !was_dimmed);
++}
++
++
++static gboolean
++phosh_brightness_manager_handle_set_dimming (PhoshDBusBrightness   *object,
++                                             GDBusMethodInvocation *invocation,
++                                             gboolean               arg_enable)
++{
++  PhoshBrightnessManager *self = PHOSH_BRIGHTNESS_MANAGER (object);
++  gboolean was_dimmed = self->dimmed || self->lockscreen_dimmed;
++
++  if (!self->backlight) {
++    g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
++                                           G_DBUS_ERROR_FILE_NOT_FOUND, "No backlight");
++    return TRUE;
++  }
++
++  self->dimmed = arg_enable;
++  if (was_dimmed != (self->dimmed || self->lockscreen_dimmed))
++    set_dimming (self, !was_dimmed);
++
+   phosh_dbus_brightness_complete_set_dimming (object, invocation);
+   return TRUE;
+--- a/src/brightness-manager.h
++++ b/src/brightness-manager.h
+@@ -19,4 +19,6 @@
+ 
+ PhoshBrightnessManager *phosh_brightness_manager_new (void);
++void                    phosh_brightness_manager_set_lockscreen_dimmed (PhoshBrightnessManager *self,
++                                                                        gboolean dimmed);
+ GtkAdjustment *         phosh_brightness_manager_get_adjustment (PhoshBrightnessManager *self);
+ gboolean                phosh_brightness_manager_get_auto_brightness_enabled (PhoshBrightnessManager *self);
+--- a/data/mobi.phosh.shell.gschema.xml
++++ b/data/mobi.phosh.shell.gschema.xml
+@@ -1,3 +1,27 @@
+ <schemalist>
++
++  <schema id="mobi.phosh.shell.lockscreen" path="/mobi/phosh/shell/lockscreen/">
++    <key name="idle-timeout" type="u">
++      <default>0</default>
++      <range min="0" max="3600"/>
++      <summary>Idle timeout while the screen is locked</summary>
++      <description>
++        Blank the locked display after this many seconds without input.
++        Calls and authentication retain their own display policy.
++        Zero uses the ordinary session screen-off policy.
++      </description>
++    </key>
++    <key name="dim-timeout" type="u">
++      <default>0</default>
++      <range min="0" max="3600"/>
++      <summary>Dimming timeout while the screen is locked</summary>
++      <description>
++        Dim the locked display after this many seconds without input.
++        Zero disables this dimming policy. When a lock-screen screen-off timeout
++        is set, dimming is skipped unless its timeout is shorter.
++        Calls and authentication retain their own display policy.
++      </description>
++    </key>
++  </schema>
+ 
+   <schema id="mobi.phosh.shell.cell-broadcast" path="/mobi/phosh/shell/cell-broadcast/">

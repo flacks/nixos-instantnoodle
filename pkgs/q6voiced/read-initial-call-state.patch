@@ -1,0 +1,92 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Read the initial state of newly published ModemManager calls
+
+ModemManager sets incoming ringing before exporting the call object, so
+StateChanged alone only starts audio after answering. Read State when
+CallAdded announces the fully initialized object. Query only this property,
+with a bounded timeout, and leave audio untouched on a removed call or
+malformed reply. Subsequent state transitions retain the existing lifecycle.
+
+---
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -6,6 +6,7 @@
+ #include <alsa/asoundlib.h>
+ 
+ struct q6voiced {
++	DBusConnection *conn;
+ 	char card[64];
+ 	snd_pcm_t *tx, *rx;
+ };
+@@ -83,6 +84,50 @@
+ 	}
+ }
+ 
++/* Incoming calls are already ringing when ModemManager exports them. */
++static void handle_mm_call_added(struct q6voiced *v, DBusMessage *msg,
++				 DBusError *err)
++{
++	const char *path, *interface = "org.freedesktop.ModemManager1.Call";
++	const char *property = "State";
++	DBusMessage *request, *reply;
++	DBusMessageIter iter, value;
++	dbus_int32_t state;
++
++	if (!dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
++				   DBUS_TYPE_INVALID))
++		return;
++
++	request = dbus_message_new_method_call("org.freedesktop.ModemManager1",
++		path, "org.freedesktop.DBus.Properties", "Get");
++	if (!request)
++		return;
++	if (!dbus_message_append_args(request, DBUS_TYPE_STRING, &interface,
++				      DBUS_TYPE_STRING, &property,
++				      DBUS_TYPE_INVALID)) {
++		dbus_message_unref(request);
++		return;
++	}
++
++	/* A removed call or unresponsive daemon must not open or pin audio. */
++	reply = dbus_connection_send_with_reply_and_block(v->conn, request,
++							1000, err);
++	dbus_message_unref(request);
++	if (!reply)
++		return;
++	if (!dbus_message_has_signature(reply, "v"))
++		goto out;
++	dbus_message_iter_init(reply, &iter);
++	dbus_message_iter_recurse(&iter, &value);
++	if (dbus_message_iter_get_arg_type(&value) != DBUS_TYPE_INT32)
++		goto out;
++	dbus_message_iter_get_basic(&value, &state);
++	if (mm_state_is_active(state))
++		q6voiced_open(v);
++out:
++	dbus_message_unref(reply);
++}
++
+ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+ {
+ 	// Check if the message is a signal from the correct interface and with the correct name
+@@ -91,6 +136,8 @@
+ 		q6voiced_open(v);
+ 	} else if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallRemoved")) {
+ 		q6voiced_close(v);
++	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice", "CallAdded")) {
++		handle_mm_call_added(v, msg, err);
+ 	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Call", "StateChanged")) {
+ 		/*
+ 		 * For ModemManager call objects are created in advance
+@@ -143,9 +190,11 @@
+ 	}
+ 	if (!conn)
+ 		return 1;
++	v.conn = conn;
+ 
+ 	dbus_bus_add_match(conn, "type='signal',interface='org.ofono.VoiceCallManager'", &err);
+ 	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Call'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Modem.Voice',member='CallAdded'", &err);
+ 	dbus_connection_flush(conn);
+ 	if (dbus_error_is_set(&err)) {
+ 		fprintf(stderr, "Match error: %s\n", err.message);

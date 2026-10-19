@@ -1,0 +1,153 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] drm/msm: serialize framebuffer pin lifetime and unwind failures
+
+The atomic pin count does not serialize the cached scanout addresses with
+pinning and unpinning. A new prepare can race the preceding cleanup's
+zeroing of iova[], or return before another prepare has filled it. Either
+case can program scanout from a NULL base address. Failed pinning also
+leaves a nonzero count, stale addresses and leaked VMA references.
+
+Backport Dmitry Baryshkov's two proposed fixes: hold a per-framebuffer
+mutex over pin state changes, initialize it before publishing the object,
+and unwind all acquired references and the dirtyfb count on failure.
+Keep address lookup lockless while its caller holds a prepared reference.
+
+Crystal's display SMMU faults include IOVA 0x100 during rotation. Host
+regressions reproduce both interleavings and failure on each plane with
+the exact prepare/cleanup functions. This fixes those code defects; the
+separate spontaneous reset still requires hardware attribution.
+
+Fixes: 8ac37c88f991 ("drm/msm: Refcount framebuffer pins")
+Link: https://lore.kernel.org/all/20260912-fd-kms-fix-smmu-v3-1-a7ddc6fe2032@oss.qualcomm.com/
+Link: https://lore.kernel.org/all/20260912-fd-kms-fix-smmu-v3-2-a7ddc6fe2032@oss.qualcomm.com/
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/gpu/drm/msm/msm_fb.c b/drivers/gpu/drm/msm/msm_fb.c
+--- a/drivers/gpu/drm/msm/msm_fb.c
++++ b/drivers/gpu/drm/msm/msm_fb.c
+@@ -23,9 +23,12 @@
+ 	/* Count of # of attached planes which need dirtyfb: */
+ 	refcount_t dirtyfb;
+ 
++	/* Protects the pin state below: */
++	struct mutex lock;
++
+ 	/* Framebuffer per-plane address, if pinned, else zero: */
+ 	uint64_t iova[DRM_FORMAT_MAX_PLANES];
+-	atomic_t prepare_count;
++	unsigned int prepare_count;
+ };
+ #define to_msm_framebuffer(x) container_of(x, struct msm_framebuffer, base)
+ 
+@@ -50,9 +53,17 @@
+ 					 clips, num_clips);
+ }
+ 
++static void msm_framebuffer_destroy(struct drm_framebuffer *fb)
++{
++	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
++
++	mutex_destroy(&msm_fb->lock);
++	drm_gem_fb_destroy(fb);
++}
++
+ static const struct drm_framebuffer_funcs msm_framebuffer_funcs = {
+ 	.create_handle = drm_gem_fb_create_handle,
+-	.destroy = drm_gem_fb_destroy,
++	.destroy = msm_framebuffer_destroy,
+ 	.dirty = msm_framebuffer_dirtyfb,
+ };
+ 
+@@ -81,24 +92,44 @@
+ 	struct msm_drm_private *priv = fb->dev->dev_private;
+ 	struct drm_gpuvm *vm = priv->kms->vm;
+ 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
+-	int ret, i, n = fb->format->num_planes;
++	int ret = 0, i, n = fb->format->num_planes;
+ 
+ 	if (needs_dirtyfb)
+ 		refcount_inc(&msm_fb->dirtyfb);
+ 
+-	if (atomic_inc_return(&msm_fb->prepare_count) > 1)
+-		return 0;
++	mutex_lock(&msm_fb->lock);
++
++	if (msm_fb->prepare_count++)
++		goto out;
+ 
+ 	for (i = 0; i < n; i++) {
+ 		msm_gem_vma_get(fb->obj[i]);
+ 		ret = msm_gem_get_and_pin_iova(fb->obj[i], vm, &msm_fb->iova[i]);
+ 		drm_dbg_state(fb->dev, "FB[%u]: iova[%d]: %08llx (%d)\n",
+ 			      fb->base.id, i, msm_fb->iova[i], ret);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	return 0;
++		if (ret) {
++			msm_gem_vma_put(fb->obj[i]);
++			break;
++		}
++	}
++
++	if (ret) {
++		while (i--) {
++			msm_gem_unpin_iova(fb->obj[i], vm);
++			msm_gem_vma_put(fb->obj[i]);
++		}
++
++		memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
++		msm_fb->prepare_count--;
++	}
++
++out:
++	mutex_unlock(&msm_fb->lock);
++
++	if (ret && needs_dirtyfb)
++		refcount_dec(&msm_fb->dirtyfb);
++
++	return ret;
+ }
+ 
+ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
+@@ -111,8 +142,10 @@
+ 	if (needed_dirtyfb)
+ 		refcount_dec(&msm_fb->dirtyfb);
+ 
+-	if (atomic_dec_return(&msm_fb->prepare_count))
+-		return;
++	mutex_lock(&msm_fb->lock);
++
++	if (--msm_fb->prepare_count)
++		goto out;
+ 
+ 	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+ 
+@@ -120,6 +153,9 @@
+ 		msm_gem_unpin_iova(fb->obj[i], vm);
+ 		msm_gem_vma_put(fb->obj[i]);
+ 	}
++
++out:
++	mutex_unlock(&msm_fb->lock);
+ }
+ 
+ uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane)
+@@ -233,13 +269,14 @@
+ 
+ 	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
+ 
++	refcount_set(&msm_fb->dirtyfb, 1);
++	mutex_init(&msm_fb->lock);
++
+ 	ret = drm_framebuffer_init(dev, fb, &msm_framebuffer_funcs);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(dev->dev, "framebuffer init failed: %d\n", ret);
+ 		goto fail;
+ 	}
+-
+-	refcount_set(&msm_fb->dirtyfb, 1);
+ 
+ 	drm_dbg_state(dev, "create: FB ID: %d (%p)\n", fb->base.id, fb);
+ 

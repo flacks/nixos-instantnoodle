@@ -1,0 +1,191 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  ufsClockTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/ufs-clock-order.py
+      ./tests/ufs-clock-order.c
+    ];
+  };
+  framebufferTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/msm-framebuffer.py
+      ./tests/msm-framebuffer.c
+      ./tests/msm-writeback.c
+    ];
+  };
+  mhiRecoveryTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/mhi-pci-recovery.py
+      ./tests/mhi-pci-recovery.c
+      ./tests/mhi-pci-resume.py
+      ./tests/mhi-pci-resume.c
+    ];
+  };
+  mbiWakeTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/gic-mbi-wake.py
+      ./tests/gic-mbi-wake.c
+    ];
+  };
+  pcieLifecycleTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/qcom-pcie-lifecycle.py
+      ./tests/qcom-pcie-lifecycle.c
+    ];
+  };
+  mhiShutdownTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/mhi-pci-shutdown.py
+      ./tests/mhi-pci-shutdown.c
+    ];
+  };
+  modemResetTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/sdx55-reset-sequence.py
+      ./tests/sdx55-reset-sequence.c
+    ];
+  };
+in
+{
+  options.mobile.development.pcieControllerRebind = lib.mkEnableOption "controlled Qualcomm PCI controller removal and reprobe";
+  options.mobile.development.sdx55ResetSequence = lib.mkEnableOption "single-use embedded modem status and warm-reset sequencing";
+
+  options.mobile.development.sdx55D3hotShutdown = lib.mkEnableOption "embedded SDX55 D3hot before PCI link removal";
+
+  # Apply the same fixes to normal images and extended diagnostic kernels.
+  # Extensions may inherit an already transformed package, so deduplicate.
+  options.mobile.boot.stage-1.kernel.package = lib.mkOption {
+    apply =
+      kernel:
+      if kernel == null then
+        null
+      else
+        kernel.overrideAttrs (old: {
+          passthru = (old.passthru or { }) // {
+            features = (old.passthru.features or { }) // {
+              embeddedMhiAsyncRecovery = true;
+              embeddedMhiResumePolling = true;
+              gicMbiWakeForwarding = true;
+              qcomPcieControllerRebind = config.mobile.development.pcieControllerRebind;
+              sdx55ResetSequence = config.mobile.development.sdx55ResetSequence;
+              sdx55D3hotShutdown = config.mobile.development.sdx55D3hotShutdown;
+            };
+          };
+          patches = lib.unique (
+            (old.patches or [ ])
+            ++ [
+              ./patches/sm8250-display-handoff-recovery.patch
+              ./patches/qcom-smp2p-reset-only-on-restart.patch
+              ./patches/ufs-clock-query-order.patch
+              ./patches/msm-framebuffer-pin-lifetime.patch
+              ./patches/dpu-writeback-prepare-errors.patch
+              ./patches/mhi-embedded-recovery-power-up.patch
+              ./patches/mhi-embedded-resume-polling.patch
+              ./patches/gic-v3-mbi-wake-forwarding.patch
+            ]
+            ++ lib.optionals config.mobile.oneplus8.touchWake.enable [
+              ./patches/instantnoodle-touch-interrupt-polarity.patch
+              ../../pkgs/oneplus8-tap-wake/gesture-mode.patch
+              ../../pkgs/oneplus8-tap-wake/runtime-pm.patch
+              ../../pkgs/oneplus8-tap-wake/system-resume-order.patch
+            ]
+            ++ lib.optional config.mobile.development.pcieControllerRebind ./patches/qcom-pcie-controller-lifecycle.patch
+            ++ lib.optional config.mobile.development.sdx55ResetSequence ./patches/sdx55-reset-sequence-diagnostic.patch
+            ++ lib.optional config.mobile.development.sdx55D3hotShutdown ./patches/mhi-embedded-d3hot-shutdown.patch
+          );
+          nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
+          postPatch =
+            (old.postPatch or "")
+            +
+              lib.optionalString
+                (config.mobile.oneplus8.touchWake.enable && !(lib.hasInfix "test-driver.py" (old.postPatch or "")))
+                ''
+                  printf '%s\n' 'CFLAGS_s6sy761.o += -Werror' >> drivers/input/touchscreen/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${../../pkgs/oneplus8-tap-wake/test-driver.py} drivers/input/touchscreen/s6sy761.c
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${../../pkgs/oneplus8-tap-wake/test-pm.py} drivers/input/touchscreen/s6sy761.c \
+                    ${../../pkgs/oneplus8-tap-wake/test-driver.py}
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${../../pkgs/oneplus8-tap-wake/test-system-resume.py} \
+                    drivers/input/touchscreen/s6sy761.c \
+                    ${../../pkgs/oneplus8-tap-wake/test-driver.py}
+                ''
+            + lib.optionalString (!(lib.hasInfix "CFLAGS_smp2p.o" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_smp2p.o += -Werror' >> drivers/soc/qcom/Makefile
+            ''
+            + lib.optionalString (!(lib.hasInfix "CFLAGS_ufshcd.o" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_ufshcd.o += -Werror' >> drivers/ufs/core/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${ufsClockTests}/ufs-clock-order.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "CFLAGS_msm_fb.o" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_msm_fb.o += -Werror' >> drivers/gpu/drm/msm/Makefile
+              printf '%s\n' 'CFLAGS_disp/dpu1/dpu_encoder.o += -Werror' \
+                'CFLAGS_disp/dpu1/dpu_encoder_phys_wb.o += -Werror' \
+                'CFLAGS_disp/dpu1/dpu_writeback.o += -Werror' >> drivers/gpu/drm/msm/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${framebufferTests}/msm-framebuffer.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "CFLAGS_pci_generic.o" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_pci_generic.o += -Werror' >> drivers/bus/mhi/host/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${mhiRecoveryTests}/mhi-pci-recovery.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "mhi-pci-resume.py" (old.postPatch or ""))) ''
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${mhiRecoveryTests}/mhi-pci-resume.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "gic-mbi-wake.py" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_irq-gic-v3-mbi.o += -Werror' >> drivers/irqchip/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${mbiWakeTests}/gic-mbi-wake.py .
+            ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.sdx55D3hotShutdown
+                  && !(lib.hasInfix "mhi-pci-shutdown.py" (old.postPatch or ""))
+                )
+                ''
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiShutdownTests}/mhi-pci-shutdown.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.pcieControllerRebind
+                  && !(lib.hasInfix "CFLAGS_pcie-qcom.o" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_pcie-qcom.o += -Werror' >> drivers/pci/controller/dwc/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${pcieLifecycleTests}/qcom-pcie-lifecycle.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.sdx55ResetSequence
+                  && !(lib.hasInfix "CFLAGS_instantnoodle-sdx55-lifecycle.o" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_instantnoodle-sdx55-lifecycle.o += -Werror' >> drivers/soc/qcom/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${modemResetTests}/sdx55-reset-sequence.py .
+                '';
+        });
+  };
+}

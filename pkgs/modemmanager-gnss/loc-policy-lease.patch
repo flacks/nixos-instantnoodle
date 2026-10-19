@@ -1,0 +1,269 @@
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -33,6 +33,7 @@
+ #include "mm-sim-qmi.h"
+ #include "mm-shared-qmi.h"
+ #include "mm-modem-helpers-qmi.h"
++#include "mm-loc-policy-lease.h"
+ 
+ /* Default session id to use in LOC operations */
+ #define DEFAULT_LOC_SESSION_ID 0x10
+@@ -93,6 +94,7 @@
+     guint                           loc_operations;
+     GTask                          *loc_teardown_task;
+     QmiClientLoc                   *loc_policy_client;
++    MMLocPolicyLease               *loc_policy_lease;
+     QmiClient                      *loc_client;
+     gulong                          loc_location_nmea_indication_id;
+     gchar                         **loc_assistance_data_servers;
+@@ -142,6 +144,7 @@
+     if (priv->feature_nas_ssp_acquisition_order_preference_array)
+         g_array_unref (priv->feature_nas_ssp_acquisition_order_preference_array);
+     g_clear_object (&priv->loc_policy_client);
++    mm_loc_policy_lease_free (priv->loc_policy_lease);
+     g_strfreev (priv->loc_assistance_data_servers);
+     g_slice_free (Private, priv);
+ }
+@@ -6174,14 +6177,68 @@
+     g_object_unref (task);
+ }
+ 
++/* Bind recovery to the host and stable modem hardware, not a transient QRTR
++ * node, client ID, SIM or the generic qcom-soc physical UID. The service creates
++ * this private directory before starting the daemon. */
++static gboolean
++loc_policy_lease_ensure (MMSharedQmi *self, GError **error)
++{
++    Private *priv = get_private (self);
++    g_autofree gchar *machine_id = NULL;
++    g_autofree gchar *device_key = NULL;
++    MmGdbusModem *skeleton = NULL;
++
++    if (priv->loc_policy_lease)
++        return TRUE;
++    if (!g_file_get_contents ("/etc/machine-id", &machine_id, NULL, error))
++        return FALSE;
++    g_strstrip (machine_id);
++    g_object_get (self, MM_IFACE_MODEM_DBUS_SKELETON, &skeleton, NULL);
++    device_key = mm_loc_policy_device_key (machine_id,
++        skeleton ? mm_gdbus_modem_get_equipment_identifier (skeleton) : NULL, error);
++    g_clear_object (&skeleton);
++    if (!device_key)
++        return FALSE;
++    priv->loc_policy_lease = mm_loc_policy_lease_open ("/var/lib/ModemManager/gnss", device_key, error);
++    if (!priv->loc_policy_lease)
++        return FALSE;
++    priv->loc_afw_restore = mm_loc_policy_lease_get_nonce (priv->loc_policy_lease) != NULL;
++    return TRUE;
++}
++
+ /* LOC session policy */
++typedef struct {
++    gboolean acquire;
++    gchar   *nonce;
++} LocPolicyContext;
++
++static void
++loc_policy_context_free (LocPolicyContext *ctx)
++{
++    g_free (ctx->nonce);
++    g_free (ctx);
++}
++
++static gboolean
++loc_policy_retire (MMSharedQmi *self, LocPolicyContext *ctx, GError **error)
++{
++    Private *priv = get_private (self);
++
++    if (!mm_loc_policy_lease_retire (priv->loc_policy_lease, ctx->nonce, error))
++        return FALSE;
++    priv->loc_afw_restore = FALSE;
++    g_clear_object (&priv->loc_policy_client);
++    return TRUE;
++}
++
+ /* Own only the AFW bit we clear. Every restoration reads the current mask, so
+  * changes to NFW, privileged, or unknown client bits are preserved. */
+ static void
+ loc_policy_verify_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
+ {
+     Private *priv = get_private (g_task_get_source_object (task));
+-    gboolean acquire = GPOINTER_TO_INT (g_task_get_task_data (task));
++    LocPolicyContext *ctx = g_task_get_task_data (task);
++    gboolean acquire = ctx->acquire;
+     GError *error = NULL;
+     LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
+ 
+@@ -6196,11 +6253,9 @@
+                                  "LOC application lock readback did not confirm the requested policy "
+                                  "(extended: %u, mask: 0x%016" G_GINT64_MODIFIER "x)",
+                                  !!lock->extended, lock->clients);
++    else if (!acquire && !loc_policy_retire (g_task_get_source_object (task), ctx, &error))
++        g_task_return_error (task, error);
+     else {
+-        if (!acquire) {
+-            priv->loc_afw_restore = FALSE;
+-            g_clear_object (&priv->loc_policy_client);
+-        }
+         g_task_return_boolean (task, TRUE);
+     }
+     g_free (lock);
+@@ -6228,7 +6283,8 @@
+ loc_policy_get_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task)
+ {
+     Private *priv = get_private (g_task_get_source_object (task));
+-    gboolean acquire = GPOINTER_TO_INT (g_task_get_task_data (task));
++    LocPolicyContext *ctx = g_task_get_task_data (task);
++    gboolean acquire = ctx->acquire;
+     GError *error = NULL;
+     LocEngineLock *lock = loc_engine_lock_finish (client, res, &error);
+ 
+@@ -6256,20 +6312,30 @@
+         return;
+     }
+     if (acquire && (lock->clients & QMI_LOC_LOCK_CLIENT_AFW)) {
+-        /* Record ownership before issuing the write: a timeout may follow
+-         * a successful modem write and still requires restoration. */
+-        priv->loc_afw_restore = TRUE;
+-        g_set_object (&priv->loc_policy_client, client);
++        /* Persist before the write. Even failed publication can leave a
++         * visible record after rename; retain that intent for reconciliation,
++         * but never unlock unless file and directory sync both succeeded. */
++        gboolean recorded = mm_loc_policy_lease_begin (priv->loc_policy_lease, &error);
++
++        ctx->nonce = g_strdup (mm_loc_policy_lease_get_nonce (priv->loc_policy_lease));
++        priv->loc_afw_restore = ctx->nonce != NULL;
++        if (priv->loc_afw_restore)
++            g_set_object (&priv->loc_policy_client, client);
++        if (!recorded) {
++            g_free (lock);
++            g_task_return_error (task, error);
++            g_object_unref (task);
++            return;
++        }
+         lock->clients &= ~(guint64) QMI_LOC_LOCK_CLIENT_AFW;
+     } else if (!acquire && !(lock->clients & QMI_LOC_LOCK_CLIENT_AFW))
+         lock->clients |= QMI_LOC_LOCK_CLIENT_AFW;
+     else {
+-        if (!acquire) {
+-            priv->loc_afw_restore = FALSE;
+-            g_clear_object (&priv->loc_policy_client);
+-        }
+         g_free (lock);
+-        g_task_return_boolean (task, TRUE);
++        if (!acquire && !loc_policy_retire (g_task_get_source_object (task), ctx, &error))
++            g_task_return_error (task, error);
++        else
++            g_task_return_boolean (task, TRUE);
+         g_object_unref (task);
+         return;
+     }
+@@ -6284,8 +6350,18 @@
+     Private *priv = get_private (self);
+     GTask *task = g_task_new (self, NULL, callback, user_data);
+     QmiClientLoc *client;
+-
+-    g_task_set_task_data (task, GINT_TO_POINTER (acquire), NULL);
++    LocPolicyContext *ctx = g_new0 (LocPolicyContext, 1);
++
++    ctx->acquire = acquire;
++    if (priv->loc_policy_lease)
++        ctx->nonce = g_strdup (mm_loc_policy_lease_get_nonce (priv->loc_policy_lease));
++    g_task_set_task_data (task, ctx, (GDestroyNotify) loc_policy_context_free);
++    if (acquire && ctx->nonce) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Previous LOC restoration intent must be reconciled before Start");
++        g_object_unref (task);
++        return;
++    }
+     if (!acquire && !priv->loc_afw_restore) {
+         g_task_return_boolean (task, TRUE);
+         g_object_unref (task);
+@@ -6307,6 +6383,21 @@
+         return;
+     }
+     loc_engine_lock_get (client, (GAsyncReadyCallback) loc_policy_get_ready, task);
++}
++
++static void
++loc_policy_reconcile (MMSharedQmi *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    GError *error = NULL;
++
++    if (!loc_policy_lease_ensure (self, &error)) {
++        GTask *task = g_task_new (self, NULL, callback, user_data);
++
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    loc_policy_change (self, FALSE, callback, user_data);
+ }
+ 
+ typedef struct {
+@@ -6496,6 +6587,10 @@
+     /* Both GPS sources share the engine. Preserve the currently requested
+      * subscribers, including Setup's provisional enable, across old-session
+      * cleanup. A later Setup step may still explicitly disable one source. */
++    if (!loc_policy_lease_ensure (self, &ctx->error)) {
++        loc_session_return (task);
++        return;
++    }
+     g_object_get (self, MM_IFACE_MODEM_LOCATION_DBUS_SKELETON, &skeleton, NULL);
+     if (skeleton) {
+         ctx->sources = mm_gdbus_modem_location_get_enabled (skeleton) &
+@@ -7362,6 +7457,18 @@
+ }
+ 
+ static void
++initial_location_policy_ready (MMSharedQmi *self, GAsyncResult *res, GTask *task)
++{
++    GError *error = NULL;
++
++    if (!g_task_propagate_boolean (G_TASK (res), &error))
++        g_task_return_error (task, error);
++    else
++        g_task_return_int (task, GPOINTER_TO_UINT (g_task_get_task_data (task)));
++    g_object_unref (task);
++}
++
++static void
+ parent_load_capabilities_ready (MMIfaceModemLocation *self,
+                                 GAsyncResult         *res,
+                                 GTask                *task)
+@@ -7389,6 +7496,14 @@
+                     MM_MODEM_LOCATION_SOURCE_AGPS_MSA |
+                     MM_MODEM_LOCATION_SOURCE_AGPS_MSB);
+ 
++    /* Reconcile even when no app requests GPS. A new modem object owns fresh
++     * QMI clients; an ambiguous query on this object remains fenced. */
++    if (priv->loc_application_client) {
++        g_task_set_task_data (task, GUINT_TO_POINTER (sources), NULL);
++        loc_policy_reconcile (MM_SHARED_QMI (self), (GAsyncReadyCallback) initial_location_policy_ready, task);
++        return;
++    }
++
+     /* So we're done, complete */
+     g_task_return_int (task, sources);
+     g_object_unref (task);
+@@ -7402,7 +7517,9 @@
+     GTask   *task;
+     Private *priv;
+ 
+-    task = g_task_new (self, NULL, callback, user_data);
++    task = loc_operation_task_new (MM_SHARED_QMI (self), callback, user_data);
++    if (!task)
++        return;
+ 
+     priv = get_private (MM_SHARED_QMI (self));
+     g_assert (priv->iface_modem_location_parent);
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -355,6 +355,7 @@
+     'mm-broadband-modem-qmi.c',
+     'mm-call-qmi.c',
+     'mm-shared-qmi.c',
++    'mm-loc-policy-lease.c',
+     'mm-sim-qmi.c',
+     'mm-sms-qmi.c',
+   )

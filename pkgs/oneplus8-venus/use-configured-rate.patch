@@ -1,0 +1,38 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] media: venus: Use configured frame rate for encoder rate control
+
+V4L2 encoder clients use buffer timestamps to associate encoded output with
+input frames. GStreamer stores the frame number in tv_sec, so consecutive
+frames have timestamps one second apart even at 30 fps.
+
+Venus forwards these values to firmware, whose rate controller interprets
+the timestamp differences as elapsed time. On SM8250, a 6 Mbit/s H.264
+session produces approximately 90 Mbit/s with unusually low slice QPs.
+
+Tell firmware to derive the rate-control interval from the configured
+frame rate instead. Keep buffer timestamps unchanged so clients can still
+associate input and output. Propagate a rejected property like the other
+encoder setup failures.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/platform/qcom/venus/venc.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -688,6 +688,13 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* Buffer timestamps identify frames; use the configured rate for RC. */
++	ptype = HFI_PROPERTY_PARAM_VENC_DISABLE_RC_TIMESTAMP;
++	en.enable = 1;
++	ret = hfi_session_set_property(inst, ptype, &en);
++	if (ret)
++		return ret;
++
+ 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264) {
+ 		struct hfi_h264_vui_timing_info info;
+ 		struct hfi_h264_entropy_control entropy;

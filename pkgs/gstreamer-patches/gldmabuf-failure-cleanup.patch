@@ -1,0 +1,128 @@
+Subject: [PATCH] gl: handle DMA buffer import failures and pool restarts
+
+Do not pass a failed EGL image import to the GL allocator. Return invalid
+producer buffers through the common cleanup path and preserve flushing flow
+returns. Clear the image cache pointer after releasing it, so reactivating
+the pool cannot unref a freed cache. Release retained caps at finalization.
+
+A standalone fixture reproduces failed imports, malformed producer buffers,
+flushing and empty-pool restart. AddressSanitizer detects the original cache
+use-after-free; weak notifications check buffer and caps lifetimes.
+
+diff --git a/ext/gl/gstgldmabufbufferpool.c b/ext/gl/gstgldmabufbufferpool.c
+index 4351b5c..f83390a 100644
+--- a/ext/gl/gstgldmabufbufferpool.c
++++ b/ext/gl/gstgldmabufbufferpool.c
+@@ -190,9 +190,7 @@ gst_gl_dmabuf_buffer_pool_start (GstBufferPool * pool)
+     return FALSE;
+   }
+ 
+-  if (self->priv->eglimage_cache) {
+-    gst_egl_image_cache_unref (self->priv->eglimage_cache);
+-  }
++  g_clear_pointer (&self->priv->eglimage_cache, gst_egl_image_cache_unref);
+   self->priv->eglimage_cache = gst_egl_image_cache_new ();
+ 
+   return GST_BUFFER_POOL_CLASS (parent_class)->start (pool);
+@@ -207,9 +205,7 @@ gst_gl_dmabuf_buffer_pool_stop (GstBufferPool * pool)
+     return FALSE;
+   }
+ 
+-  if (self->priv->eglimage_cache) {
+-    gst_egl_image_cache_unref (self->priv->eglimage_cache);
+-  }
++  g_clear_pointer (&self->priv->eglimage_cache, gst_egl_image_cache_unref);
+ 
+   return GST_BUFFER_POOL_CLASS (parent_class)->stop (pool);
+ }
+@@ -276,19 +272,23 @@ gst_gl_dmabuf_buffer_pool_acquire_buffer (GstBufferPool * pool,
+   GstVideoInfo *v_info = self->priv->glparams->v_info;
+   GstVideoMeta *vmeta;
+   GstFlowReturn ret;
+-  GstBuffer *dmabuf;
++  GstBuffer *dmabuf = NULL;
+   GstMemory *previous_mem = NULL;
+   GstEGLImageCacheEntry *cache_entry = NULL;
+-  BufferSetupData data;
++  BufferSetupData data = { 0 };
+   guint i;
+ 
+   ret = gst_buffer_pool_acquire_buffer (self->priv->dmabuf_pool, &dmabuf, NULL);
+   if (ret != GST_FLOW_OK) {
+-    goto no_buffer;
++    goto out;
+   }
+ 
+   vmeta = gst_buffer_get_video_meta (dmabuf);
+-  g_return_val_if_fail (vmeta, GST_FLOW_ERROR);
++  if (!vmeta) {
++    GST_WARNING_OBJECT (self, "DMABuf buffer has no video metadata");
++    ret = GST_FLOW_ERROR;
++    goto out;
++  }
+ 
+   for (i = 0; i < GST_VIDEO_INFO_N_PLANES (v_info); ++i) {
+     guint mem_idx, length;
+@@ -301,12 +301,17 @@ gst_gl_dmabuf_buffer_pool_acquire_buffer (GstBufferPool * pool,
+     if (!gst_buffer_find_memory (dmabuf, GST_VIDEO_INFO_PLANE_OFFSET (v_info,
+                 i), 1, &mem_idx, &length, &skip)) {
+       GST_WARNING_OBJECT (self, "Could not find memory for plane %d", i);
+-      return GST_FLOW_ERROR;
++      ret = GST_FLOW_ERROR;
++      goto out;
+     }
+ 
+     dmabufmem = gst_buffer_peek_memory (dmabuf, mem_idx);
+ 
+-    g_assert (gst_is_dmabuf_memory (dmabufmem));
++    if (!gst_is_dmabuf_memory (dmabufmem)) {
++      GST_WARNING_OBJECT (self, "Memory for plane %d is not DMABuf", i);
++      ret = GST_FLOW_ERROR;
++      goto out;
++    }
+ 
+     /*
+      * Check if an EGLImage is cached. Remember the previous memory and cache
+@@ -330,6 +335,12 @@ gst_gl_dmabuf_buffer_pool_acquire_buffer (GstBufferPool * pool,
+           1, &fd, &skip, &self->priv->drm_info, GL_TEXTURE_2D);
+     }
+ 
++    if (!data.eglimage[i]) {
++      GST_WARNING_OBJECT (self, "Could not import DMABuf plane %d", i);
++      ret = GST_FLOW_ERROR;
++      goto out;
++    }
++
+     gst_egl_image_cache_store (self->priv->eglimage_cache, dmabufmem, i,
+         data.eglimage[i], &cache_entry);
+   }
+@@ -340,7 +351,6 @@ gst_gl_dmabuf_buffer_pool_acquire_buffer (GstBufferPool * pool,
+       GST_BUFFER_POOL_CLASS (parent_class)->acquire_buffer (pool, &data.outbuf,
+       params);
+   if (ret != GST_FLOW_OK) {
+-    ret = GST_FLOW_ERROR;
+     goto out;
+   }
+ 
+@@ -360,12 +370,6 @@ out:
+   return ret;
+ 
+   /* ERROR */
+-no_buffer:
+-  {
+-    GST_WARNING_OBJECT (self, "Could not create DMABuf buffer");
+-    ret = GST_FLOW_ERROR;
+-    goto out;
+-  }
+ mem_create_failed:
+   {
+     GST_WARNING_OBJECT (self, "Could not create GL Memory");
+@@ -471,6 +475,8 @@ gst_gl_dmabuf_buffer_pool_finalize (GObject * object)
+   GST_LOG_OBJECT (self, "finalize GL-DMABuf buffer pool");
+ 
+   gst_clear_object (&self->priv->dmabuf_pool);
++  gst_clear_caps (&self->priv->dmabuf_caps);
++  g_clear_pointer (&self->priv->eglimage_cache, gst_egl_image_cache_unref);
+   g_clear_pointer ((GstGLAllocationParams **) & self->priv->glparams,
+       gst_gl_allocation_params_free);
+ 

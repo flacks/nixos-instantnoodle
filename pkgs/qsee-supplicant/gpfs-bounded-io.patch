@@ -1,0 +1,104 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] gpfs: return bounded transfers for large requests
+
+The OnePlus 8 G5 firmware requests 515824 bytes in the 504 KiB listener
+buffer. Qualcomm and the stock Android listener cap this to 500 KiB and
+report the actual transfer, allowing the caller to continue. Rejecting
+the request with EINVAL prevents saving the fingerprint template.
+
+Keep the supplied-buffer bounds and negative-offset checks. Exercise the
+observed request and continuation, oversized counts, and short buffers.
+
+--- a/src/gpfs.c
++++ b/src/gpfs.c
+@@ -166,7 +166,10 @@
+ 	if (command % 4 == 0 || command % 4 == 1) {
+ 		offset = read_request->offset;
+ 		length = read_request->count;
+-		if (offset < 0 || length > QS_GPFS_DATA_SIZE ||
++		/* The caller advances by the returned count for a larger request. */
++		if (length > QS_GPFS_DATA_SIZE)
++			length = QS_GPFS_DATA_SIZE;
++		if (offset < 0 ||
+ 		    (command % 4 == 0 &&
+ 		     (size_t)length > size - offsetof(struct qs_gpfs_io_response, data)) ||
+ 		    (command % 4 == 1 &&
+--- a/tests/test_protocol.c
++++ b/tests/test_protocol.c
+@@ -26,6 +26,69 @@
+ 			count++;
+ 	closedir(dir);
+ 	return count;
++}
++
++/* The G5 firmware fills the listener buffer and advances by returned counts. */
++static void test_gpfs_chunks(struct qs_store *store, uint8_t *buffer)
++{
++	const uint32_t requested = 515824, chunk = 512000;
++	uint8_t *expected = malloc(requested);
++	uint8_t *small = calloc(1, 0x110);
++
++	assert(expected && small);
++	for (uint32_t i = 0; i < requested; i++)
++		expected[i] = (uint8_t)(i * 37 ^ (i >> 8));
++	for (uint32_t offset = 0; offset < requested;) {
++		uint32_t remaining = requested - offset;
++		uint32_t count = remaining > chunk ? chunk : remaining;
++
++		memset(buffer, 0, QS_GPFS_BUFFER_SIZE);
++		p32(buffer, 1);
++		strcpy((char *)buffer + 4, "chunked-template-fixture");
++		p32(buffer + 0x104, offset);
++		p32(buffer + 0x108, remaining);
++		memcpy(buffer + 0x110, expected + offset, remaining);
++		assert(!qs_gpfs_dispatch(store, buffer, QS_GPFS_BUFFER_SIZE));
++		assert(u32(buffer + 4) == 0 && u32(buffer + 8) == count);
++		offset += count;
++	}
++	for (uint32_t offset = 0; offset < requested;) {
++		uint32_t remaining = requested - offset;
++		uint32_t count = remaining > chunk ? chunk : remaining;
++
++		memset(buffer, 0, QS_GPFS_BUFFER_SIZE);
++		p32(buffer, 0);
++		strcpy((char *)buffer + 4, "chunked-template-fixture");
++		p32(buffer + 0x104, offset);
++		p32(buffer + 0x108, remaining);
++		assert(!qs_gpfs_dispatch(store, buffer, QS_GPFS_BUFFER_SIZE));
++		assert(u32(buffer + 4) == 0 && u32(buffer + 8) == count);
++		assert(!memcmp(buffer + 12, expected + offset, count));
++		offset += count;
++	}
++	/* Full-width counts are capped without overflow or using buffer slack. */
++	memset(buffer, 0, QS_GPFS_BUFFER_SIZE);
++	p32(buffer, 1);
++	strcpy((char *)buffer + 4, "chunked-template-fixture");
++	p32(buffer + 0x108, UINT32_MAX);
++	memcpy(buffer + 0x110, expected, chunk);
++	assert(!qs_gpfs_dispatch(store, buffer, QS_GPFS_BUFFER_SIZE));
++	assert(u32(buffer + 4) == 0 && u32(buffer + 8) == chunk);
++
++	/* A truncated listener buffer and negative offset must still fail. */
++	p32(small, 1);
++	strcpy((char *)small + 4, "chunked-template-fixture");
++	p32(small + 0x108, requested);
++	assert(!qs_gpfs_dispatch(store, small, 0x110));
++	assert(u32(small + 4) == EINVAL && u32(small + 8) == 0);
++	p32(buffer, 1);
++	strcpy((char *)buffer + 4, "chunked-template-fixture");
++	p32(buffer + 0x104, UINT32_MAX);
++	p32(buffer + 0x108, requested);
++	assert(!qs_gpfs_dispatch(store, buffer, QS_GPFS_BUFFER_SIZE));
++	assert(u32(buffer + 4) == EINVAL && u32(buffer + 8) == 0);
++	free(small);
++	free(expected);
+ }
+ 
+ int main(void)
+@@ -132,5 +195,6 @@
+ 	snprintf(file, sizeof(file), "%s/evil", root); assert(!symlink("/tmp", file));
+ 	memset(b, 0, QS_GPFS_BUFFER_SIZE); p32(b, 1); strcpy((char *)b + 4, "evil/escaped");
+ 	p32(b + 0x108, 1); b[0x110] = 1; assert(!qs_gpfs_dispatch(&store, b, QS_GPFS_BUFFER_SIZE)); assert(u32(b + 4) != 0);
++	test_gpfs_chunks(&store, b);
+ 	qs_store_close(&store); free(b); puts("protocol tests: OK"); return 0;
+ }

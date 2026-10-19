@@ -1,0 +1,146 @@
+--- a/Makefile
++++ b/Makefile
+@@ -3,7 +3,7 @@
+ CFLAGS ?= -O2 -g
+ CFLAGS += -std=c11 -Wall -Wextra -Werror
+ 
+-COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c src/rpmb.c
++COMMON = src/path.c src/services.c src/handle_db.c src/fs.c src/gpfs.c src/rpmb.c src/utc.c
+ NOTIFY = src/notify.c
+ APP_ACQUIRE = src/app_acquire.c
+ THREAD_LIBS = -pthread
+@@ -39,15 +39,19 @@
+ test-rpmb: tests/test_rpmb.c
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -fsanitize=undefined -fno-sanitize-recover=all $(LDFLAGS) -o $@ $^ $(LDLIBS)
+ 
++test-utc: tests/test_utc.c
++	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc -fsanitize=undefined -fno-sanitize-recover=all $(LDFLAGS) -o $@ $^ $(LDLIBS)
++
+ test-main: tests/test_main.c
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+ 
+-check: test-protocol test-notify test-app-acquire test-main test-rpmb
++check: test-protocol test-notify test-app-acquire test-main test-rpmb test-utc
+ 	./test-protocol
+ 	./test-notify
+ 	./test-app-acquire
+ 	./test-main
+ 	./test-rpmb
++	./test-utc
+ 
+ install: install-bin install-systemd install-openrc install-doc
+ 
+--- a/include/qsee_supplicant.h
++++ b/include/qsee_supplicant.h
+@@ -42,6 +42,7 @@
+ int qs_gpfs_dispatch(struct qs_store *store, void *buffer, size_t size);
+ 
+ extern const struct qs_service qs_rpmb_service;
++extern const struct qs_service qs_utc_service;
+ extern const struct qs_service qs_builtin_services[];
+ extern const size_t qs_builtin_service_count;
+ 
+--- a/src/main.c
++++ b/src/main.c
+@@ -36,18 +36,21 @@
+ 	struct qs_service combined[16];
+ 	const struct qs_service *services = qs_builtin_services;
+ 	size_t service_count = qs_builtin_service_count;
+-	bool once = false;
++	bool once = false, utc = false;
+ 	int result = 0;
+ 	for (int i = 1; i < argc; i++) {
+ 		if (!strcmp(argv[i], "--once"))
+ 			once = true;
++		else if (!strcmp(argv[i], "--utc") && !utc)
++			utc = true;
+ 		else if (!strcmp(argv[i], "--state-dir") && i + 1 < argc)
+ 			state = argv[++i];
+ 		else if (!strcmp(argv[i], "--rpmb-device") && i + 1 < argc && !rpmb_path)
+ 			rpmb_path = argv[++i];
+ 		else {
+ 			fprintf(stderr,
+-				"usage: %s [--state-dir PATH] [--once] [--rpmb-device DEVICE]\n",
++				"usage: %s [--state-dir PATH] [--once] [--utc] [--rpmb-device "
++				"DEVICE]\n",
+ 				argv[0]);
+ 			return 2;
+ 		}
+@@ -65,6 +68,17 @@
+ 		combined[service_count++] = qs_rpmb_service;
+ 		services = combined;
+ 		/* Transport failure cannot safely replay an authenticated write. */
++		once = true;
++	}
++	if (utc) {
++		if (service_count >= sizeof(combined) / sizeof(combined[0])) {
++			qs_rpmb_close(&rpmb);
++			return 2;
++		}
++		if (services != combined)
++			memcpy(combined, services, service_count * sizeof(combined[0]));
++		combined[service_count++] = qs_utc_service;
++		services = combined;
+ 		once = true;
+ 	}
+ 	umask(0077);
+--- a/tests/test_main.c
++++ b/tests/test_main.c
+@@ -14,6 +14,8 @@
+ static unsigned attempts, sleeps, closes, opens;
+ static int mode;
+ static unsigned int rpmb_opens, rpmb_closes;
++static bool utc_expected;
++const struct qs_service qs_utc_service = { .id = 11 };
+ const struct qs_service qs_rpmb_service = { .id = QS_RPMB_SERVICE_ID };
+ int qs_rpmb_open(struct qs_rpmb *r, const char *path)
+ {
+@@ -62,10 +64,13 @@
+ 		 volatile sig_atomic_t *stop, void (*ready)(void *), void *data)
+ {
+ 	assert(s->root_fd == 7);
++	assert(count == 1u + !!rpmb_opens + utc_expected);
+ 	if (rpmb_opens)
+-		assert(count == 2 && services[1].id == QS_RPMB_SERVICE_ID && s->rpmb->fd == 9);
+-	else
+-		assert(services == qs_builtin_services && count == 1);
++		assert(services[1].id == QS_RPMB_SERVICE_ID && s->rpmb->fd == 9);
++	if (utc_expected)
++		assert(services[count - 1].id == 11);
++	if (!rpmb_opens && !utc_expected)
++		assert(services == qs_builtin_services);
+ 	attempts++;
+ 	if (mode == 1) {
+ 		ready(data);
+@@ -86,6 +91,7 @@
+ 	rpmb_opens = rpmb_closes = attempts = sleeps = closes = opens = 0;
+ 	stopping = 0;
+ 	mode = 0;
++	utc_expected = false;
+ }
+ int main(void)
+ {
+@@ -137,6 +143,23 @@
+ 	assert(supplicant_main(5, duplicate) == 2 && !rpmb_opens && !opens);
+ 	reset();
+ 	assert(supplicant_main(2, no_device) == 2 && !rpmb_opens && !opens);
++	char *utc[] = { "qsee", "--utc", "--state-dir", "/isolated", NULL };
++	char *both[] = { "qsee",      "--utc", "--rpmb-device", "/dev/test-rpmb", "--state-dir",
++			 "/isolated", NULL };
++	char *twice[] = { "qsee", "--utc", "--utc", NULL };
++	reset();
++	mode = 1;
++	utc_expected = true;
++	assert(!supplicant_main(4, utc) && attempts == 1 && !rpmb_opens);
++	reset();
++	utc_expected = true;
++	assert(supplicant_main(4, utc) == 1 && attempts == 1 && !sleeps);
++	reset();
++	mode = 1;
++	utc_expected = true;
++	assert(!supplicant_main(6, both) && attempts == 1 && rpmb_closes == 1);
++	reset();
++	assert(supplicant_main(3, twice) == 2 && !opens && !attempts);
+ 	puts("single-attempt transport and unchanged retry behavior: passed");
+ 	return 0;
+ }

@@ -1,0 +1,30 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] mixer-control: clear retry source before reconnecting
+
+pa_context_connect() can fail synchronously and invoke the state callback
+before gvc_mixer_control_open() returns. Leaving reconnect_id set until
+after that call prevents PA_CONTEXT_FAILED from scheduling another retry.
+Volume clients then remain disconnected even when the server returns.
+
+Clear the expired source before opening the replacement context, allowing
+the failure callback to own a new retry. Do not overwrite that new source
+when the current callback returns.
+---
+ subprojects/gvc/gvc-mixer-control.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/subprojects/gvc/gvc-mixer-control.c b/subprojects/gvc/gvc-mixer-control.c
+--- a/subprojects/gvc/gvc-mixer-control.c
++++ b/subprojects/gvc/gvc-mixer-control.c
+@@ -3517,9 +3517,10 @@ idle_reconnect (gpointer data)
+                 gvc_mixer_new_pa_context (control);
+         }
+ 
+-        gvc_mixer_control_open (control); /* cannot fail */
+-
++        /* A synchronous failure may schedule a new retry from the state
++         * callback. Do not hide or overwrite that source. */
+         control->priv->reconnect_id = 0;
++        gvc_mixer_control_open (control);
+         return FALSE;
+ }

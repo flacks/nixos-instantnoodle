@@ -1,0 +1,29 @@
+screen-saver-manager: explicitly wake for a guarded Power press
+
+Pair with GSD wake-screen-on-resume=false. A resume notification alone stays
+dark, while a queued physical press still requests a wake before or after
+PrepareForSleep(false), retaining ownership of its matching release.
+
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -100,6 +100,8 @@
+   GCancellable          *cancel;
+ } PhoshScreenSaverManager;
+ 
++static void phosh_screen_saver_manager_wakeup_screen (PhoshScreenSaverManager *self);
++
+ G_DEFINE_TYPE_WITH_CODE (PhoshScreenSaverManager,
+                          phosh_screen_saver_manager,
+                          PHOSH_DBUS_TYPE_SCREEN_SAVER_SKELETON,
+@@ -214,6 +216,10 @@
+     self->resume_power_guard_active = FALSE;
+     self->suppress_power_button_release = TRUE;
+     g_clear_handle_id (&self->resume_power_guard_id, g_source_remove);
++    /* GSD may keep monitoring resumes dark. This actual Power press owns
++     * an explicit wake; its matching release must not blank it again.
++     */
++    phosh_screen_saver_manager_wakeup_screen (self);
+   }
+ 
+   if (!press && self->suppress_power_button_release) {

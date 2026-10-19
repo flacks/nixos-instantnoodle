@@ -1,0 +1,221 @@
+From afbc42f8c29972e18066e958de205ff40d1fcbc9 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 15:11:50 -0400
+Subject: [PATCH] aperture: bypass decoding for raw camera capture
+
+decodebin3 prevents resolution renegotiation for larger still images even when the source already supplies raw frames. Link raw-only cameras directly, retaining decoding and negotiated still sizes for compressed sources.
+
+Rebuild the source wrapper when switching between raw and compressed devices. Ignore a retired decoder callback when a replacement camera is active.
+---
+ aperture/src/utils.rs      |  21 +++++++
+ aperture/src/viewfinder.rs | 116 ++++++++++++++++++++-----------------
+ 2 files changed, 85 insertions(+), 52 deletions(-)
+
+diff --git a/aperture/src/utils.rs b/aperture/src/utils.rs
+index e568a64..a63427a 100644
+--- a/aperture/src/utils.rs
++++ b/aperture/src/utils.rs
+@@ -24,6 +24,11 @@ pub(crate) mod caps {
+         cap.is_subset(&IR_CAPS)
+     }
+ 
++    /// Whether the camera can bypass decoding, including during renegotiation.
++    pub(crate) fn is_raw_only(caps: &gst::Caps) -> bool {
++        !caps.is_empty() && !caps.is_any() && caps.iter().all(|cap| cap.name() == "video/x-raw")
++    }
++
+     /// Limits FPS to `crate::MAXIMUM_RATE`.
+     pub(crate) fn limit_fps(caps: &gst::Caps) -> gst::Caps {
+         caps.intersect_with_mode(&crate::SUPPORTED_CAPS, gst::CapsIntersectMode::First)
+@@ -207,6 +212,22 @@ pub fn is_hardware_encoding_supported(format: crate::VideoFormat) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn raw_camera_classification() {
++        gst::init().unwrap();
++        for (description, expected) in [
++            ("video/x-raw,format=BGRx,width=1920,height=1080", true),
++            ("video/x-raw,format=NV12;video/x-raw,format=BGRx", true),
++            ("image/jpeg", false),
++            ("video/x-raw;image/jpeg", false),
++            ("ANY", false),
++            ("EMPTY", false),
++        ] {
++            let caps: gst::Caps = description.parse().unwrap();
++            assert_eq!(super::caps::is_raw_only(&caps), expected, "{description}");
++        }
++    }
++
+     use super::*;
+ 
+     #[test]
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index e6f7fef..709eeeb 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -58,8 +58,9 @@ mod imp {
+         pub devices: OnceCell<crate::DeviceProvider>,
+         pub camera_src: RefCell<Option<gst::Element>>,
+         pub camerabin: OnceCell<gst::Element>,
+-        pub camera_element: OnceCell<gst::Element>,
+-        pub capsfilter: OnceCell<gst::Element>,
++        pub camera_element: RefCell<Option<gst::Element>>,
++        pub camera_is_raw: Cell<bool>,
++        pub capsfilter: RefCell<Option<gst::Element>>,
+         pub sink_paintable: OnceCell<gst::Element>,
+         pub tee: OnceCell<crate::PipelineTee>,
+         pub bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+@@ -1135,53 +1136,61 @@ impl Viewfinder {
+     fn create_camera_element(
+         &self,
+         device_src: &gst::Element,
+-    ) -> Result<gst::Element, glib::BoolError> {
++        raw_only: bool,
++    ) -> Result<(gst::Element, gst::Element), glib::BoolError> {
+         use gst::prelude::*;
+ 
+         let bin = gst::Bin::new();
+ 
+         let capsfilter = gst::ElementFactory::make("capsfilter").build()?;
+-        let decodebin3 = gst::ElementFactory::make("decodebin3").build()?;
+         let capsfilter_post_decode = gst::ElementFactory::make("capsfilter").build()?;
+         let caps_post_decode = gst::Caps::builder("video/x-raw").build();
+         capsfilter_post_decode.set_property("caps", &caps_post_decode);
+ 
+-        bin.add_many([
+-            device_src,
+-            &capsfilter,
+-            &decodebin3,
+-            &capsfilter_post_decode,
+-        ])?;
+-        gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
+-
+-        self.imp().capsfilter.set(capsfilter).unwrap();
+-
+-        let (sender, receiver) = futures_channel::oneshot::channel::<bool>();
+-        let sender = std::sync::Arc::new(std::sync::Mutex::new(Some(sender)));
+-        decodebin3.connect_pad_added(glib::clone!(#[weak] capsfilter_post_decode, move |_, pad| {
+-            if pad.stream().is_some_and(|stream| matches!(stream.stream_type(), gst::StreamType::VIDEO)) {
+-                let has_succeeded = pad.link(&capsfilter_post_decode.static_pad("sink").unwrap())
+-                                       .inspect_err(|err| {
+-                                           log::error!("Failed to link decodebin3:video_%u pad with capsfilter_post_decode:sink pad: {err}");
+-                                       })
+-                                       .is_ok();
+-                let mut guard = sender.lock().unwrap();
+-                if let Some(sender) = guard.take() {
+-                    let _ = sender.send(has_succeeded);
++        bin.add_many([device_src, &capsfilter, &capsfilter_post_decode])?;
++        gst::Element::link_many([device_src, &capsfilter])?;
++
++        if raw_only {
++            // decodebin3 fixes its output caps while playing, preventing
++            // camerabin from renegotiating the sensor's larger still mode.
++            capsfilter.link(&capsfilter_post_decode)?;
++        } else {
++            let decodebin3 = gst::ElementFactory::make("decodebin3").build()?;
++            bin.add(&decodebin3)?;
++            capsfilter.link(&decodebin3)?;
++
++            let (sender, receiver) = futures_channel::oneshot::channel::<bool>();
++            let sender = std::sync::Arc::new(std::sync::Mutex::new(Some(sender)));
++            decodebin3.connect_pad_added(glib::clone!(#[weak] capsfilter_post_decode, move |_, pad| {
++                if pad.stream().is_some_and(|stream| matches!(stream.stream_type(), gst::StreamType::VIDEO)) {
++                    let has_succeeded = pad.link(&capsfilter_post_decode.static_pad("sink").unwrap())
++                                           .inspect_err(|err| {
++                                               log::error!("Failed to link decodebin3:video_%u pad with capsfilter_post_decode:sink pad: {err}");
++                                           })
++                                           .is_ok();
++                    let mut guard = sender.lock().unwrap();
++                    if let Some(sender) = guard.take() {
++                        let _ = sender.send(has_succeeded);
++                    }
+                 }
+-            }
+-        }));
++            }));
+ 
+-        glib::spawn_future_local(glib::clone!(
+-            #[weak(rename_to = viewfinder)]
+-            self,
+-            async move {
+-                let has_succeeded = receiver.await.unwrap_or_default();
+-                if !has_succeeded {
+-                    viewfinder.imp().set_state(ViewfinderState::Error);
++            glib::spawn_future_local(glib::clone!(
++                #[weak(rename_to = viewfinder)]
++                self,
++                #[weak]
++                device_src,
++                async move {
++                    // Retiring a decoder during camera switching cancels its
++                    // callback; it must not mark the replacement camera failed.
++                    if matches!(receiver.await, Ok(false))
++                        && viewfinder.imp().camera_element.borrow().as_ref() == Some(&device_src)
++                    {
++                        viewfinder.imp().set_state(ViewfinderState::Error);
++                    }
+                 }
+-            }
+-        ));
++            ));
++        }
+ 
+         let pad = capsfilter_post_decode.static_pad("src").unwrap();
+         let ghost_pad = gst::GhostPad::with_target(&pad)?;
+@@ -1194,34 +1203,37 @@ impl Viewfinder {
+             .build()
+             .expect("Missing GStreamer Bad Plug-ins");
+ 
+-        Ok(wrappercamerabinsrc)
++        Ok((wrappercamerabinsrc, capsfilter))
+     }
+ 
+     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+ 
+-        if let Some(element) = imp.camera_element.get() {
+-            camera.reconfigure(element)?;
++        let caps = camera.caps();
++        let raw_only = caps.as_ref().is_some_and(crate::utils::caps::is_raw_only);
++        let existing_element = imp.camera_element.borrow().clone();
++
++        if let Some(element) = existing_element
++            && raw_only == imp.camera_is_raw.get()
++        {
++            camera.reconfigure(&element)?;
+         } else {
+             let element = camera.create_element()?;
+-
+-            let wrapper = self.create_camera_element(&element)?;
++            let (wrapper, capsfilter) = self.create_camera_element(&element, raw_only)?;
+             imp.camerabin().set_property("camera-source", &wrapper);
+-
+-            imp.camera_element.set(element).unwrap();
++            imp.camera_element.replace(Some(element));
++            imp.capsfilter.replace(Some(capsfilter));
++            imp.camera_is_raw.set(raw_only);
+         }
+ 
+-        if let Some(capsfilter) = imp.capsfilter.get() {
+-            let caps = camera.best_caps();
+-            capsfilter.set_property("caps", &caps);
++        if let Some(capsfilter) = imp.capsfilter.borrow().as_ref() {
++            capsfilter.set_property("caps", camera.best_caps());
+         }
+ 
+         let mut image_caps = gst::Caps::builder("video/x-raw");
+-        if let Some(size) = camera
+-            .caps()
+-            .as_ref()
+-            .and_then(crate::utils::caps::largest_mode)
+-        {
++        // Compressed streams retain their negotiated size: decodebin3 cannot
++        // renegotiate its output for a larger still while the stream is live.
++        if raw_only && let Some(size) = caps.as_ref().and_then(crate::utils::caps::largest_mode) {
+             image_caps = image_caps
+                 .field("width", size.width)
+                 .field("height", size.height);
+-- 
+2.55.0
+

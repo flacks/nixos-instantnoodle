@@ -1,0 +1,380 @@
+--- a/src/cad-manager.c
++++ b/src/cad-manager.c
+@@ -9,6 +9,7 @@
+ #include "callaudiod.h"
+ #include "cad-manager.h"
+ #include "cad-pulse.h"
++#include "route-owner.h"
+
+ #include "libcallaudio.h"
+
+@@ -17,6 +18,7 @@
+
+ typedef struct _CadManager {
+     CallAudioDbusCallAudioSkeleton parent;
++    CadRouteOwner *routes;
+ } CadManager;
+
+ static void cad_manager_call_audio_iface_init(CallAudioDbusCallAudioIface *iface);
+@@ -77,7 +79,8 @@
+     op->callback = complete_command_cb;
+
+     g_debug("Select mode: %u", mode);
+-    cad_pulse_select_mode(mode, op);
++    if (!cad_route_owner_handle(CAD_MANAGER(object)->routes, op))
++        cad_pulse_select_mode(mode, op);
+
+     return TRUE;
+ }
+@@ -103,7 +106,8 @@
+     op->callback = complete_command_cb;
+
+     g_debug("Enable speaker: %d", enable);
+-    cad_pulse_enable_speaker(enable, op);
++    if (!cad_route_owner_handle(CAD_MANAGER(object)->routes, op))
++        cad_pulse_enable_speaker(enable, op);
+
+     return TRUE;
+ }
+@@ -111,6 +115,12 @@
+ static CallAudioSpeakerState
+ cad_manager_get_speaker_state(CallAudioDbusCallAudio *object)
+ {
++    CadRouteOwner *owner = CAD_MANAGER(object)->routes;
++    if (cad_route_owner_is_engaged(owner)) {
++        CadRoute route = cad_route_owner_get_route(owner);
++        return route == CAD_ROUTE_SPEAKER ? CALL_AUDIO_SPEAKER_ON :
++            route == CAD_ROUTE_EARPIECE ? CALL_AUDIO_SPEAKER_OFF : CALL_AUDIO_SPEAKER_UNKNOWN;
++    }
+     return cad_pulse_get_speaker_state();
+ }
+
+@@ -129,7 +139,8 @@
+     op->callback = complete_command_cb;
+
+     g_debug("Mute mic: %d", mute);
+-    cad_pulse_mute_mic(mute, op);
++    if (!cad_route_owner_handle(CAD_MANAGER(object)->routes, op))
++        cad_pulse_mute_mic(mute, op);
+
+     return TRUE;
+ }
+@@ -137,6 +148,9 @@
+ static CallAudioMicState
+ cad_manager_get_mic_state(CallAudioDbusCallAudio *object)
+ {
++    CadRouteOwner *owner = CAD_MANAGER(object)->routes;
++    if (cad_route_owner_is_engaged(owner))
++        return cad_route_owner_get_muted(owner) ? CALL_AUDIO_MIC_OFF : CALL_AUDIO_MIC_ON;
+     return cad_pulse_get_mic_state();
+ }
+
+@@ -150,12 +164,65 @@
+     iface->get_mic_state = cad_manager_get_mic_state;
+ }
+
++static void routes_changed(CadRouteOwner *owner, CadManager *self)
++{
++    g_object_set(self,
++                 "speaker-state", cad_manager_get_speaker_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)),
++                 "mic-state", cad_manager_get_mic_state(CALL_AUDIO_DBUS_CALL_AUDIO(self)), NULL);
++}
++
++static void system_bus_ready(GObject *object, GAsyncResult *result, gpointer data)
++{
++    CadManager *self = data;
++    g_autoptr(GError) error = NULL;
++    g_autoptr(GDBusConnection) connection = g_bus_get_finish(result, &error);
++    if (connection) {
++        g_autoptr(CadCallWatch) watch = cad_call_watch_new(connection);
++        self->routes = cad_route_owner_new(watch, g_getenv("CALLAUDIO_ROUTE_EXECUTOR"), 0);
++        g_signal_connect_object(self->routes, "changed", G_CALLBACK(routes_changed), self, 0);
++    } else {
++        g_warning("Call route owner has no system bus");
++    }
++    g_object_unref(self);
++}
++
++static void dispose(GObject *object)
++{
++    CadManager *self = CAD_MANAGER(object);
++    g_clear_object(&self->routes);
++    G_OBJECT_CLASS(cad_manager_parent_class)->dispose(object);
++}
++
+ static void cad_manager_class_init(CadManagerClass *klass)
+ {
++    G_OBJECT_CLASS(klass)->dispose = dispose;
+ }
+
+ static void cad_manager_init(CadManager *self)
+ {
++    const char *path = g_getenv("CALLAUDIO_ROUTE_EXECUTOR");
++    if (path && g_path_is_absolute(path))
++        g_bus_get(G_BUS_TYPE_SYSTEM, NULL, system_bus_ready, g_object_ref(self));
++}
++
++gboolean cad_manager_owns_route(void)
++{
++    return cad_route_owner_is_engaged(cad_manager_get_default()->routes);
++}
++
++void cad_manager_native_changed(void)
++{
++    cad_route_owner_native_changed(cad_manager_get_default()->routes);
++}
++
++gpointer cad_manager_observe_mute_begin(guint32 source)
++{
++    return cad_route_owner_observe_begin(cad_manager_get_default()->routes, source);
++}
++
++void cad_manager_observe_mute_end(gpointer token, guint32 source, gboolean muted)
++{
++    cad_route_owner_observe_end(token, source, muted);
+ }
+
+ CadManager *cad_manager_get_default(void)
+--- a/src/cad-manager.h
++++ b/src/cad-manager.h
+@@ -20,4 +20,9 @@
+
+ CadManager *cad_manager_get_default(void);
+
++gboolean cad_manager_owns_route(void);
++void cad_manager_native_changed(void);
++gpointer cad_manager_observe_mute_begin(guint32 source);
++void cad_manager_observe_mute_end(gpointer token, guint32 source, gboolean muted);
++
+ G_END_DECLS
+--- a/src/cad-operation.h
++++ b/src/cad-operation.h
+@@ -34,4 +34,5 @@
+     GDBusMethodInvocation *invocation;
+     CadOperationCallback callback;
+     gboolean success;
++    gpointer user_data;
+ };
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -41,6 +41,7 @@
+     guint init_id;
+     gboolean disposing;
+     GList *operations;
++    GList *source_queries;
+
+     int card_id;
+     int sink_id;
+@@ -145,7 +146,9 @@
+         return;
+
+     self->mic_state = info->mute ? CALL_AUDIO_MIC_OFF : CALL_AUDIO_MIC_ON;
+-    g_object_set(self->manager, "mic-state", self->mic_state, NULL);
++    if (!cad_manager_owns_route())
++        g_object_set(self->manager, "mic-state", self->mic_state, NULL);
++    cad_manager_native_changed();
+
+     for (i = 0; i < info->n_ports; i++) {
+         pa_source_port_info *port = info->ports[i];
+@@ -172,6 +175,45 @@
+     }
+ }
+
++typedef struct {
++    CadPulse *pulse;
++    pa_operation *operation;
++    gpointer token;
++} CadSourceQuery;
++
++static void source_query_free(CadSourceQuery *query)
++{
++    query->pulse->source_queries = g_list_remove(query->pulse->source_queries, query);
++    if (query->operation) {
++        pa_operation_cancel(query->operation);
++        pa_operation_unref(query->operation);
++    }
++    cad_manager_observe_mute_end(query->token, PA_INVALID_INDEX, FALSE);
++    g_free(query);
++}
++
++static void source_observed(pa_context *ctx, const pa_source_info *info, int eol, void *data)
++{
++    CadSourceQuery *query = data;
++    if (eol || !info) {
++        source_query_free(query);
++        return;
++    }
++    change_source_info(ctx, info, eol, query->pulse);
++    cad_manager_observe_mute_end(g_steal_pointer(&query->token), info->index, info->mute);
++}
++
++static void query_source(CadPulse *self, guint32 index)
++{
++    CadSourceQuery *query = g_new0(CadSourceQuery, 1);
++    query->pulse = self;
++    query->token = cad_manager_observe_mute_begin(index);
++    self->source_queries = g_list_prepend(self->source_queries, query);
++    query->operation = pa_context_get_source_info_by_index(self->ctx, index, source_observed, query);
++    if (!query->operation)
++        source_query_free(query);
++}
++
+ static void process_new_source(CadPulse *self, const pa_source_info *info)
+ {
+     const gchar *prop;
+@@ -230,7 +272,9 @@
+             self->mic_state = CALL_AUDIO_MIC_OFF;
+         else
+             self->mic_state = CALL_AUDIO_MIC_ON;
+-        g_object_set(self->manager, "mic-state", self->mic_state, NULL);
++        if (!cad_manager_owns_route())
++            g_object_set(self->manager, "mic-state", self->mic_state, NULL);
++        cad_manager_native_changed();
+     }
+
+     target_port = get_available_source_port(info, NULL);
+@@ -408,7 +452,8 @@
+     if (self->has_voice_profile && info->active_port) {
+         self->speaker_state = g_strcmp0(info->active_port->name, self->speaker_port) == 0
+             ? CALL_AUDIO_SPEAKER_ON : CALL_AUDIO_SPEAKER_OFF;
+-        g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
++        if (!cad_manager_owns_route())
++            g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
+         return;
+     }
+
+@@ -419,7 +464,8 @@
+         case CALL_AUDIO_MODE_CALL:
+             if (g_strcmp0(info->active_port->name, self->speaker_port) == 0) {
+                 self->speaker_state = CALL_AUDIO_SPEAKER_ON;
+-                g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
++                if (!cad_manager_owns_route())
++                    g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
+                 /*
+                  * callaudiod likely restarted after being killed during a call
+                  * during which the speaker was enabled. End processing here so
+@@ -458,7 +504,9 @@
+             break;
+         }
+
+-        g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
++        if (!cad_manager_owns_route())
++
++            g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
+     }
+
+     target_port = get_available_sink_port(info, NULL);
+@@ -661,9 +709,7 @@
+     case PA_SUBSCRIPTION_EVENT_SOURCE:
+         if (self->source_id >= 0 && idx == (uint32_t)self->source_id &&
+             kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+-            op = pa_context_get_source_info_by_index(ctx, idx, change_source_info, self);
+-            if (op)
+-                pa_operation_unref(op);
++            query_source(self, idx);
+         } else if (idx == self->source_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+             g_debug("source %u removed", idx);
+             self->source_id = -1;
+@@ -693,10 +739,7 @@
+                     pa_operation_unref(op);
+             }
+             if (self->source_id != -1) {
+-                op = pa_context_get_source_info_by_index(ctx, self->source_id,
+-                                                         change_source_info, self);
+-                if (op)
+-                    pa_operation_unref(op);
++                query_source(self, self->source_id);
+             }
+         }
+         break;
+@@ -746,6 +789,8 @@
+ static void pulseaudio_cleanup(CadPulse *self)
+ {
+     g_clear_handle_id(&self->init_id, g_source_remove);
++    while (self->source_queries)
++        source_query_free(self->source_queries->data);
+     if (self->ctx) {
+         pa_context *ctx = self->ctx;
+         self->ctx = NULL;
+@@ -770,6 +815,7 @@
+                      "speaker-state", self->speaker_state, "mic-state", self->mic_state, NULL);
+     while (self->operations)
+         operation_complete_cb(NULL, 0, self->operations->data);
++    cad_manager_native_changed();
+ }
+
+ static gboolean pulseaudio_connect(CadPulse *self)
+@@ -952,7 +998,8 @@
+                 case CAD_OPERATION_ENABLE_SPEAKER:
+                     if (operation->pulse->speaker_state != new_value) {
+                         operation->pulse->speaker_state = new_value;
+-                        g_object_set(operation->pulse->manager, "speaker-state", new_value, NULL);
++                        if (!cad_manager_owns_route())
++                            g_object_set(operation->pulse->manager, "speaker-state", new_value, NULL);
+                     }
+                     break;
+                 case CAD_OPERATION_MUTE_MIC:
+@@ -963,7 +1010,8 @@
+                     new_value = new_value ? CALL_AUDIO_MIC_OFF : CALL_AUDIO_MIC_ON;
+                     if (operation->pulse->mic_state != new_value) {
+                         operation->pulse->mic_state = new_value;
+-                        g_object_set(operation->pulse->manager, "mic-state", new_value, NULL);
++                        if (!cad_manager_owns_route())
++                            g_object_set(operation->pulse->manager, "mic-state", new_value, NULL);
+                     }
+                     break;
+                 default:
+@@ -975,6 +1023,7 @@
+         }
+
+         free(operation);
++        cad_manager_native_changed();
+     }
+ }
+
+@@ -1490,3 +1539,13 @@
+     CadPulse *self = cad_pulse_get_default();
+     return self->mic_state;
+ }
++
++guint32 cad_pulse_get_source_id(void)
++{
++    return cad_pulse_get_default()->source_id;
++}
++
++gboolean cad_pulse_is_idle(void)
++{
++    return cad_pulse_get_default()->operations == NULL;
++}
+--- a/src/cad-pulse.h
++++ b/src/cad-pulse.h
+@@ -23,6 +23,8 @@
+ void cad_pulse_enable_speaker(gboolean enable, CadOperation *op);
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *op);
+
++guint32 cad_pulse_get_source_id(void);
++gboolean cad_pulse_is_idle(void);
+ CallAudioMode cad_pulse_get_audio_mode(void);
+ CallAudioSpeakerState cad_pulse_get_speaker_state(void);
+ CallAudioMicState cad_pulse_get_mic_state(void);
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -9,6 +9,7 @@
+     dependency('alsa'),
+     dependency('gobject-2.0'),
+     dependency('gio-unix-2.0'),
++    dependency('json-glib-1.0'),
+     dependency('libpulse'),
+     dependency('libpulse-mainloop-glib'),
+ ]
+@@ -23,6 +24,10 @@
+         'cad-manager.c', 'cad-manager.h',
+         'cad-pulse.c', 'cad-pulse.h',
+         'native-ready.c', 'native-ready.h',
++        'route-controller.c', 'route-controller.h',
++        'route-client.c', 'route-client.h',
++        'call-watch.c', 'call-watch.h',
++        'route-owner.c', 'route-owner.h',
+     ],
+     dependencies : cad_deps,
+     include_directories : include_directories('..', '../libcallaudio'),

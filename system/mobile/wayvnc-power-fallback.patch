@@ -1,0 +1,56 @@
+Subject: [PATCH] Resume capture when another client owns output power
+
+Phosh owns wlr-output-power-management for the panel. wlroots rejects a
+second owner asynchronously; WayVNC otherwise waits forever for a mode
+event. Treat rejection like unavailable power control, without claiming
+the output is on or repeatedly requesting ownership.
+
+--- a/include/output.h
++++ b/include/output.h
+@@ -50,6 +50,7 @@
+ 	struct wl_output* wl_output;
+ 	struct zxdg_output_v1* xdg_output;
+ 	struct zwlr_output_power_v1* wlr_output_power;
++	bool power_control_failed;
+ 	struct wl_list link;
+ 
+ 	uint32_t id;
+--- a/src/output.c
++++ b/src/output.c
+@@ -215,6 +215,10 @@
+ 	self->power = IMAGE_SOURCE_POWER_UNKNOWN;
+ 	zwlr_output_power_v1_destroy(self->wlr_output_power);
+ 	self->wlr_output_power = NULL;
++	self->power_control_failed = true;
++	/* Another client (e.g. Phosh) can own the exclusive power control.
++	 * Notify the waiting capture rather than waiting forever for mode. */
++	observable_notify(&self->image_source.observable.power_change, NULL);
+ }
+ 
+ static const struct zwlr_output_power_v1_listener wlr_output_power_listener = {
+@@ -224,6 +228,10 @@
+ 
+ int output_acquire_power_on(struct output* output)
+ {
++	/* Do not repeatedly contend with the compositor's power owner. */
++	if (output->power_control_failed)
++		return -1;
++
+ 	if (output->wlr_output_power)
+ 		return 1;
+ 
+--- a/src/main.c
++++ b/src/main.c
+@@ -1355,6 +1355,12 @@
+ 
+ 	switch (state) {
+ 	case IMAGE_SOURCE_POWER_ON:
++		wayvnc_start_capture_immediate(self);
++		wayvnc_start_cursor_capture(self, true);
++		break;
++	case IMAGE_SOURCE_POWER_UNKNOWN:
++		/* Power control was rejected asynchronously. The capture protocol
++		 * still decides whether this output can be read. */
+ 		wayvnc_start_capture_immediate(self);
+ 		wayvnc_start_cursor_capture(self, true);
+ 		break;

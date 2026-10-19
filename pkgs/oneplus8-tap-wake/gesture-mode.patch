@@ -1,0 +1,231 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Input: s6sy761 - expose low-power tap gesture events
+
+The OnePlus controller firmware supports single and double tap detection
+without running the full coordinate stream. Expose these as gesture events
+so the desktop can apply its display and proximity policy before waking.
+Keep full system suspend on the existing power-off path for this trial.
+
+After boot the firmware can accept mode writes before it acknowledges the
+requested state. Match the stock driver's bounded write/readback sequence,
+returning early on confirmation and propagating transport errors. Never
+publish a mode that the controller has not confirmed.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -12,12 +12,14 @@
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ 
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
+ #define S6SY761_SENSE_OFF		0x11
++#define S6SY761_WAKEUP_GESTURE_MODE	0x39
+ #define S6SY761_TOUCH_FUNCTION		0x30 /* R/W for get/set */
+ #define S6SY761_FIRMWARE_INTEGRITY	0x21
+ #define S6SY761_PANEL_INFO		0x23
+@@ -60,6 +62,10 @@
+ /* event id */
+ #define S6SY761_EVENT_ID_COORDINATE	0x00
+ #define S6SY761_EVENT_ID_STATUS		0x01
++#define S6SY761_EVENT_ID_GESTURE		0x02
++
++#define S6SY761_GESTURE_DOUBLE_TAP	0x00
++#define S6SY761_GESTURE_SINGLE_TAP	0x0e
+ 
+ /* event register masks */
+ #define S6SY761_MASK_TOUCH_STATE	0xc0 /* byte 0 */
+@@ -102,6 +108,9 @@
+ 	struct i2c_client *client;
+ 	struct regulator_bulk_data regulators[2];
+ 	struct input_dev *input;
++	struct input_dev *gesture_input;
++	struct mutex mode_lock;
++	u8 gesture_mode;
+ 	struct touchscreen_properties prop;
+ 
+ 	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
+@@ -208,7 +217,19 @@
+ 		switch (event_id) {
+ 
+ 		case S6SY761_EVENT_ID_COORDINATE:
+-			s6sy761_handle_coordinates(sdata, event);
++			if (!READ_ONCE(sdata->gesture_mode))
++				s6sy761_handle_coordinates(sdata, event);
++			break;
++
++		case S6SY761_EVENT_ID_GESTURE:
++			if ((sdata->gesture_mode == 1 &&
++			     event[1] == S6SY761_GESTURE_SINGLE_TAP) ||
++			    (sdata->gesture_mode == 2 &&
++			     event[1] == S6SY761_GESTURE_DOUBLE_TAP)) {
++				input_event(sdata->gesture_input, EV_MSC,
++					    MSC_GESTURE, sdata->gesture_mode);
++				input_sync(sdata->gesture_input);
++			}
+ 			break;
+ 
+ 		case S6SY761_EVENT_ID_STATUS:
+@@ -272,6 +293,94 @@
+ 		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
+ }
+ 
++/* The firmware recognizes gestures in low-power mode. Userspace owns the
++ * display and pocket policy; these events must not masquerade as Power keys.
++ */
++static int s6sy761_set_gesture_mode(struct s6sy761_data *sdata, u8 mode)
++{
++	struct i2c_client *client = sdata->client;
++	u8 power = mode ? S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL;
++	int ret, i;
++
++	/* Like the stock driver, allow the firmware to finish its post-boot
++	 * transition before requiring the requested mode to read back.
++	 */
++	for (i = 0; i < 20; i++) {
++		ret = i2c_smbus_write_word_data(client,
++					      S6SY761_WAKEUP_GESTURE_MODE,
++					      mode ? 0xffff : 0);
++		if (ret)
++			return ret;
++
++		ret = i2c_smbus_write_byte_data(client,
++					      S6SY761_APPLICATION_MODE, power);
++		if (ret)
++			return ret;
++
++		usleep_range(10000, 12000);
++		ret = i2c_smbus_read_byte_data(client, S6SY761_APPLICATION_MODE);
++		if (ret < 0)
++			return ret;
++		if (ret == power)
++			return 0;
++	}
++
++	return -EIO;
++}
++
++static ssize_t gesture_mode_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct s6sy761_data *sdata = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(sdata->gesture_mode));
++}
++
++static ssize_t gesture_mode_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct s6sy761_data *sdata = dev_get_drvdata(dev);
++	u8 mode;
++	int ret, i;
++
++	ret = kstrtou8(buf, 10, &mode);
++	if (ret)
++		return ret;
++	if (mode > 2)
++		return -EINVAL;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&sdata->mode_lock);
++	disable_irq(sdata->client->irq);
++	ret = s6sy761_set_gesture_mode(sdata, mode);
++	if (ret) {
++		if (s6sy761_set_gesture_mode(sdata, sdata->gesture_mode))
++			dev_err(dev, "failed to restore touch mode\n");
++	} else {
++		WRITE_ONCE(sdata->gesture_mode, mode);
++		/* Do not leave a contact down when switching to gesture events. */
++		for (i = 0; i < sdata->tx_channel; i++) {
++			input_mt_slot(sdata->input, i);
++			input_mt_report_slot_state(sdata->input, MT_TOOL_FINGER, false);
++		}
++		input_mt_sync_frame(sdata->input);
++		input_sync(sdata->input);
++	}
++	enable_irq(sdata->client->irq);
++	mutex_unlock(&sdata->mode_lock);
++	pm_runtime_put(dev);
++
++	if (ret)
++		return ret;
++
++	return count;
++}
++static DEVICE_ATTR_RW(gesture_mode);
++
+ static ssize_t s6sy761_sysfs_devid(struct device *dev,
+ 				struct device_attribute *attr, char *buf)
+ {
+@@ -284,6 +393,7 @@
+ 
+ static struct attribute *s6sy761_sysfs_attrs[] = {
+ 	&dev_attr_devid.attr,
++	&dev_attr_gesture_mode.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(s6sy761_sysfs);
+@@ -403,6 +513,7 @@
+ 
+ 	i2c_set_clientdata(client, sdata);
+ 	sdata->client = client;
++	mutex_init(&sdata->mode_lock);
+ 
+ 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
+ 	sdata->regulators[S6SY761_REGULATOR_AVDD].supply = "avdd";
+@@ -455,6 +566,17 @@
+ 	if (err)
+ 		return err;
+ 
++	sdata->gesture_input = devm_input_allocate_device(&client->dev);
++	if (!sdata->gesture_input)
++		return -ENOMEM;
++
++	sdata->gesture_input->name = "s6sy761 Wake Gestures";
++	sdata->gesture_input->id.bustype = BUS_I2C;
++	input_set_capability(sdata->gesture_input, EV_MSC, MSC_GESTURE);
++	err = input_register_device(sdata->gesture_input);
++	if (err)
++		return err;
++
+ 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
+ 					s6sy761_irq_handler,
+ 					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+@@ -477,7 +599,8 @@
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+ 	return i2c_smbus_write_byte_data(sdata->client,
+-				S6SY761_APPLICATION_MODE, S6SY761_APP_SLEEP);
++				S6SY761_APPLICATION_MODE, sdata->gesture_mode ?
++				S6SY761_APP_LOW_POWER : S6SY761_APP_SLEEP);
+ }
+ 
+ static int s6sy761_runtime_resume(struct device *dev)
+@@ -485,7 +608,8 @@
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+ 	return i2c_smbus_write_byte_data(sdata->client,
+-				S6SY761_APPLICATION_MODE, S6SY761_APP_NORMAL);
++				S6SY761_APPLICATION_MODE, sdata->gesture_mode ?
++				S6SY761_APP_LOW_POWER : S6SY761_APP_NORMAL);
+ }
+ 
+ static int s6sy761_suspend(struct device *dev)
+@@ -501,6 +625,7 @@
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
++	WRITE_ONCE(sdata->gesture_mode, 0);
+ 	enable_irq(sdata->client->irq);
+ 
+ 	return s6sy761_power_on(sdata);

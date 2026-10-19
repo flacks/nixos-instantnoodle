@@ -1,0 +1,31 @@
+Subject: [PATCH] Ask the configured agent before starting native application clients
+
+Native clients have no trusted XDG identity. Still ask the desktop agent for
+consent when configuration says ASK_AGENT, rather than starting GPS silently.
+Explicit application policy and the global location switch retain their
+existing behavior. A native DesktopId is self-reported; this change provides
+consent UX, not sandbox isolation or authenticated application identity.
+
+--- a/src/gclue-service-client.c
++++ b/src/gclue-service-client.c
+@@ -440,7 +440,6 @@ handle_post_agent_check_auth (StartData *data)
+         GClueConfig *config;
+         GClueAppPerm app_perm;
+         guint32 uid;
+-        gboolean system_app;
+ 
+         uid = gclue_client_info_get_user_id (priv->client_info);
+         max_accuracy = gclue_agent_get_max_accuracy_level (priv->agent_proxy);
+@@ -465,11 +464,8 @@ handle_post_agent_check_auth (StartData *data)
+         app_perm = gclue_config_get_app_perm (config,
+                                               data->desktop_id,
+                                               priv->client_info);
+-        system_app = (gclue_client_info_get_xdg_id (priv->client_info) == NULL);
+ 
+-        if (app_perm == GCLUE_APP_PERM_ALLOWED || system_app) {
+-                /* Since we have no reliable way to identify system apps, no
+-                 * need for auth for them. */
++        if (app_perm == GCLUE_APP_PERM_ALLOWED) {
+                 complete_start (data);
+                 return;
+         }

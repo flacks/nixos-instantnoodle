@@ -1,0 +1,20 @@
+Subject: [PATCH] aperture: present live preview frames without clock deadlines
+
+The live viewfinder has no audio to synchronize. Its sink's 5 ms lateness
+budget can discard otherwise useful frames during hardware recording,
+making the preview sluggish while the saved video continues normally.
+
+Present arriving frames immediately. PipelineTee already bounds the preview
+queue and isolates its QoS feedback, so a slow display cannot accumulate a
+stale preview or block recording. Leave capture timestamps and encoding
+unchanged.
+
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -359,3 +359,6 @@
+             let paintablesink = gst::ElementFactory::make("gtk4paintablesink")
++                // Show the newest live frame; recording retains its own timing.
++                // PipelineTee bounds this branch when the display falls behind.
++                .property("sync", false)
+                 .build()
+                 .expect("Missing gst-plugin-gtk4");

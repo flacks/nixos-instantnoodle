@@ -1,0 +1,97 @@
+From 4c3a7a943952e2d11ea24a3cad24b44d553e70ed Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 14:46:12 -0400
+Subject: [PATCH] libcamera: stream: include the maximum range size in discrete
+ modes
+
+A range-backed stream currently lists only common video resolutions. A
+native size such as 2320x1748 disappears from device providers that use
+sizes(), even though the pipeline accepts it. Include the range maximum
+when it satisfies the advertised step constraints, without duplicating
+an existing common size.
+
+Exercise a nonstandard sensor size, an already-listed maximum and a
+maximum that violates the range alignment.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ src/libcamera/stream.cpp       |  7 ++++++-
+ test/stream/stream_formats.cpp | 28 +++++++++++++++++++++++++++-
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/stream.cpp b/src/libcamera/stream.cpp
+index f091487..ae843d6 100644
+--- a/src/libcamera/stream.cpp
++++ b/src/libcamera/stream.cpp
+@@ -122,7 +122,8 @@ std::vector<PixelFormat> StreamFormats::pixelformats() const
+  * directly.
+  *
+  * If the sizes are described as a range, a list of discrete sizes are computed
+- * from a list of common resolutions that fit inside the described range. When
++ * from a list of common resolutions that fit inside the described range. The
++ * maximum size is also included if it respects the range's step values. When
+  * computing the discrete list step values are considered but there are no
+  * guarantees that all sizes computed are supported.
+  *
+@@ -222,6 +223,10 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		for (const Size &size : rangeDiscreteSizes)
+ 			if (limit.contains(size))
+ 				sizes.push_back(size);
++
++		if (limit.contains(limit.max) &&
++		    std::find(sizes.begin(), sizes.end(), limit.max) == sizes.end())
++			sizes.push_back(limit.max);
+ 	}
+ 
+ 	std::sort(sizes.begin(), sizes.end());
+diff --git a/test/stream/stream_formats.cpp b/test/stream/stream_formats.cpp
+index 553b59a..76818eb 100644
+--- a/test/stream/stream_formats.cpp
++++ b/test/stream/stream_formats.cpp
+@@ -5,6 +5,7 @@
+  * StreamFormats test
+  */
+ 
++#include <algorithm>
+ #include <iostream>
+ 
+ #include <libcamera/geometry.h>
+@@ -91,9 +92,34 @@ protected:
+ 		if (testSizes("range 4", range.sizes(PixelFormat(4)), {
+ 			      Size(1024, 768), Size(1280, 1024),
+ 			      Size(2048, 1152), Size(2048, 1536),
+-			      Size(2560, 2048), Size(3200, 2048), }))
++			      Size(2560, 2048), Size(3200, 2048),
++			      Size(4096, 4096) }))
+ 			return TestFail;
+ 
++		/* Retain nonstandard native sizes without duplicates or misalignment. */
++		StreamFormats native({
++			{ PixelFormat(1), { SizeRange({ 128, 128 }, { 2320, 1748 }, 8, 2) } },
++			{ PixelFormat(2), { SizeRange({ 128, 128 }, { 1920, 1080 }, 8, 2) } },
++			{ PixelFormat(3), { SizeRange({ 128, 128 }, { 2321, 1748 }, 8, 2) } },
++		});
++
++		for (const auto &[format, maximum] : std::vector<std::pair<PixelFormat, Size>>{
++			     { PixelFormat(1), Size(2320, 1748) },
++			     { PixelFormat(2), Size(1920, 1080) } }) {
++			const auto sizes = native.sizes(format);
++			if (std::count(sizes.begin(), sizes.end(), maximum) != 1 ||
++			    !std::is_sorted(sizes.begin(), sizes.end())) {
++				cout << "Missing, duplicate or unordered native size" << endl;
++				return TestFail;
++			}
++		}
++
++		const auto unaligned = native.sizes(PixelFormat(3));
++		if (std::find(unaligned.begin(), unaligned.end(), Size(2321, 1748)) != unaligned.end()) {
++			cout << "Unaligned range maximum was advertised" << endl;
++			return TestFail;
++		}
++
+ 		return TestPass;
+ 	}
+ };
+-- 
+2.55.0
+

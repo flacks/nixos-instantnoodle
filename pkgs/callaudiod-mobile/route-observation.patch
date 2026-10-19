@@ -1,0 +1,144 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] pulse: observe native routes without changing them at adoption
+
+The new route owner confirms native endpoints before binding its executor.
+Do not change a stale profile during this initial observation: it precedes
+the independent transmit hold and UCM can restore the microphone switch.
+
+Require the selected duplex profile to already be active, then use the
+existing asynchronous readiness observation. A mismatch fails without any
+profile or port write. Keep normal Speaker operations unchanged.
+
+For owned exclusive routes, omit DEFAULT's eager microphone reset. The
+executor has drained the route with the ordinary TX gate closed; reopening
+it before the voice profile disappears can expose the restored microphone
+while the modem call remains active.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ src/cad-pulse.c | 46 +++++++++++++++++++++++++++++++++++++---------
+ src/cad-pulse.h |  1 +
+ 2 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+index 0771ccb..8214614 100644
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -75,6 +75,7 @@ typedef struct _CadPulseOperation {
+     guint speaker_generation;
+     gchar *target_profile;
+     gboolean ready_checked;
++    gboolean observe_only;
+     CadPulseReadyOperation *ready;
+ } CadPulseOperation;
+
+@@ -190,6 +191,7 @@ static void source_query_free(CadSourceQuery *query)
+     }
+     cad_manager_observe_mute_end(query->token, PA_INVALID_INDEX, FALSE);
+     g_free(query);
++    cad_manager_native_changed();
+ }
+
+ static void source_observed(pa_context *ctx, const pa_source_info *info, int eol, void *data)
+@@ -1303,6 +1305,14 @@ static void set_speaker_profile(pa_context *ctx, const pa_card_info *info, int e
+     if (profile)
+         operation->target_profile = native_ready_profile(info, profile->name);
+
++    if (operation->observe_only) {
++        /* Adoption must not replace a profile or restore any UCM switches
++         * before the route executor has acquired independent inhibition. */
++        operation_complete_cb(ctx, operation->target_profile &&
++            g_strcmp0(profile->name, info->active_profile2->name) == 0, operation);
++        return;
++    }
++
+     if (profile && g_strcmp0(profile->name, info->active_profile2->name) != 0) {
+         op = pa_context_set_card_profile_by_index(ctx, info->index, profile->name,
+                                                   operation_complete_cb, operation);
+@@ -1357,12 +1367,15 @@ void cad_pulse_select_mode(CallAudioMode mode, CadOperation *cad_op)
+
+     if (mode != CALL_AUDIO_MODE_CALL) {
+         /*
+-         * When ending a call, we want to make sure the mic doesn't stay muted
++         * Legacy callers reset mute when ending a call. The route owner has
++         * already drained PCM and closed TX: preserve that gate until the
++         * native voice profile is gone, even if this transition fails.
+          */
+-        CadOperation *unmute_op = g_new0(CadOperation, 1);
+-        unmute_op->type = CAD_OPERATION_MUTE_MIC;
+-
+-        cad_pulse_mute_mic(FALSE, unmute_op);
++        if (!cad_manager_owns_route() || !operation->pulse->has_exclusive_voice_routes) {
++            CadOperation *unmute_op = g_new0(CadOperation, 1);
++            unmute_op->type = CAD_OPERATION_MUTE_MIC;
++            cad_pulse_mute_mic(FALSE, unmute_op);
++        }
+
+         /* Exclusive route profiles choose the receiver at the next call.
+          * Preserve the existing port-only reset for mixed-port cards; it
+@@ -1414,7 +1427,8 @@ error:
+     }
+ }
+
+-void cad_pulse_enable_speaker(gboolean enable, CadOperation *cad_op)
++static void pulse_speaker_operation(gboolean enable, gboolean observe_only,
++                                     CadOperation *cad_op)
+ {
+     CadPulseOperation *operation = NULL;
+     pa_operation *op = NULL;
+@@ -1433,13 +1447,16 @@ void cad_pulse_enable_speaker(gboolean enable, CadOperation *cad_op)
+     operation->pulse = cad_pulse_get_default();
+     operation->op = cad_op;
+     operation->route_generation = operation->pulse->route_generation;
+-    operation->speaker_generation = ++operation->pulse->speaker_generation;
++    operation->speaker_generation = observe_only ? operation->pulse->speaker_generation :
++        ++operation->pulse->speaker_generation;
++    operation->observe_only = observe_only;
+     operation->pulse->operations = g_list_prepend(operation->pulse->operations, operation);
+     if (!operation->pulse->ctx ||
+         pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
+         goto error;
+
+-    if (operation->pulse->card_id < 0 ||
++    if ((observe_only && !operation->pulse->has_exclusive_voice_routes) ||
++        operation->pulse->card_id < 0 ||
+         (!operation->pulse->has_exclusive_voice_routes && operation->pulse->sink_id < 0)) {
+         g_warning("card has no usable output");
+         goto error;
+@@ -1472,6 +1489,16 @@ error:
+     }
+ }
+
++void cad_pulse_enable_speaker(gboolean enable, CadOperation *cad_op)
++{
++    pulse_speaker_operation(enable, FALSE, cad_op);
++}
++
++void cad_pulse_confirm_speaker(gboolean enable, CadOperation *cad_op)
++{
++    pulse_speaker_operation(enable, TRUE, cad_op);
++}
++
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *cad_op)
+ {
+     CadPulseOperation *operation = NULL;
+@@ -1547,5 +1574,6 @@ guint32 cad_pulse_get_source_id(void)
+
+ gboolean cad_pulse_is_idle(void)
+ {
+-    return cad_pulse_get_default()->operations == NULL;
++    CadPulse *self = cad_pulse_get_default();
++    return self->operations == NULL && self->source_queries == NULL;
+ }
+diff --git a/src/cad-pulse.h b/src/cad-pulse.h
+index a8a3935..7c23b80 100644
+--- a/src/cad-pulse.h
++++ b/src/cad-pulse.h
+@@ -21,6 +21,7 @@ G_DECLARE_FINAL_TYPE(CadPulse, cad_pulse, CAD, PULSE, GObject);
+ CadPulse *cad_pulse_get_default(void);
+ void cad_pulse_select_mode(CallAudioMode mode, CadOperation *op);
+ void cad_pulse_enable_speaker(gboolean enable, CadOperation *op);
++void cad_pulse_confirm_speaker(gboolean enable, CadOperation *op);
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *op);
+
+ guint32 cad_pulse_get_source_id(void);

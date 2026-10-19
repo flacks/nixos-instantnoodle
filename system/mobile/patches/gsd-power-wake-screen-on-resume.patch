@@ -1,0 +1,221 @@
+power: allow background resumes to leave the screen blank
+
+Keep the default resume behavior. An opt-in session can instead wait for
+actual activity or a shell WakeUpScreen request, preserving notification and
+physical input wake paths without classifying device-specific wake IRQs.
+
+diff --git a/plugins/power/gsd-power-manager.c b/plugins/power/gsd-power-manager.c
+--- a/plugins/power/gsd-power-manager.c
++++ b/plugins/power/gsd-power-manager.c
+@@ -204,6 +204,7 @@
+         guint                    idle_sleep_id;
+         guint                    user_active_id;
+         GsdPowerIdleMode         current_idle_mode;
++        gboolean                 background_resume;
+
+         guint                    temporary_unidle_on_ac_id;
+         GsdPowerIdleMode         previous_idle_mode;
+@@ -2023,11 +2024,18 @@
+         guint timeout_sleep;
+         guint timeout_dim;
+         gboolean on_battery;
++        gboolean background_sleep = FALSE;
+
+         if (!idle_is_session_inhibited (manager,
+                                         GSM_INHIBITOR_FLAG_IDLE,
+                                         &is_idle_inhibited)) {
+-                /* Session isn't available yet, postpone */
++                /* Session isn't available yet, postpone. A short resume
++                 * watch cannot outlive knowledge of the session inhibitors.
++                 */
++                if (manager->background_resume) {
++                        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_id);
++                        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_warning_id);
++                }
+                 return;
+         }
+
+@@ -2099,6 +2107,23 @@
+                 timeout_sleep = 0;
+         }
+
++        /* Only shorten an already permitted suspend after a dark resume.
++         * Ordinary activity, other power actions and disabled policy retain
++         * their configured behavior. Respect idle inhibition even if locked.
++         */
++        if (manager->background_resume &&
++            !g_settings_get_boolean (manager->settings, "wake-screen-on-resume") &&
++            manager->current_idle_mode == GSD_POWER_IDLE_MODE_BLANK &&
++            manager->screen_blanked && !is_idle_inhibited &&
++            action_type == GSD_POWER_ACTION_SUSPEND && timeout_sleep != 0) {
++                guint timeout_resume = g_settings_get_uint (manager->settings,
++                                                           "background-resume-idle-timeout");
++                if (timeout_resume != 0) {
++                        timeout_sleep = MIN (timeout_sleep, timeout_resume);
++                        background_sleep = TRUE;
++                }
++        }
++
+         if (timeout_sleep != 0) {
+                 g_debug ("setting up sleep callback %is", timeout_sleep);
+
+@@ -2108,9 +2133,13 @@
+                                                                                           idle_triggered_idle_cb, manager, NULL);
+                 }
+
+-                if (action_type == GSD_POWER_ACTION_LOGOUT ||
+-                    action_type == GSD_POWER_ACTION_SUSPEND ||
+-                    action_type == GSD_POWER_ACTION_HIBERNATE) {
++                /* A background return must not wake the screen with its
++                 * own warning about returning to sleep.
++                 */
++                if (!background_sleep &&
++                    (action_type == GSD_POWER_ACTION_LOGOUT ||
++                     action_type == GSD_POWER_ACTION_SUSPEND ||
++                     action_type == GSD_POWER_ACTION_HIBERNATE)) {
+                         guint timeout_sleep_warning_msec;
+
+                         manager->sleep_action_type = action_type;
+@@ -2169,6 +2198,21 @@
+ }
+
+ static void
++clear_background_resume (GsdPowerManager *manager)
++{
++        if (!manager->background_resume)
++                return;
++
++        /* Cancel the short watch before reconfiguring: the session may no
++         * longer be available to supply its inhibitor state.
++         */
++        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_id);
++        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_warning_id);
++        manager->background_resume = FALSE;
++        idle_configure (manager);
++}
++
++static void
+ hold_profile_cb (GObject      *source_object,
+                  GAsyncResult *res,
+                  gpointer      user_data)
+@@ -2276,6 +2320,7 @@
+                                                                                   (GSourceFunc) temporary_unidle_done_cb,
+                                                                                   manager);
+                 g_source_set_name_by_id (manager->temporary_unidle_on_ac_id, "[gnome-settings-daemon] temporary_unidle_done_cb");
++                clear_background_resume (manager);
+         }
+ }
+
+@@ -2395,7 +2440,14 @@
+ static void
+ handle_wake_up_screen (GsdPowerManager *manager)
+ {
+-        update_temporary_unidle_on_ac (manager);
++        /* A shell request is explicit, including when an automatic sleep left
++         * the idle state at SLEEP. Keep the usual session and lid guards.
++         */
++        if (!g_settings_get_boolean (manager->settings, "wake-screen-on-resume") &&
++            manager->session_is_active && !manager->lid_is_closed)
++                set_temporary_unidle_on_ac (manager, TRUE);
++        else
++                update_temporary_unidle_on_ac (manager);
+ }
+
+ static void
+@@ -2680,6 +2732,7 @@
+
+         idle_set_mode (manager, GSD_POWER_IDLE_MODE_NORMAL);
+         manager->user_active_id = 0;
++        clear_background_resume (manager);
+ }
+
+ static void
+@@ -2687,6 +2740,16 @@
+                                 const gchar *key,
+                                 GsdPowerManager *manager)
+ {
++        if (g_str_equal (key, "background-resume-idle-timeout") ||
++            g_str_equal (key, "wake-screen-on-resume")) {
++                if (manager->background_resume &&
++                    (g_settings_get_boolean (manager->settings, "wake-screen-on-resume") ||
++                     g_settings_get_uint (manager->settings, "background-resume-idle-timeout") == 0))
++                        clear_background_resume (manager);
++                else
++                        idle_configure (manager);
++                return;
++        }
+         if (g_str_has_prefix (key, "sleep-inactive") ||
+             g_str_equal (key, "idle-delay") ||
+             g_str_equal (key, "idle-dim")) {
+@@ -2907,6 +2970,25 @@
+ {
+         /* close any existing notification about idleness */
+         notify_close_if_showing (&manager->notification_sleep_warning);
++        /* Arm the normal activity watch even when sleep was requested while
++         * the session was active. Do not synthesize activity on resume.
++         */
++        if (!g_settings_get_boolean (manager->settings, "wake-screen-on-resume")) {
++                if (manager->background_resume) {
++                        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_id);
++                        clear_idle_watch (manager->idle_monitor, &manager->idle_sleep_warning_id);
++                        manager->background_resume = FALSE;
++                }
++                set_temporary_unidle_on_ac (manager, FALSE);
++                /* SLEEP describes the action already requested. Retire it
++                 * before queued input can save it as a temporary wake's
++                 * return state, and allow the next idle timeout to sleep.
++                 * Do not pass through NORMAL, which would light the screen.
++                 */
++                if (manager->current_idle_mode == GSD_POWER_IDLE_MODE_SLEEP)
++                        manager->current_idle_mode = GSD_POWER_IDLE_MODE_BLANK;
++                idle_set_mode (manager, GSD_POWER_IDLE_MODE_BLANK);
++        }
+         disable_monitors (manager);
+         uninhibit_suspend (manager);
+ }
+@@ -2914,11 +2996,22 @@
+ static void
+ handle_resume_actions (GsdPowerManager *manager)
+ {
+-        /* ensure we turn the panel back on after resume */
+-        enable_monitors (manager);
++        /* Background monitoring wakes need not light the display. */
++        if (g_settings_get_boolean (manager->settings, "wake-screen-on-resume"))
++                enable_monitors (manager);
+
+         /* set up the delay again */
+         inhibit_suspend (manager);
++
++        if (!g_settings_get_boolean (manager->settings, "wake-screen-on-resume") &&
++            g_settings_get_uint (manager->settings, "background-resume-idle-timeout") != 0) {
++                /* Input dispatched before this callback has already restored
++                 * NORMAL, so it retains the ordinary user idle timeout.
++                 */
++                manager->background_resume = manager->screen_blanked &&
++                        manager->current_idle_mode == GSD_POWER_IDLE_MODE_BLANK;
++                idle_configure (manager);
++        }
+ }
+
+ static void
+diff --git a/data/org.gnome.settings-daemon.plugins.power.gschema.xml.in b/data/org.gnome.settings-daemon.plugins.power.gschema.xml.in
+--- a/data/org.gnome.settings-daemon.plugins.power.gschema.xml.in
++++ b/data/org.gnome.settings-daemon.plugins.power.gschema.xml.in
+@@ -1,6 +1,17 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <schemalist>
+   <schema gettext-domain="@GETTEXT_PACKAGE@" id="org.gnome.settings-daemon.plugins.power" path="/org/gnome/settings-daemon/plugins/power/">
++    <key name="background-resume-idle-timeout" type="u">
++      <default>0</default>
++      <range min="0" max="3600"/>
++      <summary>Idle timeout after a background resume</summary>
++      <description>When screen wake on resume is disabled, shorten an otherwise permitted automatic suspend to this many seconds after a dark resume. User activity and explicit screen wake requests restore the ordinary idle policy. Zero disables the shorter interval.</description>
++    </key>
++    <key name="wake-screen-on-resume" type="b">
++      <default>true</default>
++      <summary>Wake the screen when the system resumes</summary>
++      <description>When disabled, system resume leaves the screen blank until user activity or an explicit screen wake request. This allows background monitoring without lighting the display.</description>
++    </key>
+     <key name="idle-brightness" type="i">
+       <default>30</default>
+       <summary>The brightness of the screen when idle</summary>

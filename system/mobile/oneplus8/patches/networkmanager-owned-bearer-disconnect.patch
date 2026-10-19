@@ -1,0 +1,64 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] modem: disconnect the completed connection's own bearer
+
+NetworkManager clears the bearer proxy before calling disconnect, which
+currently asks ModemManager to disconnect every bearer. This also tears down
+an IMS bearer owned by another process when parking ordinary data for sleep.
+
+Preserve the completed bearer path through cleanup and repeated disconnects.
+Discard it before starting a new connection attempt, where the existing
+abort-all behavior remains necessary to cancel an unfinished Simple.Connect.
+Keep full modem/radio disable semantics separate and unchanged.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/src/core/devices/wwan/nm-modem-broadband.c
++++ b/src/core/devices/wwan/nm-modem-broadband.c
+@@ -82,6 +82,7 @@
+     ConnectContext *ctx;
+
+     MMBearer         *bearer;
++    char             *disconnect_bearer_path;
+     MMBearerIpConfig *ipv4_config;
+     MMBearerIpConfig *ipv6_config;
+
+@@ -849,6 +850,7 @@
+     }
+
+     connect_context_clear(self);
++    nm_clear_g_free(&self->_priv.disconnect_bearer_path);
+
+     /* Allocate new context for this connect stage attempt */
+     self->_priv.ctx              = g_slice_new0(ConnectContext);
+@@ -1413,8 +1415,11 @@
+     }
+
+     _LOGD("notifying ModemManager about the modem disconnection");
++    /* Cleanup precedes disconnect and drops the bearer proxy. Keep its path
++     * so disconnect does not tear down an unrelated IMS bearer. Without a
++     * completed connection, retain the legacy Simple.Disconnect abort-all. */
+     mm_modem_simple_disconnect(self->_priv.simple_iface,
+-                               NULL, /* bearer path; if NULL given ALL get disconnected */
++                               self->_priv.disconnect_bearer_path,
+                                cancellable,
+                                simple_disconnect_ready,
+                                ctx);
+@@ -1432,6 +1437,10 @@
+     /* Cleanup IPv4 addresses and routes */
+     g_clear_object(&self->_priv.ipv4_config);
+     g_clear_object(&self->_priv.ipv6_config);
++    if (self->_priv.bearer) {
++        nm_clear_g_free(&self->_priv.disconnect_bearer_path);
++        self->_priv.disconnect_bearer_path = g_strdup(mm_bearer_get_path(self->_priv.bearer));
++    }
+     g_clear_object(&self->_priv.bearer);
+
+     self->_priv.pin_tries = 0;
+@@ -1702,6 +1711,7 @@
+     g_clear_object(&priv->ipv4_config);
+     g_clear_object(&priv->ipv6_config);
+     g_clear_object(&priv->bearer);
++    nm_clear_g_free(&priv->disconnect_bearer_path);
+
+     if (priv->modem_iface) {
+         g_signal_handlers_disconnect_by_data(priv->modem_iface, self);

@@ -1,0 +1,41 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Prepare voice audio while an incoming call is ringing
+
+Opening the hostless PCM creates the DSP voice session. Waiting until
+ModemManager reports ACTIVE can race the modem's codec setup on answer.
+Prepare during incoming ringing, as already done for outgoing calls,
+and release the session normally if the call is declined or missed.
+
+Limit the ModemManager signal match to its bus owner as well.
+---
+ q6voiced.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/q6voiced.c b/q6voiced.c
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -62,6 +62,7 @@
+ enum MMCallState {
+ 	MM_CALL_STATE_DIALING		= 1,
+ 	MM_CALL_STATE_RINGING_OUT	= 2,
++	MM_CALL_STATE_RINGING_IN		= 3,
+ 	MM_CALL_STATE_ACTIVE		= 4,
+ };
+ 
+@@ -74,6 +75,7 @@
+ 	switch (state) {
+ 	case MM_CALL_STATE_DIALING:
+ 	case MM_CALL_STATE_RINGING_OUT:
++	case MM_CALL_STATE_RINGING_IN:
+ 	case MM_CALL_STATE_ACTIVE:
+ 		return true;
+ 	default:
+@@ -143,7 +145,7 @@
+ 		return 1;
+ 
+ 	dbus_bus_add_match(conn, "type='signal',interface='org.ofono.VoiceCallManager'", &err);
+-	dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.ModemManager1.Call'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Call'", &err);
+ 	dbus_connection_flush(conn);
+ 	if (dbus_error_is_set(&err)) {
+ 		fprintf(stderr, "Match error: %s\n", err.message);

@@ -1,0 +1,1503 @@
+From 238bdb36e2c6e51658318943c81b76291775f692 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 30 Sep 2026 10:00:03 -0400
+Subject: [PATCH] camera: add bounded photo flash and exposure-based auto mode
+
+---
+ aperture/src/error.rs                  |   6 +
+ aperture/src/flash.rs                  | 785 +++++++++++++++++++++++++
+ aperture/src/lib.rs                    |   2 +
+ aperture/src/viewfinder.rs             | 377 +++++++++++-
+ data/org.gnome.Snapshot.gschema.xml.in |  10 +
+ data/resources/ui/camera.ui            |  34 ++
+ src/widgets/camera.rs                  |  47 +-
+ 7 files changed, 1248 insertions(+), 13 deletions(-)
+ create mode 100644 aperture/src/flash.rs
+
+diff --git a/aperture/src/error.rs b/aperture/src/error.rs
+index 6b61c8e..c4ec7cb 100644
+--- a/aperture/src/error.rs
++++ b/aperture/src/error.rs
+@@ -47,6 +47,10 @@ pub enum CaptureError {
+     /// The [`Viewfinder`][crate::Viewfinder] is not in the
+     /// [`Ready`][crate::ViewfinderState::Ready] state.
+     NotReady,
++    /// The selected camera cannot safely acquire its flash.
++    FlashUnavailable,
++    /// Fresh camera frames or an illuminated image missed their deadline.
++    FlashTiming,
+ }
+ 
+ impl std::error::Error for CaptureError {}
+@@ -60,6 +64,8 @@ impl std::fmt::Display for CaptureError {
+             Self::NoRecordingToStop => f.write_str("There is no recording to stop"),
+             Self::StopRecordingInProgress => f.write_str("Operation in progress: Stop recording"),
+             Self::CameraDisconnected => f.write_str("The current camera was disconnected"),
++            Self::FlashUnavailable => f.write_str("Camera flash is unavailable or busy"),
++            Self::FlashTiming => f.write_str("Camera flash timing changed; try again"),
+         }
+     }
+ }
+diff --git a/aperture/src/flash.rs b/aperture/src/flash.rs
+new file mode 100644
+index 0000000..81ddd77
+--- /dev/null
++++ b/aperture/src/flash.rs
+@@ -0,0 +1,785 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++use std::fs::{self, File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::{Component, Path, PathBuf};
++use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
++use std::time::{Duration, Instant};
++
++use gst::prelude::*;
++
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub enum FlashMode {
++    #[default]
++    Off,
++    On,
++    Auto,
++}
++
++impl From<&str> for FlashMode {
++    fn from(value: &str) -> Self {
++        match value {
++            "on" => Self::On,
++            "auto" => Self::Auto,
++            _ => Self::Off,
++        }
++    }
++}
++
++const DEFAULT_AUTO_EXPOSURE_THRESHOLD: f64 = 40000.0;
++
++fn parse_auto_exposure_threshold(value: Option<&str>) -> f64 {
++    value
++        .and_then(|value| value.parse::<f64>().ok())
++        .filter(|value| value.is_finite() && *value > 0.0)
++        .unwrap_or(DEFAULT_AUTO_EXPOSURE_THRESHOLD)
++}
++
++/// Exposure-time × analogue-gain policy supplied by the camera's platform.
++/// It is intentionally separate from flash intensity and hardware limits.
++pub(crate) fn auto_exposure_threshold() -> f64 {
++    parse_auto_exposure_threshold(
++        std::env::var("APERTURE_FLASH_AUTO_EXPOSURE")
++            .ok()
++            .as_deref(),
++    )
++}
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct Exposure {
++    pub selection: u64,
++    pub stream: u64,
++    pub frame: u32,
++    pub timestamp: i64,
++    pub time: i32,
++    pub gain: f32,
++}
++
++impl Exposure {
++    pub fn read(source: &gst::Element) -> Option<Self> {
++        if source.find_property("camera-state")?.value_type() != gst::Structure::static_type() {
++            return None;
++        }
++        let state = source.property::<Option<gst::Structure>>("camera-state")?;
++        Self::parse(state.as_ref())
++    }
++
++    fn parse(state: &gst::StructureRef) -> Option<Self> {
++        let result = state.get::<gst::Structure>("result").ok()?;
++        if !result.get::<bool>("active").ok()? || !result.get::<bool>("valid").ok()? {
++            return None;
++        }
++        let metadata = result.get::<gst::Structure>("metadata").ok()?;
++        let value = Self {
++            selection: state.get("selection-generation").ok()?,
++            stream: result.get("stream-generation").ok()?,
++            frame: result.get("frame").ok()?,
++            timestamp: metadata.get("SensorTimestamp").ok()?,
++            time: metadata.get("ExposureTime").ok()?,
++            gain: metadata.get("AnalogueGain").ok()?,
++        };
++        (value.selection > 0
++            && value.stream > 0
++            && value.timestamp > 0
++            && value.time > 0
++            && value.gain.is_finite()
++            && value.gain > 0.0)
++            .then_some(value)
++    }
++
++    pub fn needs_flash(self, mode: FlashMode, auto_threshold: f64) -> bool {
++        match mode {
++            FlashMode::Off => false,
++            FlashMode::On => true,
++            // The platform qualifies this cutoff against its sensor and ISP.
++            FlashMode::Auto => f64::from(self.time) * f64::from(self.gain) >= auto_threshold,
++        }
++    }
++
++    pub fn follows(self, before: Self) -> bool {
++        self.selection == before.selection
++            && self.stream == before.stream
++            && (3..=300).contains(&self.frame.wrapping_sub(before.frame))
++            && self
++                .timestamp
++                .checked_sub(before.timestamp)
++                .is_some_and(|elapsed| (150_000_000..=2_000_000_000).contains(&elapsed))
++    }
++}
++
++/// A caps change can temporarily retire completed-request metadata. Require
++/// progress within one new stream before acquiring or illuminating the LED.
++#[derive(Default)]
++pub(crate) struct ExposureReadiness {
++    first: Option<Exposure>,
++}
++
++impl ExposureReadiness {
++    pub fn observe(&mut self, current: Option<Exposure>) -> Option<Exposure> {
++        let Some(current) = current else {
++            self.first = None;
++            return None;
++        };
++        if let Some(first) = self.first {
++            if current.follows(first) {
++                return Some(current);
++            }
++            if current.selection == first.selection
++                && current.stream == first.stream
++                && current.timestamp >= first.timestamp
++                && current.timestamp - first.timestamp <= 2_000_000_000
++            {
++                return None;
++            }
++        }
++        self.first = Some(current);
++        None
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Device {
++    node: PathBuf,
++    brightness: PathBuf,
++}
++
++fn word(path: &Path) -> Option<u32> {
++    Some(u32::from_be_bytes(fs::read(path).ok()?.try_into().ok()?))
++}
++
++fn find_handle(root: &Path, handle: u32, found: &mut Vec<PathBuf>) -> Option<()> {
++    for entry in fs::read_dir(root).ok()? {
++        let entry = entry.ok()?;
++        if !entry.file_type().ok()?.is_dir() {
++            continue;
++        }
++        let path = entry.path();
++        if word(&path.join("phandle")) == Some(handle) {
++            found.push(path.clone());
++        }
++        find_handle(&path, handle, found)?;
++    }
++    Some(())
++}
++
++impl Device {
++    pub fn for_camera(camera: &crate::Camera) -> Option<Self> {
++        if camera.location() != crate::CameraLocation::Back {
++            return None;
++        }
++        let id = camera
++            .properties()
++            .get("api.libcamera.path")?
++            .get::<String>()
++            .ok()?;
++        Self::discover(Path::new("/sys"), Path::new("/dev"), &id)
++    }
++
++    fn discover(sys: &Path, dev: &Path, id: &str) -> Option<Self> {
++        let relative = Path::new(id.strip_prefix("/base/")?);
++        if !relative
++            .components()
++            .all(|c| matches!(c, Component::Normal(_)))
++        {
++            return None;
++        }
++        let tree = sys.join("firmware/devicetree/base");
++        let handle = word(&tree.join(relative).join("flash-leds"))?;
++        let mut targets = Vec::new();
++        find_handle(&tree, handle, &mut targets)?;
++        if targets.len() != 1 || !targets[0].join("flash-max-microamp").exists() {
++            return None;
++        }
++        let target = targets.pop()?.canonicalize().ok()?;
++        let controller = target.parent()?;
++        // Some wrappers expose only the parent fwnode. Accept that mapping
++        // only if its controller has one flash child; never guess a channel.
++        let children = fs::read_dir(controller)
++            .ok()?
++            .filter_map(Result::ok)
++            .filter(|e| e.path().join("flash-max-microamp").exists())
++            .count();
++        let mut matches = Vec::new();
++        for entry in fs::read_dir(sys.join("class/video4linux")).ok()? {
++            let entry = entry.ok()?;
++            if !entry.file_name().to_str()?.starts_with("v4l-subdev") {
++                continue;
++            }
++            let name = fs::read_to_string(entry.path().join("name")).ok()?;
++            let name = name.trim();
++            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
++                continue;
++            }
++            let led = sys.join("class/leds").join(name);
++            if !led.join("flash_strobe").exists() {
++                continue;
++            }
++            let node = entry.path().join("device/of_node").canonicalize().ok()?;
++            if node == target || (node == controller && children == 1) {
++                matches.push(Self {
++                    node: dev.join(entry.file_name()),
++                    brightness: led.join("brightness"),
++                });
++            }
++        }
++        (matches.len() == 1).then(|| matches.remove(0))
++    }
++
++    pub fn acquire(self) -> io::Result<Lease> {
++        if fs::read_to_string(&self.brightness)?.trim() != "0" {
++            return Err(io::Error::other(
++                "Turn off the torch before using camera flash",
++            ));
++        }
++        let file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .custom_flags(0x20000)
++            .open(self.node)?;
++        // SAFETY: flock consumes the borrowed descriptor and integer flags.
++        if unsafe { flock(file.as_raw_fd(), 2 | 4) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let mut lease = Lease {
++            file,
++            previous: None,
++        };
++        if lease.get(MODE)? != 0 || lease.get(SOURCE)? != 0 {
++            return Err(io::Error::other("Camera flash is already in use"));
++        }
++        lease.previous = Some((lease.get(INTENSITY)?, lease.get(TIMEOUT)?));
++        lease.check(INTENSITY, 100000)?;
++        lease.check(TIMEOUT, 1000000)?;
++        lease.set(MODE, 0)?;
++        lease.set(SOURCE, 0)?;
++        lease.set(INTENSITY, 100000)?;
++        lease.set(TIMEOUT, 1000000)?;
++        lease.set(MODE, 1)?;
++        Ok(lease)
++    }
++}
++
++const MODE: u32 = 0x009c0901;
++const SOURCE: u32 = 0x009c0902;
++const STROBE: u32 = 0x009c0903;
++const STOP: u32 = 0x009c0904;
++const TIMEOUT: u32 = 0x009c0906;
++const INTENSITY: u32 = 0x009c0907;
++
++#[repr(C)]
++#[derive(Default)]
++struct Control {
++    id: u32,
++    value: i32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Query {
++    id: u32,
++    kind: u32,
++    name: [u8; 32],
++    minimum: i32,
++    maximum: i32,
++    step: i32,
++    default: i32,
++    flags: u32,
++    reserved: [u32; 2],
++}
++
++unsafe extern "C" {
++    fn ioctl(fd: i32, request: usize, ...) -> i32;
++    fn flock(fd: i32, operation: i32) -> i32;
++}
++
++#[derive(Debug)]
++pub(crate) struct Lease {
++    file: File,
++    previous: Option<(i32, i32)>,
++}
++
++impl Lease {
++    fn control<T>(&self, request: usize, value: &mut T) -> io::Result<()> {
++        loop {
++            // SAFETY: callers pass the matching Linux UAPI layout and request.
++            if unsafe { ioctl(self.file.as_raw_fd(), request, value as *mut T) } >= 0 {
++                return Ok(());
++            }
++            let error = io::Error::last_os_error();
++            if error.kind() != io::ErrorKind::Interrupted {
++                return Err(error);
++            }
++        }
++    }
++
++    fn get(&self, id: u32) -> io::Result<i32> {
++        let mut value = Control { id, value: 0 };
++        self.control(0xc008561b, &mut value)?;
++        Ok(value.value)
++    }
++
++    fn set(&self, id: u32, value: i32) -> io::Result<()> {
++        let mut value = Control { id, value };
++        self.control(0xc008561c, &mut value)
++    }
++
++    fn check(&self, id: u32, value: i32) -> io::Result<()> {
++        let mut query = Query {
++            id,
++            ..Default::default()
++        };
++        self.control(0xc0445624, &mut query)?;
++        if query.flags & 5 != 0
++            || query.step <= 0
++            || value < query.minimum
++            || value > query.maximum
++            || (value - query.minimum) % query.step != 0
++        {
++            return Err(io::Error::other("Flash current or timeout is unsupported"));
++        }
++        Ok(())
++    }
++
++    pub fn start(&mut self) -> io::Result<Instant> {
++        let began = Instant::now();
++        self.set(STROBE, 1)?;
++        Ok(began + Duration::from_secs(1))
++    }
++}
++
++impl Drop for Lease {
++    fn drop(&mut self) {
++        if let Some((intensity, timeout)) = self.previous {
++            // Attempt every cleanup operation, even when an earlier one fails.
++            for (id, value) in [
++                (STOP, 1),
++                (MODE, 0),
++                (INTENSITY, intensity),
++                (TIMEOUT, timeout),
++            ] {
++                if let Err(error) = self.set(id, value) {
++                    log::error!("Flash cleanup {id:#x}: {error}");
++                }
++            }
++        }
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct FrameGate {
++    pub deadline: Instant,
++    outcome: AtomicU8,
++}
++
++impl FrameGate {
++    pub fn new(deadline: Instant) -> Self {
++        Self {
++            deadline,
++            outcome: AtomicU8::new(0),
++        }
++    }
++    pub fn observe(&self, now: Instant) -> bool {
++        self.outcome
++            .compare_exchange(
++                0,
++                if now < self.deadline { 1 } else { 2 },
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            )
++            .is_ok()
++    }
++    pub fn captured(&self) -> bool {
++        self.outcome.load(Ordering::Acquire) == 1
++    }
++}
++
++/// Negotiate the selected still size while the viewfinder is still connected.
++/// Keep its pixel format: the image branch converts to JPEG's RGB separately.
++#[derive(Debug)]
++pub(crate) struct StillWarmup {
++    bin: gst::Element,
++    previous: gst::Caps,
++    frames: std::sync::Arc<AtomicU32>,
++    probe: Option<(gst::Pad, gst::PadProbeId)>,
++}
++
++impl StillWarmup {
++    pub fn prepare(bin: &gst::Element) -> Option<Self> {
++        let image = bin.property::<gst::Caps>("image-capture-caps");
++        let size = image.structure(0)?;
++        let width = size.get::<i32>("width").ok().filter(|v| *v > 0)?;
++        let height = size.get::<i32>("height").ok().filter(|v| *v > 0)?;
++        let previous = bin.property::<gst::Caps>("viewfinder-caps");
++        if previous.is_any() || previous.is_empty() {
++            return None;
++        }
++        let mut caps = previous.clone();
++        for structure in caps.make_mut().iter_mut() {
++            structure.set("width", width);
++            structure.set("height", height);
++        }
++        let wrapper = bin.property::<gst::Element>("camera-source");
++        let pad = wrapper.static_pad("vfsrc")?;
++        let frames = std::sync::Arc::new(AtomicU32::new(0));
++        let seen = frames.clone();
++        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
++            if info.buffer().is_some() {
++                let matches = pad.current_caps().is_some_and(|caps| {
++                    caps.structure(0).is_some_and(|size| {
++                        size.get::<i32>("width") == Ok(width)
++                            && size.get::<i32>("height") == Ok(height)
++                    })
++                });
++                if matches {
++                    // Saturate: a long-lived capture must not wrap to unready.
++                    let _ = seen.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
++                        Some(v.saturating_add(1))
++                    });
++                } else {
++                    seen.store(0, Ordering::Release);
++                }
++            }
++            gst::PadProbeReturn::Ok
++        })?;
++        let warmup = Self {
++            bin: bin.clone(),
++            previous,
++            frames,
++            probe: Some((pad, probe)),
++        };
++        bin.set_property("viewfinder-caps", &caps);
++        Some(warmup)
++    }
++
++    pub fn ready(&self) -> bool {
++        self.frames.load(Ordering::Acquire) >= 3
++    }
++}
++
++impl Drop for StillWarmup {
++    fn drop(&mut self) {
++        if let Some((pad, probe)) = self.probe.take() {
++            pad.remove_probe(probe);
++        }
++        self.bin.set_property("viewfinder-caps", &self.previous);
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Capture {
++    pub lease: Option<Lease>,
++    pub gate: std::sync::Arc<FrameGate>,
++    pub probe: Option<(gst::Pad, gst::PadProbeId)>,
++    pub warmup: Option<StillWarmup>,
++}
++
++impl Drop for Capture {
++    fn drop(&mut self) {
++        self.lease.take();
++        if let Some((pad, probe)) = self.probe.take() {
++            pad.remove_probe(probe);
++        }
++        self.warmup.take();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::symlink;
++    use std::sync::atomic::AtomicUsize;
++
++    struct Fixture(PathBuf);
++
++    impl Fixture {
++        fn new() -> Self {
++            static NEXT: AtomicUsize = AtomicUsize::new(0);
++            let path = std::env::temp_dir().join(format!(
++                "camera-flash-{}-{}",
++                std::process::id(),
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            ));
++            fs::create_dir(&path).unwrap();
++            Self(path)
++        }
++
++        fn file(&self, name: &str, bytes: impl AsRef<[u8]>) {
++            let path = self.0.join(name);
++            fs::create_dir_all(path.parent().unwrap()).unwrap();
++            fs::write(path, bytes).unwrap();
++        }
++
++        fn subdevice(&self, number: u32, target: &str) {
++            let base = format!("sys/class/video4linux/v4l-subdev{number}");
++            self.file(&format!("{base}/name"), "white:flash\n");
++            fs::create_dir_all(self.0.join(&base).join("device")).unwrap();
++            symlink(
++                self.0.join("sys/firmware/devicetree/base").join(target),
++                self.0.join(base).join("device/of_node"),
++            )
++            .unwrap();
++        }
++
++        fn flash(&self) {
++            self.file(
++                "sys/firmware/devicetree/base/soc/camera/flash-leds",
++                42u32.to_be_bytes(),
++            );
++            self.file(
++                "sys/firmware/devicetree/base/soc/leds/channel/phandle",
++                42u32.to_be_bytes(),
++            );
++            self.file(
++                "sys/firmware/devicetree/base/soc/leds/channel/flash-max-microamp",
++                100000u32.to_be_bytes(),
++            );
++            self.file("sys/class/leds/white:flash/flash_strobe", "0\n");
++            self.file("sys/class/leds/white:flash/brightness", "0\n");
++        }
++
++        fn discover(&self, id: &str) -> Option<Device> {
++            Device::discover(&self.0.join("sys"), &self.0.join("dev"), id)
++        }
++    }
++
++    impl Drop for Fixture {
++        fn drop(&mut self) {
++            fs::remove_dir_all(&self.0).unwrap();
++        }
++    }
++
++    fn exposure() -> Exposure {
++        Exposure {
++            selection: 1,
++            stream: 2,
++            frame: u32::MAX - 2,
++            timestamp: 1_000_000_000,
++            time: 10000,
++            gain: 1.0,
++        }
++    }
++
++    #[test]
++    fn platform_auto_policy_separates_measured_scenes_and_rejects_bad_configuration() {
++        let threshold = parse_auto_exposure_threshold(Some("750000"));
++        let bright = Exposure {
++            time: 32791,
++            gain: 16.253969,
++            ..exposure()
++        };
++        let dim = Exposure {
++            gain: 32.0,
++            ..bright
++        };
++        assert!(!bright.needs_flash(FlashMode::Auto, threshold));
++        assert!(dim.needs_flash(FlashMode::Auto, threshold));
++        assert!(bright.needs_flash(FlashMode::On, threshold));
++        assert!(!dim.needs_flash(FlashMode::Off, threshold));
++        for bad in [
++            None,
++            Some("NaN"),
++            Some("inf"),
++            Some("0"),
++            Some("-1"),
++            Some("bad"),
++        ] {
++            assert_eq!(
++                parse_auto_exposure_threshold(bad),
++                DEFAULT_AUTO_EXPOSURE_THRESHOLD
++            );
++        }
++        let mut readiness = ExposureReadiness::default();
++        assert!(readiness.observe(Some(bright)).is_none());
++        let late = Exposure {
++            frame: bright.frame.wrapping_add(100),
++            timestamp: bright.timestamp + 3_000_000_000,
++            ..bright
++        };
++        assert!(readiness.observe(Some(late)).is_none());
++        assert!(
++            readiness
++                .observe(Some(Exposure {
++                    frame: late.frame.wrapping_add(6),
++                    timestamp: late.timestamp + 200_000_000,
++                    ..late
++                }))
++                .is_some(),
++            "A long format warmup must renew its metadata window"
++        );
++    }
++
++    #[test]
++    fn auto_uses_exposure_and_gain_and_frame_fence_rejects_stale_streams() {
++        let before = exposure();
++        assert!(!before.needs_flash(FlashMode::Auto, DEFAULT_AUTO_EXPOSURE_THRESHOLD));
++        assert!(
++            Exposure {
++                gain: 8.0,
++                ..before
++            }
++            .needs_flash(FlashMode::Auto, DEFAULT_AUTO_EXPOSURE_THRESHOLD)
++        );
++        assert!(before.needs_flash(FlashMode::On, DEFAULT_AUTO_EXPOSURE_THRESHOLD));
++        let after = Exposure {
++            frame: 4,
++            timestamp: 1_200_000_000,
++            ..before
++        };
++        assert!(after.follows(before));
++        assert!(!Exposure { stream: 3, ..after }.follows(before));
++        assert!(
++            !Exposure {
++                timestamp: before.timestamp,
++                ..after
++            }
++            .follows(before)
++        );
++        assert!(!before.follows(after));
++    }
++
++    #[test]
++    fn first_image_must_arrive_before_the_light_deadline() {
++        let start = Instant::now();
++        let gate = FrameGate::new(start + Duration::from_secs(1));
++        assert!(gate.observe(start + Duration::from_millis(600)) && gate.captured());
++        assert!(!gate.observe(start + Duration::from_secs(2)) && gate.captured());
++        let expired = FrameGate::new(start);
++        assert!(expired.observe(start) && !expired.captured());
++    }
++
++    #[test]
++    fn exposure_readiness_waits_through_caps_invalidation_and_stream_restart() {
++        let mut readiness = ExposureReadiness::default();
++        let preview = exposure();
++        assert!(readiness.observe(Some(preview)).is_none());
++        assert!(readiness.observe(None).is_none());
++        let restarted = Exposure {
++            stream: preview.stream + 1,
++            frame: 10,
++            timestamp: 2_000_000_000,
++            ..preview
++        };
++        assert!(readiness.observe(Some(restarted)).is_none());
++        assert!(readiness.observe(Some(restarted)).is_none());
++        assert!(
++            readiness
++                .observe(Some(Exposure {
++                    frame: 11,
++                    timestamp: 2_040_000_000,
++                    ..restarted
++                }))
++                .is_none()
++        );
++        assert!(
++            readiness
++                .observe(Some(Exposure {
++                    frame: 15,
++                    timestamp: 2_200_000_000,
++                    ..restarted
++                }))
++                .is_some()
++        );
++        assert!(readiness.observe(None).is_none());
++        assert!(
++            readiness
++                .observe(Some(Exposure {
++                    frame: 20,
++                    timestamp: 2_400_000_000,
++                    ..restarted
++                }))
++                .is_none(),
++            "Invalidation must retire the earlier readiness window"
++        );
++    }
++
++    #[test]
++    fn linux_control_layout_and_unknown_modes_are_bounded() {
++        assert_eq!(std::mem::size_of::<Control>(), 8);
++        assert_eq!(std::mem::size_of::<Query>(), 68);
++        assert_eq!(FlashMode::from("unknown"), FlashMode::Off);
++    }
++
++    #[test]
++    fn discovery_follows_selected_camera_and_survives_subdevice_renumbering() {
++        for number in [1, 26, 47] {
++            let fixture = Fixture::new();
++            fixture.flash();
++            fixture.subdevice(number, "soc/leds");
++            let device = fixture.discover("/base/soc/camera").unwrap();
++            assert_eq!(
++                device.node,
++                fixture.0.join(format!("dev/v4l-subdev{number}"))
++            );
++            assert!(fixture.discover("/base/soc/front").is_none());
++            assert!(fixture.discover("/base/../soc/camera").is_none());
++            assert!(fixture.discover("/devices/video0").is_none());
++            fixture.file("sys/class/leds/white:flash/brightness", "5\n");
++            assert!(
++                device.acquire().is_err(),
++                "A running torch must not be opened or reset"
++            );
++        }
++    }
++
++    #[test]
++    fn discovery_rejects_ambiguous_parent_channels_and_duplicate_wrappers() {
++        let fixture = Fixture::new();
++        fixture.flash();
++        fixture.subdevice(26, "soc/leds");
++        fixture.file(
++            "sys/firmware/devicetree/base/soc/leds/second/flash-max-microamp",
++            100000u32.to_be_bytes(),
++        );
++        assert!(fixture.discover("/base/soc/camera").is_none());
++        fs::remove_dir_all(
++            fixture
++                .0
++                .join("sys/firmware/devicetree/base/soc/leds/second"),
++        )
++        .unwrap();
++        fixture.subdevice(47, "soc/leds/channel");
++        assert!(fixture.discover("/base/soc/camera").is_none());
++    }
++
++    #[test]
++    fn metadata_requires_typed_positive_values_and_active_completed_results() {
++        gst::init().unwrap();
++        let mut metadata = gst::Structure::builder("metadata")
++            .field("SensorTimestamp", 9_000_000_000i64)
++            .field("ExposureTime", 20000i32)
++            .field("AnalogueGain", 2.0f32)
++            .build();
++        let state = |metadata: &gst::Structure, active: bool| {
++            gst::Structure::builder("camera-state")
++                .field("selection-generation", 1u64)
++                .field(
++                    "result",
++                    gst::Structure::builder("result")
++                        .field("active", active)
++                        .field("valid", true)
++                        .field("stream-generation", 2u64)
++                        .field("frame", 123u32)
++                        .field("metadata", metadata)
++                        .build(),
++                )
++                .build()
++        };
++        assert!(
++            Exposure::parse(&state(&metadata, true))
++                .unwrap()
++                .needs_flash(FlashMode::Auto, DEFAULT_AUTO_EXPOSURE_THRESHOLD)
++        );
++        assert!(Exposure::parse(&state(&metadata, false)).is_none());
++        metadata.set("AnalogueGain", f32::NAN);
++        assert!(Exposure::parse(&state(&metadata, true)).is_none());
++        metadata.set("AnalogueGain", 2.0f32);
++        metadata.set("SensorTimestamp", -1i64);
++        assert!(Exposure::parse(&state(&metadata, true)).is_none());
++        metadata.set("SensorTimestamp", "incorrect type");
++        assert!(Exposure::parse(&state(&metadata, true)).is_none());
++        let source = gst::ElementFactory::make("videotestsrc").build().unwrap();
++        assert!(Exposure::read(&source).is_none());
++    }
++}
+diff --git a/aperture/src/lib.rs b/aperture/src/lib.rs
+index 433756e..23b3d1b 100644
+--- a/aperture/src/lib.rs
++++ b/aperture/src/lib.rs
+@@ -23,6 +23,7 @@ mod code_detector;
+ mod device_provider;
+ mod enums;
+ mod error;
++mod flash;
+ mod focus;
+ mod focus_geometry;
+ mod focus_pipeline;
+@@ -37,6 +38,7 @@ pub use camera::Camera;
+ pub use device_provider::DeviceProvider;
+ pub use enums::{CameraLocation, VideoFormat, ViewfinderState};
+ pub use error::{CaptureError, PipewireError, ProviderError};
++pub use flash::FlashMode;
+ pub use focus::FocusState;
+ pub(crate) use pipeline_tee::PipelineTee;
+ pub use utils::{is_h264_encoding_supported, is_hardware_encoding_supported};
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index a759f1e..cb64515 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -18,6 +18,20 @@ use crate::code_detector::QrCodeDetector;
+ 
+ const PROVIDER_TIMEOUT: u64 = 2;
+ 
++struct FlashPreparation {
++    view: Viewfinder,
++    epoch: u64,
++    committed: bool,
++}
++
++impl Drop for FlashPreparation {
++    fn drop(&mut self) {
++        if !self.committed && self.view.imp().flash_epoch.get() == self.epoch {
++            self.view.cancel_current_operation();
++        }
++    }
++}
++
+ #[derive(Debug)]
+ enum StateChangeState {
+     Equal,
+@@ -97,6 +111,9 @@ mod imp {
+ 
+         pub is_stopping_recording: Cell<bool>,
+         pub is_taking_picture: Cell<bool>,
++        pub picture_location: RefCell<Option<gio::File>>,
++        pub(super) flash_capture: RefCell<Option<crate::flash::Capture>>,
++        pub flash_epoch: Cell<u64>,
+         pub is_front_camera: Cell<bool>,
+         #[property(get, set = Self::set_mirror_selfies, explicit_notify, construct, default = true)]
+         mirror_selfies: Cell<bool>,
+@@ -509,6 +526,7 @@ mod imp {
+         }
+ 
+         fn dispose(&self) {
++            self.obj().cancel_picture_capture();
+             self.obj().clear_focus(false);
+             if let Some((source, handler)) = self.focus_listener.take() {
+                 source.disconnect(handler);
+@@ -977,6 +995,14 @@ impl Viewfinder {
+     /// The [`picture-done`](#picture-done) signal will be emitted when this
+     /// operation ends.
+     pub fn take_picture<P: AsRef<Path>>(&self, location: P) -> Result<(), crate::CaptureError> {
++        self.check_picture_capture()?;
++        self.prepare_picture();
++        self.imp().is_taking_picture.set(true);
++        self.start_picture(location.as_ref());
++        Ok(())
++    }
++
++    fn check_picture_capture(&self) -> Result<(), crate::CaptureError> {
+         let imp = self.imp();
+ 
+         if self.stream_paused() || !matches!(self.state(), ViewfinderState::Ready) {
+@@ -990,12 +1016,12 @@ impl Viewfinder {
+         if imp.is_recording_video.borrow().is_some() {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
++        Ok(())
++    }
+ 
++    fn prepare_picture(&self) {
++        let imp = self.imp();
+         self.configure_photo_capture(self.camera().and_then(|camera| camera.caps()).as_ref());
+-
+-        // Set after we cannot fail anymore.
+-        imp.is_taking_picture.set(true);
+-
+         self.set_tags();
+ 
+         // A recording fixes the source to its negotiated format. Restore
+@@ -1005,12 +1031,203 @@ impl Viewfinder {
+         {
+             capsfilter.set_property("caps", camera.source_caps());
+         }
++    }
+ 
+-        let camerabin = imp.camerabin();
++    fn start_picture(&self, location: &Path) {
++        self.imp()
++            .picture_location
++            .replace(Some(gio::File::for_path(location)));
++        let camerabin = self.imp().camerabin();
+         camerabin.set_property_from_str("mode", "mode-image");
+-        camerabin.set_property("location", location.as_ref().display().to_string());
++        camerabin.set_property("location", location.display().to_string());
+         camerabin.emit_by_name::<()>("start-capture", &[]);
++    }
++
++    /// Whether the selected camera has an unambiguous, associated flash device.
++    pub fn has_flash(&self) -> bool {
++        self.camera()
++            .as_ref()
++            .and_then(crate::flash::Device::for_camera)
++            .is_some()
++    }
+ 
++    async fn wait_flash_exposure(
++        &self,
++        source: &gst::Element,
++        epoch: u64,
++        warmup: &crate::flash::StillWarmup,
++    ) -> Result<crate::flash::Exposure, crate::CaptureError> {
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        let mut readiness = crate::flash::ExposureReadiness::default();
++        loop {
++            if epoch != self.imp().flash_epoch.get()
++                || self.stream_paused()
++                || self.imp().camera_element.borrow().as_ref() != Some(source)
++            {
++                return Err(crate::CaptureError::FlashTiming);
++            }
++            if let Some(exposure) = readiness.observe(crate::flash::Exposure::read(source))
++                && warmup.ready()
++            {
++                log::debug!("Flash exposure ready: {exposure:?}");
++                return Ok(exposure);
++            }
++            if std::time::Instant::now() >= deadline {
++                log::warn!(
++                    "Flash exposure did not become ready after capture caps changed: {:?}",
++                    source.property::<Option<gst::Structure>>("camera-state")
++                );
++                return Err(crate::CaptureError::FlashTiming);
++            }
++            glib::timeout_future(std::time::Duration::from_millis(25)).await;
++        }
++    }
++
++    /// Take a still using a bounded, software-triggered LED pulse.
++    /// Sources without an associated flash retain normal photo capture.
++    pub async fn take_picture_with_flash<P: AsRef<Path>>(
++        &self,
++        location: P,
++        mode: crate::FlashMode,
++    ) -> Result<(), crate::CaptureError> {
++        self.check_picture_capture()?;
++        if mode == crate::FlashMode::Off {
++            return self.take_picture(location);
++        }
++        let Some(device) = self
++            .camera()
++            .as_ref()
++            .and_then(crate::flash::Device::for_camera)
++        else {
++            return self.take_picture(location);
++        };
++        let source = self
++            .imp()
++            .camera_element
++            .borrow()
++            .clone()
++            .ok_or(crate::CaptureError::NotReady)?;
++        let exposure =
++            crate::flash::Exposure::read(&source).ok_or(crate::CaptureError::FlashUnavailable)?;
++        let auto_threshold = crate::flash::auto_exposure_threshold();
++        let needs_flash = exposure.needs_flash(mode, auto_threshold);
++        log::debug!(
++            "Flash decision: {mode:?}, exposure {} us, gain {}, threshold {auto_threshold}, needed {needs_flash}",
++            exposure.time,
++            exposure.gain
++        );
++        if !needs_flash {
++            return self.take_picture(location);
++        }
++
++        let imp = self.imp();
++        imp.is_taking_picture.set(true);
++        let epoch = imp.flash_epoch.get().wrapping_add(1);
++        imp.flash_epoch.set(epoch);
++        let mut preparation = FlashPreparation {
++            view: self.clone(),
++            epoch,
++            committed: false,
++        };
++        self.prepare_picture();
++        let camerabin = imp.camerabin();
++        camerabin.set_property_from_str("mode", "mode-image");
++        let warmup = crate::flash::StillWarmup::prepare(camerabin)
++            .ok_or(crate::CaptureError::FlashUnavailable)?;
++        let before = self.wait_flash_exposure(&source, epoch, &warmup).await?;
++        let mut lease = device.acquire().map_err(|error| {
++            log::warn!("Cannot acquire camera flash: {error}");
++            crate::CaptureError::FlashUnavailable
++        })?;
++        let deadline = lease.start().map_err(|error| {
++            log::warn!("Cannot start camera flash: {error}");
++            crate::CaptureError::FlashUnavailable
++        })?;
++        let gate = Arc::new(crate::flash::FrameGate::new(deadline));
++        imp.flash_capture.replace(Some(crate::flash::Capture {
++            lease: Some(lease),
++            gate: gate.clone(),
++            probe: None,
++            warmup: Some(warmup),
++        }));
++        glib::timeout_add_local_once(
++            deadline.saturating_duration_since(std::time::Instant::now()),
++            glib::clone!(
++                #[weak(rename_to = view)]
++                self,
++                move || {
++                    if view.imp().flash_epoch.get() == epoch {
++                        if let Some(capture) = view.imp().flash_capture.borrow_mut().as_mut() {
++                            capture.lease.take();
++                        }
++                    }
++                }
++            ),
++        );
++        glib::timeout_future(std::time::Duration::from_millis(500)).await;
++        let after = crate::flash::Exposure::read(&source).ok_or_else(|| {
++            log::warn!("Flash exposure metadata retired during the illumination window");
++            crate::CaptureError::FlashTiming
++        })?;
++        if epoch != imp.flash_epoch.get()
++            || self.stream_paused()
++            || !after.follows(before)
++            || imp.camera_element.borrow().as_ref() != Some(&source)
++        {
++            log::warn!(
++                "Flash exposure changed during illumination: before {before:?}, after {after:?}"
++            );
++            return Err(crate::CaptureError::FlashTiming);
++        }
++        let wrapper = imp.camerabin().property::<gst::Element>("camera-source");
++        let pad = wrapper
++            .static_pad("imgsrc")
++            .ok_or(crate::CaptureError::FlashUnavailable)?;
++        let weak: glib::SendWeakRef<Self> = self.downgrade().into();
++        let probe = pad
++            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
++                if info.buffer().is_some() && gate.observe(std::time::Instant::now()) {
++                    let weak = weak.clone();
++                    glib::idle_add_once(move || {
++                        if let Some(view) = weak.upgrade()
++                            && view.imp().flash_epoch.get() == epoch
++                            && let Some(capture) = view.imp().flash_capture.borrow_mut().as_mut()
++                        {
++                            capture.lease.take();
++                        }
++                    });
++                }
++                gst::PadProbeReturn::Ok
++            })
++            .ok_or(crate::CaptureError::FlashUnavailable)?;
++        imp.flash_capture.borrow_mut().as_mut().unwrap().probe = Some((pad, probe));
++        log::debug!(
++            "Flash still: stream {}, frame {}, exposure {} us, gain {}",
++            after.stream,
++            after.frame,
++            after.time,
++            after.gain
++        );
++        self.start_picture(location.as_ref());
++        glib::timeout_add_local_once(
++            std::time::Duration::from_secs(3),
++            glib::clone!(
++                #[weak(rename_to = view)]
++                self,
++                move || {
++                    if view.imp().flash_epoch.get() == epoch
++                        && view.imp().flash_capture.borrow().is_some()
++                    {
++                        log::warn!("Flash still capture timed out");
++                        view.stop_stream();
++                        if !view.stream_paused() && view.state() == ViewfinderState::Ready {
++                            view.start_stream();
++                        }
++                    }
++                }
++            ),
++        );
++        preparation.committed = true;
+         Ok(())
+     }
+ 
+@@ -1207,6 +1424,7 @@ impl Viewfinder {
+     ///
+     /// A black frame will be shown after this methods has been called.
+     pub fn stop_stream(&self) {
++        self.cancel_picture_capture();
+         self.clear_focus(false);
+         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
+             log::error!("Could not pause camerabin: {err}");
+@@ -1241,10 +1459,34 @@ impl Viewfinder {
+     }
+ 
+     fn on_image_done(&self, file: &gio::File) {
++        if !self
++            .imp()
++            .picture_location
++            .borrow()
++            .as_ref()
++            .is_some_and(|location| location.equal(file))
++        {
++            log::debug!("Ignoring completion from a retired still capture");
++            return;
++        }
++        self.imp().picture_location.take();
++        let illuminated = self
++            .imp()
++            .flash_capture
++            .take()
++            .is_none_or(|capture| capture.gate.captured());
+         self.imp().is_taking_picture.set(false);
+         self.apply_pending_encoding();
+ 
+-        self.emit_picture_done(Some(file));
++        if illuminated {
++            self.emit_picture_done(Some(file));
++        } else {
++            log::warn!("Flash image missed the illumination deadline");
++            if let Err(error) = file.delete(gio::Cancellable::NONE) {
++                log::warn!("Cannot remove unilluminated flash still: {error}");
++            }
++            self.emit_picture_done(None);
++        }
+     }
+ 
+     fn on_video_done(&self) {
+@@ -1276,10 +1518,8 @@ impl Viewfinder {
+ 
+     fn cancel_current_operation(&self) {
+         let imp = self.imp();
++        self.cancel_picture_capture();
+ 
+-        if imp.is_taking_picture.replace(false) {
+-            self.emit_picture_done(None);
+-        }
+         if imp.is_recording_video.replace(None).is_some() {
+             self.notify_is_recording();
+             self.emit_recording_done(None);
+@@ -1287,6 +1527,17 @@ impl Viewfinder {
+         imp.is_stopping_recording.set(false);
+     }
+ 
++    fn cancel_picture_capture(&self) {
++        let imp = self.imp();
++        imp.flash_epoch.set(imp.flash_epoch.get().wrapping_add(1));
++        imp.flash_capture.take();
++        imp.picture_location.take();
++
++        if imp.is_taking_picture.replace(false) {
++            self.emit_picture_done(None);
++        }
++    }
++
+     fn emit_picture_done(&self, file: Option<&gio::File>) {
+         self.emit_by_name::<()>("picture-done", &[&file]);
+     }
+@@ -2143,6 +2394,58 @@ mod tests {
+         }
+     }
+ 
++    fn still_completion_rejects_retired_files_and_matches_equal_paths() {
++        use std::cell::Cell;
++        use std::rc::Rc;
++
++        let view = Viewfinder::new();
++        let saved = Rc::new(Cell::new(0));
++        let cancelled = Rc::new(Cell::new(0));
++        view.connect_picture_done({
++            let saved = saved.clone();
++            let cancelled = cancelled.clone();
++            move |_, file| {
++                if file.is_some() {
++                    saved.set(saved.get() + 1);
++                } else {
++                    cancelled.set(cancelled.get() + 1);
++                }
++            }
++        });
++        let first = std::env::temp_dir().join("camera-first-still.jpg");
++        let second = std::env::temp_dir().join("camera-second-still.jpg");
++        view.imp().is_taking_picture.set(true);
++        view.imp()
++            .picture_location
++            .replace(Some(gio::File::for_path(&first)));
++        view.on_image_done(&gio::File::for_path(&first));
++        assert_eq!(
++            saved.get(),
++            1,
++            "Equivalent file paths must complete ordinary photos"
++        );
++
++        view.imp().is_taking_picture.set(true);
++        view.imp()
++            .picture_location
++            .replace(Some(gio::File::for_path(&first)));
++        view.cancel_picture_capture();
++        assert_eq!(cancelled.get(), 1);
++        view.imp().is_taking_picture.set(true);
++        view.imp()
++            .picture_location
++            .replace(Some(gio::File::for_path(&second)));
++        view.on_image_done(&gio::File::for_path(&first));
++        assert!(
++            view.imp().is_taking_picture.get(),
++            "A stale completion must not retire a newer capture"
++        );
++        assert_eq!(saved.get(), 1);
++        view.on_image_done(&gio::File::for_path(&second));
++        assert_eq!(saved.get(), 2);
++        assert!(!view.imp().is_taking_picture.get());
++    }
++
+     fn sample(sink: &gst::Element) -> gst::Sample {
+         sink.emit_by_name::<Option<gst::Sample>>(
+             "try-pull-sample",
+@@ -3005,6 +3308,7 @@ mod tests {
+         recording_filter_scales_and_limits_real_frames();
+         zoom_retains_native_detail();
+         focus_feedback_must_not_reset_the_lens();
++        still_completion_rejects_retired_files_and_matches_equal_paths();
+         paintable_orientation_preserves_frame_shape();
+         focus_mapping_matches_rendered_pixels();
+         let view = Viewfinder::new();
+@@ -3248,6 +3552,59 @@ mod tests {
+         );
+         let directory =
+             std::env::var("SNAPSHOT_TEST_OUTPUT_DIR").expect("Set a scratch output directory");
++        // Flash preparation must negotiate the still geometry before the
++        // light starts. Exercise the real wrapper/image pads, including its
++        // first-frame retargeting, without needing an LED or a camera device.
++        let preview_caps = bin.property::<gst::Caps>("viewfinder-caps");
++        bin.set_property_from_str("mode", "mode-image");
++        for capture in [false, true] {
++            let warmup = crate::flash::StillWarmup::prepare(bin).unwrap();
++            let ready_by = Instant::now() + Duration::from_secs(5);
++            while !warmup.ready() && Instant::now() < ready_by {
++                sample(&sink);
++            }
++            assert!(warmup.ready(), "Still geometry did not become ready");
++            let size = wrapper.static_pad("vfsrc").unwrap().current_caps().unwrap();
++            let size = size.structure(0).unwrap();
++            assert_eq!(size.get::<i32>("width").unwrap(), 640);
++            assert_eq!(size.get::<i32>("height").unwrap(), 480);
++            assert_eq!(size.get::<&str>("format").unwrap(), "RGB");
++            if capture {
++                let gate = Arc::new(crate::flash::FrameGate::new(
++                    Instant::now() + Duration::from_secs(1),
++                ));
++                let seen = gate.clone();
++                let pad = wrapper.static_pad("imgsrc").unwrap();
++                let probe = pad
++                    .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
++                        if info.buffer().is_some() {
++                            seen.observe(Instant::now());
++                        }
++                        gst::PadProbeReturn::Ok
++                    })
++                    .unwrap();
++                let file = PathBuf::from(&directory).join("synthetic-warmed-flash.jpg");
++                bin.set_property("location", file.to_str().unwrap());
++                bin.emit_by_name::<()>("start-capture", &[]);
++                wait_for(bin, "image-done");
++                pad.remove_probe(probe);
++                assert!(gate.captured(), "Warmed still missed its frame deadline");
++                assert!(std::fs::metadata(file).unwrap().len() > 0);
++            }
++            // Both cancellation and successful completion restore the prior
++            // preview policy instead of leaving full-size processing active.
++            drop(warmup);
++            assert_eq!(bin.property::<gst::Caps>("viewfinder-caps"), preview_caps);
++            let restored_by = Instant::now() + Duration::from_secs(5);
++            loop {
++                let restored = sample(&sink);
++                let caps = restored.caps().unwrap().structure(0).unwrap();
++                if caps.get::<i32>("width") == Ok(320) && caps.get::<i32>("height") == Ok(240) {
++                    break;
++                }
++                assert!(Instant::now() < restored_by, "Preview did not restore");
++            }
++        }
+         let photo = PathBuf::from(&directory).join("synthetic-zoom.jpg");
+         view.set_tags();
+         bin.set_property_from_str("mode", "mode-image");
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index a753ce7..b04f18a 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -9,6 +9,16 @@
+     <value nick="jpeg" value="0" />
+   </enum>
+   <schema path="/org/gnome/Snapshot/" id="@app-id@" gettext-domain="@gettext-package@">
++    <key name="flash-mode" type="s">
++      <choices>
++        <choice value="off"/>
++        <choice value="on"/>
++        <choice value="auto"/>
++      </choices>
++      <default>'off'</default>
++      <summary>Camera flash</summary>
++      <description>Use the associated rear flash for still photos, always or automatically in low light.</description>
++    </key>
+     <key name="window-width" type="i">
+       <default>800</default>
+       <summary>Default window width</summary>
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 2d62d55..0ad1891 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -486,6 +486,21 @@
+                             </child>
+                           </object>
+                         </child>
++                        <child type="overlay">
++                          <object class="GtkMenuButton" id="flash_control">
++                            <property name="menu-model">flash_menu</property>
++                            <property name="label" translatable="yes">Flash: Off</property>
++                            <property name="halign">start</property>
++                            <property name="valign">start</property>
++                            <property name="margin-start">16</property>
++                            <property name="margin-top">56</property>
++                            <property name="tooltip-text" translatable="yes">Photo Flash</property>
++                            <style>
++                              <class name="pill"/>
++                              <class name="osd"/>
++                            </style>
++                          </object>
++                        </child>
+                         <child type="overlay">
+                           <object class="GtkBox">
+                             <property name="orientation">horizontal</property>
+@@ -622,4 +637,23 @@
+       </item>
+     </section>
+   </menu>
++  <menu id="flash_menu">
++    <section>
++      <item>
++        <attribute name="label" translatable="yes">Off</attribute>
++        <attribute name="action">camera-flash.flash-mode</attribute>
++        <attribute name="target" type="s">'off'</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">On</attribute>
++        <attribute name="action">camera-flash.flash-mode</attribute>
++        <attribute name="target" type="s">'on'</attribute>
++      </item>
++      <item>
++        <attribute name="label" translatable="yes">Auto</attribute>
++        <attribute name="action">camera-flash.flash-mode</attribute>
++        <attribute name="target" type="s">'auto'</attribute>
++      </item>
++    </section>
++  </menu>
+ </interface>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 64451e8..bb8ebf1 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -38,6 +38,8 @@ mod imp {
+         #[template_child]
+         pub zoom_reset: TemplateChild<gtk::Button>,
+         #[template_child]
++        pub flash_control: TemplateChild<gtk::MenuButton>,
++        #[template_child]
+         pub preview_overlay: TemplateChild<gtk::Overlay>,
+ 
+         pub recording_duration: Cell<u32>,
+@@ -142,6 +144,27 @@ mod imp {
+ 
+             let obj = self.obj();
+             obj.watch_display_orientation();
++            let flash_actions = gio::SimpleActionGroup::new();
++            flash_actions.add_action(&self.settings().create_action("flash-mode"));
++            obj.insert_action_group("camera-flash", Some(&flash_actions));
++            self.settings().connect_changed(
++                Some("flash-mode"),
++                glib::clone!(
++                    #[weak]
++                    obj,
++                    move |_, _| obj.update_flash_control()
++                ),
++            );
++            self.viewfinder.connect_camera_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |_| obj.update_flash_control()
++            ));
++            obj.connect_capture_mode_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |_| obj.update_flash_control()
++            ));
+ 
+             let provider = aperture::DeviceProvider::instance();
+             self.provider.set(provider.clone()).unwrap();
+@@ -664,7 +687,8 @@ impl Camera {
+         let filename = utils::picture_file_name(format);
+         let path = utils::pictures_dir()?.join(filename);
+ 
+-        imp.viewfinder.take_picture(path)?;
++        let mode = aperture::FlashMode::from(imp.settings().string("flash-mode").as_str());
++        imp.viewfinder.take_picture_with_flash(path, mode).await?;
+         imp.flash_bin.flash();
+ 
+         let settings = imp.settings();
+@@ -760,11 +784,14 @@ impl Camera {
+             #[weak(rename_to = obj)]
+             self,
+             move |_, file| {
+-                let window = obj.root().and_downcast::<crate::Window>().unwrap();
++                let Some(window) = obj.root().and_downcast::<crate::Window>() else {
++                    return;
++                };
+                 window.set_shutter_enabled(true);
+-                // TODO Maybe report error via toast on None
+                 if let Some(file) = file {
+                     gallery.add_image(file);
++                } else {
++                    window.send_toast(&gettext("Could not take picture"));
+                 }
+             }
+         ));
+@@ -829,6 +856,7 @@ impl Camera {
+ 
+     fn update_state(&self) {
+         let imp = self.imp();
++        self.update_flash_control();
+ 
+         if imp.permission_denied.get() {
+             imp.stack.set_visible_child_name("permission-denied");
+@@ -852,6 +880,19 @@ impl Camera {
+         }
+     }
+ 
++    fn update_flash_control(&self) {
++        let imp = self.imp();
++        let label = match imp.settings().string("flash-mode").as_str() {
++            "on" => gettext("Flash: On"),
++            "auto" => gettext("Flash: Auto"),
++            _ => gettext("Flash: Off"),
++        };
++        imp.flash_control.set_label(&label);
++        imp.flash_control.set_visible(
++            self.capture_mode() == crate::CaptureMode::Picture && imp.viewfinder.has_flash(),
++        );
++    }
++
+     fn show_recording_label(&self) {
+         let imp = self.imp();
+ 
+-- 
+2.55.0
+

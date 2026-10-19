@@ -1,0 +1,1017 @@
+From 188cab31dc793caea0d058d3b996e0c2d13fa130 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 13:02:43 -0400
+Subject: [PATCH] camera: preserve full-field framing and add zoom and encoding
+ presets
+
+Keep raw input at the largest usable size and scale downstream so software ISPs cannot silently crop the 1x preview. Apply one digital zoom across preview, still and video, with a visible reset and per-camera reset.
+
+Add persistent independent JPEG quality and video bitrate presets, defer reconfiguration during capture, and verify real synthetic saved photo/video crops plus the GTK controls.
+---
+ aperture/src/camera.rs                  |  10 +-
+ aperture/src/utils.rs                   | 181 +++++++++++--
+ aperture/src/viewfinder.rs              | 338 ++++++++++++++++++++++--
+ data/org.gnome.Snapshot.gschema.xml.in  |  12 +
+ data/resources/ui/camera.ui             |  13 +
+ data/resources/ui/preferences_window.ui |  34 +++
+ src/widgets/camera.rs                   |  93 +++++++
+ src/widgets/preferences_window.rs       |  15 ++
+ 8 files changed, 642 insertions(+), 54 deletions(-)
+
+diff --git a/aperture/src/camera.rs b/aperture/src/camera.rs
+index 6aa9e75..2c839ca 100644
+--- a/aperture/src/camera.rs
++++ b/aperture/src/camera.rs
+@@ -150,13 +150,13 @@ impl Camera {
+         Ok(element)
+     }
+ 
+-    pub(crate) fn best_caps(&self) -> gst::Caps {
++    pub(crate) fn source_caps(&self) -> gst::Caps {
+         let caps = self
+             .caps()
++            .as_ref()
++            .map(utils::caps::source_caps)
+             .unwrap_or_else(|| gst::Caps::builder("video/x-raw").build());
+-        let highest_res_caps = utils::caps::filter_caps(caps);
+-        log::debug!("Using caps: {highest_res_caps:#?}");
+-
+-        highest_res_caps
++        log::debug!("Using source caps: {caps:#?}");
++        caps
+     }
+ }
+diff --git a/aperture/src/utils.rs b/aperture/src/utils.rs
+index a63427a..fe21ba6 100644
+--- a/aperture/src/utils.rs
++++ b/aperture/src/utils.rs
+@@ -4,6 +4,25 @@ pub(crate) struct Size {
+     pub height: i32,
+ }
+ 
++/// Encoder units differ: x264/VA use kbit/s; OpenH264/VP8 use bit/s.
++pub(crate) struct EncodingSettings {
++    pub jpeg_quality: i32,
++    pub video_kbps: u32,
++    pub video_bps: u32,
++}
++
++impl EncodingSettings {
++    pub fn from_presets(photo: u32, video: u32) -> Self {
++        let jpeg_quality = [85, 92, 95][photo.min(2) as usize];
++        let video_kbps = [2000, 6000, 12000][video.min(2) as usize];
++        Self {
++            jpeg_quality,
++            video_kbps,
++            video_bps: video_kbps * 1000,
++        }
++    }
++}
++
+ pub(crate) mod caps {
+     use std::sync::LazyLock;
+ 
+@@ -38,7 +57,12 @@ pub(crate) mod caps {
+         const MIN_WIDTH: i32 = 640;
+         const MIN_HEIGHT: i32 = 480;
+         const MAX_HEIGHT: i32 = 1080;
+-        const OPTIMAL_RATIO: f32 = 16.0 / 9.0;
++        // Approximate the largest advertised image's aspect at preview size.
++        // A fixed 16:9 preference crops the view from common 4:3 phone sensors.
++        // Allow alignment rounding (e.g. 3992x3000 or 2320x1748 vs 4:3).
++        let optimal_ratio = largest_mode(caps)
++            .map(|size| f64::from(size.width) / f64::from(size.height))
++            .unwrap_or(16.0 / 9.0);
+ 
+         let mut best_size_optimal_ratio: Option<Size> = None;
+         let mut best_size_any_ratio: Option<Size> = None;
+@@ -56,11 +80,11 @@ pub(crate) mod caps {
+                 best_size_fallback = Some(Size { width, height });
+             }
+ 
+-            let max_width = (height as f32 * OPTIMAL_RATIO).ceil() as i32;
++            let max_width = (f64::from(height) * optimal_ratio.max(16.0 / 9.0)).ceil() as i32;
+             if (MIN_WIDTH..=max_width).contains(&width)
+                 && (MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
+             {
+-                if width == (height as f32 * OPTIMAL_RATIO) as i32 {
++                if ((f64::from(width) / f64::from(height)) / optimal_ratio - 1.0).abs() < 0.01 {
+                     if let Some(Size {
+                         width: best_w,
+                         height: best_h,
+@@ -103,6 +127,23 @@ pub(crate) mod caps {
+             .max_by_key(|size| (i64::from(size.width) * i64::from(size.height), size.width))
+     }
+ 
++    /// Keep the full image at the source; some software ISPs crop rather than
++    /// scale when asked for a smaller output. Resize downstream for preview.
++    pub(crate) fn source_caps(caps: &gst::Caps) -> gst::Caps {
++        if is_raw_only(caps)
++            && let Some(size) = largest_mode(caps)
++        {
++            let native = gst::Caps::builder("video/x-raw")
++                .field("width", size.width)
++                .field("height", size.height)
++                .build();
++            return sort_caps_for_preferred_formats(
++                caps.intersect_with_mode(&native, gst::CapsIntersectMode::First),
++            );
++        }
++        filter_caps(caps.clone())
++    }
++
+     fn best_resolution_for_fps(caps: &gst::Caps, framerate: gst::Fraction) -> gst::Caps {
+         let fixed_caps = crate::SUPPORTED_ENCODINGS
+             .iter()
+@@ -212,6 +253,116 @@ pub fn is_hardware_encoding_supported(format: crate::VideoFormat) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn raw_input_retains_full_field_while_preview_is_scaled() {
++        gst::init().unwrap();
++        let caps: gst::Caps = "video/x-raw,format=BGRx,width=1400,height=1050;video/x-raw,format=BGRx,width=1920,height=1080;video/x-raw,format=BGRx,width=3992,height=3000".parse().unwrap();
++        let input = caps::source_caps(&caps);
++        assert_eq!(
++            caps::largest_mode(&input),
++            Some(Size {
++                width: 3992,
++                height: 3000
++            })
++        );
++        assert_eq!(input.size(), 1);
++        assert_eq!(
++            caps::best_mode(&caps),
++            Some(Size {
++                width: 1400,
++                height: 1050
++            })
++        );
++        let compressed: gst::Caps =
++            "image/jpeg,width=640,height=480;image/jpeg,width=1920,height=1080"
++                .parse()
++                .unwrap();
++        assert_eq!(
++            caps::source_caps(&compressed),
++            caps::filter_caps(compressed)
++        );
++    }
++
++    #[test]
++    fn encoding_presets_keep_photo_and_video_quality_independent() {
++        let compact = EncodingSettings::from_presets(0, 0);
++        assert_eq!(
++            (compact.jpeg_quality, compact.video_kbps, compact.video_bps),
++            (85, 2000, 2_000_000)
++        );
++        let default = EncodingSettings::from_presets(2, 1);
++        assert_eq!(
++            (default.jpeg_quality, default.video_kbps, default.video_bps),
++            (95, 6000, 6_000_000)
++        );
++        let high = EncodingSettings::from_presets(0, 2);
++        assert_eq!(
++            (high.jpeg_quality, high.video_kbps, high.video_bps),
++            (85, 12000, 12_000_000)
++        );
++    }
++
++    #[test]
++    fn preview_prefers_the_full_sensor_aspect() {
++        gst::init().unwrap();
++        for native in [(3992, 3000), (2320, 1748)] {
++            let caps = gst::Caps::from_iter(
++                [(640, 480), (1280, 720), (1400, 1050), (1920, 1080), native].map(
++                    |(width, height)| {
++                        gst::Structure::builder("video/x-raw")
++                            .field("width", width)
++                            .field("height", height)
++                            .build()
++                    },
++                ),
++            );
++            assert_eq!(
++                caps::best_mode(&caps),
++                Some(Size {
++                    width: 1400,
++                    height: 1050
++                })
++            );
++        }
++    }
++
++    #[test]
++    fn unusual_sensor_aspects_do_not_force_sixteen_nine() {
++        gst::init().unwrap();
++        for (description, expected) in [
++            (
++                "video/x-raw,width=2160,height=1080;video/x-raw,width=1920,height=1080",
++                Size {
++                    width: 2160,
++                    height: 1080,
++                },
++            ),
++            (
++                "video/x-raw,width=1280,height=720;video/x-raw,width=1280,height=1080",
++                Size {
++                    width: 1280,
++                    height: 1080,
++                },
++            ),
++        ] {
++            let caps = description.parse().unwrap();
++            assert_eq!(caps::best_mode(&caps), Some(expected));
++        }
++    }
++
++    #[test]
++    fn wide_sensor_keeps_its_native_preview_aspect() {
++        gst::init().unwrap();
++        let caps: gst::Caps = "video/x-raw,width=1280,height=720;video/x-raw,width=1920,height=1080;video/x-raw,width=3840,height=2160".parse().unwrap();
++        assert_eq!(
++            caps::best_mode(&caps),
++            Some(Size {
++                width: 1920,
++                height: 1080
++            })
++        );
++    }
++
+     #[test]
+     fn raw_camera_classification() {
+         gst::init().unwrap();
+@@ -404,18 +555,6 @@ mod tests {
+             ]
+             .into_iter()
+             .collect(),
+-            [
+-                gst_video::VideoCapsBuilder::new()
+-                    .width(2160)
+-                    .height(1080)
+-                    .build(),
+-                gst_video::VideoCapsBuilder::new()
+-                    .width(1920)
+-                    .height(1080)
+-                    .build(),
+-            ]
+-            .into_iter()
+-            .collect(),
+         ];
+ 
+         let caps_720 = [
+@@ -435,18 +574,6 @@ mod tests {
+             ]
+             .into_iter()
+             .collect(),
+-            [
+-                gst_video::VideoCapsBuilder::new()
+-                    .width(1280)
+-                    .height(720)
+-                    .build(),
+-                gst_video::VideoCapsBuilder::new()
+-                    .width(1280)
+-                    .height(1080)
+-                    .build(),
+-            ]
+-            .into_iter()
+-            .collect(),
+         ];
+ 
+         let caps_fallback_4k = [
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index a70b7c8..3dae47d 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -12,11 +12,6 @@ use crate::VideoFormat;
+ use crate::ViewfinderState;
+ use crate::code_detector::QrCodeDetector;
+ 
+-/// Default bitrate
+-///
+-/// This is the Gstreamer 1.26 default value for x264enc, chosen as reasonable compromise between
+-/// quality and file size. Candidate for a preference.
+-const DEFAULT_BITRATE: u32 = 2048;
+ const PROVIDER_TIMEOUT: u64 = 2;
+ 
+ #[derive(Debug)]
+@@ -54,6 +49,16 @@ mod imp {
+         #[property(get, set = Self::set_enable_hw_encoding, explicit_notify)]
+         enable_hw_encoding: Cell<bool>,
+ 
++        /// Digital crop shared by the viewfinder, still and video branches.
++        #[property(get, set = Self::set_zoom, explicit_notify, construct, default = 1.0, minimum = 1.0, maximum = 10.0)]
++        zoom: Cell<f64>,
++
++        #[property(get, set = Self::set_photo_quality, explicit_notify, construct, default = 2, maximum = 2)]
++        photo_quality: Cell<u32>,
++        #[property(get, set = Self::set_video_quality, explicit_notify, construct, default = 1, maximum = 2)]
++        video_quality: Cell<u32>,
++        pub encoding_update_pending: Cell<bool>,
++
+         pub qrcode_branch: RefCell<Option<gst::Element>>,
+         pub devices: OnceCell<crate::DeviceProvider>,
+         pub camera_src: RefCell<Option<gst::Element>>,
+@@ -94,6 +99,42 @@ mod imp {
+             self.qrcode_branch.borrow().is_some()
+         }
+ 
++        fn set_zoom(&self, value: f64) {
++            if !value.is_finite() || self.is_taking_picture.get() {
++                return;
++            }
++            let maximum = self
++                .camerabin
++                .get()
++                .map(|bin| f64::from(bin.property::<f32>("max-zoom")))
++                .unwrap_or(10.0)
++                .clamp(1.0, 10.0);
++            let value = value.clamp(1.0, maximum);
++            if value == self.zoom.replace(value) {
++                return;
++            }
++            if let Some(bin) = self.camerabin.get() {
++                bin.set_property("zoom", value as f32);
++            }
++            self.obj().notify_zoom();
++        }
++
++        fn set_photo_quality(&self, value: u32) {
++            if self.photo_quality.replace(value) != value {
++                self.encoding_update_pending.set(true);
++                self.obj().apply_pending_encoding();
++                self.obj().notify_photo_quality();
++            }
++        }
++
++        fn set_video_quality(&self, value: u32) {
++            if self.video_quality.replace(value) != value {
++                self.encoding_update_pending.set(true);
++                self.obj().apply_pending_encoding();
++                self.obj().notify_video_quality();
++            }
++        }
++
+         fn set_detect_codes(&self, value: bool) {
+             if value == self.detect_codes.replace(value) {
+                 return;
+@@ -234,6 +275,7 @@ mod imp {
+                 .property("location", None::<&str>)
+                 .build()
+                 .expect("Missing GStreamer Bad Plug-ins");
++            camerabin.set_property("zoom", self.zoom.get() as f32);
+             self.camerabin.set(camerabin.clone()).unwrap();
+ 
+             let bus = self.camerabin().bus().unwrap();
+@@ -607,12 +649,12 @@ impl Viewfinder {
+ 
+         self.set_tags();
+ 
+-        // A recording fixes the source to its negotiated preview format.
+-        // Restore the advertised modes so a still can request its full size.
++        // A recording fixes the source to its negotiated format. Restore
++        // the source policy before requesting the selected still size.
+         if let Some(camera) = self.camera()
+             && let Some(capsfilter) = imp.capsfilter.borrow().as_ref()
+         {
+-            capsfilter.set_property("caps", camera.best_caps());
++            capsfilter.set_property("caps", camera.source_caps());
+         }
+ 
+         let camerabin = imp.camerabin();
+@@ -846,6 +888,7 @@ impl Viewfinder {
+ 
+     fn on_image_done(&self, file: &gio::File) {
+         self.imp().is_taking_picture.set(false);
++        self.apply_pending_encoding();
+ 
+         self.emit_picture_done(Some(file));
+     }
+@@ -853,7 +896,9 @@ impl Viewfinder {
+     fn on_video_done(&self) {
+         self.imp().is_stopping_recording.set(false);
+ 
+-        if let Some(path) = self.imp().is_recording_video.take() {
++        let path = self.imp().is_recording_video.take();
++        self.apply_pending_encoding();
++        if let Some(path) = path {
+             self.notify_is_recording();
+             let file = gio::File::for_path(path);
+             self.emit_recording_done(Some(&file));
+@@ -929,11 +974,16 @@ impl Viewfinder {
+         use gst_pbutils::encoding_profile::EncodingProfileBuilder;
+         use gst_pbutils::{ElementProperties, ElementPropertiesMapItem};
+ 
++        let quality = crate::utils::EncodingSettings::from_presets(
++            self.photo_quality(),
++            self.video_quality(),
++        );
++
+         // Video encoder properties
+         let video_properties_map = ElementProperties::builder_map()
+             .item(
+                 ElementPropertiesMapItem::builder("x264enc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     // tune "zerolatency": Suitable for live-sources like cameras. Crucial to avoid
+                     //                     draining the buffer pool.
+                     .field("tune", 4)
+@@ -945,37 +995,37 @@ impl Viewfinder {
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("openh264enc")
+-                    .field("bitrate", DEFAULT_BITRATE * 1024)
++                    .field("bitrate", quality.video_bps)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vah264lpenc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vah264enc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vulkanh264enc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vp8enc")
+-                    .field("target-bitrate", DEFAULT_BITRATE)
++                    .field("target-bitrate", quality.video_bps as i32)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vavp8lpenc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     .build(),
+             )
+             .item(
+                 ElementPropertiesMapItem::builder("vavp8enc")
+-                    .field("bitrate", DEFAULT_BITRATE)
++                    .field("bitrate", quality.video_kbps)
+                     .build(),
+             )
+             .build();
+@@ -983,11 +1033,14 @@ impl Viewfinder {
+         let image_properties_map = ElementProperties::builder_map()
+             .item(
+                 ElementPropertiesMapItem::builder("jpegenc")
+-                    .field("quality", 95)
++                    .field("quality", quality.jpeg_quality)
+                     // idct-method "float": Slowest, most accurate method.
+                     .field("idct-method", 2)
+                     .build(),
+             )
++            // encodebin also applies the image profile to its JPEG formatter.
++            // No formatter properties are needed; make that explicit.
++            .item(ElementPropertiesMapItem::builder("jifmux").build())
+             .build();
+ 
+         let video_profile = match self.video_format() {
+@@ -1127,6 +1180,7 @@ impl Viewfinder {
+         let camerabin = self.imp().camerabin();
+         camerabin.set_property("video-profile", video_profile);
+         camerabin.set_property("image-profile", image_profile);
++        self.imp().encoding_update_pending.set(false);
+     }
+ 
+     fn init(&self) {
+@@ -1175,9 +1229,14 @@ impl Viewfinder {
+         gst::Element::link_many([device_src, &capsfilter])?;
+ 
+         if raw_only {
+-            // decodebin3 fixes its output caps while playing, preventing
+-            // camerabin from renegotiating the sensor's larger still mode.
+-            capsfilter.link(&capsfilter_post_decode)?;
++            // Keep the source at full field of view and resize only after the
++            // ISP. Smaller raw-source outputs can be sensor crops, not scales.
++            // This also avoids decodebin3 pinning the still capture size.
++            let scale = gst::ElementFactory::make("videoscale")
++                .property("add-borders", true)
++                .build()?;
++            bin.add(&scale)?;
++            gst::Element::link_many([&capsfilter, &scale, &capsfilter_post_decode])?;
+         } else {
+             let decodebin3 = gst::ElementFactory::make("decodebin3").build()?;
+             bin.add(&decodebin3)?;
+@@ -1233,6 +1292,9 @@ impl Viewfinder {
+     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+ 
++        // A newly selected camera starts at its uncropped 1x view.
++        self.set_zoom(1.0);
++        imp.camerabin().set_property("zoom", 1.0_f32);
+         let caps = camera.caps();
+         let raw_only = caps.as_ref().is_some_and(crate::utils::caps::is_raw_only);
+         let existing_element = imp.camera_element.borrow().clone();
+@@ -1251,8 +1313,26 @@ impl Viewfinder {
+         }
+ 
+         if let Some(capsfilter) = imp.capsfilter.borrow().as_ref() {
+-            capsfilter.set_property("caps", camera.best_caps());
++            capsfilter.set_property("caps", camera.source_caps());
++        }
++
++        // Preview/video have an independent working size. The raw source
++        // retains its largest frame and videoscale preserves its field of view.
++        let mut preview_caps = gst::Caps::builder("video/x-raw");
++        let mut video_caps = gst_video::video_make_raw_caps(&[
++            gst_video::VideoFormat::I420,
++            gst_video::VideoFormat::Nv12,
++        ]);
++        if let Some(size) = caps.as_ref().and_then(crate::utils::caps::best_mode) {
++            preview_caps = preview_caps
++                .field("width", size.width)
++                .field("height", size.height);
++            video_caps = video_caps.width(size.width).height(size.height);
+         }
++        imp.camerabin()
++            .set_property("viewfinder-caps", preview_caps.build());
++        imp.camerabin()
++            .set_property("video-capture-caps", video_caps.build());
+ 
+         let mut image_caps = gst::Caps::builder("video/x-raw");
+         // Compressed streams retain their negotiated size: decodebin3 cannot
+@@ -1271,6 +1351,19 @@ impl Viewfinder {
+         Ok(())
+     }
+ 
++    fn apply_pending_encoding(&self) {
++        let imp = self.imp();
++        // Settings changes must never interrupt an in-progress capture. Apply
++        // them only after it finishes, or immediately when idle.
++        if imp.encoding_update_pending.get()
++            && imp.camerabin.get().is_some()
++            && !imp.is_taking_picture.get()
++            && !self.is_recording()
++        {
++            self.reset_pipeline();
++        }
++    }
++
+     fn reset_pipeline(&self) {
+         if matches!(
+             self.imp().camerabin().current_state(),
+@@ -1330,3 +1423,204 @@ fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
+ 
+     Ok(bin.upcast())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::{Duration, Instant};
++
++    fn sample(sink: &gst::Element) -> gst::Sample {
++        sink.emit_by_name::<Option<gst::Sample>>(
++            "try-pull-sample",
++            &[&gst::ClockTime::from_seconds(5)],
++        )
++        .expect("Timed out waiting for a synthetic camera frame")
++    }
++
++    fn pixels(sample: &gst::Sample) -> Vec<u8> {
++        sample
++            .buffer()
++            .unwrap()
++            .map_readable()
++            .unwrap()
++            .as_slice()
++            .to_vec()
++    }
++
++    fn wait_for(bin: &gst::Element, name: &str) {
++        let deadline = Instant::now() + Duration::from_secs(15);
++        let bus = bin.bus().unwrap();
++        while Instant::now() < deadline {
++            let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
++                continue;
++            };
++            match message.view() {
++                gst::MessageView::Error(error) => panic!(
++                    "Synthetic capture failed: {} {:?}",
++                    error.error(),
++                    error.debug()
++                ),
++                gst::MessageView::Element(element)
++                    if element.structure().is_some_and(|s| s.has_name(name)) =>
++                {
++                    return;
++                }
++                _ => (),
++            }
++        }
++        panic!("Timed out waiting for {name}");
++    }
++
++    #[test]
++    fn full_frame_zoom_capture_pipeline() {
++        crate::init("org.gnome.Snapshot.Tests");
++        let view = Viewfinder::new();
++        view.set_disable_audio_recording(true);
++        view.set_video_format(VideoFormat::Vp8Webm);
++        let source = gst::ElementFactory::make("videotestsrc")
++            .property("is-live", true)
++            .build()
++            .unwrap();
++        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        filter.set_property(
++            "caps",
++            "video/x-raw,format=RGB,width=640,height=480,framerate=15/1"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        let sink = gst::ElementFactory::make("appsink")
++            .property("max-buffers", 1_u32)
++            .property("drop", true)
++            .build()
++            .unwrap();
++        let bin = view.imp().camerabin();
++        bin.set_property("camera-source", &wrapper);
++        bin.set_property("viewfinder-sink", &sink);
++        bin.set_property(
++            "viewfinder-caps",
++            "video/x-raw,format=RGB,width=320,height=240"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        bin.set_property(
++            "image-capture-caps",
++            "video/x-raw,width=640,height=480"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        bin.set_property(
++            "video-capture-caps",
++            "video/x-raw,width=320,height=240"
++                .parse::<gst::Caps>()
++                .unwrap(),
++        );
++        bin.set_state(gst::State::Playing).unwrap();
++        let original = pixels(&sample(&sink));
++        assert_eq!(original.len(), 320 * 240 * 3);
++        let input = source.static_pad("src").unwrap().current_caps().unwrap();
++        assert_eq!(
++            input.structure(0).unwrap().get::<i32>("width").unwrap(),
++            640
++        );
++        view.set_zoom(2.0);
++        assert_eq!(wrapper.property::<f32>("zoom"), 2.0);
++        for _ in 0..3 {
++            sample(&sink);
++        }
++        let zoomed = pixels(&sample(&sink));
++        // Only compare the static upper color bars, not the animated noise.
++        let count = 320 * 120 * 3;
++        let delta: u64 = original[..count]
++            .iter()
++            .zip(&zoomed[..count])
++            .map(|(a, b)| u64::from(a.abs_diff(*b)))
++            .sum();
++        assert!(
++            delta / count as u64 > 15,
++            "Zoom did not change the actual frames"
++        );
++        let directory =
++            std::env::var("SNAPSHOT_TEST_OUTPUT_DIR").expect("Set a scratch output directory");
++        let photo = PathBuf::from(&directory).join("synthetic-zoom.jpg");
++        view.set_tags();
++        bin.set_property_from_str("mode", "mode-image");
++        bin.set_property("location", photo.to_str().unwrap());
++        bin.emit_by_name::<()>("start-capture", &[]);
++        wait_for(bin, "image-done");
++        // Decode the saved image at the preview size; it must show the same crop.
++        let decode = gst::parse::launch(&format!(
++            "filesrc location={} ! jpegparse ! jpegdec ! videoscale ! videoconvert ! video/x-raw,format=RGB,width=320,height=240 ! appsink name=decoded", photo.display()
++        )).unwrap().downcast::<gst::Pipeline>().unwrap();
++        let decoded = decode.by_name("decoded").unwrap();
++        decode.set_state(gst::State::Playing).unwrap();
++        let saved = pixels(&sample(&decoded));
++        decode.set_state(gst::State::Null).unwrap();
++        let delta: u64 = saved[..count]
++            .iter()
++            .zip(&zoomed[..count])
++            .map(|(a, b)| u64::from(a.abs_diff(*b)))
++            .sum();
++        assert!(
++            delta / (count as u64) < 8,
++            "Saved photo crop differs from preview"
++        );
++        let video = PathBuf::from(&directory).join("synthetic-zoom.webm");
++        bin.set_property_from_str("mode", "mode-video");
++        bin.set_property("location", video.to_str().unwrap());
++        bin.emit_by_name::<()>("start-capture", &[]);
++        for _ in 0..15 {
++            sample(&sink);
++        }
++        bin.emit_by_name::<()>("stop-capture", &[]);
++        wait_for(bin, "video-done");
++        let decode = gst::parse::launch(&format!(
++            "filesrc location={} ! matroskademux ! vp8dec ! videoconvert ! video/x-raw,format=RGB ! appsink name=decoded", video.display()
++        )).unwrap().downcast::<gst::Pipeline>().unwrap();
++        let decoded = decode.by_name("decoded").unwrap();
++        decode.set_state(gst::State::Playing).unwrap();
++        let saved_video = pixels(&sample(&decoded));
++        decode.set_state(gst::State::Null).unwrap();
++        assert_eq!(saved_video.len(), zoomed.len());
++        let delta: u64 = saved_video[..count]
++            .iter()
++            .zip(&zoomed[..count])
++            .map(|(a, b)| u64::from(a.abs_diff(*b)))
++            .sum();
++        assert!(
++            delta / (count as u64) < 8,
++            "Saved video crop differs from preview"
++        );
++        view.set_zoom(1.0);
++        for _ in 0..3 {
++            sample(&sink);
++        }
++        let reset = pixels(&sample(&sink));
++        bin.set_state(gst::State::Null).unwrap();
++        assert_eq!(bin.current_state(), gst::State::Null);
++        // Inspect messages after the final capture as well. GStreamer's
++        // wrapper source emits a transient negotiation warning when changing
++        // still size; the same warning occurs without the full-frame scaler.
++        while let Some(message) = bin.bus().unwrap().pop() {
++            match message.view() {
++                gst::MessageView::Error(error) => {
++                    panic!(
++                        "Capture lifecycle error: {} {:?}",
++                        error.error(),
++                        error.debug()
++                    );
++                }
++                gst::MessageView::Warning(warning) => {
++                    assert_eq!(
++                        warning.src().map(|src| src.name().to_string()).as_deref(),
++                        Some("src-videoconvert")
++                    );
++                    assert!(warning.error().to_string().contains("not negotiated"));
++                }
++                _ => (),
++            }
++        }
++        assert_eq!(&reset[..count], &original[..count]);
++        std::fs::remove_file(photo).unwrap();
++        std::fs::remove_file(video).unwrap();
++    }
++}
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index 21d605f..02967d7 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -59,6 +59,18 @@
+       <summary>Picture format</summary>
+       <description>Whether to save pictures as png or jpeg</description>
+     </key>
++    <key name="photo-quality" type="u">
++      <default>2</default>
++      <range min="0" max="2"/>
++      <summary>Photo compression preset</summary>
++      <description>Compact, balanced or high JPEG quality, independently of resolution.</description>
++    </key>
++    <key name="video-quality" type="u">
++      <default>1</default>
++      <range min="0" max="2"/>
++      <summary>Video compression preset</summary>
++      <description>Compact, balanced or high video bitrate, independently of resolution.</description>
++    </key>
+     <key name="last-camera-id" type="s">
+       <default>""</default>
+       <summary>Last Camera Used ID</summary>
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index accf906..ca85b23 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -116,6 +116,19 @@
+                             </child>
+                           </object>
+                         </child>
++                        <child type="overlay">
++                          <object class="GtkButton" id="zoom_reset">
++                            <property name="label">1.0×</property>
++                            <property name="tooltip-text" translatable="yes">Reset Zoom</property>
++                            <property name="halign">end</property>
++                            <property name="valign">center</property>
++                            <property name="margin-end">12</property>
++                            <style>
++                              <class name="pill"/>
++                              <class name="osd"/>
++                            </style>
++                          </object>
++                        </child>
+                         <child type="overlay">
+                           <object class="AdwMultiLayoutView" id="multi_layout_view">
+                             <child type="countdown-button">
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index b10ef3a..0e8e7bb 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -37,6 +37,40 @@
+             </child>
+           </object>
+         </child>
++        <child>
++          <object class="AdwPreferencesGroup">
++            <property name="title" translatable="yes">Capture Quality</property>
++            <property name="description" translatable="yes">Higher quality preserves more detail and uses more storage. These settings do not change resolution.</property>
++            <child>
++              <object class="AdwComboRow" id="photo_quality">
++                <property name="title" translatable="yes">Photo Compression</property>
++                <property name="model">
++                  <object class="GtkStringList">
++                    <items>
++                      <item translatable="yes">Compact</item>
++                      <item translatable="yes">Balanced</item>
++                      <item translatable="yes">High Quality</item>
++                    </items>
++                  </object>
++                </property>
++              </object>
++            </child>
++            <child>
++              <object class="AdwComboRow" id="video_quality">
++                <property name="title" translatable="yes">Video Bitrate</property>
++                <property name="model">
++                  <object class="GtkStringList">
++                    <items>
++                      <item translatable="yes">Compact (2 Mb/s)</item>
++                      <item translatable="yes">Balanced (6 Mb/s)</item>
++                      <item translatable="yes">High Quality (12 Mb/s)</item>
++                    </items>
++                  </object>
++                </property>
++              </object>
++            </child>
++          </object>
++        </child>
+         <child>
+           <object class="AdwPreferencesGroup" id="experimental_group">
+             <property name="title" translatable="yes">Experimental</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 5108426..1de94cc 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -31,6 +31,10 @@ mod imp {
+         pub players: RefCell<Option<gtk::MediaFile>>,
+         settings: OnceCell<gio::Settings>,
+         pub permission_denied: Cell<bool>,
++        pub gesture_zoom_start: Cell<f64>,
++
++        #[template_child]
++        pub zoom_reset: TemplateChild<gtk::Button>,
+ 
+         pub recording_duration: Cell<u32>,
+         pub recording_source: RefCell<Option<glib::source::SourceId>>,
+@@ -201,6 +205,44 @@ mod imp {
+                 }
+             ));
+ 
++            let zoom_gesture = gtk::GestureZoom::new();
++            zoom_gesture.connect_begin(glib::clone!(
++                #[weak]
++                obj,
++                move |_, _| {
++                    obj.imp()
++                        .gesture_zoom_start
++                        .set(obj.imp().viewfinder.zoom());
++                }
++            ));
++            zoom_gesture.connect_scale_changed(glib::clone!(
++                #[weak]
++                obj,
++                move |gesture, scale| {
++                    if scale.is_finite() && scale > 0.0 {
++                        gesture.set_state(gtk::EventSequenceState::Claimed);
++                        let imp = obj.imp();
++                        imp.viewfinder
++                            .set_zoom((imp.gesture_zoom_start.get() * scale).clamp(1.0, 10.0));
++                    }
++                }
++            ));
++            self.viewfinder.add_controller(zoom_gesture);
++            self.zoom_reset.connect_clicked(glib::clone!(
++                #[weak]
++                obj,
++                move |_| obj.imp().viewfinder.set_zoom(1.0)
++            ));
++            self.viewfinder.connect_zoom_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |viewfinder| {
++                    obj.imp()
++                        .zoom_reset
++                        .set_label(&format!("{:.1}×", viewfinder.zoom()));
++                }
++            ));
++
+             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
+ 
+             obj.update_state();
+@@ -273,6 +315,15 @@ mod imp {
+                 .bind("capture-mode", &*obj, "capture-mode")
+                 .build();
+ 
++            self.settings()
++                .bind("photo-quality", &*self.viewfinder, "photo-quality")
++                .get_only()
++                .build();
++            self.settings()
++                .bind("video-quality", &*self.viewfinder, "video-quality")
++                .get_only()
++                .build();
++
+             let format = if aperture::is_h264_encoding_supported() {
+                 log::debug!("Found openh264enc feature, using the h264/mp4 profile");
+                 aperture::VideoFormat::H264Mp4
+@@ -682,3 +733,45 @@ async fn stream() -> anyhow::Result<OwnedFd> {
+ fn id_from_pw(camera: &aperture::Camera) -> glib::GString {
+     camera.display_name()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn camera_controls_smoke() {
++        adw::init().unwrap();
++        aperture::init(crate::config::APP_ID);
++        crate::enums::init();
++        crate::widgets::init();
++        let resources = std::env::var("SNAPSHOT_TEST_RESOURCE")
++            .unwrap_or_else(|_| crate::config::RESOURCES_FILE.to_owned());
++        gio::resources_register(&gio::Resource::load(resources).unwrap());
++        let camera = Camera::new();
++        let imp = camera.imp();
++        assert_eq!(imp.viewfinder.zoom(), 1.0);
++        assert_eq!(imp.zoom_reset.label().as_deref(), Some("1.0×"));
++        imp.viewfinder.set_zoom(2.5);
++        assert_eq!(imp.zoom_reset.label().as_deref(), Some("2.5×"));
++        imp.zoom_reset.emit_clicked();
++        assert_eq!(imp.viewfinder.zoom(), 1.0);
++        // Instantiate the real preferences template, too, without opening any
++        // camera or using the operator's settings or session bus.
++        let preferences = crate::PreferencesWindow::new(false);
++        assert_eq!(preferences.imp().photo_quality.selected(), 2);
++        assert_eq!(preferences.imp().video_quality.selected(), 1);
++        preferences.imp().photo_quality.set_selected(0);
++        preferences.imp().video_quality.set_selected(2);
++        assert_eq!(imp.viewfinder.photo_quality(), 0);
++        assert_eq!(imp.viewfinder.video_quality(), 2);
++        // Recreating the view and dialog reads the same persistent settings.
++        let reopened = crate::PreferencesWindow::new(true);
++        let another_camera = Camera::new();
++        assert_eq!(reopened.imp().photo_quality.selected(), 0);
++        assert_eq!(reopened.imp().video_quality.selected(), 2);
++        assert!(!reopened.imp().photo_quality.is_sensitive());
++        assert!(!reopened.imp().video_quality.is_sensitive());
++        assert_eq!(another_camera.imp().viewfinder.photo_quality(), 0);
++        assert_eq!(another_camera.imp().viewfinder.video_quality(), 2);
++    }
++}
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 8c28e22..0b34b54 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -22,6 +22,10 @@ mod imp {
+ 
+         #[template_child]
+         pub experimental_group: TemplateChild<adw::PreferencesGroup>,
++        #[template_child]
++        pub photo_quality: TemplateChild<adw::ComboRow>,
++        #[template_child]
++        pub video_quality: TemplateChild<adw::ComboRow>,
+     }
+ 
+     #[glib::object_subclass]
+@@ -73,6 +77,17 @@ mod imp {
+             self.obj()
+                 .insert_action_group("preferences-window", Some(&action_group));
+ 
++            settings
++                .bind("photo-quality", &*self.photo_quality, "selected")
++                .build();
++            settings
++                .bind("video-quality", &*self.video_quality, "selected")
++                .build();
++            self.photo_quality
++                .set_sensitive(!self.obj().is_app_recording());
++            self.video_quality
++                .set_sensitive(!self.obj().is_app_recording());
++
+             self.settings.set(settings).unwrap();
+         }
+     }
+-- 
+2.55.0
+

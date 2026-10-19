@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* One-boot SDX55 mailbox diagnostic. Published mappings are never recycled. */
+#include <linux/dma-mapping.h>
+#include <linux/init.h>
+#include <linux/iommu.h>
+#include <linux/jiffies.h>
+#include <linux/kref.h>
+#include <linux/mhi.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/pci.h>
+#include <linux/platform_device.h>
+#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/sizes.h>
+#include <linux/workqueue.h>
+
+#include "q6voice-common.h"
+
+#define MAILBOX_SIZE SZ_128K
+#define ALLOCATION_SIZE SZ_4M
+#define SET_MAILBOX_CONFIG 0x0001333b
+
+struct mailbox_command {
+	struct apr_hdr hdr;
+	__le64 audio_address;
+	__le64 modem_address;
+	__le32 size;
+} __packed;
+
+static bool arm;
+module_param(arm, bool, 0400);
+MODULE_PARM_DESC(arm, "Explicitly permit one mailbox publication until reboot");
+
+static unsigned int hold_seconds = 1800;
+module_param(hold_seconds, uint, 0400);
+MODULE_PARM_DESC(hold_seconds, "Bounded MHI wake vote, from 1 to 3600 seconds");
+
+static int result = -EINPROGRESS;
+module_param(result, int, 0444);
+static bool submitted;
+module_param(submitted, bool, 0444);
+static bool invalidated;
+module_param(invalidated, bool, 0444);
+static bool wake_vote;
+module_param(wake_vote, bool, 0444);
+
+/* These references and mappings survive probe removal after publication. */
+static struct platform_device *audio;
+static struct pci_dev *modem;
+static struct page *mailbox_pages;
+static dma_addr_t audio_iova, modem_iova;
+static struct mhi_device *voice;
+static void *ssr_cookie;
+static DEFINE_MUTEX(mailbox_lock);
+static unsigned long vote_deadline;
+static void release_vote(struct work_struct *work);
+static DECLARE_DELAYED_WORK(vote_work, release_vote);
+
+static void release_vote(struct work_struct *work)
+{
+	unsigned long now;
+
+	mutex_lock(&mailbox_lock);
+	now = jiffies;
+	if (wake_vote && time_before(now, vote_deadline)) {
+		/* A renewal may have overtaken a callback waiting for this lock. */
+		mod_delayed_work(system_wq, &vote_work, vote_deadline - now);
+	} else if (wake_vote) {
+		mhi_device_put(voice);
+		wake_vote = false;
+		pr_info("oneplus8-voice-mailbox: wake vote released; mappings retained until reboot\n");
+	}
+	mutex_unlock(&mailbox_lock);
+}
+
+/* Renew the wake vote only; never republish or recycle firmware memory. */
+static int renew_vote(const char *value, const struct kernel_param *kp)
+{
+	unsigned int seconds;
+	int ret;
+
+	ret = kstrtouint(value, 0, &seconds);
+	if (ret)
+		return ret;
+	if (!seconds || seconds > 3600)
+		return -EINVAL;
+
+	mutex_lock(&mailbox_lock);
+	if (!voice || !submitted || READ_ONCE(result) || READ_ONCE(invalidated)) {
+		ret = -ESHUTDOWN;
+		goto unlock;
+	}
+	if (!wake_vote) {
+		ret = mhi_device_get_sync(voice);
+		if (ret)
+			goto unlock;
+		if (READ_ONCE(invalidated)) {
+			mhi_device_put(voice);
+			ret = -ESHUTDOWN;
+			goto unlock;
+		}
+		wake_vote = true;
+	}
+	vote_deadline = jiffies + seconds * HZ;
+	mod_delayed_work(system_wq, &vote_work, seconds * HZ);
+	ret = 0;
+unlock:
+	mutex_unlock(&mailbox_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops renew_vote_ops = {
+	.set = renew_vote,
+};
+module_param_cb(renew_seconds, &renew_vote_ops, NULL, 0200);
+MODULE_PARM_DESC(renew_seconds, "Renew an acknowledged mailbox wake vote for 1 to 3600 seconds");
+
+static int audio_reset(struct notifier_block *nb, unsigned long event, void *data)
+{
+	if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
+		WRITE_ONCE(invalidated, true);
+		pr_warn("oneplus8-voice-mailbox: audio reset; stop trial, retain mappings until reboot\n");
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block audio_notifier = {
+	.notifier_call = audio_reset,
+};
+
+static bool mapping_matches(struct iommu_domain *domain, dma_addr_t iova,
+			    phys_addr_t physical)
+{
+	size_t offset;
+
+	for (offset = 0; offset < MAILBOX_SIZE; offset += PAGE_SIZE)
+		if (iommu_iova_to_phys(domain, iova + offset) != physical + offset)
+			return false;
+	return iommu_iova_to_phys(domain, iova + MAILBOX_SIZE - 1) ==
+		physical + MAILBOX_SIZE - 1;
+}
+
+static int mailbox_probe(struct mhi_device *mhi_dev,
+			 const struct mhi_device_id *id)
+{
+	struct iommu_domain *audio_domain, *modem_domain;
+	struct mailbox_command command = {};
+	struct of_phandle_args args;
+	struct device_node *node;
+	phys_addr_t physical;
+	int ret;
+
+	static_assert(sizeof(command) == APR_HDR_SIZE + 20);
+	mutex_lock(&mailbox_lock);
+	if (submitted || invalidated) {
+		mutex_unlock(&mailbox_lock);
+		return -ESHUTDOWN;
+	}
+	modem = pci_get_domain_bus_and_slot(2, 1, PCI_DEVFN(0, 0));
+	if (!modem || modem->vendor != 0x17cb || modem->device != 0x0306 ||
+	    &modem->dev != mhi_dev->mhi_cntrl->cntrl_dev) {
+		ret = -ENODEV;
+		goto put_modem;
+	}
+	node = of_find_compatible_node(NULL, NULL, "qcom,q6asm-dais");
+	if (!node) {
+		ret = -ENODEV;
+		goto put_modem;
+	}
+	ret = of_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, &args);
+	if (ret) {
+		of_node_put(node);
+		goto put_modem;
+	}
+	of_node_put(args.np);
+	if (args.args_count != 2 || args.args[0] != 0x1801 || args.args[1]) {
+		of_node_put(node);
+		ret = -EINVAL;
+		goto put_modem;
+	}
+	audio = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!audio) {
+		ret = -ENODEV;
+		goto put_modem;
+	}
+	device_lock(&audio->dev);
+	if (!audio->dev.driver) {
+		ret = -ENODEV;
+		goto put_audio;
+	}
+	audio_domain = iommu_get_domain_for_dev(&audio->dev);
+	modem_domain = iommu_get_domain_for_dev(&modem->dev);
+	if (!audio_domain || !modem_domain || audio_domain == modem_domain ||
+	    audio_domain->type != IOMMU_DOMAIN_DMA ||
+	    modem_domain->type != IOMMU_DOMAIN_DMA) {
+		ret = -EINVAL;
+		goto put_audio;
+	}
+	mailbox_pages = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO,
+				    get_order(ALLOCATION_SIZE));
+	if (!mailbox_pages) {
+		ret = -ENOMEM;
+		goto put_audio;
+	}
+	physical = page_to_phys(mailbox_pages);
+	if (!IS_ALIGNED(physical, ALLOCATION_SIZE) ||
+	    physical + MAILBOX_SIZE > BIT_ULL(32)) {
+		ret = -ERANGE;
+		goto free_pages;
+	}
+	audio_iova = dma_map_page(&audio->dev, mailbox_pages, 0, MAILBOX_SIZE,
+				  DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(&audio->dev, audio_iova)) {
+		ret = -EIO;
+		goto free_pages;
+	}
+	modem_iova = dma_map_page(&modem->dev, mailbox_pages, 0, MAILBOX_SIZE,
+				  DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(&modem->dev, modem_iova)) {
+		ret = -EIO;
+		goto unmap_audio;
+	}
+	if (audio_iova + MAILBOX_SIZE > BIT_ULL(32) ||
+	    !mapping_matches(audio_domain, audio_iova, physical) ||
+	    !mapping_matches(modem_domain, modem_iova, physical)) {
+		ret = -ERANGE;
+		goto unmap_modem;
+	}
+	ssr_cookie = qcom_register_ssr_notifier("adsp", &audio_notifier);
+	if (IS_ERR(ssr_cookie)) {
+		ret = PTR_ERR(ssr_cookie);
+		goto unmap_modem;
+	}
+	ret = mhi_device_get_sync(mhi_dev);
+	if (ret)
+		goto unregister_notifier;
+	if (READ_ONCE(invalidated)) {
+		ret = -ESHUTDOWN;
+		mhi_device_put(mhi_dev);
+		goto unregister_notifier;
+	}
+	voice = mhi_dev;
+	wake_vote = true;
+	command.hdr.pkt_size = sizeof(command);
+	command.hdr.opcode = SET_MAILBOX_CONFIG;
+	command.audio_address = cpu_to_le64(audio_iova | BIT_ULL(32));
+	command.modem_address = cpu_to_le64(modem_iova);
+	command.size = cpu_to_le32(MAILBOX_SIZE);
+
+	/*
+	 * A timeout cannot prove that firmware ignored this memory. Pin the
+	 * module and retain every mapping/reference until a full reboot, even
+	 * on error or subsystem removal. Never retry after a subsystem reset.
+	 */
+	__module_get(THIS_MODULE);
+	submitted = true;
+	ret = q6voice_service_command(Q6VOICE_SERVICE_MVM, &command.hdr);
+	WRITE_ONCE(result, ret);
+	pr_info("oneplus8-voice-mailbox: configuration result %d; 128 KiB retained until reboot\n",
+		ret);
+	vote_deadline = jiffies + (ret ? 0 : hold_seconds * HZ);
+	schedule_delayed_work(&vote_work, ret ? 0 : hold_seconds * HZ);
+	device_unlock(&audio->dev);
+	mutex_unlock(&mailbox_lock);
+	return 0;
+
+unregister_notifier:
+	qcom_unregister_ssr_notifier(ssr_cookie, &audio_notifier);
+unmap_modem:
+	dma_unmap_page(&modem->dev, modem_iova, MAILBOX_SIZE, DMA_BIDIRECTIONAL);
+unmap_audio:
+	dma_unmap_page(&audio->dev, audio_iova, MAILBOX_SIZE, DMA_BIDIRECTIONAL);
+free_pages:
+	__free_pages(mailbox_pages, get_order(ALLOCATION_SIZE));
+put_audio:
+	device_unlock(&audio->dev);
+	put_device(&audio->dev);
+put_modem:
+	pci_dev_put(modem);
+	WRITE_ONCE(result, ret);
+	mutex_unlock(&mailbox_lock);
+	return ret;
+}
+
+static void mailbox_remove(struct mhi_device *mhi_dev)
+{
+	cancel_delayed_work_sync(&vote_work);
+	mutex_lock(&mailbox_lock);
+	WRITE_ONCE(invalidated, true);
+	if (wake_vote) {
+		mhi_device_put(mhi_dev);
+		wake_vote = false;
+	}
+	voice = NULL;
+	pr_warn("oneplus8-voice-mailbox: modem removed; mappings retained until reboot\n");
+	mutex_unlock(&mailbox_lock);
+}
+
+static const struct mhi_device_id mailbox_ids[] = {
+	{ .chan = "AUDIO_VOICE_0" },
+	{},
+};
+
+/* Intentionally no MODULE_DEVICE_TABLE: this diagnostic must not autoload. */
+static struct mhi_driver mailbox_driver = {
+	.id_table = mailbox_ids,
+	.probe = mailbox_probe,
+	.remove = mailbox_remove,
+	.driver = {
+		.name = "oneplus8-voice-mailbox-probe",
+		.suppress_bind_attrs = true,
+	},
+};
+
+static int __init mailbox_init(void)
+{
+	if (!arm || !hold_seconds || hold_seconds > 3600)
+		return -EINVAL;
+	if (!of_machine_is_compatible("oneplus,instantnoodle"))
+		return -ENODEV;
+	return mhi_driver_register(&mailbox_driver);
+}
+
+static void __exit mailbox_exit(void)
+{
+	/* A submitted command pins this module, so only unsubmitted probes exit. */
+	mhi_driver_unregister(&mailbox_driver);
+}
+
+module_init(mailbox_init);
+module_exit(mailbox_exit);
+MODULE_DESCRIPTION("OnePlus 8 one-boot voice mailbox diagnostic");
+MODULE_LICENSE("GPL");

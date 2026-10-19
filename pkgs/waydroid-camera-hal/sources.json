@@ -1,0 +1,27 @@
+{
+  "media": {
+    "url": "https://android.googlesource.com/platform/system/media",
+    "rev": "6bbe66240c65e228ee56e7c9559410f2c14f9b8b",
+    "hash": "sha256-BCZGQwLZO+UeHEphpg5LsQgjeLVSwAk8TVFj9bHJi/k="
+  },
+  "libyuv": {
+    "url": "https://android.googlesource.com/platform/external/libyuv",
+    "rev": "ae76cb85a3494c28cc60b3cdada14017037963c0",
+    "hash": "sha256-aT5uIiruYDhz17dQgqt3DADWAwJ+T73KgU8JaCVaUqA="
+  },
+  "jpeg": {
+    "url": "https://android.googlesource.com/platform/external/libjpeg-turbo",
+    "rev": "8b055d89ab3ce5691ec2a7d989d0d9daf7c961ac",
+    "hash": "sha256-izsugOsCzqFaMVCEtZmzH3cqJ5Mfn5dGAZaNBJeyPnQ="
+  },
+  "tinyxml2": {
+    "url": "https://android.googlesource.com/platform/external/tinyxml2",
+    "rev": "9591a089a826e4da813108fe61d1e1d7937e6f1c",
+    "hash": "sha256-SxQH8I6a1/jsbO3KBAvlU6qG9ucnGKvle/pLshQmc1c="
+  },
+  "libexif": {
+    "url": "https://android.googlesource.com/platform/external/libexif",
+    "rev": "fbf78f2c2ee7a903bf1f803ab052242b38dbb4f7",
+    "hash": "sha256-CgHxlmCE5EW9Rw8YXPdFwDynq9tEb9tYhHUjuCyt7l4="
+  }
+}

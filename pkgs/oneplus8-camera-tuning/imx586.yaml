@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: CC0-1.0
+# Sony IMX586, Semco module used in OnePlus 8 (instantnoodle).
+# Stock CC13 IFE/BPS ambient matrix; first AEC region. See README.md.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 1
+          ccm: [1.9318553, -0.9150572, -0.016798, -0.2700138, 1.4576062, -0.1875924, -0.0129802, -0.6774164, 1.6903967]
+        - ct: 10000
+          ccm: [1.9318553, -0.9150572, -0.016798, -0.2700138, 1.4576062, -0.1875924, -0.0129802, -0.6774164, 1.6903967]
+  - Adjust:
+  - Agc:
+...

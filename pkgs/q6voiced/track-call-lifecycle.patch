@@ -1,0 +1,314 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Track call ownership across overlapping calls and daemon loss
+
+Keep voice resources until the last call ends or disappears. Retain the
+session across hold and waiting states. Clear only the affected backend's
+calls when its D-Bus owner changes, and reject stale or foreign signals.
+
+Watch ownership before resolving initial names and address state queries
+to the selected unique owner. Explicit disconnect cleanup releases the
+call table and PCM handles. Startup enumeration remains separate work.
+
+---
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -11,7 +11,21 @@
+ #define PCM_RETRY_WINDOW_MS 10000
+ #define PCM_RETRY_INTERVAL_MS 100
+ 
++enum backend { MODEMMANAGER, OFONO, BACKEND_COUNT };
++
++static const char *const backend_name[BACKEND_COUNT] = {
++	"org.freedesktop.ModemManager1", "org.ofono",
++};
++
++struct voice_call {
++	struct voice_call *next;
++	enum backend backend;
++	char *path;
++};
++
+ struct q6voiced {
++	struct voice_call *calls;
++	char *owner[BACKEND_COUNT];
+ 	DBusConnection *conn;
+ 	char card[64];
+ 	snd_pcm_t *tx, *rx;
+@@ -121,12 +135,128 @@
+ 	printf("PCM devices were closed.\n");
+ }
+ 
++static void sync_calls(struct q6voiced *v)
++{
++	if (v->calls)
++		q6voiced_request_open(v);
++	else
++		q6voiced_close(v);
++}
++
++static void update_call(struct q6voiced *v, enum backend backend,
++			const char *path, bool needed)
++{
++	struct voice_call **cursor = &v->calls, *call;
++
++	if (!path)
++		return;
++	while (*cursor && ((*cursor)->backend != backend ||
++			   strcmp((*cursor)->path, path)))
++		cursor = &(*cursor)->next;
++	call = *cursor;
++	if (!needed && call) {
++		*cursor = call->next;
++		free(call->path);
++		free(call);
++	} else if (needed && !call) {
++		call = calloc(1, sizeof(*call));
++		if (!call)
++			return;
++		call->path = strdup(path);
++		if (!call->path) {
++			free(call);
++			return;
++		}
++		call->backend = backend;
++		*cursor = call;
++	}
++	sync_calls(v);
++}
++
++static void replace_owner(struct q6voiced *v, enum backend backend,
++			  const char *owner)
++{
++	struct voice_call **cursor = &v->calls, *call;
++
++	while ((call = *cursor)) {
++		if (call->backend != backend) {
++			cursor = &call->next;
++			continue;
++		}
++		*cursor = call->next;
++		free(call->path);
++		free(call);
++	}
++	free(v->owner[backend]);
++	v->owner[backend] = *owner ? strdup(owner) : NULL;
++	sync_calls(v);
++}
++
++static bool owns_signal(struct q6voiced *v, DBusMessage *msg,
++			enum backend backend)
++{
++	return v->owner[backend] &&
++		dbus_message_has_sender(msg, v->owner[backend]);
++}
++
++static void handle_owner_changed(struct q6voiced *v, DBusMessage *msg,
++				 DBusError *err)
++{
++	const char *name, *old_owner, *new_owner;
++
++	if (!dbus_message_has_sender(msg, DBUS_SERVICE_DBUS) ||
++	    !dbus_message_has_path(msg, DBUS_PATH_DBUS) ||
++	    !dbus_message_get_args(msg, err, DBUS_TYPE_STRING, &name,
++		DBUS_TYPE_STRING, &old_owner, DBUS_TYPE_STRING, &new_owner,
++		DBUS_TYPE_INVALID))
++		return;
++	for (enum backend b = 0; b < BACKEND_COUNT; b++) {
++		if (strcmp(name, backend_name[b]))
++			continue;
++		/* Ignore an ownership event older than initial name resolution. */
++		if (v->owner[b] && strcmp(v->owner[b], old_owner))
++			return;
++		replace_owner(v, b, new_owner);
++		return;
++	}
++}
++
++static void resolve_owner(struct q6voiced *v, enum backend backend)
++{
++	DBusMessage *request, *reply;
++	DBusError err;
++	const char *owner;
++
++	request = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
++		DBUS_INTERFACE_DBUS, "GetNameOwner");
++	if (!request)
++		return;
++	if (!dbus_message_append_args(request, DBUS_TYPE_STRING,
++		&backend_name[backend], DBUS_TYPE_INVALID)) {
++		dbus_message_unref(request);
++		return;
++	}
++	dbus_error_init(&err);
++	reply = dbus_connection_send_with_reply_and_block(v->conn, request, 1000, &err);
++	dbus_message_unref(request);
++	if (reply) {
++		if (dbus_message_get_args(reply, &err, DBUS_TYPE_STRING, &owner,
++					 DBUS_TYPE_INVALID))
++			replace_owner(v, backend, owner);
++		dbus_message_unref(reply);
++	}
++	if (dbus_error_is_set(&err))
++		dbus_error_free(&err); /* The service may not have started yet. */
++}
++
+ /* See ModemManager-enums.h */
+ enum MMCallState {
+ 	MM_CALL_STATE_DIALING		= 1,
+ 	MM_CALL_STATE_RINGING_OUT	= 2,
+ 	MM_CALL_STATE_RINGING_IN		= 3,
+ 	MM_CALL_STATE_ACTIVE		= 4,
++	MM_CALL_STATE_HELD		= 5,
++	MM_CALL_STATE_WAITING		= 6,
+ };
+ 
+ static bool mm_state_is_active(int state)
+@@ -140,6 +270,8 @@
+ 	case MM_CALL_STATE_RINGING_OUT:
+ 	case MM_CALL_STATE_RINGING_IN:
+ 	case MM_CALL_STATE_ACTIVE:
++	case MM_CALL_STATE_HELD:
++	case MM_CALL_STATE_WAITING:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -160,7 +292,7 @@
+ 				   DBUS_TYPE_INVALID))
+ 		return;
+ 
+-	request = dbus_message_new_method_call("org.freedesktop.ModemManager1",
++	request = dbus_message_new_method_call(v->owner[MODEMMANAGER],
+ 		path, "org.freedesktop.DBus.Properties", "Get");
+ 	if (!request)
+ 		return;
+@@ -177,50 +309,55 @@
+ 	dbus_message_unref(request);
+ 	if (!reply)
+ 		return;
+-	if (!dbus_message_has_signature(reply, "v"))
++	if (!owns_signal(v, reply, MODEMMANAGER) ||
++	    !dbus_message_has_signature(reply, "v"))
+ 		goto out;
+ 	dbus_message_iter_init(reply, &iter);
+ 	dbus_message_iter_recurse(&iter, &value);
+ 	if (dbus_message_iter_get_arg_type(&value) != DBUS_TYPE_INT32)
+ 		goto out;
+ 	dbus_message_iter_get_basic(&value, &state);
+-	if (mm_state_is_active(state))
+-		q6voiced_request_open(v);
++	update_call(v, MODEMMANAGER, path, mm_state_is_active(state));
+ out:
+ 	dbus_message_unref(reply);
+ }
+ 
+ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+ {
+-	// Check if the message is a signal from the correct interface and with the correct name
+-	// TODO: Should we also check the call state for oFono?
+-	if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallAdded")) {
+-		q6voiced_request_open(v);
+-	} else if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallRemoved")) {
+-		q6voiced_close(v);
+-	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice", "CallAdded")) {
++	const char *path;
++	int old_state, new_state;
++
++	if (dbus_message_is_signal(msg, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) {
++		handle_owner_changed(v, msg, err);
++		return;
++	}
++	if (owns_signal(v, msg, OFONO)) {
++		bool added = dbus_message_is_signal(msg, "org.ofono.VoiceCallManager",
++						   "CallAdded");
++		bool removed = dbus_message_is_signal(msg, "org.ofono.VoiceCallManager",
++						     "CallRemoved");
++
++		if ((added || removed) && dbus_message_get_args(msg, err,
++			DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID))
++			update_call(v, OFONO, path, added);
++		return;
++	}
++	if (!owns_signal(v, msg, MODEMMANAGER))
++		return;
++	if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice",
++				   "CallAdded")) {
+ 		handle_mm_call_added(v, msg, err);
+-	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Call", "StateChanged")) {
+-		/*
+-		 * For ModemManager call objects are created in advance
+-		 * and not necessarily immediately started.
+-		 * Need to listen for call state changes.
+-		 */
+-		int old_state, new_state;
+-
+-		if (!dbus_message_get_args(msg, err,
+-					   DBUS_TYPE_INT32, &old_state,
+-					   DBUS_TYPE_INT32, &new_state,
+-					   DBUS_TYPE_INVALID))
+-			return;
+-
+-		if (old_state == new_state)
+-			return; /* No change */
+-
+-		if (mm_state_is_active(new_state))
+-			q6voiced_request_open(v);
+-		else if (mm_state_is_active(old_state) && !mm_state_is_active(new_state))
+-			q6voiced_close(v);
++	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Modem.Voice",
++					"CallRemoved")) {
++		if (dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
++					 DBUS_TYPE_INVALID))
++			update_call(v, MODEMMANAGER, path, false);
++	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Call",
++					"StateChanged")) {
++		if (dbus_message_get_args(msg, err, DBUS_TYPE_INT32, &old_state,
++			DBUS_TYPE_INT32, &new_state, DBUS_TYPE_INVALID))
++			update_call(v, MODEMMANAGER, dbus_message_get_path(msg),
++				    mm_state_is_active(new_state));
+ 	}
+ }
+ 
+@@ -253,10 +390,13 @@
+ 	if (!conn)
+ 		return 1;
+ 	v.conn = conn;
+-
+-	dbus_bus_add_match(conn, "type='signal',interface='org.ofono.VoiceCallManager'", &err);
++	dbus_connection_set_exit_on_disconnect(conn, false);
++
++	dbus_bus_add_match(conn, "type='signal',sender='org.ofono',interface='org.ofono.VoiceCallManager'", &err);
+ 	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Call'", &err);
+-	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Modem.Voice',member='CallAdded'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.ModemManager1',interface='org.freedesktop.ModemManager1.Modem.Voice'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.ModemManager1'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.ofono'", &err);
+ 	dbus_connection_flush(conn);
+ 	if (dbus_error_is_set(&err)) {
+ 		fprintf(stderr, "Match error: %s\n", err.message);
+@@ -264,10 +404,13 @@
+ 		return 1;
+ 	}
+ 
+-	// Loop listening for signals being emmitted
++	for (enum backend b = 0; b < BACKEND_COUNT; b++)
++		resolve_owner(&v, b);
++
++	// Loop listening for signals being emitted
+ 	while (dbus_connection_read_write(conn, q6voiced_retry_timeout(&v))) {
+ 		// We need to process all received messages
+-		while (msg = dbus_connection_pop_message(conn)) {
++		while ((msg = dbus_connection_pop_message(conn))) {
+ 			handle_signal(&v, msg, &err);
+ 			if (dbus_error_is_set(&err)) {
+ 				fprintf(stderr, "Failed to handle signal: %s\n", err.message);
+@@ -278,7 +421,9 @@
+ 		}
+ 		q6voiced_retry(&v);
+ 	}
+-	q6voiced_close(&v);
++	for (enum backend b = 0; b < BACKEND_COUNT; b++)
++		replace_owner(&v, b, "");
++	dbus_connection_unref(conn);
+ 
+ 	return 0;
+ }

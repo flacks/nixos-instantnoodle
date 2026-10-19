@@ -1,0 +1,20 @@
+From: Jean <jean@4ray.co>
+Subject: [PATCH] v4l2loopback: bound MJPEG buffers for Android's external camera HAL
+
+Android 13's external camera HAL accepts MJPEG but rejects buffers larger
+than two bytes per pixel. Use that capacity for this compatibility device;
+the producer still reports each compressed frame's actual bytesused.
+
+This is a downstream bridge constraint, not a change to JPEG sample depth.
+
+--- a/v4l2loopback_formats.h
++++ b/v4l2loopback_formats.h
+@@ -318,7 +318,7 @@
+ 	{
+ 		.name = "Motion-JPEG",
+ 		.fourcc = V4L2_PIX_FMT_MJPEG,
+-		.depth = 32,
++		.depth = 16,
+ 		.flags = FORMAT_FLAGS_COMPRESSED,
+ 	},
+ #endif

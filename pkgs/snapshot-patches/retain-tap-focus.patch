@@ -1,0 +1,177 @@
+From ca13ce86ea11787d31f62356a58e3d752e082fce Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 20:17:39 -0400
+Subject: [PATCH] viewfinder: preserve successful tap focus after feedback
+ fades
+
+Keep the one-shot focus lock when its confirmation square fades. Returning to continuous whole-frame metering at that point could pull focus back to a detailed background. Failed searches retain the existing fallback. Exercise the real GLib timer and source-control signal, including stale request ownership.
+---
+ aperture/src/viewfinder.rs | 124 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 121 insertions(+), 3 deletions(-)
+
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index e807ec1..6d76408 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -729,6 +729,11 @@ impl Viewfinder {
+         }));
+         imp.focus_started.set(Some(std::time::Instant::now()));
+         self.set_focus_state(FocusState::Searching);
++        self.watch_focus();
++        true
++    }
++
++    fn watch_focus(&self) {
+         let timer = glib::timeout_add_local(
+             std::time::Duration::from_millis(100),
+             glib::clone!(
+@@ -744,7 +749,9 @@ impl Viewfinder {
+                         .is_some_and(|t| t.elapsed().as_secs_f64() >= 2.0);
+                     if done || imp.focus_request.get().is_none() {
+                         imp.focus_timer.take();
+-                        obj.clear_focus(true);
++                        // Fading successful feedback must not start a whole-frame
++                        // search and pull focus away from the selected subject.
++                        obj.clear_focus(obj.focus_state() != FocusState::Focused);
+                         return glib::ControlFlow::Break;
+                     }
+                     if obj.focus_state() == FocusState::Searching
+@@ -760,8 +767,7 @@ impl Viewfinder {
+                 }
+             ),
+         );
+-        imp.focus_timer.replace(Some(timer));
+-        true
++        self.imp().focus_timer.replace(Some(timer));
+     }
+ 
+     fn next_focus_cookie(&self) -> u64 {
+@@ -1809,6 +1815,117 @@ mod tests {
+     use gst_pbutils::prelude::DiscovererStreamInfoExt;
+     use std::time::{Duration, Instant};
+ 
++    mod focus_source {
++        use super::*;
++        use gst::subclass::prelude::*;
++        use std::sync::atomic::AtomicUsize;
++
++        #[derive(Default)]
++        pub struct FocusSource {
++            pub commands: AtomicUsize,
++        }
++
++        #[glib::object_subclass]
++        impl ObjectSubclass for FocusSource {
++            const NAME: &'static str = "ApertureTestFocusSource";
++            type Type = super::FocusSource;
++            type ParentType = gst::Element;
++        }
++
++        impl ObjectImpl for FocusSource {
++            fn properties() -> &'static [glib::ParamSpec] {
++                static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
++                    vec![
++                        glib::ParamSpecBoxed::builder::<gst::Structure>("camera-state")
++                            .read_only()
++                            .build(),
++                    ]
++                });
++                &PROPERTIES
++            }
++
++            fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
++                include_str!("../tests/fixtures/camera-state.txt")
++                    .trim()
++                    .parse::<gst::Structure>()
++                    .unwrap()
++                    .to_value()
++            }
++
++            fn signals() -> &'static [glib::subclass::Signal] {
++                static SIGNALS: LazyLock<Vec<glib::subclass::Signal>> = LazyLock::new(|| {
++                    vec![
++                        glib::subclass::Signal::builder("set-camera-controls")
++                            .param_types([
++                                u64::static_type(),
++                                u64::static_type(),
++                                u64::static_type(),
++                                gst::Structure::static_type(),
++                            ])
++                            .return_type::<bool>()
++                            .action()
++                            .class_handler(|args| {
++                                let source = args[0].get::<super::FocusSource>().unwrap();
++                                source.imp().commands.fetch_add(1, Ordering::Relaxed);
++                                Some(true.to_value())
++                            })
++                            .build(),
++                    ]
++                });
++                &SIGNALS
++            }
++        }
++
++        impl GstObjectImpl for FocusSource {}
++        impl ElementImpl for FocusSource {}
++    }
++
++    glib::wrapper! {
++        pub struct FocusSource(ObjectSubclass<focus_source::FocusSource>)
++            @extends gst::Element, gst::Object;
++    }
++
++    fn focus_feedback_must_not_reset_the_lens() {
++        for (result, stale, expected_commands) in [
++            (FocusState::Focused, false, 0),
++            (FocusState::Failed, false, 1),
++            (FocusState::Failed, true, 0),
++        ] {
++            let view = Viewfinder::new();
++            let source = glib::Object::new::<FocusSource>();
++            let element = source.clone().upcast::<gst::Element>();
++            let state = Readback::read(&element).unwrap();
++            view.imp().camera_element.replace(Some(element));
++            view.imp().focus_request.set(Some(Request {
++                selection: state.selection,
++                stream: state.stream,
++                cookie: state.cookie + u64::from(stale),
++                region: state.crop,
++            }));
++            view.set_focus_state(result);
++            view.imp()
++                .focus_finished
++                .set(Some(Instant::now() - Duration::from_secs(3)));
++            view.watch_focus();
++            let deadline = Instant::now() + Duration::from_secs(2);
++            let context = glib::MainContext::default();
++            while view.focus_state() != FocusState::Idle && Instant::now() < deadline {
++                while context.pending() {
++                    context.iteration(false);
++                }
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            assert_eq!(view.focus_state(), FocusState::Idle);
++            assert!(view.imp().focus_timer.borrow().is_none());
++            assert!(view.imp().focus_request.get().is_none());
++            assert_eq!(
++                source.imp().commands.load(Ordering::Relaxed),
++                expected_commands,
++                "Successful or stale feedback must not resume whole-frame autofocus"
++            );
++        }
++    }
++
+     fn sample(sink: &gst::Element) -> gst::Sample {
+         sink.emit_by_name::<Option<gst::Sample>>(
+             "try-pull-sample",
+@@ -2015,6 +2132,7 @@ mod tests {
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
++        focus_feedback_must_not_reset_the_lens();
+         paintable_orientation_preserves_frame_shape();
+         focus_mapping_matches_rendered_pixels();
+         let view = Viewfinder::new();
+-- 
+2.55.0
+

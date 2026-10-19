@@ -1,0 +1,37 @@
+QSEE FS read responses put the signed result after the data buffer, unlike
+ordinary FS responses. Return EBADF in that field for an unknown handle.
+Observed with the OnePlus 8 cmnlib64 read wrapper and host protocol replay.
+
+--- a/src/fs.c
++++ b/src/fs.c
+@@ -162,8 +162,13 @@
+ 		return reply(buffer, command, id);
+ 	case QS_FS_READ:
+ 		h = lookup(read_request->fd);
+-		if (!h)
+-			return fail(buffer, command);
++		if (!h) {
++			/* Read has a different result offset from other FS replies. */
++			last_error = errno;
++			read_response->command = command;
++			read_response->result = -1;
++			return 0;
++		}
+ 		count = read_request->count;
+ 		if (count > sizeof(read_response->data))
+ 			count = sizeof(read_response->data);
+--- a/tests/test_protocol.c
++++ b/tests/test_protocol.c
+@@ -61,6 +61,12 @@
+ 	assert(!memcmp(b + 4, "v1", 2) && u32(b + 20004) == 2);
+ 	memset(b, 0, QS_FS_BUFFER_SIZE); p32(b, 0x209); p32(b + 4, (uint32_t)handle);
+ 	assert(!qs_fs_dispatch(&store, b, QS_FS_BUFFER_SIZE)); assert(u32(b + 4) == 0);
++	/* EBADF must use the read response's result field, not its data. */
++	memset(b, 0, QS_FS_BUFFER_SIZE); p32(b, 0x207); p32(b + 4, (uint32_t)handle); p32(b + 8, 1);
++	assert(!qs_fs_dispatch(&store, b, QS_FS_BUFFER_SIZE));
++	assert(u32(b + 20004) == UINT32_MAX);
++	memset(b, 0, QS_FS_BUFFER_SIZE); p32(b, 0x21c);
++	assert(!qs_fs_dispatch(&store, b, QS_FS_BUFFER_SIZE)); assert(u32(b + 4) == EBADF);
+ 	memset(b, 0, QS_FS_BUFFER_SIZE); p32(b, 0x202); strcpy((char *)b + 4, "/missing");
+ 	assert(!qs_fs_dispatch(&store, b, QS_FS_BUFFER_SIZE)); assert(u32(b + 4) == UINT32_MAX);
+ 	memset(b, 0, QS_FS_BUFFER_SIZE); p32(b, 0x21c);

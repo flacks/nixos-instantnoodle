@@ -1,0 +1,75 @@
+diff --git a/ext/gl/gstgldmabufbufferpool.c b/ext/gl/gstgldmabufbufferpool.c
+index 10d0975..4351b5c 100644
+--- a/ext/gl/gstgldmabufbufferpool.c
++++ b/ext/gl/gstgldmabufbufferpool.c
+@@ -390,7 +390,7 @@ gst_is_gl_dmabuf_buffer (GstBuffer * buffer)
+ }
+ 
+ GstBuffer *
+-gst_gl_dmabuf_buffer_unwrap (GstBuffer * buffer)
++gst_gl_dmabuf_buffer_unwrap (GstBuffer * buffer, gboolean gpu_complete)
+ {
+   GstParentBufferMeta *meta;
+   GstBuffer *wrapped_dmabuf = NULL;
+@@ -404,6 +404,18 @@ gst_gl_dmabuf_buffer_unwrap (GstBuffer * buffer)
+ 
+     gst_buffer_remove_meta (buffer, (GstMeta *) meta);
+ 
++    /* GL filters retain their inputs until rendering completes. Once the
++     * caller has waited for completion, those dependencies must not be copied
++     * into the independently allocated DMA output. Keeping them there can pin
++     * camera input buffers for as long as a consumer retains an output image.
++     * Metadata already belonging to wrapped_dmabuf is left intact. */
++    if (gpu_complete) {
++      while ((meta = gst_buffer_get_parent_buffer_meta (buffer))) {
++        if (!gst_buffer_remove_meta (buffer, (GstMeta *) meta))
++          break;
++      }
++    }
++
+     gst_buffer_copy_into (wrapped_dmabuf, buffer, GST_BUFFER_COPY_FLAGS |
+         GST_BUFFER_COPY_TIMESTAMPS | GST_BUFFER_COPY_META, 0, -1);
+   }
+diff --git a/ext/gl/gstgldmabufbufferpool.h b/ext/gl/gstgldmabufbufferpool.h
+index e3c14b2..e8db56d 100644
+--- a/ext/gl/gstgldmabufbufferpool.h
++++ b/ext/gl/gstgldmabufbufferpool.h
+@@ -55,7 +55,7 @@ GstBufferPool *gst_gl_dmabuf_buffer_pool_new (GstGLContext * context, GstBufferP
+ 
+ gboolean gst_is_gl_dmabuf_buffer (GstBuffer * buffer);
+ 
+-GstBuffer *gst_gl_dmabuf_buffer_unwrap (GstBuffer * buffer);
++GstBuffer *gst_gl_dmabuf_buffer_unwrap (GstBuffer * buffer, gboolean gpu_complete);
+ 
+ G_END_DECLS
+ 
+diff --git a/ext/gl/gstgldownloadelement.c b/ext/gl/gstgldownloadelement.c
+index 1dec327..4060752 100644
+--- a/ext/gl/gstgldownloadelement.c
++++ b/ext/gl/gstgldownloadelement.c
+@@ -1343,6 +1343,7 @@ gst_gl_download_element_prepare_output_buffer (GstBaseTransform * bt,
+   GstBaseTransformClass *bclass = GST_BASE_TRANSFORM_GET_CLASS (bt);
+   GstGLContext *context = GST_GL_BASE_FILTER (bt)->context;
+   GstGLSyncMeta *in_sync_meta;
++  gboolean gpu_complete = FALSE;
+   gint i, n;
+ 
+   *outbuf = inbuf;
+@@ -1353,6 +1354,7 @@ gst_gl_download_element_prepare_output_buffer (GstBaseTransform * bt,
+   if (in_sync_meta) {
+     if (context) {
+       gst_gl_sync_meta_wait_cpu (in_sync_meta, context);
++      gpu_complete = TRUE;
+     } else if (dl->mode != GST_GL_DOWNLOAD_MODE_PASSTHROUGH) {
+       GST_WARNING_OBJECT (dl, "No configured GL context in non-passthrough "
+           "mode. Cannot wait on incoming `GstGLSyncMeta`");
+@@ -1405,7 +1407,8 @@ gst_gl_download_element_prepare_output_buffer (GstBaseTransform * bt,
+ #endif
+ #if GST_GL_HAVE_PLATFORM_EGL && GST_GL_HAVE_DMABUF
+   if (gst_is_gl_dmabuf_buffer (inbuf)) {
+-    GstBuffer *wrapped_dmabuf = gst_gl_dmabuf_buffer_unwrap (inbuf);
++    GstBuffer *wrapped_dmabuf =
++        gst_gl_dmabuf_buffer_unwrap (inbuf, gpu_complete);
+ 
+     if (wrapped_dmabuf) {
+       *outbuf = wrapped_dmabuf;

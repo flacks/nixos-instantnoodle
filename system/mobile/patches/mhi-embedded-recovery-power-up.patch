@@ -1,0 +1,50 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bus: mhi: pci_generic: start embedded recovery asynchronously
+
+Embedded SDX55 SBL uses an event poller and a userspace Sahara loader.
+The PCI reset and health recovery callbacks currently wait for Mission
+before they mark the controller started and restart polling. Firmware
+loading therefore cannot complete before the synchronous wait times out.
+
+Use the same asynchronous startup as probe for embedded SBL controllers.
+Once power-up is accepted, restore the started bit, health timer and
+poller so the firmware loader can make progress. Retain synchronous
+startup and existing error unwinding for other controllers. Describe the
+successful callback as starting power-up, rather than completed recovery;
+firmware and service readiness still need independent verification.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1510,11 +1510,15 @@
+ 	if (err)
+ 		goto err_try_reset;
+ 
+-	err = mhi_sync_power_up(mhi_cntrl);
++	/* Embedded SBL needs the poller and userspace loader before Mission. */
++	if (mhi_cntrl->embedded_sbl)
++		err = mhi_async_power_up(mhi_cntrl);
++	else
++		err = mhi_sync_power_up(mhi_cntrl);
+ 	if (err)
+ 		goto err_unprepare;
+ 
+-	dev_dbg(&pdev->dev, "Recovery completed\n");
++	dev_dbg(&pdev->dev, "Controller power-up started\n");
+ 
+ 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+ 
+@@ -1799,7 +1803,11 @@
+ 		return;
+ 	}
+ 
+-	err = mhi_sync_power_up(mhi_cntrl);
++	/* Embedded SBL needs the poller and userspace loader before Mission. */
++	if (mhi_cntrl->embedded_sbl)
++		err = mhi_async_power_up(mhi_cntrl);
++	else
++		err = mhi_sync_power_up(mhi_cntrl);
+ 	if (err) {
+ 		dev_err(&pdev->dev, "failed to power up MHI controller\n");
+ 		mhi_unprepare_after_power_down(mhi_cntrl);

@@ -1,0 +1,142 @@
+From c967e829deeaccbb4d4888e5f8edceb4b6b0d437 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Mon, 28 Sep 2026 15:01:46 -0400
+Subject: [PATCH] glfilter: preserve requested GL synchronization metadata
+
+The parent allocation handler removes unsupported metadata before the GL filter checks whether its output pool needs synchronization fences. Preserve the downstream GL sync request so DMA-backed render targets are complete before a downloader maps them on the CPU.
+
+Add a streaming regression that strips inherited upload metadata after waiting for the upload, then requires the shader output to carry its own completion metadata.
+---
+ gst-libs/gst/gl/gstglfilter.c   | 20 +++++++++++
+ tests/check/elements/glfilter.c | 63 +++++++++++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+)
+
+diff --git a/gst-libs/gst/gl/gstglfilter.c b/gst-libs/gst/gl/gstglfilter.c
+index 8e49379..dc768c1 100644
+--- a/gst-libs/gst/gl/gstglfilter.c
++++ b/gst-libs/gst/gl/gstglfilter.c
+@@ -114,6 +114,8 @@ static gboolean gst_gl_filter_propose_allocation (GstBaseTransform * trans,
+     GstQuery * decide_query, GstQuery * query);
+ static gboolean gst_gl_filter_decide_allocation (GstBaseTransform * trans,
+     GstQuery * query);
++static gboolean gst_gl_filter_filter_meta (GstBaseTransform * trans,
++    GstQuery * query, GType api, const GstStructure * params);
+ static gboolean gst_gl_filter_set_caps (GstBaseTransform * bt, GstCaps * incaps,
+     GstCaps * outcaps);
+ static void gst_gl_filter_gl_stop (GstGLBaseFilter * filter);
+@@ -150,6 +152,7 @@ gst_gl_filter_class_init (GstGLFilterClass * klass)
+       gst_gl_filter_propose_allocation;
+   GST_BASE_TRANSFORM_CLASS (klass)->decide_allocation =
+       gst_gl_filter_decide_allocation;
++  GST_BASE_TRANSFORM_CLASS (klass)->filter_meta = gst_gl_filter_filter_meta;
+   GST_BASE_TRANSFORM_CLASS (klass)->get_unit_size = gst_gl_filter_get_unit_size;
+ 
+   GST_GL_BASE_FILTER_CLASS (klass)->gl_stop = gst_gl_filter_gl_stop;
+@@ -873,6 +876,23 @@ config_failed:
+   }
+ }
+ 
++static gboolean
++gst_gl_filter_filter_meta (GstBaseTransform * trans, GstQuery * query,
++    GType api, const GstStructure * params)
++{
++  GstBaseTransformClass *parent = GST_BASE_TRANSFORM_CLASS (parent_class);
++
++  /* Keep the downstream request through the parent's allocation handling so
++   * decide_allocation can enable sync metadata on the output pool. */
++  if (api == GST_GL_SYNC_META_API_TYPE)
++    return TRUE;
++
++  if (parent->filter_meta)
++    return parent->filter_meta (trans, query, api, params);
++
++  return FALSE;
++}
++
+ static gboolean
+ gst_gl_filter_decide_allocation (GstBaseTransform * trans, GstQuery * query)
+ {
+diff --git a/tests/check/elements/glfilter.c b/tests/check/elements/glfilter.c
+index 8dd8839..8c5d801 100644
+--- a/tests/check/elements/glfilter.c
++++ b/tests/check/elements/glfilter.c
+@@ -138,6 +138,68 @@ GST_START_TEST (test_glcolorconvert_meta_copy)
+ 
+ GST_END_TEST;
+ 
++/* Upload can copy its own sync meta to the shader output, masking missing
++ * allocation support. Complete that upload and remove its meta so this test
++ * checks the shader's output pool independently. */
++static GstPadProbeReturn
++remove_upload_sync_meta (GstPad * pad, GstPadProbeInfo * info, gpointer unused)
++{
++  GstBuffer *input = GST_PAD_PROBE_INFO_BUFFER (info);
++  GstBuffer *buffer = gst_buffer_new ();
++  GstGLSyncMeta *sync = gst_buffer_get_gl_sync_meta (input);
++
++  if (sync)
++    gst_gl_sync_meta_wait_cpu (sync, sync->context);
++
++  /* Share the upload's memory without copying its metadata. Keep the input
++   * alive until the shader releases it, including pooled upload buffers. */
++  fail_unless (gst_buffer_copy_into (buffer, input,
++          GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS |
++          GST_BUFFER_COPY_MEMORY, 0, -1));
++  gst_buffer_add_parent_buffer_meta (buffer, input);
++  gst_buffer_unref (input);
++  GST_PAD_PROBE_INFO_DATA (info) = buffer;
++  return GST_PAD_PROBE_OK;
++}
++
++GST_START_TEST (test_glfilter_sync_meta)
++{
++  GstHarness *h;
++  GstElement *shader;
++  GstPad *sink;
++  guint i;
++
++  h = gst_harness_new_parse ("glupload ! glshader name=shader");
++  shader = gst_bin_get_by_name (GST_BIN (h->element), "shader");
++  sink = gst_element_get_static_pad (shader, "sink");
++  gst_pad_add_probe (sink, GST_PAD_PROBE_TYPE_BUFFER, remove_upload_sync_meta,
++      NULL, NULL);
++  gst_object_unref (sink);
++  gst_object_unref (shader);
++  gst_harness_add_propose_allocation_meta (h, GST_GL_SYNC_META_API_TYPE, NULL);
++  gst_harness_set_caps_str (h,
++      "video/x-raw,format=RGBA,width=16,height=16,framerate=30/1",
++      "video/x-raw(memory:GLMemory),format=RGBA,width=16,height=16,"
++      "framerate=30/1,texture-target=2D");
++
++  /* Exercise allocation and reuse, not just the first buffer in the pool. */
++  for (i = 0; i < 3; i++) {
++    GstBuffer *buffer = gst_harness_create_buffer (h, 16 * 16 * 4);
++    GstGLSyncMeta *sync;
++
++    buffer = gst_harness_push_and_pull (h, buffer);
++    fail_unless (buffer != NULL);
++    sync = gst_buffer_get_gl_sync_meta (buffer);
++    fail_unless (sync != NULL);
++    gst_gl_sync_meta_wait_cpu (sync, sync->context);
++    gst_buffer_unref (buffer);
++  }
++
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
+ static Suite *
+ glfilter_suite (void)
+ {
+@@ -147,6 +209,7 @@ glfilter_suite (void)
+   tcase_add_test (tc, test_glupload_display_replace);
+   tcase_add_test (tc, test_glcolorconvert_display_replace);
+   tcase_add_test (tc, test_glcolorconvert_meta_copy);
++  tcase_add_test (tc, test_glfilter_sync_meta);
+   suite_add_tcase (s, tc);
+ 
+   return s;
+-- 
+2.55.0
+

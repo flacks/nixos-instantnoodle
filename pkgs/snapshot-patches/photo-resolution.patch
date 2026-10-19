@@ -1,0 +1,481 @@
+From 61fad9eaae44612968851f68677e462b4775c5f7 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 14:51:29 -0400
+Subject: [PATCH] camera: select advertised full-field photo resolutions
+
+Keep maximum size as the default and preserve the request when changing cameras. Apply resolution at capture start without changing raw source framing. Verify saved JPEG dimensions and pixels plus real preference widgets and persistence.
+---
+ aperture/src/utils.rs                   | 84 +++++++++++++++++++++-
+ aperture/src/viewfinder.rs              | 87 ++++++++++++++++++++---
+ data/org.gnome.Snapshot.gschema.xml.in  |  5 ++
+ data/resources/ui/preferences_window.ui | 11 +++
+ src/widgets/camera.rs                   | 26 ++++++-
+ src/widgets/preferences_window.rs       | 93 ++++++++++++++++++++++++-
+ src/widgets/window.rs                   |  3 +-
+ 7 files changed, 294 insertions(+), 15 deletions(-)
+
+diff --git a/aperture/src/utils.rs b/aperture/src/utils.rs
+index fe21ba6..17fb59c 100644
+--- a/aperture/src/utils.rs
++++ b/aperture/src/utils.rs
+@@ -1,4 +1,4 @@
+-#[derive(Debug, PartialEq)]
++#[derive(Clone, Debug, PartialEq)]
+ pub(crate) struct Size {
+     pub width: i32,
+     pub height: i32,
+@@ -127,6 +127,43 @@ pub(crate) mod caps {
+             .max_by_key(|size| (i64::from(size.width) * i64::from(size.height), size.width))
+     }
+ 
++    /// Discrete raw output sizes that preserve the largest frame's aspect.
++    /// Compressed streams cannot currently renegotiate a larger still safely.
++    pub(crate) fn photo_modes(caps: &gst::Caps) -> Vec<Size> {
++        if !is_raw_only(caps) {
++            return Vec::new();
++        }
++        let Some(native) = largest_mode(caps) else {
++            return Vec::new();
++        };
++        let ratio = f64::from(native.width) / f64::from(native.height);
++        let mut sizes: Vec<_> = caps
++            .iter()
++            .filter_map(|cap| {
++                let width = cap.get::<i32>("width").ok()?;
++                let height = cap.get::<i32>("height").ok()?;
++                (width > 0
++                    && height > 0
++                    && ((f64::from(width) / f64::from(height)) / ratio - 1.0).abs() < 0.01)
++                    .then_some(Size { width, height })
++            })
++            .collect();
++        sizes.sort_by_key(|size| {
++            std::cmp::Reverse((i64::from(size.width) * i64::from(size.height), size.width))
++        });
++        sizes.dedup();
++        sizes
++    }
++
++    pub(crate) fn photo_mode(caps: &gst::Caps, requested: &str) -> Option<Size> {
++        let sizes = photo_modes(caps);
++        sizes
++            .iter()
++            .find(|size| format!("{}x{}", size.width, size.height) == requested)
++            .or(sizes.first())
++            .cloned()
++    }
++
+     /// Keep the full image at the source; some software ISPs crop rather than
+     /// scale when asked for a smaller output. Resize downstream for preview.
+     pub(crate) fn source_caps(caps: &gst::Caps) -> gst::Caps {
+@@ -283,6 +320,51 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn photo_modes_preserve_full_field_and_reject_stale_choices() {
++        gst::init().unwrap();
++        let rear: gst::Caps = "video/x-raw,format=BGRx,width=1400,height=1050;video/x-raw,format=RGBx,width=1400,height=1050;video/x-raw,width=1920,height=1080;video/x-raw,width=3992,height=3000;video/x-raw,width=-1,height=480".parse().unwrap();
++        let choices = caps::photo_modes(&rear);
++        assert_eq!(
++            choices,
++            vec![
++                Size {
++                    width: 3992,
++                    height: 3000
++                },
++                Size {
++                    width: 1400,
++                    height: 1050
++                }
++            ]
++        );
++        assert_eq!(caps::photo_mode(&rear, "auto"), choices.first().cloned());
++        assert_eq!(
++            caps::photo_mode(&rear, "1400x1050"),
++            choices.last().cloned()
++        );
++        for invalid in ["1920x1080", "999999x3000", "0x0", "oops"] {
++            assert_eq!(caps::photo_mode(&rear, invalid), choices.first().cloned());
++        }
++        let front: gst::Caps =
++            "video/x-raw,width=2320,height=1748;video/x-raw,width=640,height=480"
++                .parse()
++                .unwrap();
++        assert_eq!(
++            caps::photo_mode(&front, "1400x1050"),
++            Some(Size {
++                width: 2320,
++                height: 1748
++            })
++        );
++        let jpeg: gst::Caps = "image/jpeg,width=640,height=480;image/jpeg,width=1920,height=1080"
++            .parse()
++            .unwrap();
++        assert!(caps::photo_modes(&jpeg).is_empty());
++        assert_eq!(caps::photo_mode(&jpeg, "1920x1080"), None);
++        assert!(caps::photo_modes(&gst::Caps::new_any()).is_empty());
++    }
++
+     #[test]
+     fn encoding_presets_keep_photo_and_video_quality_independent() {
+         let compact = EncodingSettings::from_presets(0, 0);
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index e04f302..67c1b5e 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -61,6 +61,11 @@ mod imp {
+         video_quality: Cell<u32>,
+         pub encoding_update_pending: Cell<bool>,
+ 
++        /// Requested output size, or "auto" for the largest full-field still.
++        /// Applied at the next photo, never partway through a capture.
++        #[property(get, set, construct, default = "auto")]
++        photo_resolution: RefCell<String>,
++
+         /// Applied compositor rotation, in counter-clockwise quarter turns.
+         #[property(get, set = Self::set_display_rotation, explicit_notify, maximum = 3)]
+         display_rotation: Cell<u32>,
+@@ -660,6 +665,8 @@ impl Viewfinder {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
+ 
++        self.configure_photo_capture(self.camera().and_then(|camera| camera.caps()).as_ref());
++
+         // Set after we cannot fail anymore.
+         imp.is_taking_picture.set(true);
+ 
+@@ -1412,21 +1419,39 @@ impl Viewfinder {
+         imp.camerabin()
+             .set_property("video-capture-caps", video_caps.build());
+ 
++        self.configure_photo_capture(caps.as_ref());
++
++        let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
++        imp.is_front_camera.set(is_front_camera);
++
++        Ok(())
++    }
++
++    /// Available full-field photo sizes for the active camera, largest first.
++    pub fn photo_resolutions(&self) -> Vec<(i32, i32)> {
++        self.camera()
++            .and_then(|camera| camera.caps())
++            .map(|caps| {
++                crate::utils::caps::photo_modes(&caps)
++                    .into_iter()
++                    .map(|size| (size.width, size.height))
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
++
++    fn configure_photo_capture(&self, caps: Option<&gst::Caps>) {
+         let mut image_caps = gst::Caps::builder("video/x-raw");
+-        // Compressed streams retain their negotiated size: decodebin3 cannot
+-        // renegotiate its output for a larger still while the stream is live.
+-        if raw_only && let Some(size) = caps.as_ref().and_then(crate::utils::caps::largest_mode) {
++        if let Some(size) =
++            caps.and_then(|caps| crate::utils::caps::photo_mode(caps, &self.photo_resolution()))
++        {
+             image_caps = image_caps
+                 .field("width", size.width)
+                 .field("height", size.height);
+         }
+-        imp.camerabin()
++        self.imp()
++            .camerabin()
+             .set_property("image-capture-caps", image_caps.build());
+-
+-        let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
+-        imp.is_front_camera.set(is_front_camera);
+-
+-        Ok(())
+     }
+ 
+     fn apply_pending_encoding(&self) {
+@@ -1718,6 +1743,50 @@ mod tests {
+             delta / (count as u64) < 8,
+             "Saved photo crop differs from preview"
+         );
++        // A smaller still must resize the same crop, not reconfigure or crop
++        // the raw camera input. Returning to auto restores the native size.
++        let photo_modes: gst::Caps =
++            "video/x-raw,width=640,height=480;video/x-raw,width=320,height=240"
++                .parse()
++                .unwrap();
++        for (requested, width, height) in [("320x240", 320, 240), ("auto", 640, 480)] {
++            let previous: gst::Caps = bin.property("image-capture-caps");
++            view.set_photo_resolution(requested);
++            assert_eq!(bin.property::<gst::Caps>("image-capture-caps"), previous);
++            view.configure_photo_capture(Some(&photo_modes));
++            let output =
++                PathBuf::from(&directory).join(format!("synthetic-resolution-{requested}.jpg"));
++            bin.set_property("location", output.to_str().unwrap());
++            bin.emit_by_name::<()>("start-capture", &[]);
++            wait_for(bin, "image-done");
++            let info = discoverer
++                .discover_uri(&gio::File::for_path(&output).uri())
++                .unwrap();
++            let stream = &info.video_streams()[0];
++            assert_eq!((stream.width(), stream.height()), (width, height));
++            let input = source.static_pad("src").unwrap().current_caps().unwrap();
++            assert_eq!(
++                input.structure(0).unwrap().get::<i32>("width").unwrap(),
++                640
++            );
++            let decode = gst::parse::launch(&format!(
++                "filesrc location={} ! jpegparse ! jpegdec ! videoscale ! videoconvert ! video/x-raw,format=RGB,width=320,height=240 ! appsink name=decoded", output.display()
++            )).unwrap().downcast::<gst::Pipeline>().unwrap();
++            decode.set_state(gst::State::Playing).unwrap();
++            let saved = pixels(&sample(&decode.by_name("decoded").unwrap()));
++            decode.set_state(gst::State::Null).unwrap();
++            let delta: u64 = saved[..count]
++                .iter()
++                .zip(&zoomed[..count])
++                .map(|(a, b)| u64::from(a.abs_diff(*b)))
++                .sum();
++            assert!(
++                delta / (count as u64) < 8,
++                "Resolution selection changed field of view"
++            );
++            sample(&sink);
++            std::fs::remove_file(output).unwrap();
++        }
+         let video = PathBuf::from(&directory).join("synthetic-zoom.webm");
+         bin.set_property_from_str("mode", "mode-video");
+         bin.set_property("location", video.to_str().unwrap());
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index 02967d7..80339bc 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -59,6 +59,11 @@
+       <summary>Picture format</summary>
+       <description>Whether to save pictures as png or jpeg</description>
+     </key>
++    <key name="photo-resolution" type="s">
++      <default>'auto'</default>
++      <summary>Photo resolution</summary>
++      <description>Requested full-field width and height, or auto for full resolution. Unsupported choices fall back to full resolution on the active camera.</description>
++    </key>
+     <key name="photo-quality" type="u">
+       <default>2</default>
+       <range min="0" max="2"/>
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index 0e8e7bb..412a9bd 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -37,6 +37,17 @@
+             </child>
+           </object>
+         </child>
++        <child>
++          <object class="AdwPreferencesGroup">
++            <property name="title" translatable="yes">Photos</property>
++            <child>
++              <object class="AdwComboRow" id="photo_resolution">
++                <property name="title" translatable="yes">Photo Resolution</property>
++                <property name="subtitle" translatable="yes">Smaller photos retain the full view and use less storage.</property>
++              </object>
++            </child>
++          </object>
++        </child>
+         <child>
+           <object class="AdwPreferencesGroup">
+             <property name="title" translatable="yes">Capture Quality</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index f42ccaf..7533df1 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -324,6 +324,9 @@ mod imp {
+                 .bind("capture-mode", &*obj, "capture-mode")
+                 .build();
+ 
++            self.settings()
++                .bind("photo-resolution", &*self.viewfinder, "photo-resolution")
++                .build();
+             self.settings()
+                 .bind("photo-quality", &*self.viewfinder, "photo-quality")
+                 .get_only()
+@@ -961,7 +964,16 @@ mod tests {
+         window.close();
+         // Instantiate the real preferences template, too, without opening any
+         // camera or using the operator's settings or session bus.
+-        let preferences = crate::PreferencesWindow::new(false);
++        let preferences = crate::PreferencesWindow::new(false, &imp.viewfinder);
++        preferences.update_photo_resolutions(&[(3992, 3000), (1400, 1050)]);
++        assert_eq!(preferences.imp().photo_resolution.selected(), 0);
++        preferences.imp().photo_resolution.set_selected(1);
++        assert_eq!(imp.viewfinder.photo_resolution(), "1400x1050");
++        preferences.update_photo_resolutions(&[(2320, 1748), (640, 480)]);
++        assert_eq!(preferences.imp().photo_resolution.selected(), 0);
++        assert_eq!(imp.viewfinder.photo_resolution(), "1400x1050");
++        preferences.update_photo_resolutions(&[(3992, 3000), (1400, 1050)]);
++        assert_eq!(preferences.imp().photo_resolution.selected(), 1);
+         assert_eq!(preferences.imp().photo_quality.selected(), 2);
+         assert_eq!(preferences.imp().video_quality.selected(), 1);
+         preferences.imp().photo_quality.set_selected(0);
+@@ -969,8 +981,18 @@ mod tests {
+         assert_eq!(imp.viewfinder.photo_quality(), 0);
+         assert_eq!(imp.viewfinder.video_quality(), 2);
+         // Recreating the view and dialog reads the same persistent settings.
+-        let reopened = crate::PreferencesWindow::new(true);
++        let reopened = crate::PreferencesWindow::new(true, &imp.viewfinder);
+         let another_camera = Camera::new();
++        reopened.update_photo_resolutions(&[(3992, 3000), (1400, 1050)]);
++        assert_eq!(reopened.imp().photo_resolution.selected(), 1);
++        assert!(!reopened.imp().photo_resolution.is_sensitive());
++        assert_eq!(
++            another_camera.imp().viewfinder.photo_resolution(),
++            "1400x1050"
++        );
++        preferences.imp().photo_resolution.set_selected(0);
++        assert_eq!(imp.viewfinder.photo_resolution(), "auto");
++        assert_eq!(another_camera.imp().viewfinder.photo_resolution(), "auto");
+         assert_eq!(reopened.imp().photo_quality.selected(), 0);
+         assert_eq!(reopened.imp().video_quality.selected(), 2);
+         assert!(!reopened.imp().photo_quality.is_sensitive());
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 0b34b54..18b136a 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -7,7 +7,7 @@ use gtk::{gio, glib};
+ use crate::config;
+ 
+ mod imp {
+-    use std::cell::{Cell, OnceCell};
++    use std::cell::{Cell, OnceCell, RefCell};
+ 
+     use super::*;
+ 
+@@ -19,6 +19,12 @@ mod imp {
+ 
+         #[property(get, set, construct_only)]
+         pub is_app_recording: Cell<bool>,
++        #[property(get, set, construct_only)]
++        pub viewfinder: OnceCell<aperture::Viewfinder>,
++        pub resolution_ids: RefCell<Vec<String>>,
++        pub updating_resolutions: Cell<bool>,
++        #[template_child]
++        pub photo_resolution: TemplateChild<adw::ComboRow>,
+ 
+         #[template_child]
+         pub experimental_group: TemplateChild<adw::PreferencesGroup>,
+@@ -89,6 +95,41 @@ mod imp {
+                 .set_sensitive(!self.obj().is_app_recording());
+ 
+             self.settings.set(settings).unwrap();
++            self.obj().refresh_photo_resolutions();
++            self.viewfinder
++                .get()
++                .unwrap()
++                .connect_camera_notify(glib::clone!(
++                    #[weak(rename_to = obj)]
++                    self.obj(),
++                    move |_| obj.refresh_photo_resolutions()
++                ));
++            self.viewfinder
++                .get()
++                .unwrap()
++                .connect_photo_resolution_notify(glib::clone!(
++                    #[weak(rename_to = obj)]
++                    self.obj(),
++                    move |_| obj.select_photo_resolution()
++                ));
++            self.photo_resolution.connect_selected_notify(glib::clone!(
++                #[weak(rename_to = obj)]
++                self.obj(),
++                move |row| {
++                    let imp = obj.imp();
++                    if imp.updating_resolutions.get() {
++                        return;
++                    }
++                    let id = imp
++                        .resolution_ids
++                        .borrow()
++                        .get(row.selected() as usize)
++                        .cloned();
++                    if let Some(id) = id {
++                        obj.viewfinder().set_photo_resolution(id);
++                    }
++                }
++            ));
+         }
+     }
+ 
+@@ -104,9 +145,57 @@ glib::wrapper! {
+ }
+ 
+ impl PreferencesWindow {
+-    pub fn new(is_recording: bool) -> Self {
++    fn refresh_photo_resolutions(&self) {
++        self.update_photo_resolutions(&self.viewfinder().photo_resolutions());
++    }
++
++    fn select_photo_resolution(&self) {
++        let imp = self.imp();
++        imp.updating_resolutions.set(true);
++        let requested = self.viewfinder().photo_resolution();
++        let selected = imp
++            .resolution_ids
++            .borrow()
++            .iter()
++            .position(|id| *id == requested)
++            .unwrap_or(0) as u32;
++        imp.photo_resolution.set_selected(selected);
++        imp.updating_resolutions.set(false);
++    }
++
++    pub(crate) fn update_photo_resolutions(&self, sizes: &[(i32, i32)]) {
++        let imp = self.imp();
++        // Setting the model emits selection changes. Do not let a camera switch
++        // overwrite the user's saved preference when that size is unavailable.
++        imp.updating_resolutions.set(true);
++        let model = gtk::StringList::new(&[]);
++        let full = gettextrs::gettext("Full Resolution");
++        model.append(
++            &sizes
++                .first()
++                .map(|(width, height)| format!("{full} ({width} × {height})"))
++                .unwrap_or_else(|| gettextrs::gettext("Automatic")),
++        );
++        let mut ids = vec!["auto".to_owned()];
++        for (width, height) in sizes.iter().skip(1) {
++            model.append(&format!(
++                "{width} × {height} ({:.1} MP)",
++                f64::from(*width) * f64::from(*height) / 1_000_000.0
++            ));
++            ids.push(format!("{width}x{height}"));
++        }
++        imp.resolution_ids.replace(ids);
++        imp.photo_resolution.set_model(Some(&model));
++        self.select_photo_resolution();
++        imp.photo_resolution
++            .set_sensitive(!self.is_app_recording() && sizes.len() > 1);
++        imp.updating_resolutions.set(false);
++    }
++
++    pub fn new(is_recording: bool, viewfinder: &aperture::Viewfinder) -> Self {
+         glib::Object::builder()
+             .property("is-app-recording", is_recording)
++            .property("viewfinder", viewfinder)
+             .build()
+     }
+ }
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index 2596f15..eb19172 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -444,7 +444,8 @@ impl Window {
+             return;
+         }
+         let is_recording = self.imp().camera.is_recording_active();
+-        let preferences = crate::PreferencesWindow::new(is_recording);
++        let preferences =
++            crate::PreferencesWindow::new(is_recording, &self.imp().camera.imp().viewfinder);
+         preferences.present(Some(self));
+     }
+ 
+-- 
+2.55.0
+

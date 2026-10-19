@@ -1,0 +1,51 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bus: mhi: pci_generic: poll events during embedded M3 exit
+
+The embedded SDX55 event-polling fallback is stopped before suspend and
+restarted only after mhi_pm_resume() completes. A lost M0 MSI therefore
+leaves the resume wait without its normal event-polling fallback.
+
+Restart polling after PCI access is restored, before requesting M0. The
+poll worker already gates register access on the MHI PM state, including
+M3_EXIT. Synchronously stop polling on failure before scheduling recovery
+that can tear down the controller context. Controllers without the
+poll_events quirk retain their existing behavior.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1934,11 +1934,12 @@
+ 	pci_set_master(pdev);
+ 	pci_wake_from_d3(pdev, false);
+ 
++	/* A lost M0 interrupt must be recoverable while mhi_pm_resume waits. */
++	mhi_pci_poll_start(mhi_pdev);
++
+ 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+-			mhi_cntrl->ee != MHI_EE_AMSS) {
+-		mhi_pci_poll_start(mhi_pdev);
++			mhi_cntrl->ee != MHI_EE_AMSS)
+ 		return 0; /* Nothing to do at MHI level */
+-	}
+ 
+ 	/* Exit M3, transition to M0 state */
+ 	err = mhi_pm_resume(mhi_cntrl);
+@@ -1950,7 +1951,6 @@
+ 	/* Resume health check */
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+-	mhi_pci_poll_start(mhi_pdev);
+ 
+ 	/* It can be a remote wakeup (no mhi runtime_get), update access time */
+ 	pm_runtime_mark_last_busy(dev);
+@@ -1958,6 +1958,9 @@
+ 	return 0;
+ 
+ err_recovery:
++	/* Fence poll work before recovery tears down the controller context. */
++	mhi_pci_poll_stop(mhi_pdev);
++
+ 	/* Do not fail to not mess up our PCI device state, the device likely
+ 	 * lost power (d3cold) and we simply need to reset it from the recovery
+ 	 * procedure, trigger the recovery asynchronously to prevent system

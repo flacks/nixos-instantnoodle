@@ -1,0 +1,34 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] ASoC: qdsp6: permit reuse after acknowledged calibration release
+
+The diagnostic provider stopped after eight prepared sessions even when
+all registrations and DMA mappings had been released successfully. A
+persistent call service must be able to start further independent calls.
+
+Gate reuse on the existing active and reset state instead of a lifetime
+counter. Failed publication or release still retains the mapping and pins
+the provider; processor reset still invalidates it until recovery. The
+counters remain informational and may wrap without affecting ownership.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/provider.c
++++ b/provider.c
+@@ -94,7 +94,7 @@
+ 
+ static bool arm;
+ module_param(arm, bool, 0400);
+-MODULE_PARM_DESC(arm, "Permit calibration on up to eight VoiceMMode1 sessions");
++MODULE_PARM_DESC(arm, "Permit calibration on VoiceMMode1 sessions");
+ static bool device_config;
+ module_param(device_config, bool, 0400);
+ MODULE_PARM_DESC(device_config, "Add factory TX 11 / RX 15 device configuration");
+@@ -212,7 +212,7 @@
+ 
+ 	*cookie = NULL;
+ 	mutex_lock(&stream_lock);
+-	if (active || READ_ONCE(invalidated) || prepared >= 8) {
++	if (active || READ_ONCE(invalidated)) {
+ 		ret = -ESHUTDOWN;
+ 		goto out;
+ 	}

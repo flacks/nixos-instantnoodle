@@ -1,0 +1,33 @@
+From 64943ee33f1a83cddfe894fd5edb54ddcdb7ba73 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 10:33:29 -0400
+Subject: [PATCH] media: i2c: imx471: write both test pattern mode bytes
+
+The test pattern mode spans registers 0x0600 and 0x0601. Writing only
+the first byte leaves the mode selector at 0x0601 unchanged, so the
+control can report color bars while the sensor still outputs the scene.
+
+Use a 16-bit CCI register to write the selected mode to the low byte
+and clear the high byte, matching the stock IMX471 solid-color sequence.
+
+Fixes: be1589e567ae ("media: i2c: imx471: Add Sony IMX471 image sensor driver")
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/i2c/imx471.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/imx471.c b/drivers/media/i2c/imx471.c
+index 4053aed..8c4d9b0 100644
+--- a/drivers/media/i2c/imx471.c
++++ b/drivers/media/i2c/imx471.c
+@@ -57,7 +57,7 @@
+ #define IMX471_REG_ORIENTATION			CCI_REG8(0x0101)
+ 
+ /* Test Pattern Control */
+-#define IMX471_REG_TEST_PATTERN			CCI_REG8(0x0600)
++#define IMX471_REG_TEST_PATTERN			CCI_REG16(0x0600)
+ 
+ /* default link frequency and external clock */
+ #define IMX471_LINK_FREQ_DEFAULT		200000000LL
+-- 
+2.55.0

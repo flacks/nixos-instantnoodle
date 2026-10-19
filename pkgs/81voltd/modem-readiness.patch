@@ -1,0 +1,243 @@
+Subject: [PATCH] connection: wait for registration and retry transient failures
+
+ModemManager publishes the modem object before enablement and network
+registration finish. Keep IMS connection requests pending until the original
+modem is registered. Retry explicit transient failures with exponential
+backoff capped at 60 seconds; suspend attempts while the radio is disabled
+or unregistered. Never enable the radio or replay against a replacement
+owner. Disarm pending work on disconnect, removal and shutdown.
+
+Drain deferred reconnects after in-flight operations finish, including when
+Disconnect replies before its property notification.
+
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -19,6 +19,10 @@
+ 	GObject parent_instance;
+ 
+ 	MMBearer *bearer;
++	MMModem *modem;
++	gchar *owner;
++	gboolean connect_pending;
++	guint retry_source, retry_delay;
+ 	MMBearerIpFamily ip_type;
+ 	gchar *addr;
+ 	gboolean requested;
+@@ -74,6 +78,10 @@
+ 
+ 	if (conn->bearer != NULL)
+ 		g_signal_handlers_disconnect_by_data(conn->bearer, conn);
++	if (conn->modem != NULL)
++		g_signal_handlers_disconnect_by_data(conn->modem, conn);
++	g_clear_object(&conn->modem);
++	g_clear_pointer(&conn->owner, g_free);
+ 	g_clear_object(&conn->bearer);
+ 	G_OBJECT_CLASS(qvd_connection_parent_class)->dispose(obj);
+ }
+@@ -146,6 +154,25 @@
+ 	conn->local_id = local_id;
+ }
+ 
++static void try_connect(QVDConnection *conn);
++
++static gboolean retry_connect(gpointer data)
++{
++	QVDConnection *conn = QVD_CONNECTION(data);
++
++	conn->retry_source = 0;
++	try_connect(conn);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean transient_connect_error(const GError *error)
++{
++	return g_error_matches(error, MM_CORE_ERROR, MM_CORE_ERROR_CANCELLED) ||
++	       g_error_matches(error, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE) ||
++	       g_error_matches(error, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS) ||
++	       g_error_matches(error, MM_CORE_ERROR, MM_CORE_ERROR_RETRY);
++}
++
+ static void on_connect(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	QVDConnection *conn = QVD_CONNECTION(data);
+@@ -155,13 +182,68 @@
+ 	if (err != NULL) {
+ 		g_printerr("Failed to connect: %s\n", err->message);
+ 		g_signal_emit(conn, conn_signals[CONNECT_ERR], 0, err);
++		if (conn->requested && !conn->stopping && transient_connect_error(err)) {
++			conn->connect_pending = TRUE;
++			conn->retry_delay = MIN(MAX(1, conn->retry_delay * 2), 60);
++			conn->retry_source = g_timeout_add_seconds_full(
++				G_PRIORITY_DEFAULT, conn->retry_delay, retry_connect,
++				g_object_ref(conn), g_object_unref);
++		}
+ 		g_clear_error(&err);
++	} else {
++		conn->retry_delay = 0;
+ 	}
+ 
+ 	conn->operations--;
++	try_connect(conn);
+ 	g_object_unref(conn);
+ }
+ 
++/* Creating a bearer does not mean the modem can connect it yet. In
++ * particular, ModemManager cancels early connections while enabling. */
++static void try_connect(QVDConnection *conn)
++{
++	g_autofree gchar *modem_owner = NULL;
++	g_autofree gchar *bearer_owner = NULL;
++
++	if (!conn->connect_pending || !conn->requested || conn->stopping ||
++	    conn->bearer == NULL || conn->modem == NULL || conn->operations ||
++	    conn->retry_source)
++		return;
++	modem_owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(conn->modem));
++	bearer_owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(conn->bearer));
++	if (g_strcmp0(modem_owner, conn->owner) ||
++	    g_strcmp0(bearer_owner, conn->owner))
++		return;
++	switch (mm_modem_get_state(conn->modem)) {
++	case MM_MODEM_STATE_REGISTERED:
++	case MM_MODEM_STATE_CONNECTING:
++	case MM_MODEM_STATE_CONNECTED:
++		break;
++	default:
++		return;
++	}
++
++	/* Connect is idempotent. A preceding Disconnect reply can arrive
++	 * before Connected=false, so a cached true must not consume intent. */
++
++	/* State notifications cannot bypass transient-error backoff or turn
++	 * a permanent failure into an uncontrolled retry loop. */
++	conn->connect_pending = FALSE;
++	conn->operations++;
++	mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++}
++
++static void on_modem_state_changed(GDBusProxy *modem, GVariant *changed,
++				  char **invalidated, gpointer data)
++{
++	g_autoptr(GVariant) state = NULL;
++
++	state = g_variant_lookup_value(changed, "State", G_VARIANT_TYPE_INT32);
++	if (state != NULL)
++		try_connect(QVD_CONNECTION(data));
++}
++
+ void qvd_connection_connect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+@@ -169,11 +251,8 @@
+ 	if (conn->stopping)
+ 		return;
+ 	conn->requested = TRUE;
+-
+-	if (conn->bearer != NULL) {
+-		conn->operations++;
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
+-	}
++	conn->connect_pending = TRUE;
++	try_connect(conn);
+ }
+ 
+ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+@@ -189,6 +268,7 @@
+ 	}
+ 
+ 	conn->operations--;
++	try_connect(conn);
+ 	g_object_unref(conn);
+ }
+ 
+@@ -198,6 +278,8 @@
+ 	if (conn->stopping)
+ 		return;
+ 	conn->requested = FALSE;
++	conn->connect_pending = FALSE;
++	g_clear_handle_id(&conn->retry_source, g_source_remove);
+ 
+ 	if (conn->bearer != NULL) {
+ 		conn->operations++;
+@@ -220,24 +302,30 @@
+ 		try_notify_address(conn, changed, MM_BEARER_IP_FAMILY_IPV6, "Ip6Config");
+ }
+ 
+-void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer)
++void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer,
++			       MMModem *modem, const gchar *owner)
+ {
+ 	g_assert(conn != NULL);
+ 	g_assert(conn->bearer == NULL);
+ 
+ 	conn->bearer = g_object_ref(bearer);
++	conn->modem = g_object_ref(modem);
++	conn->owner = g_strdup(owner);
++	g_signal_connect(modem, "g-properties-changed",
++			 G_CALLBACK(on_modem_state_changed), conn);
+ 
+ 	g_signal_connect(bearer, "g-properties-changed",
+ 			 G_CALLBACK(on_bearer_properties_changed), conn);
+ 
+-	if (conn->requested && !conn->stopping)
+-		qvd_connection_connect(conn);
++	try_connect(conn);
+ }
+ 
+ void qvd_connection_quiesce(QVDConnection *conn)
+ {
+ 	conn->stopping = TRUE;
+ 	conn->requested = FALSE;
++	conn->connect_pending = FALSE;
++	g_clear_handle_id(&conn->retry_source, g_source_remove);
+ }
+ 
+ gboolean qvd_connection_is_busy(QVDConnection *conn)
+--- a/qvd-connection.h
++++ b/qvd-connection.h
+@@ -30,7 +30,8 @@
+ void qvd_connection_disconnect(QVDConnection *conn);
+ void qvd_connection_quiesce(QVDConnection *conn);
+ gboolean qvd_connection_is_busy(QVDConnection *conn);
+-void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer);
++void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer,
++			       MMModem *modem, const gchar *owner);
+ 
+ G_END_DECLS
+ 
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -138,6 +138,7 @@
+ 	GTask *task = G_TASK(data);
+ 	QVDModem *ctx = g_task_get_source_object(task);
+ 	struct qvd_create_data *create = g_task_get_task_data(task);
++	struct qvd_owned_bearer *owned = create->owned;
+ 	GError *err = NULL;
+ 	MMBearer *bearer;
+ 
+@@ -160,7 +161,7 @@
+ 	g_ptr_array_add(ctx->owned_bearers, g_steal_pointer(&create->owned));
+ 	if (ctx->stopping)
+ 		qvd_connection_quiesce(create->conn);
+-	qvd_connection_set_bearer(create->conn, bearer);
++	qvd_connection_set_bearer(create->conn, bearer, MM_MODEM(obj), owned->owner);
+ 	g_object_unref(bearer);
+ 
+ 	g_task_return_boolean(task, TRUE);
+@@ -198,6 +199,7 @@
+ 		while (g_variant_iter_loop(&listed, "&o", &path))
+ 			found |= g_str_equal(path, expected);
+ 		if (!found) {
++			qvd_connection_quiesce(value);
+ 			g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0,
+ 				      value, config->ip_type, NULL);
+ 			g_hash_table_iter_remove(&iter);
+@@ -277,6 +279,7 @@
+ 	QVDModem *ctx = QVD_MODEM(data);
+ 	QVDConnection *conn = QVD_CONNECTION(v);
+ 
++	qvd_connection_quiesce(conn);
+ 	g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0, conn, config->ip_type, NULL);
+ }
+ 

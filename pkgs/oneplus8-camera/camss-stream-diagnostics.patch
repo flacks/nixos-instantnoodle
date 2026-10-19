@@ -1,0 +1,148 @@
+From 2e8e41ca06185d4bbb86acb7883d69f2487d7f16 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 07:02:07 -0400
+Subject: [PATCH] media: qcom: camss: report stream boundary receiver state
+
+Expose PHY timing and status plus the CSID receive state through dynamic
+ debug at stream boundaries. This distinguishes sensor startup from
+ receiver packet loss without reading unpowered register windows.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ .../platform/qcom/camss/camss-csid-gen2.c      | 18 ++++++++++++++++++
+ drivers/media/platform/qcom/camss/camss-csid.c |  3 +++
+ drivers/media/platform/qcom/camss/camss-csid.h |  2 ++
+ .../platform/qcom/camss/camss-csiphy-3ph-1-0.c | 13 +++++++++++++
+ .../media/platform/qcom/camss/camss-vfe-480.c  | 17 +++++++++++++++++
+ 5 files changed, 53 insertions(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen2.c b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+index a5b406c..ab7afdf 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen2.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+@@ -56,6 +56,9 @@
+ #define		CSI2_RX_CFG0_PHY_NUM_SEL	20
+ #define		CSI2_RX_CFG0_PHY_TYPE_SEL	24
+ 
++#define CSID_CSI2_RX_TOTAL_PACKETS	0x160
++#define CSID_CSI2_RX_TOTAL_CRC_ERRORS	0x168
++
+ #define CSID_CSI2_RX_CFG1	0x104
+ #define		CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN		0
+ #define		CSI2_RX_CFG1_DE_SCRAMBLE_EN			1
+@@ -323,6 +326,21 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
+ }
+ 
++void csid_gen2_debug_status(struct csid_device *csid, int enable)
++{
++	dev_dbg(csid->camss->dev,
++		"CSID%u stream %u phy %u lanes %u assign %#x RX %#x/%#x RDI0 %#x\n",
++		csid->id, enable, csid->phy.phy_sel, csid->phy.lane_cnt,
++		csid->phy.lane_assign,
++		readl_relaxed(csid->base + CSID_CSI2_RX_CFG0),
++		readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS),
++		readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0)));
++	dev_dbg(csid->camss->dev, "CSID%u packets %u CRC errors %u RDI0 config %#x\n",
++		csid->id, readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_PACKETS),
++		readl_relaxed(csid->base + CSID_CSI2_RX_TOTAL_CRC_ERRORS),
++		readl_relaxed(csid->base + CSID_RDI_CFG0(0)));
++}
++
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ {
+ 	struct csid_testgen_config *tg = &csid->testgen;
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 39c40ff..ade8ce8 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -782,6 +782,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
+ 		csid->phy.need_vc_update = false;
+ 	}
+ 
++	if (csid->res->hw_ops == &csid_ops_gen2)
++		csid_gen2_debug_status(csid, enable);
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.h b/drivers/media/platform/qcom/camss/camss-csid.h
+index a323336..a4c0ed1 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -253,4 +253,6 @@ u32 csid_hw_version(struct csid_device *csid);
+ u32 csid_src_pad_code(struct csid_device *csid, u32 sink_code,
+ 		      unsigned int match_format_idx, u32 match_code);
+ 
++void csid_gen2_debug_status(struct csid_device *csid, int enable);
++
+ #endif /* QC_MSM_CAMSS_CSID_H */
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index b90ca30..56007c9 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -1426,6 +1426,11 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
++	dev_dbg(csiphy->camss->dev,
++		"CSIPHY%u bus %u frequency %lld timer %u settle %u\n",
++		csiphy->id, c->phy_cfg, link_freq, csiphy->timer_clk_rate,
++		settle_cnt);
++
+ 	val = csiphy_get_lane_mask(c);
+ 	writel_relaxed(val, csiphy->base +
+ 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
+@@ -1465,6 +1470,14 @@ static void csiphy_lanes_disable(struct csiphy_device *csiphy,
+ 				 struct csiphy_config *cfg)
+ {
+ 	struct csiphy_device_regs *regs = csiphy->regs;
++	unsigned int i;
++	u32 offset;
++
++	for (i = 0; i < 11; i++) {
++		offset = regs->offset + regs->common_status_offset + 4 * i;
++		dev_dbg(csiphy->camss->dev, "CSIPHY%u status%u %#x\n",
++			csiphy->id, i, readl_relaxed(csiphy->base + offset));
++	}
+ 
+ 	writel_relaxed(0, csiphy->base +
+ 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-480.c b/drivers/media/platform/qcom/camss/camss-vfe-480.c
+index d73f733..59b371a 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-480.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-480.c
+@@ -57,6 +57,9 @@ static inline int bus_irq_mask_0_comp_done(struct vfe_device *vfe, int n)
+ #define VFE_BUS_IRQ_CLEAR(n)		(BUS_REG_BASE + 0x20 + (n) * 4)
+ #define VFE_BUS_IRQ_STATUS(n)		(BUS_REG_BASE + 0x28 + (n) * 4)
+ #define VFE_BUS_IRQ_CLEAR_GLOBAL	(BUS_REG_BASE + 0x30)
++#define VFE_BUS_CCIF_VIOLATION_STATUS	(BUS_REG_BASE + 0x64)
++#define VFE_BUS_OVERFLOW_STATUS		(BUS_REG_BASE + 0x68)
++#define VFE_BUS_IMAGE_SIZE_VIOLATION	(BUS_REG_BASE + 0x70)
+ 
+ #define VFE_BUS_WM_CFG(n)		(BUS_REG_BASE + 0x200 + (n) * 0x100)
+ #define		WM_CFG_EN			(0)
+@@ -130,6 +133,20 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
+ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
+ {
+ 	wm = RDI_WM(wm); /* map to actual WM used (from wm=RDI index) */
++	dev_dbg(vfe->camss->dev, "VFE%u WM%u stop IRQ %#x/%#x BUS %#x/%#x\n",
++		vfe->id, wm, readl_relaxed(vfe->base + VFE_IRQ_STATUS(0)),
++		readl_relaxed(vfe->base + VFE_IRQ_STATUS(1)),
++		readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(0)),
++		readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(1)));
++	dev_dbg(vfe->camss->dev, "VFE%u CCIF %#x overflow %#x image size %#x\n",
++		vfe->id, readl_relaxed(vfe->base + VFE_BUS_CCIF_VIOLATION_STATUS),
++		readl_relaxed(vfe->base + VFE_BUS_OVERFLOW_STATUS),
++		readl_relaxed(vfe->base + VFE_BUS_IMAGE_SIZE_VIOLATION));
++	dev_dbg(vfe->camss->dev, "VFE%u WM%u config %#x image %#x stride %u frame %u\n",
++		vfe->id, wm, readl_relaxed(vfe->base + VFE_BUS_WM_CFG(wm)),
++		readl_relaxed(vfe->base + VFE_BUS_WM_IMAGE_CFG_0(wm)),
++		readl_relaxed(vfe->base + VFE_BUS_WM_IMAGE_CFG_2(wm)),
++		readl_relaxed(vfe->base + VFE_BUS_WM_FRAME_INCR(wm)));
+ 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
+ }
+ 
+-- 
+2.55.0
+

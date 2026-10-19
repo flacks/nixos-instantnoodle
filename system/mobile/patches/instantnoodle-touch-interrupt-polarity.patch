@@ -1,0 +1,20 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] arm64: dts: qcom: instantnoodle: correct touchscreen IRQ polarity
+
+The S6SY761 driver requests a level-low interrupt. Declaring it level-high
+in the device tree happens to work on first probe because request_irq()
+reconfigures the trigger. After unbinding, the IRQ domain retains the
+low-level mapping and rejects the conflicting firmware specification on
+reprobe. The I2C client then receives IRQ 0 and cannot attach again.
+
+Describe the active-low interrupt consistently with the working driver.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts
+@@ -866,3 +866,3 @@
+ 		interrupt-parent = <&tlmm>;
+-		interrupts = <39 IRQ_TYPE_LEVEL_HIGH>;
++		interrupts = <39 IRQ_TYPE_LEVEL_LOW>;
+ 

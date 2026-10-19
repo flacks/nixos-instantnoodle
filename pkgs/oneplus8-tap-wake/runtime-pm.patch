@@ -1,0 +1,118 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] Input: s6sy761 - retain runtime power while input is open
+
+A gesture-mode transaction temporarily acquires runtime power. Dropping
+that reference can suspend the controller while the compositor still has
+the touchscreen open, because input open and close did not own a reference.
+Normal coordinates then stop immediately after a gesture wake.
+
+Hold runtime power for each open input device, and share the sensing
+command between coordinate and gesture clients. Initialize managed runtime
+PM before registering inputs so they close before runtime PM is disabled.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -111,6 +111,7 @@
+ 	struct input_dev *gesture_input;
+ 	struct mutex mode_lock;
+ 	u8 gesture_mode;
++	unsigned int sensing_users;
+ 	struct touchscreen_properties prop;
+ 
+ 	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
+@@ -279,18 +280,43 @@
+ static int s6sy761_input_open(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+-
+-	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	struct device *parent = &sdata->client->dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(parent);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&sdata->mode_lock);
++	if (!sdata->sensing_users) {
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++		if (ret)
++			goto unlock;
++	}
++	sdata->sensing_users++;
++	ret = 0;
++unlock:
++	mutex_unlock(&sdata->mode_lock);
++	if (ret)
++		pm_runtime_put(parent);
++
++	return ret;
+ }
+ 
+ static void s6sy761_input_close(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
++	struct device *parent = &sdata->client->dev;
+ 	int ret;
+ 
+-	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+-	if (ret)
+-		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
++	mutex_lock(&sdata->mode_lock);
++	if (!--sdata->sensing_users) {
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
++		if (ret)
++			dev_err(parent, "failed to turn off sensing\n");
++	}
++	mutex_unlock(&sdata->mode_lock);
++	pm_runtime_put(parent);
+ }
+ 
+ /* The firmware recognizes gestures in low-power mode. Userspace owns the
+@@ -522,6 +548,11 @@
+ 	if (err)
+ 		return err;
+ 
++	/* Keep runtime PM active until both input devices have been released. */
++	err = devm_pm_runtime_set_active_enabled(&client->dev);
++	if (err)
++		return err;
++
+ 	sdata->input = devm_input_allocate_device(&client->dev);
+ 	if (!sdata->input)
+ 		return -ENOMEM;
+@@ -563,6 +594,9 @@
+ 
+ 	sdata->gesture_input->name = "s6sy761 Wake Gestures";
+ 	sdata->gesture_input->id.bustype = BUS_I2C;
++	sdata->gesture_input->open = s6sy761_input_open;
++	sdata->gesture_input->close = s6sy761_input_close;
++	input_set_drvdata(sdata->gesture_input, sdata);
+ 	input_set_capability(sdata->gesture_input, EV_MSC, MSC_GESTURE);
+ 	err = input_register_device(sdata->gesture_input);
+ 	if (err)
+@@ -575,14 +609,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	pm_runtime_enable(&client->dev);
+-
+ 	return 0;
+-}
+-
+-static void s6sy761_remove(struct i2c_client *client)
+-{
+-	pm_runtime_disable(&client->dev);
+ }
+ 
+ static int s6sy761_runtime_suspend(struct device *dev)
+@@ -649,7 +676,6 @@
+ 		.pm = pm_ptr(&s6sy761_pm_ops),
+ 	},
+ 	.probe = s6sy761_probe,
+-	.remove = s6sy761_remove,
+ 	.id_table = s6sy761_id,
+ };
+ 

@@ -1,0 +1,48 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] lockscreen: leave input focus before switching keyboard modes
+
+Switching a focused GtkEntry from Wayland input to the PIN keypad can recurse
+through GtkIMMulticontext delegate reset and retrieve-surrounding until Phosh
+crashes. Drop entry focus before changing the input module, then restore it
+without selecting the passcode. Avoid resetting an unchanged module.
+
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -361,2 +361,27 @@
+ static void
++set_entry_im_module (GtkWidget *entry, const char *module)
++{
++  GtkWidget *toplevel = gtk_widget_get_toplevel (entry);
++  g_autofree char *current = NULL;
++  gboolean focused;
++
++  g_object_get (entry, "im-module", &current, NULL);
++  if (g_strcmp0 (current, module) == 0)
++    return;
++
++  /* GTK3's Wayland context can request surrounding text while it is reset.
++   * Replacing it while focused re-enters GtkIMMulticontext's delegate lookup.
++   * End input focus first, then restore it with the selection unchanged. */
++  focused = GTK_IS_WINDOW (toplevel) && gtk_window_get_focus (GTK_WINDOW (toplevel)) == entry;
++  if (focused)
++    gtk_window_set_focus (GTK_WINDOW (toplevel), NULL);
++
++  g_object_set (entry, "im-module", module, NULL);
++
++  if (focused)
++    gtk_entry_grab_focus_without_selecting (GTK_ENTRY (entry));
++}
++
++
++static void
+ focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
+@@ -367,3 +392,3 @@
+     /* restore default OSK behavior */
+-    g_object_set (priv->entry_pin, "im-module", NULL, NULL);
++    set_entry_im_module (priv->entry_pin, NULL);
+   }
+@@ -439,3 +464,3 @@
+   if (!phosh_osk_manager_get_visible (osk))
+-    g_object_set (priv->entry_pin, "im-module", "gtk-im-context-none", NULL);
++    set_entry_im_module (priv->entry_pin, "gtk-im-context-none");
+ }

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Applied after the verified rear power and CCI overlay. */
+/ {
+	fragment@0 {
+		target-path = "/soc@0/cci@ac4f000/i2c-bus@0/camera@1a";
+		__overlay__ {
+			compatible = "oneplus,instantnoodle-imx586";
+			orientation = <1>;
+			rotation = <270>;
+			port {
+				rear_sensor_ep: endpoint {
+					bus-type = <1>;
+					data-lanes = <0 1 2>;
+					link-frequencies = /bits/ 64 <421203125>;
+					remote-endpoint = <&rear_csiphy_ep>;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc@0/camss@ac6a000/ports/port@0";
+		__overlay__ {
+			rear_csiphy_ep: endpoint {
+				bus-type = <1>;
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&rear_sensor_ep>;
+			};
+		};
+	};
+};

@@ -1,0 +1,131 @@
+From 71f0c549c13e44412e2f926af0b9791aabcbc354 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 20:17:39 -0400
+Subject: [PATCH] ipa: simple: retain regional focus through still
+ reconfiguration
+
+Preserve the AF mode and metering window with a verified lens position across a short reconfiguration with unchanged sensor geometry. Do not silently replace a selected-region lock with a whole-frame search. Keep the existing lens, geometry and inactivity guards, and test against the actual AF algorithm with the active state reset used by IPASoftSimple.
+---
+ src/ipa/simple/algorithms/af.cpp | 19 +++++++++------
+ src/ipa/simple/algorithms/af.h   |  4 ++-
+ test/ipa/simple-af.cpp           | 42 ++++++++++++++++++++++++++++++++
+ 3 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index f4c4049..ae11bf1 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -81,11 +81,10 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	    !sensor.outputSize.width || !sensor.outputSize.height)
+ 		return -EINVAL;
+ 	const bool resume = search_.canResume(configInfo.lensPosition, inactiveFor) &&
+-			    !lastWindowed_ && previousCrop_ == sensor.analogCrop &&
++			    previousCrop_ == sensor.analogCrop &&
+ 			    previousSize_ == sensor.outputSize;
+ 	previousCrop_ = sensor.analogCrop;
+ 	previousSize_ = sensor.outputSize;
+-	lastWindowed_ = false;
+ 	if (!resume)
+ 		search_.cancel();
+ 	monitor_ = {};
+@@ -103,10 +102,14 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 					 ? configInfo.lensPosition
+ 					 : lens->second.def().get<int32_t>();
+ 	af.position = std::clamp(position, focus.min, focus.max);
+-	af.mode = controls::AfModeContinuous;
+-	af.metering = controls::AfMeteringAuto;
+-	af.window = {};
+-	af.region = { {}, ++regionSequence_, false };
++	/* Preserve both the lock and its metering region, never just the lens. */
++	af.mode = resume ? previousMode_ : controls::AfModeContinuous;
++	af.metering = resume ? previousMetering_ : controls::AfMeteringAuto;
++	af.window = resume ? previousWindow_ : Rectangle{};
++	const bool useWindow = af.metering == controls::AfMeteringWindows &&
++			       af.window.width && af.window.height;
++	af.region = { useWindow ? inputWindow(af.window, sensor) : Rectangle{},
++		      ++regionSequence_, useWindow };
+ 	af.state = resume ? controls::AfStateFocused : controls::AfStateScanning;
+ 	af.pendingScan = !resume;
+ 	if (resume) {
+@@ -212,7 +215,9 @@ void Af::process(IPAContext &context, uint32_t frame,
+ 		af.state = controls::AfStateFailed;
+ 	}
+ 	if (current && stats->focusValid) {
+-		lastWindowed_ = af.region.useWindow;
++		previousMode_ = af.mode;
++		previousMetering_ = af.metering;
++		previousWindow_ = af.window;
+ 		if (af.pendingScan && context.activeState.agc.stableSamples >= 3) {
+ 			af.pendingScan = false;
+ 			search_.start(focus.min, focus.max, af.position);
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index 08d4a79..19d6221 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -25,7 +25,9 @@ private:
+ 	ContrastAfMonitor monitor_;
+ 	std::chrono::steady_clock::time_point lastFrame_{};
+ 	uint64_t regionSequence_ = 0;
+-	bool lastWindowed_ = false;
++	int32_t previousMode_ = 0;
++	int32_t previousMetering_ = 0;
++	Rectangle previousWindow_;
+ 	Rectangle previousCrop_;
+ 	Size previousSize_;
+ };
+diff --git a/test/ipa/simple-af.cpp b/test/ipa/simple-af.cpp
+index 9b6d51f..e1b5327 100644
+--- a/test/ipa/simple-af.cpp
++++ b/test/ipa/simple-af.cpp
+@@ -177,6 +177,48 @@ protected:
+ 		af.prepare(context, 17, repeat, &repeatParams);
+ 		CHECK(repeatParams.focus.window == Rectangle(1000, 500, 200, 100));
+ 		CHECK(repeatParams.focus.generation != secondParams.focus.generation);
++
++		/* A still-stream restart must keep a completed regional focus lock. */
++		context.activeState.agc.stableSamples = 3;
++		for (uint32_t frame = 20; frame < 260; ++frame) {
++			IPAFrameContext scan{};
++			ControlList empty(controls::controls);
++			af.queueRequest(context, frame, scan, empty);
++			DebayerParams params{};
++			af.prepare(context, frame, scan, &params);
++			scan.lens.applied = context.activeState.af.position;
++			const int64_t distance = int64_t(scan.lens.applied) - 650;
++			stats.sharpness = 1000000 - distance * distance;
++			stats.frame = frame;
++			stats.focusGeneration = params.focus.generation;
++			af.process(context, frame, scan, &stats, metadata);
++			if (context.activeState.af.state == controls::AfStateFocused)
++				break;
++		}
++		CHECK(context.activeState.af.state == controls::AfStateFocused);
++		CHECK(context.activeState.af.mode == controls::AfModeAuto);
++		configInfo.lensPosition = context.activeState.af.position;
++		const auto oldGeneration = context.activeState.af.region.generation;
++		/* IPASoftSimple clears active state before configuring algorithms. */
++		context.activeState = {};
++		CHECK(af.configure(context, configInfo) == 0);
++		CHECK(context.activeState.af.mode == controls::AfModeAuto);
++		CHECK(context.activeState.af.metering == controls::AfMeteringWindows);
++		CHECK(context.activeState.af.window == secondWindow[0]);
++		CHECK(context.activeState.af.region.window == Rectangle(1000, 500, 200, 100));
++		CHECK(context.activeState.af.region.generation != oldGeneration);
++		CHECK(context.activeState.af.region.useWindow);
++		CHECK(context.activeState.af.state == controls::AfStateFocused);
++		CHECK(!context.activeState.af.pendingScan);
++		CHECK(context.activeState.af.position == configInfo.lensPosition);
++
++		/* Retention is invalid after another controller moves the lens. */
++		configInfo.lensPosition += 1;
++		context.activeState = {};
++		CHECK(af.configure(context, configInfo) == 0);
++		CHECK(context.activeState.af.mode == controls::AfModeContinuous);
++		CHECK(!context.activeState.af.region.useWindow);
++		CHECK(context.activeState.af.pendingScan);
+ 		return TestPass;
+ 	}
+ };
+-- 
+2.55.0
+

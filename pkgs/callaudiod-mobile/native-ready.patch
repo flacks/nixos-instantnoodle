@@ -1,0 +1,184 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] pulse: confirm native endpoints before completing profile changes
+
+For single-duplex native cards, wait for the selected mode or profile,
+its actual source and sink, and a final card observation. Mode observation
+follows overlapping Speaker requests without mixing profile snapshots.
+Preserve existing behavior on cards with multiple endpoints.
+
+Reject superseded replies and cancel observations without retaining freed
+operation pointers on server loss.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+index d5c18e8..62a0132 100644
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -9,6 +9,7 @@
+
+ #include "cad-manager.h"
+ #include "cad-pulse.h"
++#include "native-ready.h"
+
+ #include <glib/gi18n.h>
+ #include <glib-object.h>
+@@ -63,14 +64,24 @@ struct _CadPulse
+
+ G_DEFINE_TYPE(CadPulse, cad_pulse, G_TYPE_OBJECT);
+
++typedef struct _CadPulseReadyOperation CadPulseReadyOperation;
++
+ typedef struct _CadPulseOperation {
+     CadPulse *pulse;
+     CadOperation *op;
+     guint value;
+     guint route_generation;
+     guint speaker_generation;
++    gchar *target_profile;
++    gboolean ready_checked;
++    CadPulseReadyOperation *ready;
+ } CadPulseOperation;
+
++struct _CadPulseReadyOperation {
++    CadPulseOperation *operation;
++    GCancellable *cancel;
++};
++
+ static void pulseaudio_cleanup(CadPulse *self);
+ static gboolean pulseaudio_connect(CadPulse *self);
+ static gboolean init_pulseaudio_objects(gpointer data);
+@@ -860,6 +871,28 @@ CadPulse *cad_pulse_get_default(void)
+  * or microphone status
+  ******************************************************************************/
+
++static void native_ready_cb(GObject *object, GAsyncResult *result, gpointer data)
++{
++    CadPulseReadyOperation *ready = data;
++    g_autoptr(GError) error = NULL;
++    CadNativeReady *endpoints = cad_native_ready_finish(result, &error);
++    CadPulseOperation *operation = ready->operation;
++
++    if (operation) {
++        gboolean current = endpoints && operation->pulse->source_id >= 0 &&
++            operation->pulse->sink_id >= 0 &&
++            endpoints->source == (guint32)operation->pulse->source_id &&
++            endpoints->sink == (guint32)operation->pulse->sink_id;
++
++        operation->ready = NULL;
++        operation->ready_checked = TRUE;
++        operation_complete_cb(operation->pulse->ctx, current, operation);
++    }
++    cad_native_ready_free(endpoints);
++    g_object_unref(ready->cancel);
++    g_free(ready);
++}
++
+ static void operation_complete_cb(pa_context *ctx, int success, void *data)
+ {
+     CadPulseOperation *operation = data;
+@@ -874,6 +907,32 @@ static void operation_complete_cb(pa_context *ctx, int success, void *data)
+              (operation->op->type == CAD_OPERATION_ENABLE_SPEAKER &&
+               operation->speaker_generation != operation->pulse->speaker_generation)))
+             success = 0;
++        if (success && operation->target_profile &&
++            operation->pulse->has_exclusive_voice_routes && !operation->ready_checked) {
++            CadPulseReadyOperation *ready = g_new0(CadPulseReadyOperation, 1);
++
++            ready->operation = operation;
++            ready->cancel = g_cancellable_new();
++            operation->ready = ready;
++            if (operation->op->type == CAD_OPERATION_SELECT_MODE) {
++                const char *verb = operation->value == CALL_AUDIO_MODE_CALL ?
++                    SND_USE_CASE_VERB_VOICECALL : SND_USE_CASE_VERB_HIFI;
++
++                cad_native_ready_mode_async(ctx, operation->pulse->card_id, verb,
++                                             ready->cancel, native_ready_cb, ready);
++            } else {
++                cad_native_ready_async(ctx, operation->pulse->card_id, operation->target_profile,
++                                        ready->cancel, native_ready_cb, ready);
++            }
++            return;
++        }
++        if (operation->ready) {
++            /* Cancellation completes asynchronously; detach the freed operation. */
++            operation->ready->operation = NULL;
++            g_cancellable_cancel(operation->ready->cancel);
++            operation->ready = NULL;
++        }
++        g_clear_pointer(&operation->target_profile, g_free);
+         operation->pulse->operations = g_list_remove(operation->pulse->operations, operation);
+         if (operation->op) {
+             operation->op->success = (gboolean)!!success;
+@@ -974,6 +1033,31 @@ static const pa_card_profile_info2 *voice_route_profile(const pa_card_info *card
+     return best;
+ }
+
++/* Qualify only cards whose native modes expose one unambiguous duplex pair.
++ * Other cards retain their existing completion semantics. Check both modes so
++ * a simultaneous same-mode route change cannot select an unsupported shape.
++ */
++static gchar *native_ready_profile(const pa_card_info *card, const char *name)
++{
++    const pa_card_profile_info2 *selected = NULL;
++
++    for (guint i = 0; i < card->n_profiles; i++) {
++        const pa_card_profile_info2 *profile = card->profiles2[i];
++
++        if (!profile || !profile->name)
++            continue;
++        if (g_strcmp0(profile->name, name) == 0)
++            selected = profile;
++        if (profile->available &&
++            (g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL) ||
++             g_str_has_prefix(profile->name, SND_USE_CASE_VERB_HIFI)) &&
++            (profile->n_sinks != 1 || profile->n_sources != 1))
++            return NULL;
++    }
++    return selected && selected->n_sinks == 1 && selected->n_sources == 1 ?
++        g_strdup(selected->name) : NULL;
++}
++
+ static void set_card_profile(pa_context *ctx, const pa_card_info *info, int eol, void *data)
+ {
+     CadPulseOperation *operation = data;
+@@ -1009,6 +1093,8 @@ static void set_card_profile(pa_context *ctx, const pa_card_info *info, int eol,
+         return;
+     }
+
++    operation->target_profile = native_ready_profile(info, profile->name);
++
+     if (g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL) && operation->value == 0) {
+         g_debug("switching to default profile");
+         target_verb = SND_USE_CASE_VERB_HIFI;
+@@ -1045,6 +1131,8 @@ static void set_card_profile(pa_context *ctx, const pa_card_info *info, int eol,
+         }
+         if (target_profile) {
+             g_debug("target profile: '%s'", target_profile);
++            g_free(operation->target_profile);
++            operation->target_profile = native_ready_profile(info, target_profile);
+             op = pa_context_set_card_profile_by_index(ctx, operation->pulse->card_id,
+                                                       target_profile,
+                                                       operation_complete_cb, operation);
+@@ -1163,6 +1251,9 @@ static void set_speaker_profile(pa_context *ctx, const pa_card_info *info, int e
+         g_str_has_prefix(info->active_profile2->name, SND_USE_CASE_VERB_VOICECALL))
+         profile = voice_route_profile(info, operation->value);
+
++    if (profile)
++        operation->target_profile = native_ready_profile(info, profile->name);
++
+     if (profile && g_strcmp0(profile->name, info->active_profile2->name) != 0) {
+         op = pa_context_set_card_profile_by_index(ctx, info->index, profile->name,
+                                                   operation_complete_cb, operation);
+diff --git a/src/meson.build b/src/meson.build
+index dfce5ad..58b4331 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -22,6 +22,7 @@ executable (
+         'callaudiod.c', 'callaudiod.h',
+         'cad-manager.c', 'cad-manager.h',
+         'cad-pulse.c', 'cad-pulse.h',
++        'native-ready.c', 'native-ready.h',
+     ],
+     dependencies : cad_deps,
+     include_directories : include_directories('..', '../libcallaudio'),

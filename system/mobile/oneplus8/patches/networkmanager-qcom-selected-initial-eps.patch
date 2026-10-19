@@ -1,0 +1,186 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] wwan: use selected APN for implicit qcom-soc initial attach
+
+An embedded SDX55 can retain the previous Android carrier's initial EPS
+APN after a SIM change. A user-selected data APN then fails while IMS is
+registered. Setting initial attach to the selected data APN restored real
+cellular IPv4 on a OnePlus 8 without rebooting or changing its NM profile.
+
+When qcom-soc has no explicit initial EPS configuration, derive it from
+the resolved connect properties. Preserve explicit overrides, other
+plugins, empty APNs and connection cancellation. Do not implicitly
+reconfigure attach while voice calls exist. Normalize QMI authentication
+so the reloaded profile matches and subsequent activations are no-ops.
+
+No carrier APNs or profile writes are introduced.
+
+--- a/src/core/devices/wwan/nm-modem-broadband.c
++++ b/src/core/devices/wwan/nm-modem-broadband.c
+@@ -566,6 +566,65 @@
+ }
+ 
+ #if MM_SUPPORTS_INITIAL_EPS_BEARER_SETTINGS
++static MMBearerProperties *
++create_initial_eps_bearer_properties(NMSettingGsm              *s_gsm,
++                                     MMSimpleConnectProperties *selected,
++                                     const char                *plugin,
++                                     MMBearerIpFamily           ip_type,
++                                     gboolean                   has_calls)
++{
++    const char         *apn          = nm_setting_gsm_get_initial_eps_apn(s_gsm);
++    const char         *username     = nm_setting_gsm_get_initial_eps_username(s_gsm);
++    const char         *password     = nm_setting_gsm_get_initial_eps_password(s_gsm);
++    gboolean            do_config    = nm_setting_gsm_get_initial_eps_config(s_gsm);
++    MMBearerAllowedAuth allowed_auth = MM_BEARER_ALLOWED_AUTH_UNKNOWN;
++    MMBearerProperties *config;
++
++    if (!apn && !do_config) {
++        /* Embedded Qualcomm modems can retain an Android carrier's attach
++         * profile after a SIM change. Follow the resolved data connection,
++         * without rewriting Settings or overriding explicit EPS settings.
++         * Updating attach may detach the radio, so defer it during calls. */
++        if (username || password || has_calls || !nm_streq0(plugin, "qcom-soc"))
++            return NULL;
++        apn = mm_simple_connect_properties_get_apn(selected);
++        if (!apn || !apn[0])
++            return NULL;
++        username     = mm_simple_connect_properties_get_user(selected);
++        password     = mm_simple_connect_properties_get_password(selected);
++        allowed_auth = mm_simple_connect_properties_get_allowed_auth(selected);
++        if (allowed_auth == MM_BEARER_ALLOWED_AUTH_UNKNOWN)
++            allowed_auth = (username && username[0]) || (password && password[0])
++                               ? MM_BEARER_ALLOWED_AUTH_CHAP
++                               : MM_BEARER_ALLOWED_AUTH_NONE;
++        else if (allowed_auth & (MM_BEARER_ALLOWED_AUTH_PAP | MM_BEARER_ALLOWED_AUTH_CHAP))
++            allowed_auth &= MM_BEARER_ALLOWED_AUTH_PAP | MM_BEARER_ALLOWED_AUTH_CHAP;
++    } else if (apn) {
++        if (nm_setting_gsm_get_initial_eps_noauth(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_NONE;
++        if (!nm_setting_gsm_get_initial_eps_refuse_pap(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_PAP;
++        if (!nm_setting_gsm_get_initial_eps_refuse_chap(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_CHAP;
++        if (!nm_setting_gsm_get_initial_eps_refuse_mschap(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_MSCHAP;
++        if (!nm_setting_gsm_get_initial_eps_refuse_mschapv2(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_MSCHAPV2;
++        if (!nm_setting_gsm_get_initial_eps_refuse_eap(s_gsm))
++            allowed_auth |= MM_BEARER_ALLOWED_AUTH_EAP;
++    }
++
++    config = mm_bearer_properties_new();
++    mm_bearer_properties_set_ip_type(config, ip_type);
++    if (apn) {
++        mm_bearer_properties_set_apn(config, apn);
++        mm_bearer_properties_set_user(config, username);
++        mm_bearer_properties_set_password(config, password);
++        mm_bearer_properties_set_allowed_auth(config, allowed_auth);
++    }
++    return config;
++}
++
+ static void
+ set_initial_eps_bearer_settings_ready(MMModem3gpp      *modem_3gpp_iface,
+                                       GAsyncResult     *res,
+@@ -667,59 +726,36 @@
+ 
+     case CONNECT_STEP_INTIAL_EPS_BEARER:
+         if (MODEM_CAPS_3GPP(ctx->caps)) {
+-            NMSettingGsm *s_gsm     = nm_connection_get_setting_gsm(ctx->connection);
+-            const char   *apn       = nm_setting_gsm_get_initial_eps_apn(s_gsm);
+-            gboolean      do_config = nm_setting_gsm_get_initial_eps_config(s_gsm);
+-            const char   *username  = nm_setting_gsm_get_initial_eps_username(s_gsm);
+-            const char   *password  = nm_setting_gsm_get_initial_eps_password(s_gsm);
+-
+-            /* assume do_config is true if an APN is set */
+-            if (apn || do_config) {
+ #if MM_SUPPORTS_INITIAL_EPS_BEARER_SETTINGS
+-                gs_unref_object MMBearerProperties *config = NULL;
+-                NMModemIPType ip_type = nm_modem_get_initial_eps_bearer_ip_type(ctx->ip_types);
+-
+-                config = mm_bearer_properties_new();
+-                switch (ip_type) {
+-                case NM_MODEM_IP_TYPE_IPV4:
+-                    mm_bearer_properties_set_ip_type(config, MM_BEARER_IP_FAMILY_IPV4);
+-                    break;
+-                case NM_MODEM_IP_TYPE_IPV6:
+-                    mm_bearer_properties_set_ip_type(config, MM_BEARER_IP_FAMILY_IPV6);
+-                    break;
+-                case NM_MODEM_IP_TYPE_IPV4V6:
+-                    mm_bearer_properties_set_ip_type(config, MM_BEARER_IP_FAMILY_IPV4V6);
+-                    break;
+-                default:
+-                    /* do nothing */
+-                    break;
+-                }
+-                if (apn) {
+-                    MMBearerAllowedAuth allowed_auth = MM_BEARER_ALLOWED_AUTH_UNKNOWN;
+-
+-                    mm_bearer_properties_set_apn(config, apn);
+-                    mm_bearer_properties_set_user(config, username);
+-                    mm_bearer_properties_set_password(config, password);
+-
+-                    if (nm_setting_gsm_get_initial_eps_noauth(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_NONE;
+-                    if (!nm_setting_gsm_get_initial_eps_refuse_pap(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_PAP;
+-                    if (!nm_setting_gsm_get_initial_eps_refuse_chap(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_CHAP;
+-                    if (!nm_setting_gsm_get_initial_eps_refuse_mschap(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_MSCHAP;
+-                    if (!nm_setting_gsm_get_initial_eps_refuse_mschapv2(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_MSCHAPV2;
+-                    if (!nm_setting_gsm_get_initial_eps_refuse_eap(s_gsm))
+-                        allowed_auth |= MM_BEARER_ALLOWED_AUTH_EAP;
+-
+-                    mm_bearer_properties_set_allowed_auth(config, allowed_auth);
+-                }
+-                /*
+-                 * Setting the initial EPS bearer settings is a no-op in
+-                 * ModemManager if the desired configuration is already active.
+-                 */
++            gs_unref_object MMBearerProperties *config = NULL;
++            MMModemVoice      *voice = mm_object_peek_modem_voice(self->_priv.modem_object);
++            const char *const *calls =
++                voice ? mm_gdbus_modem_voice_get_calls(MM_GDBUS_MODEM_VOICE(voice)) : NULL;
++            MMBearerIpFamily ip_family = MM_BEARER_IP_FAMILY_NONE;
++
++            switch (nm_modem_get_initial_eps_bearer_ip_type(ctx->ip_types)) {
++            case NM_MODEM_IP_TYPE_IPV4:
++                ip_family = MM_BEARER_IP_FAMILY_IPV4;
++                break;
++            case NM_MODEM_IP_TYPE_IPV6:
++                ip_family = MM_BEARER_IP_FAMILY_IPV6;
++                break;
++            case NM_MODEM_IP_TYPE_IPV4V6:
++                ip_family = MM_BEARER_IP_FAMILY_IPV4V6;
++                break;
++            default:
++                break;
++            }
++            config =
++                create_initial_eps_bearer_properties(nm_connection_get_setting_gsm(ctx->connection),
++                                                     ctx->connect_properties,
++                                                     mm_modem_get_plugin(self->_priv.modem_iface),
++                                                     ip_family,
++                                                     calls && calls[0]);
++            if (config) {
++                /* ModemManager skips an already matching attach configuration.
++                 * Keep this inside the cancellable connection activation; NM
++                 * still owns autoconnect and deliberate Cellular/Data Off. */
+                 mm_modem_3gpp_set_initial_eps_bearer_settings(
+                     self->_priv.modem_3gpp_iface,
+                     config,
+@@ -727,10 +763,10 @@
+                     (GAsyncReadyCallback) set_initial_eps_bearer_settings_ready,
+                     self);
+                 break;
++            }
+ #else
+-                _LOGD("cannot set initial EPS bearer settings due to old ModemManager version");
++            _LOGD("cannot set initial EPS bearer settings due to old ModemManager version");
+ #endif
+-            }
+         }
+         ctx->step++;
+         /* fall-through */

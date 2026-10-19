@@ -1,0 +1,55 @@
+From 8deafacd4215a4d86d1b262d0f2761005a897bcd Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sat, 26 Sep 2026 14:44:35 -0400
+Subject: [PATCH] media: i2c: imx471: preserve the preview line timing
+
+The 1928x1088 mode previously relied on the reset line length of 5120.
+Programming its old metadata value of 2328 corrupts captured frames.
+Readback on the working OnePlus 8 mode confirms 0x0342 = 0x1400.
+
+Use that line length explicitly, and report the 387.2 MHz VT pixel rate
+corresponding to the programmed PLL. The resulting frame interval agrees
+with the observed 57.815 fps at FLL 1308. Keep the new 4 MP timing
+separate.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/media/i2c/imx471.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/i2c/imx471.c b/drivers/media/i2c/imx471.c
+index 4fc075f..1de309d 100644
+--- a/drivers/media/i2c/imx471.c
++++ b/drivers/media/i2c/imx471.c
+@@ -229,7 +229,7 @@ static const struct cci_reg_sequence imx471_global_regs[] = {
+ static const struct cci_reg_sequence mode_1928x1088_regs[] = {
+ 	{ IMX471_REG_CSI_DATA_FORMAT, IMX471_CSI_DATA_FORMAT_RAW10 },
+ 	{ IMX471_REG_CSI_LANE_MODE, IMX471_CSI_4_LANE_MODE },
+-	{ IMX471_REG_LLP, 2328 },
++	{ IMX471_REG_LLP, 5120 },
+ 	{ IMX471_REG_X_ADD_STA, 8 },
+ 	{ IMX471_REG_Y_ADD_STA, 408 },
+ 	{ IMX471_REG_X_ADD_END, 4647 },
+@@ -338,8 +338,8 @@ static const struct imx471_mode imx471_modes[] = {
+ 		.height = 1088,
+ 		.fll_def = 1308,
+ 		.fll_min = 1308,
+-		.llp = 2328,
+-		.pixel_rate = 160000000,
++		.llp = 5120,
++		.pixel_rate = 387200000,
+ 		.link_freq_index = 0,
+ 		/* Digital crop offsets/sizes expressed before 2x2 binning. */
+ 		.crop = {
+@@ -795,7 +795,7 @@ static int imx471_init_controls(struct imx471 *sensor)
+ 
+ 	sensor->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+ 					       V4L2_CID_PIXEL_RATE, 0,
+-					       206933333, 1, mode->pixel_rate);
++					       387200000, 1, mode->pixel_rate);
+ 
+ 	sensor->vblank = v4l2_ctrl_new_std(ctrl_hdlr,
+ 					   &imx471_ctrl_ops,
+-- 
+2.55.0
+

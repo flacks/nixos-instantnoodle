@@ -1,0 +1,16 @@
+Subject: [PATCH] service: allow the authorization authority to restart independently
+
+Restarting polkit to load new application policies must not disconnect active
+modem bearers and calls. Keep startup ordering and start the authority through
+Wants; authorization continues through Polkit's D-Bus proxy and still fails
+when the authority cannot authorize a request.
+
+--- a/data/ModemManager.service.in
++++ b/data/ModemManager.service.in
+@@ -1,5 +1,5 @@
+ [Unit]
+ Description=Modem Manager
+ After=@MM_POLKIT_SERVICE@
+-Requires=@MM_POLKIT_SERVICE@
++Wants=@MM_POLKIT_SERVICE@
+ ConditionVirtualization=!container

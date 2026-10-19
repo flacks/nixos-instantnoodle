@@ -1,0 +1,187 @@
+--- a/panels/system/users/cc-fingerprint-dialog.c
++++ b/panels/system/users/cc-fingerprint-dialog.c
+@@ -853,15 +853,27 @@
+   g_autoptr(GError) error = NULL;
+   g_autoptr(DialogStateRemover) state_remover = NULL;
+   CcFprintdDevice *fprintd_device = CC_FPRINTD_DEVICE (object);
+-  CcFingerprintDialog *self = user_data;
++  g_autoptr(CcFingerprintDialog) self = user_data;
+ 
+   cc_fprintd_device_call_enroll_stop_finish (fprintd_device, res, &error);
+ 
+-  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++  if (self->device != fprintd_device ||
++      g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+     return;
+ 
++  /* Cancellation may race with the device finishing the operation. */
++  if (error)
++    {
++      g_autofree char *remote_error = g_dbus_error_get_remote_error (error);
++
++      if (g_strcmp0 (remote_error, CC_FPRINTD_NAME ".Error.NoActionInProgress") == 0)
++        g_clear_error (&error);
++    }
++
+   state_remover = auto_state_remover (self, DIALOG_STATE_DEVICE_ENROLLING |
++                                            DIALOG_STATE_DEVICE_ENROLL_STARTING |
+                                             DIALOG_STATE_DEVICE_ENROLL_STOPPING);
++  self->enroll_submitted = FALSE;
+   gtk_widget_set_sensitive (self->enrollment_view, TRUE);
+   gtk_stack_set_visible_child (self->stack, self->prints_manager);
+ 
+@@ -892,7 +904,7 @@
+ 
+   gtk_widget_set_sensitive (self->enrollment_view, FALSE);
+   cc_fprintd_device_call_enroll_stop (self->device, self->cancellable,
+-                                      enroll_stop_cb, self);
++                                      enroll_stop_cb, g_object_ref (self));
+ }
+ 
+ static char *
+@@ -1078,6 +1090,84 @@
+ }
+ 
+ static void
++delete_print_cb (GObject      *object,
++                 GAsyncResult *res,
++                 gpointer      user_data)
++{
++  g_autoptr(CcFingerprintDialog) self = user_data;
++  g_autoptr(GError) error = NULL;
++
++  cc_fprintd_device_call_delete_enrolled_finger_finish (CC_FPRINTD_DEVICE (object), res, &error);
++
++  if (self->device != CC_FPRINTD_DEVICE (object) ||
++      g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    return;
++
++  if (error)
++    {
++      g_autofree char *message = NULL;
++
++      message = g_strdup_printf (_("Failed to delete saved fingerprints: %s"),
++                                 dbus_error_to_human (self, error));
++      g_warning ("Deletion of fingerprint on device %s failed: %s",
++                 cc_fprintd_device_get_name (self->device), error->message);
++      notify_error (self, message);
++    }
++
++  remove_dialog_state (self, DIALOG_STATE_DEVICE_DELETING);
++  update_prints_store (self);
++  cc_fingerprint_manager_update_state (self->manager, NULL, NULL);
++}
++
++static void
++on_remove_response (AdwAlertDialog      *dialog,
++                    const char          *response,
++                    CcFingerprintDialog *self)
++{
++  const char *finger_id = g_object_get_data (G_OBJECT (dialog), "finger-id");
++
++  if (!self->device || !(self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED) ||
++      (self->dialog_state & (DIALOG_STATE_DEVICE_DELETING |
++                            DIALOG_STATE_DEVICE_ENROLLING)) ||
++      !self->enrolled_fingers ||
++      !g_strv_contains ((const char * const *) self->enrolled_fingers, finger_id))
++    return;
++
++  add_dialog_state (self, DIALOG_STATE_DEVICE_DELETING);
++  gtk_widget_set_sensitive (self->prints_manager, FALSE);
++  cc_fprintd_device_call_delete_enrolled_finger (self->device, finger_id,
++                                                self->cancellable, delete_print_cb,
++                                                g_object_ref (self));
++}
++
++static void
++on_remove_cb (CcFingerprintDialog *self,
++              GtkButton           *button)
++{
++  const char *finger_id = g_object_get_data (G_OBJECT (button), "finger-id");
++  AdwDialog *dialog;
++  GtkWidget *popover;
++
++  popover = gtk_widget_get_ancestor (GTK_WIDGET (button), GTK_TYPE_POPOVER);
++  gtk_popover_popdown (GTK_POPOVER (popover));
++
++  dialog = adw_alert_dialog_new (_("Remove Fingerprint?"),
++                                 _("This fingerprint will no longer unlock your account. "
++                                   "Other enrolled fingerprints will be kept."));
++  g_object_set_data_full (G_OBJECT (dialog), "finger-id", g_strdup (finger_id), g_free);
++  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
++                                  "cancel", _("_Cancel"),
++                                  "remove", _("_Remove"), NULL);
++  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "remove",
++                                            ADW_RESPONSE_DESTRUCTIVE);
++  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "cancel");
++  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
++  g_signal_connect_object (dialog, "response::remove", G_CALLBACK (on_remove_response),
++                           self, 0);
++  adw_dialog_present (dialog, GTK_WIDGET (self));
++}
++
++static void
+ populate_prints_gallery (CcFingerprintDialog *self)
+ {
+   const char *add_print_label;
+@@ -1091,6 +1181,8 @@
+       GtkWidget *flowbox_child;
+       GtkWidget *popover;
+       GtkWidget *reenroll_button;
++      GtkWidget *remove_button;
++      GtkWidget *actions;
+ 
+       flowbox_child = fingerprint_menu_button ("fingerprint-detection-symbolic",
+                                                get_finger_name (FINGER_IDS[i]));
+@@ -1098,13 +1190,22 @@
+       button = g_object_get_data (G_OBJECT (flowbox_child), "button");
+ 
+       popover = gtk_popover_new ();
++      actions = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+       reenroll_button = gtk_button_new ();
+       gtk_button_set_use_underline (GTK_BUTTON (reenroll_button), TRUE);
+       gtk_button_set_label (GTK_BUTTON (reenroll_button), _("_Re-enroll this finger…"));
+       g_object_set_data (G_OBJECT (reenroll_button), "finger-id",
+                          (gpointer) FINGER_IDS[i]);
+       g_signal_connect_object (reenroll_button, "clicked", G_CALLBACK (on_enroll_cb), self, G_CONNECT_SWAPPED);
+-      gtk_popover_set_child (GTK_POPOVER (popover), reenroll_button);
++      gtk_box_append (GTK_BOX (actions), reenroll_button);
++
++      remove_button = gtk_button_new_with_mnemonic (_("_Remove this fingerprint…"));
++      gtk_widget_add_css_class (remove_button, "destructive-action");
++      g_object_set_data (G_OBJECT (remove_button), "finger-id", (gpointer) FINGER_IDS[i]);
++      g_signal_connect_object (remove_button, "clicked", G_CALLBACK (on_remove_cb),
++                               self, G_CONNECT_SWAPPED);
++      gtk_box_append (GTK_BOX (actions), remove_button);
++      gtk_popover_set_child (GTK_POPOVER (popover), actions);
+ 
+       gtk_menu_button_set_popover (GTK_MENU_BUTTON (button),
+                                    popover);
+@@ -1502,10 +1603,15 @@
+ static void
+ cancel_button_clicked_cb (CcFingerprintDialog *self)
+ {
++  /* Do not cancel the reply to an earlier EnrollStop request. */
++  if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLL_STOPPING)
++    return;
++
+   if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING)
+     {
+       g_cancellable_cancel (self->cancellable);
+-      g_set_object (&self->cancellable, g_cancellable_new ());
++      g_clear_object (&self->cancellable);
++      self->cancellable = g_cancellable_new ();
+ 
+       clear_target (self);
+       if (!self->enroll_submitted)
+@@ -1547,7 +1653,9 @@
+     {
+       disconnect_device_signals (self);
+ 
+-      if ((self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING) && self->enroll_submitted)
++      if ((self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING) &&
++          !(self->dialog_state & DIALOG_STATE_DEVICE_ENROLL_STOPPING) &&
++          self->enroll_submitted)
+         cc_fprintd_device_call_enroll_stop_sync (self->device, NULL, NULL);
+       cc_fprintd_device_call_release (self->device, NULL, NULL, NULL);
+     }

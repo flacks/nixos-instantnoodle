@@ -1,0 +1,770 @@
+From a118253dddff6dfa22fb197346be99860f53383f Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Sun, 27 Sep 2026 16:29:41 -0400
+Subject: [PATCH] spa: libcamera: transport native rectangles and window arrays
+
+---
+ spa/plugins/libcamera/libcamera-controls.hpp | 346 +++++++++++++++++++
+ spa/plugins/libcamera/libcamera-source.cpp   | 229 +-----------
+ spa/plugins/libcamera/meson.build            |   7 +
+ spa/plugins/libcamera/test-controls.cpp      | 134 +++++++
+ 4 files changed, 489 insertions(+), 227 deletions(-)
+ create mode 100644 spa/plugins/libcamera/libcamera-controls.hpp
+ create mode 100644 spa/plugins/libcamera/test-controls.cpp
+
+diff --git a/spa/plugins/libcamera/libcamera-controls.hpp b/spa/plugins/libcamera/libcamera-controls.hpp
+new file mode 100644
+index 0000000..c53d044
+--- /dev/null
++++ b/spa/plugins/libcamera/libcamera-controls.hpp
+@@ -0,0 +1,346 @@
++/* Spa libcamera control conversion */
++/* SPDX-FileCopyrightText: Copyright © 2020 Collabora Ltd. */
++/* SPDX-FileCopyrightText: Copyright © 2021 Wim Taymans <wim.taymans@gmail.com> */
++/* SPDX-License-Identifier: MIT */
++#ifndef SPA_LIBCAMERA_CONTROLS_HPP
++#define SPA_LIBCAMERA_CONTROLS_HPP
++
++#include <array>
++#include <type_traits>
++#include <vector>
++
++#include <spa/param/props.h>
++#include <spa/pod/builder.h>
++#include <spa/pod/parser.h>
++#include <spa/utils/result.h>
++#include <libcamera/control_ids.h>
++
++namespace spa_libcamera {
++using namespace libcamera;
++
++const struct {
++	uint32_t id;
++	uint32_t spa_id;
++} control_map[] = {
++	{ libcamera::controls::BRIGHTNESS, SPA_PROP_brightness },
++	{ libcamera::controls::CONTRAST, SPA_PROP_contrast },
++	{ libcamera::controls::SATURATION, SPA_PROP_saturation },
++	{ libcamera::controls::EXPOSURE_TIME, SPA_PROP_exposure },
++	{ libcamera::controls::ANALOGUE_GAIN, SPA_PROP_gain },
++	{ libcamera::controls::SHARPNESS, SPA_PROP_sharpness },
++};
++
++uint32_t control_to_prop_id(uint32_t control_id)
++{
++	for (const auto& c : control_map) {
++		if (c.id == control_id)
++			return c.spa_id;
++	}
++
++	return SPA_PROP_START_CUSTOM + control_id;
++}
++
++uint32_t prop_id_to_control(uint32_t prop_id)
++{
++	if (prop_id >= SPA_PROP_START_CUSTOM)
++		return prop_id - SPA_PROP_START_CUSTOM;
++
++	for (const auto& c : control_map) {
++		if (c.spa_id == prop_id)
++			return c.id;
++	}
++
++	return SPA_ID_INVALID;
++}
++
++[[nodiscard]]
++bool rectangle_from_pod(const spa_pod *pod, const void *body, Rectangle &rectangle)
++{
++	spa_pod_parser parser;
++	spa_pod_frame frame;
++	int32_t x, y;
++	spa_rectangle size;
++
++	/* Origins are signed; SPA Rectangle itself carries only unsigned sizes. */
++	if (spa_pod_parser_init_struct_body(&parser, &frame, pod, body) < 0 ||
++	    spa_pod_parser_get_int(&parser, &x) < 0 ||
++	    spa_pod_parser_get_int(&parser, &y) < 0 ||
++	    spa_pod_parser_get_rectangle(&parser, &size) < 0 ||
++	    parser.state.offset != parser.size)
++		return false;
++
++	rectangle = Rectangle(x, y, size.width, size.height);
++	return true;
++}
++
++bool rectangle_to_pod(spa_pod_builder &builder, const Rectangle &rectangle)
++{
++	spa_pod_frame frame;
++
++	spa_pod_builder_push_struct(&builder, &frame);
++	spa_pod_builder_int(&builder, rectangle.x);
++	spa_pod_builder_int(&builder, rectangle.y);
++	spa_pod_builder_rectangle(&builder, rectangle.width, rectangle.height);
++	return spa_pod_builder_pop(&builder, &frame) != nullptr;
++}
++
++[[nodiscard]]
++ControlValue control_value_from_pod(const libcamera::ControlId& cid, const spa_pod *value, const void *body)
++{
++	if (cid.type() == ControlTypeRectangle) {
++		if (value->size > UINT32_MAX - sizeof(spa_pod))
++			return {};
++		Rectangle rectangle;
++		if (!cid.isArray()) {
++			if (!rectangle_from_pod(value, body, rectangle))
++				return {};
++			return rectangle;
++		}
++
++		/* Rectangle arrays are an outer Struct containing rectangle Structs. */
++		spa_pod_parser parser;
++		spa_pod_frame frame;
++		if (spa_pod_parser_init_struct_body(&parser, &frame, value, body) < 0)
++			return {};
++
++		std::vector<Rectangle> rectangles;
++		while (parser.state.offset < parser.size) {
++			spa_pod child;
++			const void *child_body;
++			if (spa_pod_parser_get_pod_body(&parser, &child, &child_body) < 0 ||
++			    !rectangle_from_pod(&child, child_body, rectangle))
++				return {};
++			rectangles.push_back(rectangle);
++		}
++
++		if (parser.state.offset != parser.size ||
++		    (cid.size() != dynamic_extent && cid.size() != rectangles.size()))
++			return {};
++		return ControlValue(Span<const Rectangle>(rectangles));
++	}
++
++	if (cid.isArray())
++		return {};
++
++	switch (cid.type()) {
++	case libcamera::ControlTypeBool: {
++		bool v;
++		if (spa_pod_body_get_bool(value, body, &v) < 0)
++			return {};
++
++		return v;
++	}
++	case libcamera::ControlTypeInteger32: {
++		int32_t v;
++		if (spa_pod_body_get_int(value, body, &v) < 0)
++			return {};
++
++		return v;
++	}
++	case libcamera::ControlTypeFloat: {
++		float v;
++		if (spa_pod_body_get_float(value, body, &v) < 0)
++			return {};
++
++		return v;
++	}
++	default:
++		return {};
++	}
++
++	return {};
++}
++
++int control_list_update_from_prop(libcamera::ControlList& list, const spa_pod_prop *prop, const void *body)
++{
++	auto id = prop_id_to_control(prop->key);
++	if (id == SPA_ID_INVALID)
++		return -ENOENT;
++
++	auto it = list.idMap()->find(id);
++	if (it == list.idMap()->end())
++		return -ENOENT;
++
++	if (!list.infoMap()->count(it->second))
++		return -ENOENT;
++
++	auto val = control_value_from_pod(*it->second, &prop->value, body);
++	if (val.isNone())
++		return -EINVAL;
++
++	list.set(id, std::move(val));
++
++	return 0;
++}
++
++[[nodiscard]]
++bool control_value_to_pod(spa_pod_builder& b, const libcamera::ControlValue& cv)
++{
++	if (cv.type() == ControlTypeRectangle) {
++		if (!cv.isArray())
++			return rectangle_to_pod(b, cv.get<Rectangle>());
++
++		spa_pod_frame frame;
++		spa_pod_builder_push_struct(&b, &frame);
++		bool success = true;
++		for (const Rectangle &rectangle : cv.get<Span<const Rectangle>>())
++			success = rectangle_to_pod(b, rectangle) && success;
++		return spa_pod_builder_pop(&b, &frame) != nullptr && success;
++	}
++
++	if (cv.isArray())
++		return false;
++
++	switch (cv.type()) {
++	case libcamera::ControlTypeBool: {
++		spa_pod_builder_bool(&b, cv.get<bool>());
++		break;
++	}
++	case libcamera::ControlTypeInteger32: {
++		spa_pod_builder_int(&b, cv.get<int32_t>());
++		break;
++	}
++	case libcamera::ControlTypeFloat: {
++		spa_pod_builder_float(&b, cv.get<float>());
++		break;
++	}
++	default:
++		return false;
++	}
++
++	return true;
++}
++
++template<typename T>
++[[nodiscard]]
++std::array<T, 3> control_info_to_range(const libcamera::ControlInfo& cinfo)
++{
++	static_assert(std::is_arithmetic_v<T>);
++
++	auto min = cinfo.min().get<T>();
++	auto max = cinfo.max().get<T>();
++	spa_assert(min <= max);
++
++	auto def = !cinfo.def().isNone()
++			? cinfo.def().get<T>()
++			: (min + ((max - min) / 2));
++
++	return {{ min, max, def }};
++}
++
++[[nodiscard]]
++spa_pod *control_details_to_pod(spa_pod_builder& b,
++				const libcamera::ControlId& cid, const libcamera::ControlInfo& cinfo)
++{
++	if (cid.isArray() && cid.type() != ControlTypeRectangle)
++		return nullptr;
++
++	auto id = control_to_prop_id(cid.id());
++	spa_pod_frame f;
++
++	spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_PropInfo, SPA_PARAM_PropInfo);
++	spa_pod_builder_add(&b,
++			SPA_PROP_INFO_id,   SPA_POD_Id(id),
++			SPA_PROP_INFO_description, SPA_POD_String(cid.name().c_str()),
++			0);
++
++	if (cid.type() == ControlTypeRectangle) {
++		if (cid.isArray())
++			spa_pod_builder_add(&b,
++					SPA_PROP_INFO_container, SPA_POD_Id(SPA_TYPE_Struct), 0);
++		spa_pod_builder_prop(&b, SPA_PROP_INFO_type, 0);
++		const auto &value = cinfo.def().isNone() ? cinfo.min() : cinfo.def();
++		Rectangle def;
++		if (value.type() == ControlTypeRectangle) {
++			if (value.isArray()) {
++				auto rectangles = value.get<Span<const Rectangle>>();
++				if (!rectangles.empty())
++					def = rectangles[0];
++			} else {
++				def = value.get<Rectangle>();
++			}
++		}
++		if (!rectangle_to_pod(b, def))
++			return nullptr;
++		return reinterpret_cast<spa_pod *>(spa_pod_builder_pop(&b, &f));
++	}
++
++	if (cinfo.values().empty()) {
++		switch (cid.type()) {
++		case ControlTypeBool: {
++			auto min = cinfo.min().get<bool>();
++			auto max = cinfo.max().get<bool>();
++			auto def = !cinfo.def().isNone()
++				? cinfo.def().get<bool>()
++				: min;
++			spa_pod_frame f;
++
++			spa_pod_builder_prop(&b, SPA_PROP_INFO_type, 0);
++			spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
++			spa_pod_builder_bool(&b, def);
++			spa_pod_builder_bool(&b, min);
++			if (max != min)
++				spa_pod_builder_bool(&b, max);
++			spa_pod_builder_pop(&b, &f);
++			break;
++		}
++		case ControlTypeFloat: {
++			auto [ min, max, def ] = control_info_to_range<float>(cinfo);
++
++			spa_pod_builder_add(&b,
++					SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Float(
++							def, min, max),
++					0);
++			break;
++		}
++		case ControlTypeInteger32: {
++			auto [ min, max, def ] = control_info_to_range<int32_t>(cinfo);
++
++			spa_pod_builder_add(&b,
++					SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Int(
++							def, min, max),
++					0);
++			break;
++		}
++		default:
++			return nullptr;
++		}
++	}
++	else {
++		spa_pod_frame f;
++
++		spa_pod_builder_prop(&b, SPA_PROP_INFO_type, 0);
++		spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
++
++		if (!control_value_to_pod(b, cinfo.def()))
++			return nullptr;
++
++		for (const auto& cv : cinfo.values()) {
++			if (!control_value_to_pod(b, cv))
++				return nullptr;
++		}
++
++		spa_pod_builder_pop(&b, &f);
++
++		if (cid.type() == libcamera::ControlTypeInteger32) {
++			spa_pod_builder_prop(&b, SPA_PROP_INFO_labels, 0);
++
++			spa_pod_builder_push_struct(&b, &f);
++			for (const auto& cv : cinfo.values()) {
++				auto it = cid.enumerators().find(cv.get<int32_t>());
++				if (it == cid.enumerators().end())
++					continue;
++
++				spa_pod_builder_int(&b, it->first);
++				spa_pod_builder_string_len(&b, it->second.data(), it->second.size());
++			}
++			spa_pod_builder_pop(&b, &f);
++		}
++	}
++
++	return reinterpret_cast<spa_pod *>(spa_pod_builder_pop(&b, &f));
++}
++
++} /* namespace spa_libcamera */
++
++#endif
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index fba3d8b..84237a7 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -44,8 +44,10 @@
+ 
+ #include "libcamera.h"
+ #include "libcamera-manager.hpp"
++#include "libcamera-controls.hpp"
+ 
+ using namespace libcamera;
++using namespace spa_libcamera;
+ 
+ namespace {
+ 
+@@ -734,233 +736,6 @@ error:
+ 
+ }
+ 
+-const struct {
+-	uint32_t id;
+-	uint32_t spa_id;
+-} control_map[] = {
+-	{ libcamera::controls::BRIGHTNESS, SPA_PROP_brightness },
+-	{ libcamera::controls::CONTRAST, SPA_PROP_contrast },
+-	{ libcamera::controls::SATURATION, SPA_PROP_saturation },
+-	{ libcamera::controls::EXPOSURE_TIME, SPA_PROP_exposure },
+-	{ libcamera::controls::ANALOGUE_GAIN, SPA_PROP_gain },
+-	{ libcamera::controls::SHARPNESS, SPA_PROP_sharpness },
+-};
+-
+-uint32_t control_to_prop_id(uint32_t control_id)
+-{
+-	for (const auto& c : control_map) {
+-		if (c.id == control_id)
+-			return c.spa_id;
+-	}
+-
+-	return SPA_PROP_START_CUSTOM + control_id;
+-}
+-
+-uint32_t prop_id_to_control(uint32_t prop_id)
+-{
+-	if (prop_id >= SPA_PROP_START_CUSTOM)
+-		return prop_id - SPA_PROP_START_CUSTOM;
+-
+-	for (const auto& c : control_map) {
+-		if (c.spa_id == prop_id)
+-			return c.id;
+-	}
+-
+-	return SPA_ID_INVALID;
+-}
+-
+-[[nodiscard]]
+-ControlValue control_value_from_pod(const libcamera::ControlId& cid, const spa_pod *value, const void *body)
+-{
+-	if (cid.isArray())
+-		return {};
+-
+-	switch (cid.type()) {
+-	case libcamera::ControlTypeBool: {
+-		bool v;
+-		if (spa_pod_body_get_bool(value, body, &v) < 0)
+-			return {};
+-
+-		return v;
+-	}
+-	case libcamera::ControlTypeInteger32: {
+-		int32_t v;
+-		if (spa_pod_body_get_int(value, body, &v) < 0)
+-			return {};
+-
+-		return v;
+-	}
+-	case libcamera::ControlTypeFloat: {
+-		float v;
+-		if (spa_pod_body_get_float(value, body, &v) < 0)
+-			return {};
+-
+-		return v;
+-	}
+-	default:
+-		return {};
+-	}
+-
+-	return {};
+-}
+-
+-int control_list_update_from_prop(libcamera::ControlList& list, const spa_pod_prop *prop, const void *body)
+-{
+-	auto id = prop_id_to_control(prop->key);
+-	if (id == SPA_ID_INVALID)
+-		return -ENOENT;
+-
+-	auto it = list.idMap()->find(id);
+-	if (it == list.idMap()->end())
+-		return -ENOENT;
+-
+-	if (!list.infoMap()->count(it->second))
+-		return -ENOENT;
+-
+-	auto val = control_value_from_pod(*it->second, &prop->value, body);
+-	if (val.isNone())
+-		return -EINVAL;
+-
+-	list.set(id, std::move(val));
+-
+-	return 0;
+-}
+-
+-[[nodiscard]]
+-bool control_value_to_pod(spa_pod_builder& b, const libcamera::ControlValue& cv)
+-{
+-	if (cv.isArray())
+-		return false;
+-
+-	switch (cv.type()) {
+-	case libcamera::ControlTypeBool: {
+-		spa_pod_builder_bool(&b, cv.get<bool>());
+-		break;
+-	}
+-	case libcamera::ControlTypeInteger32: {
+-		spa_pod_builder_int(&b, cv.get<int32_t>());
+-		break;
+-	}
+-	case libcamera::ControlTypeFloat: {
+-		spa_pod_builder_float(&b, cv.get<float>());
+-		break;
+-	}
+-	default:
+-		return false;
+-	}
+-
+-	return true;
+-}
+-
+-template<typename T>
+-[[nodiscard]]
+-std::array<T, 3> control_info_to_range(const libcamera::ControlInfo& cinfo)
+-{
+-	static_assert(std::is_arithmetic_v<T>);
+-
+-	auto min = cinfo.min().get<T>();
+-	auto max = cinfo.max().get<T>();
+-	spa_assert(min <= max);
+-
+-	auto def = !cinfo.def().isNone()
+-			? cinfo.def().get<T>()
+-			: (min + ((max - min) / 2));
+-
+-	return {{ min, max, def }};
+-}
+-
+-[[nodiscard]]
+-spa_pod *control_details_to_pod(spa_pod_builder& b,
+-				const libcamera::ControlId& cid, const libcamera::ControlInfo& cinfo)
+-{
+-	if (cid.isArray())
+-		return nullptr;
+-
+-	auto id = control_to_prop_id(cid.id());
+-	spa_pod_frame f;
+-
+-	spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_PropInfo, SPA_PARAM_PropInfo);
+-	spa_pod_builder_add(&b,
+-			SPA_PROP_INFO_id,   SPA_POD_Id(id),
+-			SPA_PROP_INFO_description, SPA_POD_String(cid.name().c_str()),
+-			0);
+-
+-	if (cinfo.values().empty()) {
+-		switch (cid.type()) {
+-		case ControlTypeBool: {
+-			auto min = cinfo.min().get<bool>();
+-			auto max = cinfo.max().get<bool>();
+-			auto def = !cinfo.def().isNone()
+-				? cinfo.def().get<bool>()
+-				: min;
+-			spa_pod_frame f;
+-
+-			spa_pod_builder_prop(&b, SPA_PROP_INFO_type, 0);
+-			spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
+-			spa_pod_builder_bool(&b, def);
+-			spa_pod_builder_bool(&b, min);
+-			if (max != min)
+-				spa_pod_builder_bool(&b, max);
+-			spa_pod_builder_pop(&b, &f);
+-			break;
+-		}
+-		case ControlTypeFloat: {
+-			auto [ min, max, def ] = control_info_to_range<float>(cinfo);
+-
+-			spa_pod_builder_add(&b,
+-					SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Float(
+-							def, min, max),
+-					0);
+-			break;
+-		}
+-		case ControlTypeInteger32: {
+-			auto [ min, max, def ] = control_info_to_range<int32_t>(cinfo);
+-
+-			spa_pod_builder_add(&b,
+-					SPA_PROP_INFO_type, SPA_POD_CHOICE_RANGE_Int(
+-							def, min, max),
+-					0);
+-			break;
+-		}
+-		default:
+-			return nullptr;
+-		}
+-	}
+-	else {
+-		spa_pod_frame f;
+-
+-		spa_pod_builder_prop(&b, SPA_PROP_INFO_type, 0);
+-		spa_pod_builder_push_choice(&b, &f, SPA_CHOICE_Enum, 0);
+-
+-		if (!control_value_to_pod(b, cinfo.def()))
+-			return nullptr;
+-
+-		for (const auto& cv : cinfo.values()) {
+-			if (!control_value_to_pod(b, cv))
+-				return nullptr;
+-		}
+-
+-		spa_pod_builder_pop(&b, &f);
+-
+-		if (cid.type() == libcamera::ControlTypeInteger32) {
+-			spa_pod_builder_prop(&b, SPA_PROP_INFO_labels, 0);
+-
+-			spa_pod_builder_push_struct(&b, &f);
+-			for (const auto& cv : cinfo.values()) {
+-				auto it = cid.enumerators().find(cv.get<int32_t>());
+-				if (it == cid.enumerators().end())
+-					continue;
+-
+-				spa_pod_builder_int(&b, it->first);
+-				spa_pod_builder_string_len(&b, it->second.data(), it->second.size());
+-			}
+-			spa_pod_builder_pop(&b, &f);
+-		}
+-	}
+-
+-	return reinterpret_cast<spa_pod *>(spa_pod_builder_pop(&b, &f));
+-}
+-
+ int
+ spa_libcamera_enum_controls(struct impl *impl, struct port *port, int seq,
+ 		       uint32_t start, uint32_t offset, uint32_t num,
+diff --git a/spa/plugins/libcamera/meson.build b/spa/plugins/libcamera/meson.build
+index 9f396ab..9d9a157 100644
+--- a/spa/plugins/libcamera/meson.build
++++ b/spa/plugins/libcamera/meson.build
+@@ -11,3 +11,10 @@ libcameralib = shared_library('spa-libcamera',
+   dependencies : [ spa_dep, libcamera_dep, pthread_lib  ],
+   install : true,
+   install_dir : spa_plugindir / 'libcamera')
++
++if get_option('tests').allowed()
++  test('libcamera-controls', executable('test-libcamera-controls',
++    'test-controls.cpp',
++    dependencies : [ spa_dep, libcamera_dep ],
++    cpp_args : [ '-UNDEBUG' ]))
++endif
+diff --git a/spa/plugins/libcamera/test-controls.cpp b/spa/plugins/libcamera/test-controls.cpp
+new file mode 100644
+index 0000000..d17f7ac
+--- /dev/null
++++ b/spa/plugins/libcamera/test-controls.cpp
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: MIT */
++#include <cassert>
++#include <climits>
++#include <iostream>
++#include <cstring>
++
++#include <spa/pod/iter.h>
++
++#include "libcamera-controls.hpp"
++
++using namespace spa_libcamera;
++
++static ControlValue roundtrip(const ControlId &id, const ControlValue &value)
++{
++	alignas(8) uint8_t buffer[4096];
++	spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	assert(control_value_to_pod(builder, value));
++	const spa_pod *pod = spa_pod_builder_deref(&builder, 0);
++	assert(pod);
++	return control_value_from_pod(id, pod, SPA_POD_BODY_CONST(pod));
++}
++
++static void check_wire_and_validation()
++{
++	alignas(8) uint8_t buffer[4096];
++	spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	spa_pod_frame object, array, rectangle;
++	spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
++	spa_pod_builder_prop(&builder, control_to_prop_id(controls::AF_WINDOWS), 0);
++	spa_pod_builder_push_struct(&builder, &array);
++	spa_pod_builder_push_struct(&builder, &rectangle);
++	spa_pod_builder_int(&builder, -32);
++	spa_pod_builder_int(&builder, 75);
++	spa_pod_builder_rectangle(&builder, 800, 400);
++	spa_pod_builder_pop(&builder, &rectangle);
++	spa_pod_builder_pop(&builder, &array);
++	const auto *pod = static_cast<const spa_pod *>(spa_pod_builder_pop(&builder, &object));
++	const auto *prop = spa_pod_find_prop(pod, nullptr, control_to_prop_id(controls::AF_WINDOWS));
++	assert(prop);
++
++	/* Exercise the same property-list adapter as node and per-frame controls. */
++	ControlInfoMap::Map entries;
++	entries.emplace(&controls::AfWindows, ControlInfo(Rectangle(), Rectangle(0, 0, 8000, 6000)));
++	const ControlInfoMap info(std::move(entries), controls::controls);
++	ControlList list(info);
++	assert(control_list_update_from_prop(list, prop, SPA_POD_BODY_CONST(&prop->value)) == 0);
++	assert(list.get(controls::AfWindows)->size() == 1);
++	assert((*list.get(controls::AfWindows))[0] == Rectangle(-32, 75, 800, 400));
++
++	/* A copied header and detached body follow the process_control() API. */
++	alignas(8) uint8_t detached[256] = {};
++	memcpy(detached + sizeof(spa_pod), SPA_POD_BODY_CONST(&prop->value), prop->value.size);
++	spa_pod header = prop->value;
++	assert(control_value_from_pod(controls::AfWindows, &header, detached + sizeof(spa_pod)) ==
++			list.get(controls::AF_WINDOWS));
++
++	/* Never accept partial arrays, wrong scalar/array shape, or extra fields. */
++	for (uint32_t size = 1; size < prop->value.size; size++) {
++		header.size = size;
++		assert(control_value_from_pod(controls::AfWindows, &header,
++				SPA_POD_BODY_CONST(&prop->value)).isNone());
++	}
++	header = prop->value;
++	header.size++;
++	assert(control_value_from_pod(controls::AfWindows, &header,
++			detached + sizeof(spa_pod)).isNone());
++	assert(control_value_from_pod(controls::ScalerCrop, &prop->value,
++			SPA_POD_BODY_CONST(&prop->value)).isNone());
++
++	/* Unsupported camera controls remain unavailable, without mutating the list. */
++	auto unsupported = *prop;
++	unsupported.key = control_to_prop_id(controls::SCALER_CROP);
++	assert(control_list_update_from_prop(list, &unsupported,
++			SPA_POD_BODY_CONST(&prop->value)) == -ENOENT);
++	assert(list.size() == 1);
++	assert((*list.get(controls::AfWindows))[0] == Rectangle(-32, 75, 800, 400));
++
++	/* The public descriptor exposes the same element schema used above. */
++	builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	const auto *details = control_details_to_pod(builder, controls::AfWindows,
++			info.at(&controls::AfWindows));
++	assert(details);
++	uint32_t id, container;
++	const spa_pod *type;
++	assert(spa_pod_parse_object(details, SPA_TYPE_OBJECT_PropInfo, nullptr,
++			SPA_PROP_INFO_id, SPA_POD_Id(&id),
++			SPA_PROP_INFO_container, SPA_POD_Id(&container),
++			SPA_PROP_INFO_type, SPA_POD_Pod(&type)) == 3);
++	assert(id == control_to_prop_id(controls::AF_WINDOWS));
++	assert(container == SPA_TYPE_Struct);
++	assert(control_value_from_pod(controls::ScalerCrop, type,
++			SPA_POD_BODY_CONST(type)).type() == ControlTypeRectangle);
++
++	const std::array<Rectangle, 1> default_windows = { Rectangle(-32, 75, 800, 400) };
++	const ControlValue default_value{Span<const Rectangle>(default_windows)};
++	const ControlInfo array_info(default_value, default_value, default_value);
++	builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
++	details = control_details_to_pod(builder, controls::AfWindows, array_info);
++	assert(details);
++	assert(spa_pod_parse_object(details, SPA_TYPE_OBJECT_PropInfo, nullptr,
++			SPA_PROP_INFO_type, SPA_POD_Pod(&type)) == 1);
++	assert(control_value_from_pod(controls::ScalerCrop, type,
++			SPA_POD_BODY_CONST(type)).get<Rectangle>() == default_windows[0]);
++
++	/* Short output buffers report failure instead of yielding incomplete pods. */
++	builder = SPA_POD_BUILDER_INIT(buffer, 24);
++	assert(!control_value_to_pod(builder, Rectangle(0, 0, 800, 400)));
++}
++
++int main()
++{
++	assert(roundtrip(controls::AeEnable, true).get<bool>());
++	assert(roundtrip(controls::AfMode, int32_t(controls::AfModeAuto)).get<int32_t>() ==
++			controls::AfModeAuto);
++	assert(roundtrip(controls::Brightness, 0.375f).get<float>() == 0.375f);
++
++	const Rectangle rectangle(-23, 47, 800, 400);
++	std::cerr << "Checking native rectangle transport\n";
++	assert(roundtrip(controls::ScalerCrop, rectangle).get<Rectangle>() == rectangle);
++
++	const std::array<Rectangle, 2> windows = {
++		Rectangle(-23, 47, 800, 400), Rectangle(1200, 900, 32, 18)
++	};
++	const ControlValue value{Span<const Rectangle>(windows)};
++	const auto result = roundtrip(controls::AfWindows, value);
++	assert(result == value);
++	const ControlValue empty{Span<const Rectangle>()};
++	assert(roundtrip(controls::AfWindows, empty) == empty);
++	assert(roundtrip(controls::ScalerCrop, Rectangle(INT_MIN, INT_MAX, UINT_MAX, 0)) ==
++			ControlValue(Rectangle(INT_MIN, INT_MAX, UINT_MAX, 0)));
++	check_wire_and_validation();
++	std::cout << "libcamera control transport checks passed\n";
++	return 0;
++}

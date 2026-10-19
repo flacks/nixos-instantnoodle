@@ -1,0 +1,155 @@
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -42,6 +42,7 @@
+     gboolean disposing;
+     GList *operations;
+     GList *source_queries;
++    CadMediaPolicy *media;
+ 
+     int card_id;
+     int sink_id;
+@@ -265,9 +266,11 @@
+     if (self->source_id < 0 || self->source_id != info->index)
+         return;
+ 
+-    op = pa_context_set_default_source(ctx, info->name, NULL, NULL);
+-    if (op)
+-        pa_operation_unref(op);
++    if (!self->media) {
++        op = pa_context_set_default_source(ctx, info->name, NULL, NULL);
++        if (op)
++            pa_operation_unref(op);
++    }
+ 
+     {
+         if (info->mute)
+@@ -447,15 +450,18 @@
+     if (self->sink_id < 0 || self->sink_id != info->index)
+         return;
+ 
+-    op = pa_context_set_default_sink(ctx, info->name, NULL, NULL);
+-    if (op)
+-        pa_operation_unref(op);
++    if (!self->media) {
++        op = pa_context_set_default_sink(ctx, info->name, NULL, NULL);
++        if (op)
++            pa_operation_unref(op);
++    }
+ 
+     if (self->has_voice_profile && info->active_port) {
+         self->speaker_state = g_strcmp0(info->active_port->name, self->speaker_port) == 0
+             ? CALL_AUDIO_SPEAKER_ON : CALL_AUDIO_SPEAKER_OFF;
+         if (!cad_manager_owns_route())
+             g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
++        cad_manager_native_changed();
+         return;
+     }
+ 
+@@ -622,6 +628,7 @@
+     // We were able determine the current mode, set the corresponding D-Bus property
+     if (self->audio_mode != CALL_AUDIO_MODE_UNKNOWN)
+         g_object_set(self->manager, "audio-mode", self->audio_mode, NULL);
++    cad_manager_native_changed();
+ 
+     g_debug("CARD:   %s voice profile", self->has_voice_profile ? "has" : "doesn't have");
+ 
+@@ -695,7 +702,11 @@
+     pa_operation *op = NULL;
+ 
+     switch (type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) {
++    case PA_SUBSCRIPTION_EVENT_SERVER:
++        cad_media_policy_refresh(self->media);
++        break;
+     case PA_SUBSCRIPTION_EVENT_SINK:
++        cad_media_policy_refresh(self->media);
+         if (kind == PA_SUBSCRIPTION_EVENT_REMOVE)
+             cad_manager_endpoint_removed(FALSE, idx);
+         if (idx == self->sink_id && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+@@ -740,6 +751,9 @@
+                 self->init_id = g_idle_add(init_pulseaudio_objects, self);
+         } else if (idx == self->card_id && kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+             g_debug("card %u changed", idx);
++            op = pa_context_get_card_info_by_index(ctx, idx, init_card_info, self);
++            if (op)
++                pa_operation_unref(op);
+             if (self->sink_id != -1) {
+                 op = pa_context_get_sink_info_by_index(ctx, self->sink_id,
+                                                        change_sink_info, self);
+@@ -782,10 +796,13 @@
+         pulseaudio_schedule_reconnect(self);
+         break;
+     case PA_CONTEXT_READY:
++        if (g_getenv("CALLAUDIO_ROUTE_EXECUTOR"))
++            self->media = cad_media_policy_new(ctx);
+         cad_manager_headsets_changed();
+         pa_context_set_subscribe_callback(ctx, changed_cb, self);
+         pa_context_subscribe(ctx,
+-                             PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_CARD,
++                             PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE |
++                             PA_SUBSCRIPTION_MASK_CARD | PA_SUBSCRIPTION_MASK_SERVER,
+                              NULL, self);
+         if (!self->init_id)
+             self->init_id = g_idle_add(init_pulseaudio_objects, self);
+@@ -797,6 +814,7 @@
+ 
+ static void pulseaudio_cleanup(CadPulse *self)
+ {
++    g_clear_object(&self->media);
+     g_clear_handle_id(&self->init_id, g_source_remove);
+     while (self->source_queries)
+         source_query_free(self->source_queries->data);
+@@ -1372,6 +1390,8 @@
+         pa_context_get_state(operation->pulse->ctx) != PA_CONTEXT_READY)
+         goto error;
+     operation->value = mode;
++    if (mode == CALL_AUDIO_MODE_CALL)
++        cad_media_policy_begin(operation->pulse->media);
+ 
+     if (mode != CALL_AUDIO_MODE_CALL) {
+         /*
+@@ -1591,3 +1611,13 @@
+     pa_context *context = cad_pulse_get_default()->ctx;
+     return context && pa_context_get_state(context) == PA_CONTEXT_READY ? context : NULL;
+ }
++
++CadMediaPolicy *cad_pulse_get_media_policy(void)
++{
++    return cad_pulse_get_default()->media;
++}
++
++guint32 cad_pulse_get_sink_id(void)
++{
++    return cad_pulse_get_default()->sink_id;
++}
+diff --git a/src/cad-pulse.h b/src/cad-pulse.h
+--- a/src/cad-pulse.h
++++ b/src/cad-pulse.h
+@@ -9,6 +9,7 @@
+ 
+ #include "libcallaudio.h"
+ #include "cad-operation.h"
++#include "media-policy.h"
+ #include <pulse/pulseaudio.h>
+ 
+ #include <glib-object.h>
+@@ -26,6 +27,8 @@
+ void cad_pulse_mute_mic(gboolean mute, CadOperation *op);
+ 
+ pa_context *cad_pulse_get_context(void);
++CadMediaPolicy *cad_pulse_get_media_policy(void);
++guint32 cad_pulse_get_sink_id(void);
+ guint32 cad_pulse_get_source_id(void);
+ gboolean cad_pulse_is_idle(void);
+ CallAudioMode cad_pulse_get_audio_mode(void);
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -29,6 +29,7 @@
+         'call-watch.c', 'call-watch.h',
+         'route-owner.c', 'route-owner.h',
+         'headset.c', 'headset.h',
++        'media-policy.c', 'media-policy.h',
+     ],
+     dependencies : cad_deps,
+     include_directories : include_directories('..', '../libcallaudio'),

@@ -1,0 +1,53 @@
+From ae81c9f0ce5793e06906ec5359d5cc5eec6c395a Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 7 Oct 2026 01:52:55 -0400
+Subject: [PATCH] scsi: ufs: core: Lock device commands before quiescing queues
+
+Device-management requests hold clk_scaling_lock for reading while waiting
+for blk_execute_rq() to finish. Pausing their queues before acquiring the
+write side can leave a query waiting for dispatch and clock scaling
+waiting for that query to release the lock.
+
+On an SM8250 OnePlus 8, a UFS exception query and the devfreq worker remain
+blocked in that cycle during a Nix closure import. Filesystem journals,
+loop-backed encrypted root writes and reads then stop making progress.
+
+Acquire the existing serialization locks before quiescing the tagset in
+both command-pause paths. Retain the pending-command drain and all success
+and error cleanup. This does not permit clock changes with traffic active.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ drivers/ufs/core/ufshcd.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index d6444b3..0441f76 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -1380,8 +1380,9 @@ int ufshcd_pause_command_processing(struct ufs_hba *hba, u64 timeout_us)
+ 	int ret = 0;
+ 
+ 	mutex_lock(&hba->host->scan_mutex);
+-	blk_mq_quiesce_tagset(&hba->host->tag_set);
++	/* Device queries must finish before their request queue is paused. */
+ 	down_write(&hba->clk_scaling_lock);
++	blk_mq_quiesce_tagset(&hba->host->tag_set);
+ 
+ 	if (ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
+ 		ret = -EBUSY;
+@@ -1476,9 +1477,10 @@ static int ufshcd_clock_scaling_prepare(struct ufs_hba *hba, u64 timeout_us)
+ 	 * clock scaling is in progress
+ 	 */
+ 	mutex_lock(&hba->host->scan_mutex);
+-	blk_mq_quiesce_tagset(&hba->host->tag_set);
+ 	mutex_lock(&hba->wb_mutex);
++	/* Device queries must finish before their request queue is paused. */
+ 	down_write(&hba->clk_scaling_lock);
++	blk_mq_quiesce_tagset(&hba->host->tag_set);
+ 
+ 	if (!hba->clk_scaling.is_allowed ||
+ 	    ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
+-- 
+2.55.0
+

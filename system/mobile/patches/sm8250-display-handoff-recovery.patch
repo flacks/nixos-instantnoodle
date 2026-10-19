@@ -1,0 +1,78 @@
+From: OnePlus 8 enablement development
+Subject: drm/msm: recover an undrained inherited command frame
+
+Stopping autorefresh prevents future frames but does not finish an active
+firmware transfer. Wait for its write pointer to leave the active frame,
+using the same predicate as dpu_hw_intf_disable_autorefresh(). If the frame
+is still active after 20 ms, reset MDSS before native MMU/display setup and
+check that the inherited state cleared. Keep the existing idle and cold
+boot paths unchanged. The caller holds the DPU runtime PM vote.
+
+Applies after the Mobile NixOS command-mode handoff patch. Qualified first
+on OnePlus 8/SM8250; this is not a generic firmware-handoff implementation.
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -62,6 +62,8 @@
+ module_param(dpu_use_virtual_planes, bool, 0);
+ 
+ #define HANDOFF_INTF_TEAR_SYNC_CONFIG_VSYNC 0x288
++#define HANDOFF_INTF_TEAR_SYNC_CONFIG_INIT_VAL 0x294
++#define HANDOFF_INTF_TEAR_SYNC_CONFIG_START_POS 0x2a0
+ #define HANDOFF_INTF_TEAR_LINE_COUNT	0x2b0
+ #define HANDOFF_INTF_AUTOREFRESH_CONFIG	0x2b4
+ 
+@@ -129,7 +131,8 @@
+ 	for (i = 0; i < cat->intf_count; i++) {
+ 		const struct dpu_intf_cfg *intf = &cat->intf[i];
+ 		void __iomem *base;
+-		u32 autorefresh, vsync;
++		u32 autorefresh, vsync, vdisplay, line;
++		int ret;
+ 
+ 		if (intf->type != INTF_DSI ||
+ 		    intf->len < HANDOFF_INTF_AUTOREFRESH_CONFIG ||
+@@ -149,6 +152,42 @@
+ 		writel_relaxed(autorefresh & ~BIT(31),
+ 			       base + HANDOFF_INTF_AUTOREFRESH_CONFIG);
+ 		wmb(); /* Quiesce inherited transfers before native KMS setup. */
++		/*
++		 * Like dpu_hw_intf_disable_autorefresh(), wait for the inherited
++		 * write pointer to leave the active frame. Both the firmware and
++		 * native encoder use vdisplay for TE init/start on this panel.
++		 * Reject an unknown layout instead of resetting on a guess.
++		 */
++		vdisplay = readl_relaxed(base + HANDOFF_INTF_TEAR_SYNC_CONFIG_INIT_VAL) & 0xffff;
++		if (!vdisplay ||
++		    vdisplay != (readl_relaxed(base + HANDOFF_INTF_TEAR_SYNC_CONFIG_START_POS) & 0xffff))
++			return -EINVAL;
++
++		ret = readl_poll_timeout_atomic(base + HANDOFF_INTF_TEAR_LINE_COUNT,
++						line, !(line & 0xffff) ||
++						(line & 0xffff) >= vdisplay,
++						10, 20000);
++		dev_info(&dpu_kms->pdev->dev,
++			 "DPU_HANDOFF_RECOVERY: drain INTF%u line=%#x height=%u ret=%d\n",
++			 intf->id, line, vdisplay, ret);
++		if (ret) {
++			/*
++			 * Disabling autorefresh only stops future frames. An
++			 * undrained inherited transfer needs the existing parent
++			 * reset before native MMU and display resources take over.
++			 * This path is reached with the DPU runtime PM vote held.
++			 */
++			ret = msm_mdss_reset(dpu_kms->dev->dev->parent);
++			line = readl_relaxed(base + HANDOFF_INTF_TEAR_LINE_COUNT);
++			autorefresh = readl_relaxed(base + HANDOFF_INTF_AUTOREFRESH_CONFIG);
++			if (!ret && ((line & 0xffff) || (autorefresh & BIT(31))))
++				ret = -EIO;
++			dev_info(&dpu_kms->pdev->dev,
++				 "DPU_HANDOFF_RECOVERY: reset INTF%u line=%#x ar=%#x ret=%d\n",
++				 intf->id, line, autorefresh, ret);
++			return ret;
++		}
++
+ 		dev_info(&dpu_kms->pdev->dev,
+ 			 "DPU_HANDOFF: quiesced inherited INTF%u autorefresh\n",
+ 			 intf->id);

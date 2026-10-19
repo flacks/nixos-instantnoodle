@@ -1,0 +1,606 @@
+From 209828c0584f2d1b153d2e6320fcc8cf5c8ac335 Mon Sep 17 00:00:00 2001
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 30 Sep 2026 18:20:38 -0400
+Subject: [PATCH] ipa: soft: expose automatic and bounded manual exposure
+ controls
+
+Advertise exposure compensation and independent shutter/gain modes. Snapshot request policy per frame, ignore manual values while their mode is automatic, and retain the latest exposure when changing to manual. Keep the existing zero-EV histogram policy and shift its luminance input for compensation.
+
+Refresh control limits from the configured sensor mode and return them to the simple pipeline. Test EV direction, delayed requests, native-unit conversion, sensor bounds, mixed modes and invalid floating-point inputs.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+ .../internal/software_isp/software_isp.h      |   2 +-
+ include/libcamera/ipa/soft.mojom              |   2 +-
+ src/ipa/simple/algorithms/agc.cpp             | 120 ++++++++++++++-
+ src/ipa/simple/algorithms/agc.h               |   6 +
+ src/ipa/simple/ipa_context.h                  |  13 ++
+ src/ipa/simple/soft_simple.cpp                |  63 ++++----
+ src/libcamera/pipeline/simple/simple.cpp      |   3 +-
+ src/libcamera/software_isp/software_isp.cpp   |   4 +-
+ test/ipa/meson.build                          |   7 +
+ test/ipa/simple-exposure.cpp                  | 141 ++++++++++++++++++
+ 10 files changed, 320 insertions(+), 41 deletions(-)
+ create mode 100644 test/ipa/simple-exposure.cpp
+
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 13797d9b..d646214b 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -65,7 +65,7 @@ public:
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+ 		      const std::vector<std::reference_wrapper<StreamConfiguration>> &outputCfgs,
+-		      const ipa::soft::IPAConfigInfo &configInfo);
++		      const ipa::soft::IPAConfigInfo &configInfo, ControlInfoMap *ipaControls);
+ 
+ 	int exportBuffers(const Stream *stream, unsigned int count,
+ 			  std::vector<std::unique_ptr<FrameBuffer>> *buffers);
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index e70ce627..e4ccb913 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -25,7 +25,7 @@ interface IPASoftInterface {
+ 	start() => (int32 ret);
+ 	stop();
+ 	configure(IPAConfigInfo configInfo)
+-		=> (int32 ret);
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+ 
+ 	[async] queueRequest(uint32 frame, libcamera.ControlList sensorControls);
+ 	[async] computeParams(uint32 frame);
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 242fe0ec..68375eb9 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "agc.h"
+ 
++#include <cmath>
+ #include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -41,6 +42,80 @@ Agc::Agc()
+ {
+ }
+ 
++void Agc::updateControlInfo(IPAContext &context)
++{
++	const auto &config = context.configuration.agc;
++	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&controls::ExposureTimeMode] =
++		ControlInfo(controls::ExposureTimeModeValues, controls::ExposureTimeModeAuto);
++	context.ctrlMap[&controls::AnalogueGainMode] =
++		ControlInfo(controls::AnalogueGainModeValues, controls::AnalogueGainModeAuto);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-2.0f, 2.0f, 0.0f);
++	context.ctrlMap[&controls::ExposureTime] = ControlInfo(
++		std::max(1, int32_t(config.lineDuration.get<std::micro>() * config.exposureMin)),
++		int32_t(config.lineDuration.get<std::micro>() * config.exposureMax));
++	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(
++		float(config.againMin), float(config.againMax));
++}
++
++int Agc::init(IPAContext &context, [[maybe_unused]] const YamlObject &tuningData)
++{
++	updateControlInfo(context);
++	return 0;
++}
++
++int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	auto &state = context.activeState.agc;
++	state.exposureAutomatic = true;
++	state.gainAutomatic = true;
++	state.exposureValue = 0.0f;
++	state.manualExposure = 0;
++	state.manualGain = 0.0;
++	updateControlInfo(context);
++	return 0;
++}
++
++void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		       IPAFrameContext &frameContext, const ControlList &controls)
++{
++	auto &state = context.activeState.agc;
++	const auto &config = context.configuration.agc;
++	bool exposureAutomatic = state.exposureAutomatic;
++	bool gainAutomatic = state.gainAutomatic;
++	if (const auto enable = controls.get(controls::AeEnable))
++		exposureAutomatic = gainAutomatic = *enable;
++	if (const auto mode = controls.get(controls::ExposureTimeMode)) {
++		if (*mode == controls::ExposureTimeModeAuto || *mode == controls::ExposureTimeModeManual)
++			exposureAutomatic = *mode == controls::ExposureTimeModeAuto;
++	}
++	if (const auto mode = controls.get(controls::AnalogueGainMode)) {
++		if (*mode == controls::AnalogueGainModeAuto || *mode == controls::AnalogueGainModeManual)
++			gainAutomatic = *mode == controls::AnalogueGainModeAuto;
++	}
++
++	if (state.exposureAutomatic && !exposureAutomatic)
++		state.manualExposure = state.valid ? state.exposure : 0;
++	if (state.gainAutomatic && !gainAutomatic)
++		state.manualGain = state.valid ? state.again : 0.0;
++	state.exposureAutomatic = exposureAutomatic;
++	state.gainAutomatic = gainAutomatic;
++
++	if (const auto ev = controls.get(controls::ExposureValue); ev && std::isfinite(*ev))
++		state.exposureValue = std::clamp(*ev, -2.0f, 2.0f);
++	if (const auto time = controls.get(controls::ExposureTime); time && !exposureAutomatic) {
++		const double lines = std::round(*time / config.lineDuration.get<std::micro>());
++		state.manualExposure = std::clamp(lines, double(config.exposureMin),
++						  double(config.exposureMax));
++	}
++	if (const auto gain = controls.get(controls::AnalogueGain);
++	    gain && !gainAutomatic && std::isfinite(*gain))
++		state.manualGain = std::clamp(double(*gain), config.againMin, config.againMax);
++
++	frameContext.agc = { exposureAutomatic, gainAutomatic, state.exposureValue,
++			     state.manualExposure, state.manualGain };
++}
++
+ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
+ {
+ 	/*
+@@ -57,13 +132,14 @@ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	const double oldGain = context.activeState.agc.again;
+ 
+ 	if (exposureMSV < kExposureOptimal - kExposureSatisfactory) {
+-		if (exposure < context.configuration.agc.exposureMax) {
++		if (frameContext.agc.exposureAutomatic &&
++		    (exposure < context.configuration.agc.exposureMax || !frameContext.agc.gainAutomatic)) {
+ 			int32_t next = exposure * kExpNumeratorUp / kExpDenominator;
+ 			if (next - exposure < 1)
+ 				exposure += 1;
+ 			else
+ 				exposure = next;
+-		} else {
++		} else if (frameContext.agc.gainAutomatic) {
+ 			double next = again * kExpNumeratorUp / kExpDenominator;
+ 			if (next - again < context.configuration.agc.againMinStep)
+ 				again += context.configuration.agc.againMinStep;
+@@ -73,13 +149,14 @@ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	}
+ 
+ 	if (exposureMSV > kExposureOptimal + kExposureSatisfactory) {
+-		if (again > context.configuration.agc.again10) {
++		if (frameContext.agc.gainAutomatic &&
++		    (again > context.configuration.agc.again10 || !frameContext.agc.exposureAutomatic)) {
+ 			double next = again * kExpNumeratorDown / kExpDenominator;
+ 			if (again - next < context.configuration.agc.againMinStep)
+ 				again -= context.configuration.agc.againMinStep;
+ 			else
+ 				again = next;
+-		} else {
++		} else if (frameContext.agc.exposureAutomatic) {
+ 			int32_t next = exposure * kExpNumeratorDown / kExpDenominator;
+ 			if (exposure - next < 1)
+ 				exposure -= 1;
+@@ -112,6 +189,14 @@ void Agc::process(IPAContext &context,
+ 		context.configuration.agc.lineDuration * frameContext.sensor.exposure;
+ 	metadata.set(controls::ExposureTime, exposureTime.get<std::micro>());
+ 	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
++	metadata.set(controls::AeEnable, frameContext.agc.exposureAutomatic && frameContext.agc.gainAutomatic);
++	metadata.set(controls::ExposureTimeMode, frameContext.agc.exposureAutomatic
++							 ? controls::ExposureTimeModeAuto
++							 : controls::ExposureTimeModeManual);
++	metadata.set(controls::AnalogueGainMode, frameContext.agc.gainAutomatic
++							 ? controls::AnalogueGainModeAuto
++							 : controls::AnalogueGainModeManual);
++	metadata.set(controls::ExposureValue, frameContext.agc.exposureValue);
+ 
+ 	if (!context.activeState.agc.valid) {
+ 		/*
+@@ -124,13 +209,30 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
++	if (!frameContext.agc.exposureAutomatic)
++		frameContext.sensor.exposure = frameContext.agc.manualExposure
++						       ? frameContext.agc.manualExposure
++						       : frameContext.sensor.exposure;
++	if (!frameContext.agc.gainAutomatic)
++		frameContext.sensor.gain = frameContext.agc.manualGain
++						   ? frameContext.agc.manualGain
++						   : frameContext.sensor.gain;
++	if (!frameContext.agc.exposureAutomatic && !frameContext.agc.gainAutomatic) {
++		context.activeState.agc.exposure = frameContext.sensor.exposure;
++		context.activeState.agc.again = frameContext.sensor.gain;
++		context.activeState.agc.stableSamples = std::min(context.activeState.agc.stableSamples + 1, 100U);
++		return;
++	}
++
+ 	if (!stats->valid) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+ 		 * there were valid stats.
+ 		 */
+-		frameContext.sensor.exposure = context.activeState.agc.exposure;
+-		frameContext.sensor.gain = context.activeState.agc.again;
++		if (frameContext.agc.exposureAutomatic)
++			frameContext.sensor.exposure = context.activeState.agc.exposure;
++		if (frameContext.agc.gainAutomatic)
++			frameContext.sensor.gain = context.activeState.agc.again;
+ 		return;
+ 	}
+ 
+@@ -157,7 +259,11 @@ void Agc::process(IPAContext &context,
+ 	}
+ 
+ 	for (unsigned int i = 0; i < histogramSize; i++) {
+-		unsigned int idx = (i - (i / yHistValsPerBinMod)) / yHistValsPerBin;
++		/* Evaluate luminance against the EV-adjusted target. Zero EV retains
++		 * the existing histogram mapping exactly. */
++		unsigned int scaled = std::min<unsigned int>(
++			i * std::exp2(-frameContext.agc.exposureValue), histogramSize - 1);
++		unsigned int idx = (scaled - (scaled / yHistValsPerBinMod)) / yHistValsPerBin;
+ 		exposureBins[idx] += histogram[blackLevelHistIdx + i];
+ 	}
+ 
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index c72f1581..0f7ddf4a 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,12 +19,18 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const YamlObject &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext, const ControlList &controls) override;
++
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
+ 
+ private:
++	void updateControlInfo(IPAContext &context);
+ 	bool updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			    double exposureMSV);
+ };
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 86ffcb6d..aa0992a4 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -47,6 +47,11 @@ struct IPAActiveState {
+ 		double again;
+ 		unsigned int stableSamples;
+ 		bool valid;
++		bool exposureAutomatic;
++		bool gainAutomatic;
++		float exposureValue;
++		int32_t manualExposure;
++		double manualGain;
+ 	} agc;
+ 
+ 	struct {
+@@ -81,6 +86,14 @@ struct IPAActiveState {
+ };
+ 
+ struct IPAFrameContext : public FrameContext {
++	struct {
++		bool exposureAutomatic;
++		bool gainAutomatic;
++		float exposureValue;
++		int32_t manualExposure;
++		double manualGain;
++	} agc;
++
+ 	Matrix<float, 3, 3> ccm;
+ 	SwIspFocusRegion focus;
+ 
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 7c05983a..75f3746a 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -58,7 +58,7 @@ public:
+ 		 const ControlInfoMap &sensorControls,
+ 		 ControlInfoMap *ipaControls,
+ 		 bool *ccmEnabled) override;
+-	int configure(const IPAConfigInfo &configInfo) override;
++	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls) override;
+ 
+ 	int start() override;
+ 	void stop() override;
+@@ -72,7 +72,7 @@ protected:
+ 	std::string logPrefix() const override;
+ 
+ private:
+-	void updateExposure(double exposureMSV);
++	int configureSensorControls(const ControlInfoMap &sensorControls);
+ 
+ 	DebayerParams *params_;
+ 	SwIspStats *stats_;
+@@ -109,6 +109,10 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 
+ 	context_.sensorInfo = sensorInfo;
+ 
++	int sensorRet = configureSensorControls(sensorControls);
++	if (sensorRet)
++		return sensorRet;
++
+ 	/* Load the tuning data file */
+ 	File file(settings.configurationFile);
+ 	if (!file.open(File::OpenModeFlag::ReadOnly)) {
+@@ -181,38 +185,18 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
+ 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
+ 
+-	/*
+-	 * Check if the sensor driver supports the controls required by the
+-	 * Soft IPA.
+-	 * Don't save the min and max control values yet, as e.g. the limits
+-	 * for V4L2_CID_EXPOSURE depend on the configured sensor resolution.
+-	 */
+-	if (sensorControls.find(V4L2_CID_EXPOSURE) == sensorControls.end()) {
+-		LOG(IPASoft, Error) << "Don't have exposure control";
+-		return -EINVAL;
+-	}
+-
+-	if (sensorControls.find(V4L2_CID_ANALOGUE_GAIN) == sensorControls.end()) {
+-		LOG(IPASoft, Error) << "Don't have gain control";
+-		return -EINVAL;
+-	}
+-
+ 	return 0;
+ }
+ 
+-int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
++int IPASoftSimple::configureSensorControls(const ControlInfoMap &sensorControls)
+ {
+-	context_.sensorInfo = configInfo.sensorInfo;
+-	sensorInfoMap_ = configInfo.sensorControls;
+-	lensInfoMap_ = configInfo.lensControls;
+-
+-	const ControlInfo &exposureInfo = sensorInfoMap_.find(V4L2_CID_EXPOSURE)->second;
+-	const ControlInfo &gainInfo = sensorInfoMap_.find(V4L2_CID_ANALOGUE_GAIN)->second;
++	if (!sensorControls.count(V4L2_CID_EXPOSURE) ||
++	    !sensorControls.count(V4L2_CID_ANALOGUE_GAIN) ||
++	    !context_.sensorInfo.pixelRate || !context_.sensorInfo.minLineLength)
++		return -EINVAL;
+ 
+-	/* Clear the IPA context before the streaming session. */
+-	context_.configuration = {};
+-	context_.activeState = {};
+-	context_.frameContexts.clear();
++	const ControlInfo &exposureInfo = sensorControls.find(V4L2_CID_EXPOSURE)->second;
++	const ControlInfo &gainInfo = sensorControls.find(V4L2_CID_ANALOGUE_GAIN)->second;
+ 
+ 	context_.configuration.agc.lineDuration =
+ 		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
+@@ -252,12 +236,33 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 		context_.configuration.agc.againMinStep = 1.0;
+ 	}
+ 
++	return 0;
++}
++
++int IPASoftSimple::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
++{
++	context_.sensorInfo = configInfo.sensorInfo;
++	sensorInfoMap_ = configInfo.sensorControls;
++	lensInfoMap_ = configInfo.lensControls;
++
++	/* Clear the IPA context before the streaming session. */
++	context_.configuration = {};
++	context_.activeState = {};
++	context_.frameContexts.clear();
++
++	int sensorRet = configureSensorControls(sensorInfoMap_);
++	if (sensorRet)
++		return sensorRet;
++
+ 	for (auto const &algo : algorithms()) {
+ 		int ret = algo->configure(context_, configInfo);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
++	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
++
+ 	LOG(IPASoft, Info)
+ 		<< "Exposure " << context_.configuration.agc.exposureMin << "-"
+ 		<< context_.configuration.agc.exposureMax
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 516e0be8..573b31ef 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1658,7 +1658,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		CameraLens *focusLens = data->sensor_->focusLens();
+ 		if (focusLens)
+ 			configInfo.lensControls = focusLens->controls();
+-		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
++		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo,
++					       &data->controlInfo_);
+ 	}
+ }
+ 
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 29a3a1ce..fb6361fb 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -265,11 +265,11 @@ SoftwareIsp::strideAndFrameSize(const PixelFormat &outputFormat, const Size &siz
+  */
+ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ 			   const std::vector<std::reference_wrapper<StreamConfiguration>> &outputCfgs,
+-			   const ipa::soft::IPAConfigInfo &configInfo)
++			   const ipa::soft::IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
+ {
+ 	ASSERT(ipa_ && debayer_);
+ 
+-	int ret = ipa_->configure(configInfo);
++	int ret = ipa_->configure(configInfo, ipaControls);
+ 	if (ret < 0)
+ 		return ret;
+ 
+diff --git a/test/ipa/meson.build b/test/ipa/meson.build
+index e96d9913..73d6d944 100644
+--- a/test/ipa/meson.build
++++ b/test/ipa/meson.build
+@@ -3,6 +3,13 @@
+ subdir('libipa')
+ 
+ if softisp_enabled
++    exe = executable('simple-exposure',
++                     ['simple-exposure.cpp', '../../src/ipa/simple/algorithms/agc.cpp'],
++                     dependencies : [libcamera_private, libipa_dep],
++                     link_with : [test_libraries],
++                     include_directories : [test_includes_internal, '../../src/ipa',
++                                            '../../src/ipa/simple'])
++    test('simple-exposure', exe, suite : 'ipa')
+     exe = executable('simple-lsc',
+                      ['simple-lsc.cpp', '../../src/ipa/simple/algorithms/lsc.cpp'],
+                      dependencies : [libcamera_private, libipa_dep],
+diff --git a/test/ipa/simple-exposure.cpp b/test/ipa/simple-exposure.cpp
+new file mode 100644
+index 00000000..75a180a7
+--- /dev/null
++++ b/test/ipa/simple-exposure.cpp
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Exposure requests, sensor bounds and delayed metadata. */
++
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <unistd.h>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/memfd.h>
++
++#include <libcamera/control_ids.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "simple/algorithms/agc.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::soft;
++
++#define CHECK(condition)                                                  \
++	if (!(condition)) {                                               \
++		std::cerr << __LINE__ << ": " << #condition << std::endl; \
++		return TestFail;                                          \
++	}
++
++class SimpleExposureTest : public Test
++{
++protected:
++	int run() override
++	{
++		UniqueFD fd = MemFd::create("exposure-test", 3);
++		CHECK(fd.isValid());
++		CHECK(write(fd.get(), "{}\n", 3) == 3);
++		File file("/proc/self/fd/" + std::to_string(fd.get()));
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		auto tuning = YamlParser::parse(file);
++		CHECK(tuning);
++		IPAContext context(16);
++		context.activeState = {};
++		auto &config = context.configuration.agc;
++		config.lineDuration = std::chrono::microseconds(10);
++		config.exposureMin = 1;
++		config.exposureMax = 1000;
++		config.againMin = 1.0;
++		config.againMax = 8.0;
++		config.again10 = 1.0;
++		config.againMinStep = 0.1;
++		algorithms::Agc agc;
++		CHECK(agc.init(context, *tuning) == 0);
++		CHECK(context.ctrlMap.count(&controls::ExposureValue));
++		CHECK(context.ctrlMap.count(&controls::ExposureTime));
++		CHECK(context.ctrlMap.count(&controls::AnalogueGain));
++		CHECK(agc.configure(context, IPAConfigInfo{}) == 0);
++		SwIspStats stats{};
++		stats.valid = true;
++		stats.yHistogram[25] = 1000;
++		ControlList request(controls::controls);
++		ControlList metadata(controls::controls);
++		IPAFrameContext frame{};
++		frame.sensor = { 100, 2.0 };
++		request.set(controls::ExposureValue, 1.0f);
++		agc.queueRequest(context, 1, frame, request);
++		agc.process(context, 1, frame, &stats, metadata);
++		CHECK(frame.sensor.exposure > 100);
++		CHECK(metadata.get(controls::ExposureValue) == 1.0f);
++		CHECK(metadata.get(controls::ExposureTime) == 1000);
++
++		/* Later requests must not rewrite an older frame's policy. */
++		request.set(controls::AeEnable, false);
++		request.set(controls::ExposureTime, 2000);
++		request.set(controls::AnalogueGain, 3.0f);
++		IPAFrameContext manual{};
++		agc.queueRequest(context, 2, manual, request);
++		request.set(controls::AeEnable, true);
++		IPAFrameContext later{};
++		agc.queueRequest(context, 3, later, request);
++		manual.sensor = { 100, 2.0 };
++		agc.process(context, 2, manual, &stats, metadata);
++		CHECK(manual.sensor.exposure == 200);
++		CHECK(manual.sensor.gain == 3.0);
++		CHECK(metadata.get(controls::AeEnable) == false);
++		CHECK(metadata.get(controls::ExposureTimeMode) == controls::ExposureTimeModeManual);
++		CHECK(metadata.get(controls::AnalogueGainMode) == controls::AnalogueGainModeManual);
++
++		request.set(controls::AeEnable, false);
++		request.set(controls::ExposureTime, 1000000);
++		request.set(controls::AnalogueGain, 100.0f);
++		agc.queueRequest(context, 4, manual, request);
++		manual.sensor = { 100, 2.0 };
++		stats.valid = false;
++		agc.process(context, 4, manual, &stats, metadata);
++		CHECK(manual.sensor.exposure == 1000);
++		CHECK(manual.sensor.gain == 8.0);
++
++		/* Returning to Auto resumes regulation; auto-mode values are ignored. */
++		request.set(controls::AeEnable, true);
++		request.set(controls::ExposureValue, -1.0f);
++		agc.queueRequest(context, 5, frame, request);
++		frame.sensor = { 100, 2.0 };
++		stats.valid = true;
++		agc.process(context, 5, frame, &stats, metadata);
++		CHECK(frame.sensor.gain < 2.0);
++		CHECK(metadata.get(controls::AeEnable) == true);
++
++		/* A specific mode overrides AeEnable in the same request. */
++		request.set(controls::AeEnable, false);
++		request.set(controls::ExposureTimeMode, controls::ExposureTimeModeAuto);
++		request.set(controls::AnalogueGain, 3.0f);
++		request.set(controls::ExposureValue, 1.0f);
++		agc.queueRequest(context, 6, frame, request);
++		frame.sensor = { 100, 2.0 };
++		agc.process(context, 6, frame, &stats, metadata);
++		CHECK(frame.sensor.exposure > 100);
++		CHECK(frame.sensor.gain == 3.0);
++		CHECK(metadata.get(controls::ExposureTimeMode) == controls::ExposureTimeModeAuto);
++		CHECK(metadata.get(controls::AnalogueGainMode) == controls::AnalogueGainModeManual);
++
++		request.set(controls::AeEnable, true);
++		request.set(controls::ExposureValue, -1.0f);
++		agc.queueRequest(context, 7, frame, request);
++
++		/* Invalid floating-point input must not poison subsequent requests. */
++		request.set(controls::ExposureValue, std::numeric_limits<float>::quiet_NaN());
++		agc.queueRequest(context, 8, frame, request);
++		frame.sensor = { 100, 2.0 };
++		agc.process(context, 8, frame, &stats, metadata);
++		CHECK(metadata.get(controls::ExposureValue) == -1.0f);
++		CHECK(std::isfinite(frame.sensor.gain));
++		/* Limits use the same integer microsecond representation as metadata. */
++		config.lineDuration = std::chrono::duration<double, std::micro>(10.5);
++		CHECK(agc.configure(context, IPAConfigInfo{}) == 0);
++		CHECK(context.ctrlMap.at(&controls::ExposureTime).min().get<int32_t>() == 10);
++		CHECK(context.ctrlMap.at(&controls::ExposureTime).max().get<int32_t>() == 10500);
++		return TestPass;
++	}
++};
++
++TEST_REGISTER(SimpleExposureTest)
+-- 
+2.55.0
+
