@@ -37,6 +37,13 @@ let
       ./tests/gic-mbi-wake.c
     ];
   };
+  mhiResumeWakeTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/mhi-resume-wake.py
+      ./tests/mhi-resume-wake.c
+    ];
+  };
   pcieLifecycleTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -49,6 +56,13 @@ let
     fileset = lib.fileset.unions [
       ./tests/mhi-pci-shutdown.py
       ./tests/mhi-pci-shutdown.c
+    ];
+  };
+  geniSuspendTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/geni-suspend-irq.py
+      ./tests/geni-suspend-irq.c
     ];
   };
   modemResetTests = lib.fileset.toSource {
@@ -64,6 +78,8 @@ in
   options.mobile.development.sdx55ResetSequence = lib.mkEnableOption "single-use embedded modem status and warm-reset sequencing";
 
   options.mobile.development.sdx55D3hotShutdown = lib.mkEnableOption "embedded SDX55 D3hot before PCI link removal";
+  options.mobile.development.sdx55ResumeWakeVote = lib.mkEnableOption "experimental embedded SDX55 device-wake hold during M3 exit";
+  options.mobile.development.geniSerialSuspendIrqGuard = lib.mkEnableOption "experimental GENI UART interrupt guard during system suspend";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
   # Extensions may inherit an already transformed package, so deduplicate.
@@ -82,6 +98,8 @@ in
               qcomPcieControllerRebind = config.mobile.development.pcieControllerRebind;
               sdx55ResetSequence = config.mobile.development.sdx55ResetSequence;
               sdx55D3hotShutdown = config.mobile.development.sdx55D3hotShutdown;
+              sdx55ResumeWakeVote = config.mobile.development.sdx55ResumeWakeVote;
+              geniSerialSuspendIrqGuard = config.mobile.development.geniSerialSuspendIrqGuard;
             };
           };
           patches = lib.unique (
@@ -105,6 +123,8 @@ in
             ++ lib.optional config.mobile.development.pcieControllerRebind ./patches/qcom-pcie-controller-lifecycle.patch
             ++ lib.optional config.mobile.development.sdx55ResetSequence ./patches/sdx55-reset-sequence-diagnostic.patch
             ++ lib.optional config.mobile.development.sdx55D3hotShutdown ./patches/mhi-embedded-d3hot-shutdown.patch
+            ++ lib.optional config.mobile.development.sdx55ResumeWakeVote ./patches/mhi-embedded-resume-wake-vote.patch
+            ++ lib.optional config.mobile.development.geniSerialSuspendIrqGuard ./patches/geni-serial-suspend-irq.patch
           );
           nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
           postPatch =
@@ -154,6 +174,28 @@ in
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${mbiWakeTests}/gic-mbi-wake.py .
             ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.geniSerialSuspendIrqGuard
+                  && !(lib.hasInfix "geni-suspend-irq.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_qcom_geni_serial.o += -Werror' >> drivers/tty/serial/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${geniSuspendTests}/geni-suspend-irq.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.sdx55ResumeWakeVote
+                  && !(lib.hasInfix "mhi-resume-wake.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_pm.o += -Werror' >> drivers/bus/mhi/host/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiResumeWakeTests}/mhi-resume-wake.py .
+                ''
             +
               lib.optionalString
                 (

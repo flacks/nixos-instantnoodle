@@ -5,7 +5,7 @@
     nixosConfigurations.phone =
       (instantnoodle.lib.mkBase {
         hostName = "phone";
-        modules = [ ./owner.nix ];
+        modules = [ (import ./owner.nix { inherit instantnoodle; }) ];
       }).eval;
   };
 }

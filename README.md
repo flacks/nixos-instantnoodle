@@ -17,6 +17,7 @@ recovery access until the firmware and remaining hardware work is complete.
 - `system/mobile/oneplus8/`: shared hardware and phone policy modules.
 - `profiles/`: optional daily applications, Android applications and terminal defaults.
 - `pkgs/`: maintained user-space packages, kernel module helpers and patches.
+- `firmware/`: allowlisted owner-firmware import, catalogue and package API.
 - `tests/`: configuration evaluation and public-source boundary checks.
 - `templates/phone/`: a small operator-owned consuming flake.
 
@@ -28,8 +29,9 @@ not install its applications into a system closure.
 
 Supply your own modem, runtime DSP and sensor firmware packages using
 `mobile.oneplus8.firmware.{modem,runtime,sensors}`. No proprietary firmware images
-are distributed here. Firmware extraction/import automation is still a release
-prerequisite; the module package interfaces currently follow the accepted port:
+are distributed here. The [owner-firmware importer](firmware/README.md) exports
+43 hash-pinned generic payloads from owner-supplied directories or a read-only
+stock modem image, and `lib.mkFirmwarePackages` produces these package layouts:
 
 | Package | Required layout |
 | --- | --- |
@@ -59,7 +61,10 @@ out of public Git history; Nix inputs also place referenced content in the store
 ## Compose a configuration
 
 Copy `templates/phone`, copy `owner.nix.example` to `owner.nix`, and provide your
-local `firmware.nix`. The template uses `lib.mkBase`, a minimal Phosh evaluation.
+verified owner-firmware bundle path. Keep that path outside the source tree;
+pass it directly rather than declaring it as a flake input. The consuming flake
+requires `--impure` for this external local read. The template uses `lib.mkBase`,
+a minimal Phosh evaluation.
 Its `.eval` is the NixOS configuration; `.config` and `.pkgs` are also available.
 The `hostName` argument overrides the retained device framework's legacy name.
 
@@ -71,7 +76,7 @@ nixosConfigurations.phone = instantnoodle.lib.mkPhone {
   modules = [
     instantnoodle.nixosModules.daily
     # Optional: instantnoodle.nixosModules.android
-    ./owner.nix
+    (import ./owner.nix { inherit instantnoodle; })
   ];
   autofocus = import ./private/autofocus.nix;
   shading = ./private/lens-shading.json;
@@ -95,7 +100,7 @@ recreating that ordering by extending only the final kernel configuration.
 ```sh
 nix flake check --no-build
 nix build .#checks.x86_64-linux.module-contract .#checks.x86_64-linux.source-boundaries
-nix eval --raw .#nixosConfigurations.phone.config.system.build.toplevel.drvPath
+nix eval --impure --raw .#nixosConfigurations.phone.config.system.build.toplevel.drvPath
 ```
 
 The first two commands apply to this repository; the last applies to your
@@ -106,7 +111,7 @@ Build ARM outputs on a native ARM Linux builder. On an x86 workstation, configur
 `/etc/nix/machines` and disable local jobs/emulated ARM platforms:
 
 ```sh
-nix build .#nixosConfigurations.phone.config.system.build.toplevel \
+nix build --impure .#nixosConfigurations.phone.config.system.build.toplevel \
   --max-jobs 0 --builders @/etc/nix/machines \
   --option extra-platforms i686-linux --no-link --print-out-paths
 ```
@@ -120,8 +125,9 @@ intentionally and rerun the relevant hardware qualification.
 
 Initial installation still requires a device-specific, verified partition,
 firmware, unlock and recovery procedure. This repository deliberately provides
-no blanket flash/wipe command. Portable firmware extraction and a qualified
-stock-to-NixOS installer are tracked follow-ups.
+no blanket flash/wipe command. Automatic vendor/ODM runtime discovery and a
+qualified stock-to-NixOS installer remain follow-ups. The current importer proves
+identity with accepted owner payloads; it does not qualify arbitrary stock builds.
 
 On a provisioned encrypted installation, enable
 `mobile.oneplus8.bootloader.enable`, its generation menu and automatic recovery
@@ -144,6 +150,13 @@ Patch authorship and existing component license declarations are retained.
 Review licensing/provenance before a general public release; no new blanket
 license is asserted over third-party code or extracted tuning facts.
 
-Remaining release work includes portable firmware packaging, removal of legacy
-private diagnostic copies, clean-machine build/closure qualification, deployment
-acceptance on both phones, and published install/recovery documentation.
+Reusable phone packages, modules and diagnostics now belong here; the consuming
+private tree retains operator configuration and historical storage-migration
+fixtures that still require parameterization. Remaining release work includes
+fresh vendor/ODM runtime extraction, clean-machine build/closure qualification,
+deployment acceptance on both phones, and published install/recovery documentation.
+
+The default-off `mobile.development.sdx55ResumeWakeVote` and
+`mobile.development.geniSerialSuspendIrqGuard` options retain separate modem and
+Bluetooth resume experiments for qualification. Copying their source does not
+enable either option or qualify the combined candidate.

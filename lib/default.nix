@@ -4,6 +4,7 @@ let
 in
 constructors
 // {
+  mkFirmwarePackages = args: import ../firmware/packages.nix args;
   # Expose the constructor factory for operator-supplied fingerprint credentials/packages.
   withOperator = args: import ./constructors.nix ({ inherit inputs; } // args);
   mkBase =

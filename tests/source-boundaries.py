@@ -7,12 +7,16 @@ from pathlib import Path
 root = Path(sys.argv[1])
 errors = []
 for path in root.rglob("*"):
-    if not path.is_file() or ".git" in path.parts:
-        continue
     relative = path.relative_to(root)
+    if not path.is_file() or any(part in {".git", ".worktrees", "__pycache__"} for part in relative.parts):
+        continue
     if path.suffix in {".img", ".mbn", ".mdt", ".apk", ".pem", ".key"}:
         errors.append(f"unexpected binary/credential artifact: {relative}")
-    text = path.read_text()
+    try:
+        text = path.read_text()
+    except UnicodeDecodeError:
+        errors.append(f"unexpected binary artifact: {relative}")
+        continue
     # Patch attribution is public; operator identities and local paths are not.
     for marker in ["/home/" + "jean", "/mnt/" + "reptile", "racecar." + "tailnet", "BEGIN RSA " + "PRIVATE KEY", "BEGIN OPENSSH " + "PRIVATE KEY"]:
         if marker in text:

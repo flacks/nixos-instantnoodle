@@ -45,6 +45,8 @@ let
     system = base.pkgs.stdenv.hostPlatform.system;
     dailyApps = c.mobile.oneplus8.apps.daily.enable;
     android = c.mobile.androidApps.enable;
+    modemResumeTrial = c.mobile.development.sdx55ResumeWakeVote;
+    bluetoothResumeTrial = c.mobile.development.geniSerialSuspendIrqGuard;
     password = c.users.users.mobile.initialPassword;
     keys = c.users.users.mobile.openssh.authorizedKeys.keys;
     phoshRestartsOnSwitch = c.systemd.services.phosh.restartIfChanged;
@@ -52,10 +54,23 @@ let
   };
 in
 {
+  firmware-import =
+    pkgs.runCommand "instantnoodle-firmware-import-tests"
+      {
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.mtools
+        ];
+      }
+      ''
+        python3 -B ${../firmware}/test_bundle.py
+        touch "$out"
+      '';
   module-contract =
     assert contract.user == "mobile";
     assert contract.system == "aarch64-linux";
     assert !contract.dailyApps && !contract.android;
+    assert !contract.modemResumeTrial && !contract.bluetoothResumeTrial;
     assert contract.password == null && contract.keys == [ ];
     assert !contract.phoshRestartsOnSwitch;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);

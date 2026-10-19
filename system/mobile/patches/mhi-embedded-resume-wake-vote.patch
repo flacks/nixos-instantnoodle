@@ -1,0 +1,55 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bus: mhi: hold device wake across embedded SDX55 M3 exit
+
+The OnePlus stock MHI driver holds a forced device-wake vote from the M3
+exit request through completion. Test that handshake only for the embedded
+SDX55 PCI identity. Balance the vote after success, timeout or error, and
+leave other controllers unchanged. This candidate remains opt-in pending
+physical qualification; it does not establish incoming-call wake support.
+
+Use semantic hunk context so an existing optional resume trace cannot
+redirect these insertions into another function.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -1172,1 +1172,5 @@
+-	/* Set MHI to M0 and wait for completion */
++	/* Keep the embedded modem awake until its M3 exit completes. */
++	if (mhi_cntrl->resume_wake_vote)
++		mhi_cntrl->wake_get(mhi_cntrl, true);
++
++	/* Set MHI to M0 and wait for completion */
+@@ -1182,3 +1186,9 @@
+-	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+-		dev_err(dev,
+-			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
++	if (mhi_cntrl->resume_wake_vote) {
++		read_lock_bh(&mhi_cntrl->pm_lock);
++		mhi_cntrl->wake_put(mhi_cntrl, false);
++		read_unlock_bh(&mhi_cntrl->pm_lock);
++	}
++
++	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
++		dev_err(dev,
++			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1634,1 +1634,2 @@
+-	/* This vendor command is verified in the OnePlus embedded SDX55 DT. */
++	mhi_cntrl->resume_wake_vote = info == &mhi_embedded_sdx55_info;
++	/* This vendor command is verified in the OnePlus embedded SDX55 DT. */
+diff --git a/include/linux/mhi.h b/include/linux/mhi.h
+--- a/include/linux/mhi.h
++++ b/include/linux/mhi.h
+@@ -402,1 +402,2 @@
+- * @wake_set: Device wakeup set flag
++ * @resume_wake_vote: Hold device wake while completing M3 exit (optional)
++ * @wake_set: Device wakeup set flag
+@@ -492,1 +493,2 @@
+-	bool wake_set;
++	bool resume_wake_vote;
++	bool wake_set;

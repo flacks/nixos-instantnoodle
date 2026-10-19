@@ -1,0 +1,47 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] serial: qcom-geni: mask IRQ before serial-core suspend
+
+uart_suspend_port() marks the port suspended before stopping RX/TX and
+calling shutdown(). A pending level IRQ in that interval returns IRQ_NONE
+from qcom_geni_serial_isr() without acknowledging the controller. On
+OnePlus 8 this can make the spurious-IRQ detector disable the UART IRQ;
+Bluetooth then times out during resume and cannot recover its controller.
+
+Mask the IRQ before entering serial core, then balance just that added
+mask on return. The existing shutdown/startup pair keeps its own disable
+depth, and wake-enabled or inactive ports keep their previous IRQ state.
+This also preserves the no_console_suspend path without reading powered-
+off registers or hiding the problem with IRQ_HANDLED.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1972,6 +1972,7 @@
+ 
+ static int qcom_geni_serial_suspend(struct device *dev)
+ {
++	int ret;
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+@@ -1984,7 +1985,18 @@
+ 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
+ 		geni_icc_set_bw(&port->se);
+ 	}
+-	return uart_suspend_port(private_data->drv, uport);
++	/*
++	 * Serial core marks the port suspended before calling shutdown().
++	 * Mask pending interrupts first: the ISR cannot acknowledge them
++	 * while suspended, and a level interrupt can otherwise be disabled
++	 * permanently by the spurious-IRQ detector. Balance only this mask;
++	 * shutdown/startup retain ownership of their own IRQ disable depth.
++	 */
++	disable_irq(uport->irq);
++	ret = uart_suspend_port(private_data->drv, uport);
++	enable_irq(uport->irq);
++
++	return ret;
+ }
+ 
+ static int qcom_geni_serial_resume(struct device *dev)

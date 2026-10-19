@@ -1,3 +1,4 @@
+{ instantnoodle }:
 { pkgs, ... }: {
   mobile.chimera.rootfs = {
     label = "PHONE_ROOT";
@@ -5,6 +6,10 @@
   };
   mobile.oneplus8.operator.user = "mobile";
   # Set users.users.mobile.hashedPassword privately before installation.
-  # Import packages produced from your own firmware extraction:
-  mobile.oneplus8.firmware = import ./firmware.nix { inherit pkgs; };
+  mobile.oneplus8.firmware = instantnoodle.lib.mkFirmwarePackages {
+    inherit pkgs;
+    # Direct external path; do not make this directory a flake input.
+    # Evaluation of the consuming flake requires --impure for this local read.
+    bundle = "/REPLACE/WITH/YOUR/owner-firmware";
+  };
 }
