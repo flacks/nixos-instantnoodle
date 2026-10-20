@@ -69,6 +69,21 @@ The optional terminal profile accepts `mobile.terminal.homeModules` so personal
 shell/SSH configuration stays in the consuming repository. Keep private files
 out of public Git history; Nix inputs also place referenced content in the store.
 
+The optional workstation package `oneplus8-owner-tools` exposes the maintained
+Mobile NixOS read-only acquisition tools:
+
+```sh
+nix run .#oneplus8-owner-tools -- --help
+```
+
+It can materialize the qualified vendor/ODM logical/persistent-snapshot images
+and export the accepted modem/SLPI, modem runtime, AudioPD, fingerprint and stock
+platform inputs. See `support/oneplus-instantnoodle/README.md` in the pinned
+Mobile NixOS source for the exact accepted input identities and recipes. It does
+not install anything on a phone or add dependencies to the base profile. Keep
+raw captures and per-unit calibration private; supported extraction does not
+qualify arbitrary firmware replacement or an automated installer.
+
 ## Compose a configuration
 
 Copy `templates/phone`, copy `owner.nix.example` to `owner.nix`, and provide your

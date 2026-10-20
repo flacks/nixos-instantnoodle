@@ -4,6 +4,9 @@ let
 in
 {
   oneplus8-artifact-tools = import ./pkgs/oneplus8-artifact-tools { inherit pkgs; };
+  oneplus8-owner-tools =
+    pkgs.callPackage "${inputs.mobile-nixos-oneplus8}/support/oneplus-instantnoodle"
+      { };
   oneplus8-recovery-passphrase =
     pkgs.callPackage ./pkgs/oneplus8-root-migration/recovery-passphrase.nix
       { };
