@@ -1,0 +1,131 @@
+"""Add a fresh OnePlus 8 hardware key to its new image, retaining recovery slot 0."""
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import stat
+import subprocess
+import sys
+
+RAM = Path('/run/oneplus8-root-migration')
+BASE = Path('/var/lib/mobile-nixos')
+IMAGE = BASE / 'encrypted-root.luks'
+ENVELOPE = BASE / 'encrypted-root.wrapped'
+NAME = 'mobile-root-validation'
+MAPPER = '/dev/mapper/' + NAME
+DEVICE = '/dev/qcom-keymaster-release'
+assert os.geteuid() == 0
+assert stat.S_ISDIR(RAM.lstat().st_mode) and RAM.stat().st_uid == 0 and stat.S_IMODE(RAM.stat().st_mode) == 0o700
+fd = os.open(RAM / 'package.json', os.O_RDONLY | os.O_NOFOLLOW)
+with os.fdopen(fd) as f:
+    st = os.fstat(f.fileno())
+    assert stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o600
+    p = json.load(f)
+assert p['host'] in @allowedHostsTuple@
+assert p['tools'].startswith('/nix/store/') and p['tools'].endswith('-oneplus8-root-migration-tools')
+assert set(p['firmware']) == {'keymaster_a', 'cmnlib64_a'}
+os.environ['PATH'] = '/run/wrappers/bin:' + p['tools'] + '/bin:/run/current-system/sw/bin'
+os.umask(0o077)
+previous = json.loads((BASE / 'encrypted-root-provision.json').read_text())
+assert previous['host'] == p['host']
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mlock.argtypes = libc.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+assert libc.prctl(4, 0, 0, 0, 0) == 0
+recovery, key = bytearray(64), bytearray(32)
+buffers = [(ctypes.c_ubyte * len(b)).from_buffer(b) for b in [recovery, key]]
+for view in buffers:
+    assert libc.mlock(ctypes.addressof(view), ctypes.sizeof(view)) == 0
+loaded = opened = False
+record = {'phase': 'preflight', 'recovery_slot': 0, 'hardware_slot': 1}
+
+
+def run(args, data=None, pass_fds=()):
+    r = subprocess.run(args, input=data, pass_fds=pass_fds, capture_output=True, timeout=90)
+    if r.returncode:
+        raise RuntimeError('command failed: ' + args[0] + ' exit ' + str(r.returncode))
+    return r.stdout.decode().strip()
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def save(phase):
+    record['phase'] = phase
+    (BASE / 'encrypted-root-enrollment.json').write_text(json.dumps(record, indent=2) + '\n')
+
+
+try:
+    assert os.geteuid() == 0 and run(['hostname']) == p['host']
+    assert Path('/proc/sys/kernel/random/boot_id').read_text().strip() == p['boot_id']
+    assert run(['findmnt', '-no', 'UUID', '/']) == p['root_uuid']
+    assert len(Path('/proc/swaps').read_text().splitlines()) == 1
+    assert not Path(DEVICE).exists() and not Path(MAPPER).exists()
+    assert not ENVELOPE.exists() and not (BASE / 'encrypted-root-enrollment.json').exists()
+    assert stat.S_ISREG(IMAGE.lstat().st_mode) and IMAGE.stat().st_ino == previous['image_inode']
+    assert run(['cryptsetup', 'luksUUID', str(IMAGE)]) == previous['luks_uuid']
+    assert list(json.loads(run(['cryptsetup', 'luksDump', '--dump-json-metadata', str(IMAGE)]))['keyslots']) == ['0']
+    assert sys.stdin.buffer.readinto(recovery) == 64 and sys.stdin.buffer.read(1) == b''
+    for part, sha in p['firmware'].items():
+        assert digest('/dev/disk/by-partlabel/' + part) == sha
+    assert digest(RAM / 'release.ko') == p['module_sha256']
+    assert digest(p['client']) == p['client_sha256']
+    envelope = (RAM / 'wrapped').read_bytes()
+    assert hashlib.sha256(envelope).hexdigest() == p['wrapped_sha256']
+    run(['insmod', str(RAM / 'release.ko'), 'development_only=1']); loaded = True
+    with open(DEVICE, 'r+b', buffering=0) as f:
+        assert f.write(envelope) == len(envelope)
+        assert f.readinto(key) == 32 and f.read(1) == b''
+    assert hashlib.sha256(key).digest() == envelope[76:108]
+    record.update(luks_uuid=previous['luks_uuid'], filesystem_uuid=previous['filesystem_uuid'],
+                  wrapped_sha256=p['wrapped_sha256'], boot_id=p['boot_id'])
+    save('adding_hardware_keyslot')
+    # Two preloaded anonymous pipes keep both credentials out of argv/files.
+    pipes = []
+    try:
+        for secret in [recovery, key]:
+            reader, writer = os.pipe2(os.O_CLOEXEC)
+            pipes.append(reader)
+            try:
+                assert os.write(writer, secret) == len(secret)
+            finally:
+                os.close(writer)
+        run(['cryptsetup', 'luksAddKey', '--key-slot', '1', '--pbkdf', 'argon2id',
+             '--iter-time', '2000', '--pbkdf-memory', '262144', '--pbkdf-parallel', '2',
+             '--key-file=/proc/self/fd/' + str(pipes[0]), str(IMAGE), '/proc/self/fd/' + str(pipes[1])],
+            pass_fds=tuple(pipes))
+    finally:
+        for fd in pipes:
+            os.close(fd)
+        key[:] = bytes(32)
+    assert sorted(json.loads(run(['cryptsetup', 'luksDump', '--dump-json-metadata', str(IMAGE)]))['keyslots']) == ['0', '1']
+    fd = os.open(ENVELOPE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        assert os.write(fd, envelope) == len(envelope); os.fsync(fd)
+    finally:
+        os.close(fd)
+    save('checking_independent_unlock_paths')
+    run(['cryptsetup', 'open', '--key-slot', '0', '--key-file=-', str(IMAGE), NAME], recovery); opened = True
+    assert run(['blkid', '-s', 'UUID', '-o', 'value', MAPPER]) == previous['filesystem_uuid']
+    run(['cryptsetup', 'close', NAME]); opened = False
+    recovery[:] = bytes(64)
+    run([p['client'], str(ENVELOPE), str(IMAGE), NAME]); opened = True
+    assert run(['blkid', '-s', 'UUID', '-o', 'value', MAPPER]) == previous['filesystem_uuid']
+    run(['e2fsck', '-fn', MAPPER])
+    run(['cryptsetup', 'close', NAME]); opened = False
+    run(['rmmod', 'qseecom_key_release']); loaded = False
+    save('recovery_and_hardware_unlock_verified')
+    print(json.dumps(record))
+finally:
+    recovery[:] = bytes(64); key[:] = bytes(32)
+    for view in buffers:
+        libc.munlock(ctypes.addressof(view), ctypes.sizeof(view))
+    if opened:
+        run(['cryptsetup', 'close', NAME])
+    if loaded:
+        # A poisoned module pins itself. Never force unloading it.
+        run(['rmmod', 'qseecom_key_release'])

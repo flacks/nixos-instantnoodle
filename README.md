@@ -21,6 +21,10 @@ recovery access until the firmware and remaining hardware work is complete.
 - `tests/`: configuration evaluation, offline diagnostics and public-source boundary checks.
 - `templates/phone/`: a small operator-owned consuming flake.
 
+The [encrypted-root workers](docs/encrypted-root-workers.md) compile an explicit
+operator hostname policy into the existing guarded migration scripts. Backup
+custody and per-run storage plans remain operator-owned.
+
 The [portable diagnostics](docs/diagnostics.md) include recovery/boot fixtures,
 offline firmware inspection and the native rebuild helper. Their source belongs
 here; operator-specific test identities and storage transactions stay private.

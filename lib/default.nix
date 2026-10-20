@@ -4,6 +4,8 @@ let
 in
 constructors
 // {
+  mkRootMigrationWorkers = args: import ../pkgs/oneplus8-root-migration/workers.nix args;
+  mkRootMigrationTools = args: import ../pkgs/oneplus8-root-migration/tools.nix args;
   mkFirmwarePackages = args: import ../firmware/packages.nix args;
   # Expose the constructor factory for operator-supplied fingerprint credentials/packages.
   withOperator = args: import ./constructors.nix ({ inherit inputs; } // args);
