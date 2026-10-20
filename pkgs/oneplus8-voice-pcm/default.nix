@@ -7,6 +7,15 @@
 
 assert kernel.system == "aarch64-linux";
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
+let
+  # Callers may supply a string beneath a whole upstream flake source. Only the
+  # owner test itself is a build input; unrelated upstream tools must not rebuild
+  # the runtime module and its generated qualification manifest.
+  ownerFixtureFile = builtins.path {
+    path = ownerFixture;
+    name = "q6voice-pcm-owner-fixture.py";
+  };
+in
 kernel.overrideAttrs (old: {
   pname = "oneplus8-voice-pcm";
   nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 ];
@@ -35,7 +44,7 @@ kernel.overrideAttrs (old: {
     python3 -B ${./alsa-test.py} --source voice-pcm/alsa.c \
       --headers voice-pcm --work-dir "$buildRoot"
     python3 -B ${./integration-test.py} --source "$buildRoot/.." \
-      --endpoint voice-pcm/alsa.c --owner-fixture ${ownerFixture} \
+      --endpoint voice-pcm/alsa.c --owner-fixture ${ownerFixtureFile} \
       --alsa-fixture ${./alsa-test.py} --work-dir "$buildRoot"
     cmp "$buildRoot/.config" ${kernel}/build.config
   '';

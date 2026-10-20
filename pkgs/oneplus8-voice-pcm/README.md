@@ -97,3 +97,20 @@ Before enabling normal Bluetooth calls:
 - Verify microphone gain/mute, received-speech volume, headset disconnect
   fallback and consecutive calls. All audio stays in memory; durable records
   contain only aggregate states and timing.
+
+## Build fixture source isolation
+
+The owner integration fixture is copied into an individual Nix source input.
+Changing unrelated files in the upstream Mobile NixOS checkout must not rebuild
+this module or regenerate the call-audio qualification manifest. Changing the
+fixture itself must still invalidate the build.
+
+Run the source-context regression from this directory:
+
+```sh
+python3 fixture-source-test.py
+```
+
+It evaluates the actual package constructor against three synthetic upstream
+sources. It does not compile ARM code or realize any derivation. The regular
+module build still runs its existing owner/ALSA integration and loader checks.
