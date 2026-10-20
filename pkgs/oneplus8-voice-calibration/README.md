@@ -44,8 +44,26 @@ This small input and its tables embedded in the resulting module enter the
 private Nix build/store; they contain no subscriber identities or recordings.
 They are not published in the source repository. The four separate AudioPD
 firmware files still use their existing private on-device provisioning path.
-Regeneration from the original ACDB files and qualification of other factory
-versions remain separate work; arbitrary calibration substitution is unsupported.
+The maintained workstation tools reproduce the accepted archive from the pinned
+stock ODM image, without booting Android or reading per-handset EFS/NV:
+
+```sh
+nix run .#oneplus8-owner-tools -- export-voice-calibration \
+  --odm-image /private/android-images/odm.img \
+  --output /private/voice-calibration
+nix-store --add-fixed sha256 \
+  /private/voice-calibration/oneplus8-voice-calibration-v1.tar.xz
+```
+
+Use `acquire-android-images` first for the qualified embedded snapshot layout;
+the owner-tools README documents its supported source versions and complete
+image/digest pins. Export reads only the two fixed Global/Speaker ACDB files,
+validates every generated header and archive, and refuses an existing output.
+Its archive matches the existing `requireFile` identity byte-for-byte. The
+workstation package contains serializers and manifests, with no proprietary
+payloads or additions to the phone profile. Preserve the output privately.
+Qualification of other factory versions and each handset's separate private
+calibration remain open; arbitrary calibration substitution is unsupported.
 
 ## Calibration reuse
 
