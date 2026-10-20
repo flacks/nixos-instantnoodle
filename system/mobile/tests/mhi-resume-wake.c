@@ -16,7 +16,7 @@ enum mhi_pm_state {
 	MHI_PM_M3_EXIT = 64,
 	MHI_PM_SYS_ERR_DETECT = 256,
 };
-enum { MHI_STATE_M0 = 2, MHI_STATE_M2 = 4, MHI_STATE_M3 = 5 };
+enum mhi_state { MHI_STATE_M0 = 2, MHI_STATE_M2 = 4, MHI_STATE_M3 = 5, MHI_STATE_MAX = 256 };
 struct device { int unused; };
 struct mhi_device { struct device dev; };
 struct mhi_chan { int node, mutex; struct mhi_device *mhi_dev; };
@@ -34,7 +34,7 @@ struct mhi_controller {
 static int lock_mode, held, wake_gets, wake_puts, requests, waits;
 static bool bad_transition, require_hold, timed_out, wait_error, complete_m2;
 static bool trace_enabled;
-static int trace_calls;
+static int trace_calls, state_reads;
 /* TRACE CAPABILITY */
 
 #define dev_dbg(dev, ...) ((void)(dev))
@@ -111,8 +111,9 @@ static void wake_put(struct mhi_controller *cntrl, bool override)
 	wake_puts++;
 	held--;
 }
-static int mhi_get_mhi_state(struct mhi_controller *cntrl)
+static enum mhi_state mhi_get_mhi_state(struct mhi_controller *cntrl)
 {
+	state_reads++;
 	return cntrl->hardware_state;
 }
 static enum mhi_pm_state mhi_tryset_pm_state(struct mhi_controller *cntrl,
@@ -159,7 +160,7 @@ int main(int argc, char **argv)
 		.wake_get = wake_get, .wake_put = wake_put, .timeout_ms = 20000,
 	};
 	const char *name;
-	bool force, early;
+	bool force, early, inaccessible;
 	int ret, expected, cycles;
 
 	assert(argc == 2);
@@ -171,7 +172,8 @@ int main(int argc, char **argv)
 	timed_out = strstr(name, "timeout") != NULL;
 	wait_error = !strcmp(name, "modem-error") || !strcmp(name, "generic-error");
 	complete_m2 = strstr(name, "-m2") != NULL;
-	force = !strcmp(name, "modem-force");
+	force = strstr(name, "force") != NULL;
+	inaccessible = !strncmp(name, "inaccessible", 12);
 	bad_transition = !strcmp(name, "invalid-transition");
 	if (!strcmp(name, "disabled"))
 		cntrl.pm_state = MHI_PM_DISABLE;
@@ -179,14 +181,17 @@ int main(int argc, char **argv)
 		cntrl.pm_state = MHI_PM_SYS_ERR_DETECT;
 	if (!strcmp(name, "non-m3") || force)
 		cntrl.hardware_state = MHI_STATE_M0;
+	if (inaccessible)
+		cntrl.hardware_state = MHI_STATE_MAX;
 	early = !strcmp(name, "disabled") || !strcmp(name, "initial-error") ||
-		!strcmp(name, "non-m3") || bad_transition;
-	expected = timed_out || wait_error || !strcmp(name, "initial-error") || bad_transition ? -EIO : 0;
+		!strcmp(name, "non-m3") || bad_transition || inaccessible;
+	expected = timed_out || wait_error || !strcmp(name, "initial-error") || bad_transition || inaccessible ? -EIO : 0;
 	if (!strcmp(name, "non-m3"))
 		expected = -EINVAL;
 	cycles = !strcmp(name, "repeat") ? 2 : 1;
 	for (int i = 0; i < cycles; i++) {
 		ret = __mhi_pm_resume(&cntrl, force);
+		assert(state_reads == ((!strcmp(name, "disabled") || !strcmp(name, "initial-error")) ? 0 : i + 1));
 		assert(ret == expected && !lock_mode && !held);
 		assert(wake_gets == wake_puts);
 		assert(wake_gets == (cntrl.resume_wake_vote && !early ? i + 1 : 0));

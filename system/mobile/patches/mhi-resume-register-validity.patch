@@ -1,0 +1,84 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bus: mhi: distinguish inaccessible devices during resume
+
+PCI enable can return success when the power transition reports -EIO.
+Check configuration accessibility before starting the MHI poller or resume
+handshake. Continue through the existing fenced asynchronous recovery path
+if configuration space is unavailable.
+
+Decode MHISTATUS only after rejecting an all-ones read: masking first turns
+an inaccessible register into MHI_STATE_SYS_ERR. Keep real firmware SYS_ERR
+and unrelated register reads unchanged. Sample the state once on resume and
+reject unavailable state even for forced resume, before any wake vote or
+M0 request.
+
+This does not restore a lost physical link or make runtime voice mailbox
+rebinding safe; it removes misleading state and invalid resume operations.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -161,10 +161,15 @@
+ 
+ enum mhi_state mhi_get_mhi_state(struct mhi_controller *mhi_cntrl)
+ {
+-	u32 state;
+-	int ret = mhi_read_reg_field(mhi_cntrl, mhi_cntrl->regs, MHISTATUS,
+-				     MHISTATUS_MHISTATE_MASK, &state);
+-	return ret ? MHI_STATE_MAX : state;
++	u32 status;
++	int ret;
++
++	ret = mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHISTATUS, &status);
++	/* An inaccessible MMIO read must not masquerade as firmware SYS_ERR. */
++	if (ret || status == U32_MAX)
++		return MHI_STATE_MAX;
++
++	return (status & MHISTATUS_MHISTATE_MASK) >> __ffs(MHISTATUS_MHISTATE_MASK);
+ }
+ EXPORT_SYMBOL_GPL(mhi_get_mhi_state);
+ 
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -1218,2 +1218,3 @@
+ 	struct mhi_chan *itr, *tmp;
++	enum mhi_state state;
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+@@ -1233,9 +1234,15 @@
+ 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
+ 		return -EIO;
+ 
+-	if (mhi_get_mhi_state(mhi_cntrl) != MHI_STATE_M3) {
++	state = mhi_get_mhi_state(mhi_cntrl);
++	if (state == MHI_STATE_MAX) {
++		dev_err(dev, "Cannot resume: MHI state is unreadable\n");
++		return -EIO;
++	}
++
++	if (state != MHI_STATE_M3) {
+ 		dev_warn(dev, "Resuming from non M3 state (%s)\n",
+-			 mhi_state_str(mhi_get_mhi_state(mhi_cntrl)));
++			 mhi_state_str(state));
+ 		if (!force)
+ 			return -EINVAL;
+ 	}
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1932,6 +1932,13 @@
+ 	if (err)
+ 		goto err_recovery;
+ 
++	/* PCI enable may succeed despite a failed D3hot/D3cold to D0 change. */
++	if (!pci_device_is_present(pdev)) {
++		dev_err(dev, "PCI configuration inaccessible after resume (power state %d)\n",
++			pdev->current_state);
++		goto err_recovery;
++	}
++
+ 	pci_set_master(pdev);
+ 	pci_wake_from_d3(pdev, false);
+ 

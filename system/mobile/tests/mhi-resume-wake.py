@@ -27,7 +27,7 @@ def main():
         "modem-m0", "modem-m2", "modem-timeout", "modem-error", "modem-force",
         "disabled", "initial-error", "non-m3", "invalid-transition",
         "generic-m0", "generic-m2", "generic-timeout", "generic-error", "repeat",
-        "modem-trace-m0", "modem-trace-timeout", "generic-trace-m0",
+        "modem-trace-m0", "modem-trace-timeout", "generic-trace-m0", "inaccessible", "inaccessible-force",
     )
     with tempfile.TemporaryDirectory(
         prefix="oneplus8-mhi-wake-", dir=os.environ.get("NIX_BUILD_TOP", "/tmp")

@@ -52,6 +52,9 @@ def main():
             "generic",
             "resume-failure",
             "enable-failure",
+            "inaccessible-link",
+            "inaccessible-bootstrap",
+            "inaccessible-not-started",
             "not-started",
             "bootstrap",
             "already-resumed",
@@ -62,7 +65,7 @@ def main():
                 failed.append(case)
         if failed:
             raise SystemExit("FAIL: " + ", ".join(failed))
-    print("PASS: 8 real PCI resume cases, including lost MSI and fenced recovery")
+    print("PASS: 11 real PCI resume cases, including lost MSI and fenced recovery")
 
 
 if __name__ == "__main__":

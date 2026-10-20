@@ -28,6 +28,8 @@ let
       ./tests/mhi-pci-recovery.c
       ./tests/mhi-pci-resume.py
       ./tests/mhi-pci-resume.c
+      ./tests/mhi-state-read.py
+      ./tests/mhi-state-read.c
     ];
   };
   qrtrResumeTests = lib.fileset.toSource {
@@ -101,6 +103,8 @@ in
             features = (old.passthru.features or { }) // {
               embeddedMhiAsyncRecovery = true;
               embeddedMhiResumePolling = true;
+              mhiResumeRegisterValidity = true;
+              qcomPcieResumeDiagnostics = true;
               qrtrMhiResumeLifecycle = true;
               gicMbiWakeForwarding = true;
               qcomPcieControllerRebind = config.mobile.development.pcieControllerRebind;
@@ -134,6 +138,10 @@ in
             ++ lib.optional config.mobile.development.sdx55D3hotShutdown ./patches/mhi-embedded-d3hot-shutdown.patch
             ++ lib.optional config.mobile.development.sdx55ResumeWakeVote ./patches/mhi-embedded-resume-wake-vote.patch
             ++ lib.optional config.mobile.development.geniSerialSuspendIrqGuard ./patches/geni-serial-suspend-irq.patch
+            ++ [
+              ./patches/mhi-resume-register-validity.patch
+              ./patches/qcom-pcie-resume-diagnostics.patch
+            ]
           );
           nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
           postPatch =
@@ -177,6 +185,13 @@ in
             + lib.optionalString (!(lib.hasInfix "mhi-pci-resume.py" (old.postPatch or ""))) ''
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${mhiRecoveryTests}/mhi-pci-resume.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "mhi-state-read.py" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_main.o += -Werror' 'CFLAGS_pm.o += -Werror' \
+                >> drivers/bus/mhi/host/Makefile
+              printf '%s\n' 'CFLAGS_pcie-qcom.o += -Werror' >> drivers/pci/controller/dwc/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${mhiRecoveryTests}/mhi-state-read.py .
             ''
             + lib.optionalString (!(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile

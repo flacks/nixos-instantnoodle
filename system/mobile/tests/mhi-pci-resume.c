@@ -42,6 +42,8 @@ struct pci_dev { struct device dev; bool is_virtfn; };
 #define system_long_wq NULL
 
 static bool link_enabled, master, wake_disabled, m0, lost_msi, fail_resume;
+static bool inaccessible;
+static int presence_checks;
 static int enable_error, resume_calls, recovery_calls, timers, busy_marks;
 
 static bool test_bit(int bit, const unsigned long *status)
@@ -67,10 +69,17 @@ static int pci_enable_device(struct pci_dev *pdev)
 	link_enabled = !enable_error;
 	return enable_error;
 }
-static void pci_set_master(struct pci_dev *pdev)
+static bool pci_device_is_present(struct pci_dev *pdev)
 {
 	(void)pdev;
 	assert(link_enabled);
+	presence_checks++;
+	return !inaccessible;
+}
+static void pci_set_master(struct pci_dev *pdev)
+{
+	(void)pdev;
+	assert(link_enabled && !inaccessible);
 	master = true;
 }
 static void pci_wake_from_d3(struct pci_dev *pdev, bool enabled)
@@ -136,8 +145,8 @@ int main(int argc, char **argv)
 
 	assert(argc == 2);
 	name = argv[1];
-	started = strcmp(name, "not-started") != 0;
-	amss = strcmp(name, "bootstrap") != 0;
+	started = strstr(name, "not-started") == NULL;
+	amss = strstr(name, "bootstrap") == NULL;
 	suspended = strcmp(name, "already-resumed") != 0;
 	info.poll_events = strcmp(name, "generic") != 0;
 	pci.is_virtfn = !strcmp(name, "virtual-function");
@@ -147,6 +156,7 @@ int main(int argc, char **argv)
 		test_and_set_bit(MHI_PCI_DEV_STARTED, &mhi.status);
 	if (suspended)
 		test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi.status);
+	inaccessible = !strncmp(name, "inaccessible-", 13);
 	lost_msi = !strcmp(name, "lost-msi");
 	fail_resume = !strcmp(name, "resume-failure");
 	enable_error = !strcmp(name, "enable-failure") ? -EIO : 0;
@@ -157,16 +167,18 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL: pending M0 event could not progress during resume wait\n");
 		return 1;
 	}
-	assert(recovery_calls == (fail_resume || enable_error));
-	assert(resume_calls == (suspended && started && amss && !enable_error));
-	assert(mhi.poll_work.pending == (suspended && started && info.poll_events && !fail_resume && !enable_error));
+	assert(recovery_calls == (fail_resume || enable_error || inaccessible));
+	assert(resume_calls == (suspended && started && amss && !enable_error && !inaccessible));
+	assert(mhi.poll_work.pending == (suspended && started && info.poll_events && !fail_resume && !enable_error && !inaccessible));
 	assert(test_bit(MHI_PCI_DEV_POLL_ENABLED, &mhi.status) == mhi.poll_work.pending);
 	assert(timers == (m0 && !pci.is_virtfn));
-	assert(busy_marks == (suspended && ((started && amss) || enable_error)));
+	assert(busy_marks == (suspended && ((started && amss) || enable_error || inaccessible)));
+	assert(presence_checks <= (suspended && !enable_error));
 	/* A duplicate resume must neither queue work nor reset polling ownership. */
 	ret = mhi_pci_runtime_resume(&pci.dev);
 	assert(ret == 0);
-	assert(resume_calls == (suspended && started && amss && !enable_error));
+	assert(resume_calls == (suspended && started && amss && !enable_error && !inaccessible));
+	assert(presence_checks <= (suspended && !enable_error));
 	mhi_pci_poll_stop(&mhi);
 	assert(!mhi.poll_work.pending);
 	printf("PASS: %s\n", name);
