@@ -30,6 +30,13 @@ let
       ./tests/mhi-pci-resume.c
     ];
   };
+  qrtrResumeTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/qrtr-mhi-resume.py
+      ./tests/qrtr-mhi-resume.c
+    ];
+  };
   mbiWakeTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -94,6 +101,7 @@ in
             features = (old.passthru.features or { }) // {
               embeddedMhiAsyncRecovery = true;
               embeddedMhiResumePolling = true;
+              qrtrMhiResumeLifecycle = true;
               gicMbiWakeForwarding = true;
               qcomPcieControllerRebind = config.mobile.development.pcieControllerRebind;
               sdx55ResetSequence = config.mobile.development.sdx55ResetSequence;
@@ -112,6 +120,7 @@ in
               ./patches/dpu-writeback-prepare-errors.patch
               ./patches/mhi-embedded-recovery-power-up.patch
               ./patches/mhi-embedded-resume-polling.patch
+              ./patches/qrtr-mhi-resume-lifecycle.patch
               ./patches/gic-v3-mbi-wake-forwarding.patch
             ]
             ++ lib.optionals config.mobile.oneplus8.touchWake.enable [
@@ -168,6 +177,11 @@ in
             + lib.optionalString (!(lib.hasInfix "mhi-pci-resume.py" (old.postPatch or ""))) ''
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${mhiRecoveryTests}/mhi-pci-resume.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${qrtrResumeTests}/qrtr-mhi-resume.py .
             ''
             + lib.optionalString (!(lib.hasInfix "gic-mbi-wake.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_irq-gic-v3-mbi.o += -Werror' >> drivers/irqchip/Makefile
