@@ -4,6 +4,7 @@ let
 in
 constructors
 // {
+  mkUserdataGptBuilders = args: import ../pkgs/oneplus8-userdata-gpt args;
   mkRootMigrationWorkers = args: import ../pkgs/oneplus8-root-migration/workers.nix args;
   mkRootMigrationTools = args: import ../pkgs/oneplus8-root-migration/tools.nix args;
   mkFirmwarePackages = args: import ../firmware/packages.nix args;

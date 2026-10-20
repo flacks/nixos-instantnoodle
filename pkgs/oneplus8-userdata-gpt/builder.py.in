@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+import argparse
+import binascii
+import hashlib
+import itertools
+import os
+import shutil
+import stat
+import struct
+import tempfile
+import uuid
+from pathlib import Path
+
+SECTOR_SIZE = 4096
+LUN_SECTORS = 30_513_152
+PRIMARY_CAPTURE_START = 0
+BACKUP_CAPTURE_START = 30_513_146
+CAPTURE_SECTORS = 6
+PRIMARY_HEADER_LBA = 1
+BACKUP_HEADER_LBA = 30_513_151
+FIRST_USABLE = 6
+LAST_USABLE = 30_513_146
+ENTRY_COUNT = 32
+ENTRY_SIZE = 128
+USERDATA_INDEX = 23
+LINUX_INDEX = 24
+USERDATA_START = 4_150_184
+USERDATA_END = @userdataEnd@
+LINUX_START = @linuxStart@
+LINUX_END = 30_513_146
+ALIGNMENT_SECTORS = 256
+USERDATA_TYPE = uuid.UUID("1b81e7e6-f50d-419b-a739-2aeef8da3335")
+USERDATA_GUID = uuid.UUID("@userdataGuid@")
+LINUX_TYPE = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
+LINUX_GUID = uuid.UUID("@linuxGuid@")
+LINUX_NAME = "@hostName@_root_rw"
+SOURCE_PRIMARY_SHA = "@primarySha256@"
+SOURCE_BACKUP_SHA = "@backupSha256@"
+EXPECTED_DISK_GUID = uuid.UUID("@diskGuid@")
+
+
+def crc32(data):
+    return binascii.crc32(data) & 0xFFFFFFFF
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_regular(path, expected_sha):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if sha256(data) != expected_sha:
+        raise ValueError(f"input digest mismatch: {path}")
+    return data
+
+
+def parse_header(data, capture_start, expected_current):
+    if len(data) != CAPTURE_SECTORS * SECTOR_SIZE:
+        raise ValueError("GPT capture has unexpected size")
+    header_off = (expected_current - capture_start) * SECTOR_SIZE
+    header = bytearray(data[header_off : header_off + 92])
+    if len(header) != 92 or header[:8] != b"EFI PART":
+        raise ValueError("GPT signature missing")
+    revision, header_size, stored_crc, reserved = struct.unpack_from("<IIII", header, 8)
+    if revision != 0x00010000 or header_size != 92 or reserved != 0:
+        raise ValueError("unsupported GPT header")
+    check = bytearray(header[:header_size])
+    struct.pack_into("<I", check, 16, 0)
+    if crc32(check) != stored_crc:
+        raise ValueError("GPT header CRC mismatch")
+    current, backup, first, last = struct.unpack_from("<QQQQ", header, 24)
+    disk_guid = uuid.UUID(bytes_le=bytes(header[56:72]))
+    entries_lba, count, size, entries_crc = struct.unpack_from("<QIII", header, 72)
+    if current != expected_current or first != FIRST_USABLE or last != LAST_USABLE:
+        raise ValueError("GPT geometry mismatch")
+    if count != ENTRY_COUNT or size != ENTRY_SIZE:
+        raise ValueError("GPT entry geometry mismatch")
+    entries_off = (entries_lba - capture_start) * SECTOR_SIZE
+    entries_len = count * size
+    if entries_off < 0 or entries_off + entries_len > len(data):
+        raise ValueError("GPT entries are outside capture")
+    entries = bytearray(data[entries_off : entries_off + entries_len])
+    if crc32(entries) != entries_crc:
+        raise ValueError("GPT entry-array CRC mismatch")
+    return {
+        "header_off": header_off,
+        "header_size": header_size,
+        "current": current,
+        "backup": backup,
+        "first": first,
+        "last": last,
+        "disk_guid": disk_guid,
+        "entries_lba": entries_lba,
+        "entries_off": entries_off,
+        "entries": entries,
+    }
+
+
+def parse_entry(entries, index):
+    off = index * ENTRY_SIZE
+    raw = bytes(entries[off : off + ENTRY_SIZE])
+    type_guid = uuid.UUID(bytes_le=raw[:16])
+    unique_guid = uuid.UUID(bytes_le=raw[16:32])
+    start, end, attrs = struct.unpack_from("<QQQ", raw, 32)
+    name = raw[56:128].decode("utf-16le").rstrip("\0")
+    empty = raw == b"\0" * ENTRY_SIZE
+    return {
+        "raw": raw,
+        "empty": empty,
+        "type": type_guid,
+        "guid": unique_guid,
+        "start": start,
+        "end": end,
+        "attrs": attrs,
+        "name": name,
+    }
+
+
+def encode_entry(type_guid, unique_guid, start, end, attrs, name):
+    encoded = name.encode("utf-16le")
+    if len(encoded) > 72:
+        raise ValueError("partition name is too long")
+    return (
+        type_guid.bytes_le
+        + unique_guid.bytes_le
+        + struct.pack("<QQQ", start, end, attrs)
+        + encoded.ljust(72, b"\0")
+    )
+
+
+def set_entry(entries, index, raw):
+    if len(raw) != ENTRY_SIZE:
+        raise ValueError("bad GPT entry size")
+    off = index * ENTRY_SIZE
+    entries[off : off + ENTRY_SIZE] = raw
+
+
+def validate_baseline(primary, backup):
+    p = parse_header(primary, PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA)
+    b = parse_header(backup, BACKUP_CAPTURE_START, BACKUP_HEADER_LBA)
+    if p["backup"] != BACKUP_HEADER_LBA or b["backup"] != PRIMARY_HEADER_LBA:
+        raise ValueError("GPT headers are not reciprocal")
+    if p["disk_guid"] != b["disk_guid"] or p["entries"] != b["entries"]:
+        raise ValueError("GPT primary/backup copies disagree")
+    userdata = parse_entry(p["entries"], USERDATA_INDEX)
+    linux = parse_entry(p["entries"], LINUX_INDEX)
+    if userdata["empty"] or userdata["name"] != "userdata":
+        raise ValueError("userdata entry missing")
+    if userdata["type"] != USERDATA_TYPE or userdata["guid"] != USERDATA_GUID:
+        raise ValueError("userdata identity mismatch")
+    if userdata["start"] != USERDATA_START or userdata["end"] != LAST_USABLE or userdata["attrs"] != 0:
+        raise ValueError("userdata baseline geometry mismatch")
+    if not linux["empty"]:
+        raise ValueError("target GPT entry is occupied")
+    return p, b
+
+
+def validate_target_geometry(userdata_end=USERDATA_END, linux_start=LINUX_START, linux_end=LINUX_END):
+    if userdata_end - USERDATA_START + 1 != @userdataSectors@:
+        raise ValueError("userdata is not exactly @userdataGiB@ GiB")
+    if linux_start % ALIGNMENT_SECTORS:
+        raise ValueError("Linux partition is not 1 MiB aligned")
+    if linux_start <= userdata_end:
+        raise ValueError("userdata and Linux partition overlap")
+    if linux_end != LAST_USABLE or linux_start > linux_end:
+        raise ValueError("Linux partition does not consume exact final usable range")
+
+
+def update_copy(original, parsed, entries):
+    output = bytearray(original)
+    output[parsed["entries_off"] : parsed["entries_off"] + len(entries)] = entries
+    header = bytearray(output[parsed["header_off"] : parsed["header_off"] + parsed["header_size"]])
+    struct.pack_into("<I", header, 88, crc32(entries))
+    struct.pack_into("<I", header, 16, 0)
+    struct.pack_into("<I", header, 16, crc32(header))
+    output[parsed["header_off"] : parsed["header_off"] + parsed["header_size"]] = header
+    return bytes(output)
+
+
+def build_images(primary, backup, userdata_end=USERDATA_END, linux_start=LINUX_START, linux_end=LINUX_END):
+    p, b = validate_baseline(primary, backup)
+    validate_target_geometry(userdata_end, linux_start, linux_end)
+    original_entries = bytes(p["entries"])
+    entries = bytearray(original_entries)
+    userdata = parse_entry(entries, USERDATA_INDEX)
+    set_entry(
+        entries,
+        USERDATA_INDEX,
+        encode_entry(userdata["type"], userdata["guid"], userdata["start"], userdata_end, userdata["attrs"], "userdata"),
+    )
+    set_entry(entries, LINUX_INDEX, encode_entry(LINUX_TYPE, LINUX_GUID, linux_start, linux_end, 0, LINUX_NAME))
+    for index in range(ENTRY_COUNT):
+        if index in (USERDATA_INDEX, LINUX_INDEX):
+            continue
+        off = index * ENTRY_SIZE
+        if entries[off : off + ENTRY_SIZE] != original_entries[off : off + ENTRY_SIZE]:
+            raise ValueError(f"unexpected GPT entry change: {index}")
+    used = []
+    for index in range(ENTRY_COUNT):
+        entry = parse_entry(entries, index)
+        if entry["empty"]:
+            continue
+        if entry["start"] < FIRST_USABLE or entry["end"] > LAST_USABLE or entry["start"] > entry["end"]:
+            raise ValueError(f"partition outside usable range: {index}")
+        used.append((entry["start"], entry["end"], index))
+    used.sort()
+    for previous, current in itertools.pairwise(used):
+        if current[0] <= previous[1]:
+            raise ValueError(f"partition overlap: {previous[2]} and {current[2]}")
+    new_primary = update_copy(primary, p, entries)
+    new_backup = update_copy(backup, b, entries)
+    out_p, out_b = validate_baseline_output(new_primary, new_backup)
+    return new_primary, new_backup, original_entries, bytes(entries), out_p, out_b
+
+
+def validate_baseline_output(primary, backup):
+    p = parse_header(primary, PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA)
+    b = parse_header(backup, BACKUP_CAPTURE_START, BACKUP_HEADER_LBA)
+    if p["backup"] != BACKUP_HEADER_LBA or b["backup"] != PRIMARY_HEADER_LBA:
+        raise ValueError("output GPT headers are not reciprocal")
+    if p["disk_guid"] != b["disk_guid"] or p["entries"] != b["entries"]:
+        raise ValueError("output GPT copies disagree")
+    userdata = parse_entry(p["entries"], USERDATA_INDEX)
+    linux = parse_entry(p["entries"], LINUX_INDEX)
+    if (userdata["type"], userdata["guid"], userdata["start"], userdata["end"], userdata["attrs"], userdata["name"]) != (
+        USERDATA_TYPE, USERDATA_GUID, USERDATA_START, USERDATA_END, 0, "userdata"
+    ):
+        raise ValueError("output userdata identity/geometry mismatch")
+    if (linux["type"], linux["guid"], linux["start"], linux["end"], linux["attrs"], linux["name"]) != (
+        LINUX_TYPE, LINUX_GUID, LINUX_START, LINUX_END, 0, LINUX_NAME
+    ):
+        raise ValueError("output Linux identity/geometry mismatch")
+    return p, b
+
+
+def rebuild_copy_with_entries(data, capture_start, current_lba, entries):
+    parsed = parse_header(data, capture_start, current_lba)
+    return update_copy(data, parsed, entries)
+
+
+def synthetic_baseline():
+    disk_guid = uuid.UUID("11111111-2222-3333-4444-555555555555")
+    entries = bytearray(ENTRY_COUNT * ENTRY_SIZE)
+    set_entry(entries, 0, encode_entry(LINUX_TYPE, uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), FIRST_USABLE, USERDATA_START - 1, 0, "prefix"))
+    set_entry(entries, USERDATA_INDEX, encode_entry(USERDATA_TYPE, USERDATA_GUID, USERDATA_START, LAST_USABLE, 0, "userdata"))
+
+    def make_copy(capture_start, current, backup, entries_lba):
+        data = bytearray(CAPTURE_SECTORS * SECTOR_SIZE)
+        entries_off = (entries_lba - capture_start) * SECTOR_SIZE
+        data[entries_off : entries_off + len(entries)] = entries
+        header_off = (current - capture_start) * SECTOR_SIZE
+        header = bytearray(92)
+        header[:8] = b"EFI PART"
+        struct.pack_into("<IIII", header, 8, 0x00010000, 92, 0, 0)
+        struct.pack_into("<QQQQ", header, 24, current, backup, FIRST_USABLE, LAST_USABLE)
+        header[56:72] = disk_guid.bytes_le
+        struct.pack_into("<QIII", header, 72, entries_lba, ENTRY_COUNT, ENTRY_SIZE, crc32(entries))
+        struct.pack_into("<I", header, 16, crc32(header))
+        data[header_off : header_off + 92] = header
+        return bytes(data)
+
+    return (
+        make_copy(PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA, BACKUP_HEADER_LBA, 2),
+        make_copy(BACKUP_CAPTURE_START, BACKUP_HEADER_LBA, PRIMARY_HEADER_LBA, BACKUP_HEADER_LBA - 1),
+    )
+
+
+def self_test():
+    primary, backup = synthetic_baseline()
+    build_images(primary, backup)
+    print("GPT_SELF_TEST_VALID_BUILD=true")
+
+    bad = bytearray(primary); bad[SECTOR_SIZE + 24] ^= 1
+    try: build_images(bytes(bad), backup)
+    except ValueError: print("GPT_SELF_TEST_BAD_HEADER_CRC_REFUSED=true")
+    else: raise SystemExit("bad header CRC accepted")
+
+    bad = bytearray(primary); bad[2 * SECTOR_SIZE] ^= 1
+    try: build_images(bytes(bad), backup)
+    except ValueError: print("GPT_SELF_TEST_BAD_ENTRY_CRC_REFUSED=true")
+    else: raise SystemExit("bad entry CRC accepted")
+
+    p = parse_header(primary, PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA)
+    mismatch_entries = bytearray(p["entries"])
+    set_entry(mismatch_entries, 1, encode_entry(LINUX_TYPE, uuid.UUID("bbbbbbbb-cccc-dddd-eeee-ffffffffffff"), 100, 101, 0, "mismatch"))
+    mismatch_backup = rebuild_copy_with_entries(backup, BACKUP_CAPTURE_START, BACKUP_HEADER_LBA, mismatch_entries)
+    try: build_images(primary, mismatch_backup)
+    except ValueError: print("GPT_SELF_TEST_COPY_MISMATCH_REFUSED=true")
+    else: raise SystemExit("copy mismatch accepted")
+
+    occupied = bytearray(p["entries"])
+    set_entry(occupied, LINUX_INDEX, encode_entry(LINUX_TYPE, LINUX_GUID, LINUX_START, LINUX_END, 0, "occupied"))
+    occupied_primary = rebuild_copy_with_entries(primary, PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA, occupied)
+    occupied_backup = rebuild_copy_with_entries(backup, BACKUP_CAPTURE_START, BACKUP_HEADER_LBA, occupied)
+    try: build_images(occupied_primary, occupied_backup)
+    except ValueError: print("GPT_SELF_TEST_OCCUPIED_ENTRY_REFUSED=true")
+    else: raise SystemExit("occupied target entry accepted")
+
+    wrong = bytearray(p["entries"])
+    set_entry(wrong, USERDATA_INDEX, encode_entry(USERDATA_TYPE, uuid.UUID("cccccccc-dddd-eeee-ffff-000000000000"), USERDATA_START, LAST_USABLE, 0, "userdata"))
+    wrong_primary = rebuild_copy_with_entries(primary, PRIMARY_CAPTURE_START, PRIMARY_HEADER_LBA, wrong)
+    wrong_backup = rebuild_copy_with_entries(backup, BACKUP_CAPTURE_START, BACKUP_HEADER_LBA, wrong)
+    try: build_images(wrong_primary, wrong_backup)
+    except ValueError: print("GPT_SELF_TEST_USERDATA_IDENTITY_REFUSED=true")
+    else: raise SystemExit("wrong userdata identity accepted")
+
+    try: build_images(primary, backup, userdata_end=USERDATA_END, linux_start=USERDATA_END, linux_end=LINUX_END)
+    except ValueError: print("GPT_SELF_TEST_OVERLAP_REFUSED=true")
+    else: raise SystemExit("overlap accepted")
+
+    try: build_images(primary, backup, linux_start=LINUX_START + 1)
+    except ValueError: print("GPT_SELF_TEST_ALIGNMENT_REFUSED=true")
+    else: raise SystemExit("misalignment accepted")
+
+
+def build(args):
+    if args.primary_sha256 != SOURCE_PRIMARY_SHA or args.backup_sha256 != SOURCE_BACKUP_SHA:
+        raise ValueError("source GPT identity is not the reviewed @displayName@ capture")
+    output = Path(args.output).resolve()
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError("output must be absent or empty")
+    primary = read_regular(args.primary, args.primary_sha256)
+    backup = read_regular(args.backup, args.backup_sha256)
+    new_primary, new_backup, original_entries, final_entries, parsed_primary, _ = build_images(primary, backup)
+    if parsed_primary["disk_guid"] != EXPECTED_DISK_GUID:
+        raise ValueError("source GPT disk GUID is not the reviewed @displayName@ device")
+    parent = output.parent
+    if not parent.is_dir():
+        raise ValueError("output parent is missing")
+    scratch = Path(tempfile.mkdtemp(prefix=".@hostName@-userdata-@userdataGiB@g.", dir=parent))
+    try:
+        (scratch / "lun0-gpt-primary.after.bin").write_bytes(new_primary)
+        (scratch / "lun0-gpt-backup.after.bin").write_bytes(new_backup)
+        changed = []
+        for index in range(ENTRY_COUNT):
+            off = index * ENTRY_SIZE
+            if original_entries[off : off + ENTRY_SIZE] != final_entries[off : off + ENTRY_SIZE]:
+                changed.append(index)
+        if changed != [USERDATA_INDEX, LINUX_INDEX]:
+            raise ValueError(f"unexpected changed entries: {changed}")
+        report = """GPT_PRIMARY_HEADER_CRC_VALID=true
+GPT_BACKUP_HEADER_CRC_VALID=true
+GPT_PRIMARY_BACKUP_ENTRIES_EXACT=true
+ONLY_USERDATA_END_AND_@upperName@_ENTRY_CHANGED=true
+USERDATA_IDENTITY_AND_@userdataGiB@G_GEOMETRY_EXACT=true
+@upperName@_ROOT_RW_IDENTITY_AND_GEOMETRY_EXACT=true
+NO_PARTITION_OVERLAPS=true
+@upperName@_ROOT_RW_1MIB_ALIGNED=true
+"""
+        (scratch / "validation.txt").write_text(report)
+        plan = "\n".join([
+            "@upperName@ USERDATA @userdataGiB@G GPT DRY-RUN PLAN",
+            f"source_primary_sha256={args.primary_sha256}",
+            f"source_backup_sha256={args.backup_sha256}",
+            f"disk_guid={parsed_primary['disk_guid']}",
+            f"userdata_type_guid={USERDATA_TYPE}",
+            f"userdata_unique_guid={USERDATA_GUID}",
+            f"userdata_start_lba={USERDATA_START}",
+            f"userdata_end_lba={USERDATA_END}",
+            f"@hostName@_root_rw_type_guid={LINUX_TYPE}",
+            f"@hostName@_root_rw_unique_guid={LINUX_GUID}",
+            f"@hostName@_root_rw_start_lba={LINUX_START}",
+            f"@hostName@_root_rw_end_lba={LINUX_END}",
+            "sector_size=4096",
+            "DEVICE_WRITES_ENABLED=false",
+        ]) + "\n"
+        (scratch / "TRANSITION_PLAN").write_text(plan)
+        names = ["lun0-gpt-primary.after.bin", "lun0-gpt-backup.after.bin", "validation.txt", "TRANSITION_PLAN"]
+        manifest = "".join(f"{sha256((scratch / name).read_bytes())}  {name}\n" for name in names)
+        (scratch / "SHA256SUMS").write_text(manifest)
+        for name in names:
+            if sha256((scratch / name).read_bytes()) not in manifest:
+                raise ValueError("manifest construction failed")
+        for path in scratch.iterdir():
+            path.chmod(0o400)
+        os.replace(scratch, output)
+        dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    except BaseException:
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        raise
+    print("@upperName@_USERDATA_@userdataGiB@G_GPT_CANDIDATE_VERIFIED=true")
+    print(f"OUTPUT={output}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--primary")
+    parser.add_argument("--primary-sha256")
+    parser.add_argument("--backup")
+    parser.add_argument("--backup-sha256")
+    parser.add_argument("--output")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return
+    required = (args.primary, args.primary_sha256, args.backup, args.backup_sha256, args.output)
+    if not all(required):
+        parser.error("build mode requires primary/backup paths, digests, and output")
+    for digest in (args.primary_sha256, args.backup_sha256):
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            parser.error("SHA-256 values must be lowercase hexadecimal")
+    build(args)
+
+
+if __name__ == "__main__":
+    main()

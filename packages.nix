@@ -3,7 +3,10 @@ let
   pkgs = import inputs.nixpkgs { inherit system; };
 in
 {
-  oneplus8-recovery-passphrase = pkgs.callPackage ./pkgs/oneplus8-root-migration/recovery-passphrase.nix { };
+  oneplus8-artifact-tools = import ./pkgs/oneplus8-artifact-tools { inherit pkgs; };
+  oneplus8-recovery-passphrase =
+    pkgs.callPackage ./pkgs/oneplus8-root-migration/recovery-passphrase.nix
+      { };
   oneplus8-root-migration-tools = import ./pkgs/oneplus8-root-migration/tools.nix { inherit pkgs; };
   instantnoodle-firmware = pkgs.writeShellScriptBin "instantnoodle-firmware" ''
     export PATH=${pkgs.lib.makeBinPath [ pkgs.mtools ]}:"$PATH"

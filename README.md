@@ -25,6 +25,9 @@ The [encrypted-root workers](docs/encrypted-root-workers.md) compile an explicit
 operator hostname policy into the existing guarded migration scripts. Backup
 custody and per-run storage plans remain operator-owned.
 
+The [offline storage tools](docs/storage-planning-tools.md) render GPT candidate
+builders from private capture policies and verify/freeze allowlisted host files.
+
 The [portable diagnostics](docs/diagnostics.md) include recovery/boot fixtures,
 offline firmware inspection and the native rebuild helper. Their source belongs
 here; operator-specific test identities and storage transactions stay private.
