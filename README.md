@@ -77,8 +77,10 @@ nix run .#oneplus8-owner-tools -- --help
 ```
 
 It can materialize the qualified vendor/ODM logical/persistent-snapshot images
-and export the accepted modem/SLPI, modem runtime, AudioPD, fingerprint and stock
-platform inputs. See `support/oneplus-instantnoodle/README.md` in the pinned
+and export the accepted modem/SLPI, modem runtime, AudioPD, fingerprint, stock
+platform and factory voice-calibration inputs. `export-sensors` also produces
+the existing sensor provisioner’s two private archives from that handset’s
+clean offline persist image and a qualified vendor image. See `support/oneplus-instantnoodle/README.md` in the pinned
 Mobile NixOS source for the exact accepted input identities and recipes. It does
 not install anything on a phone or add dependencies to the base profile. Keep
 raw captures and per-unit calibration private; supported extraction does not

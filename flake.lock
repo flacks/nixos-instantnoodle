@@ -99,11 +99,11 @@
     "mobile-nixos-oneplus8": {
       "flake": false,
       "locked": {
-        "lastModified": 1792461627,
-        "narHash": "sha256-6+3kA0RbRuAd8Pc6QVbqFosZoMTKKdX27YYbZA65aUA=",
+        "lastModified": 1792499109,
+        "narHash": "sha256-6ub7uHTPq7w85kCXvqBfqKZGUp9yShUr7nkwhIzXjF8=",
         "ref": "refs/heads/master",
-        "rev": "6277269479bb8717db61062e725c4be85f1657a5",
-        "revCount": 3336,
+        "rev": "b9bc743005dc255246268bac25fcd6d0bd627e9e",
+        "revCount": 3337,
         "type": "git",
         "url": "https://git.4ray.co/jean/mobile-nixos.git"
       },
