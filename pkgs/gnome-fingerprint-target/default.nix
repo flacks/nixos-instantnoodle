@@ -20,6 +20,7 @@
       ./session-claim.patch
       ./readable-feedback.patch
       ./sound-meter-visibility.patch
+      ./sound-device-removal.patch
     ];
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
       dbus
@@ -47,6 +48,10 @@
           --config-file=${dbus}/share/dbus-1/session.conf -- \
           env GTK_A11Y=none GSK_RENDERER=cairo \
           ${python3}/bin/python3 ${./test-sound-meter.py} panels/sound ${./test-sound-meter.c}
+        ${xvfb-run}/bin/xvfb-run -a ${dbus}/bin/dbus-run-session \
+          --config-file=${dbus}/share/dbus-1/session.conf -- \
+          env GTK_A11Y=none GSK_RENDERER=cairo ADW_DISABLE_PORTAL=1 GSETTINGS_BACKEND=memory \
+          ${python3}/bin/python3 ${./test-device-selection.py} panels/sound ${./test-device-selection.c}
       )
     '';
   })

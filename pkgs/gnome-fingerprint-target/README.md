@@ -126,3 +126,14 @@ still needs physical acceptance.
 The confirmation instruction counts backward from fprintd’s total stages.
 fprintd adds a duplicate-check stage to the driver’s 34 stages (35 on the live
 device); this must not hide the instruction or advance it a capture early.
+
+## Sound device removal
+
+Settings observes device-list changes without saving their automatic fallback
+selection as a new preferred output or microphone. This lets WirePlumber restore
+a previously selected headset after reconnection, while an explicit selection in
+Sound still changes the preference. The regression fixture compiles the actual
+`CcDeviceComboRow`, Blueprint template and GTK model with only the GVC audio I/O
+boundary controlled. It checks selected and earlier-row removal, an empty list,
+returning devices, server updates and deliberate selections for input and output.
+It does not replace physical Bluetooth suspend/resume qualification.

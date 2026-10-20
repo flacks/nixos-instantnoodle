@@ -1,0 +1,25 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] sound: keep device removal from changing the preferred route
+
+AdwComboRow chooses another item when the selected device disappears. Do not
+send that model-driven selection back to GVC as an explicit default change.
+Match the existing guards for device insertion and server selection updates,
+so reconnecting a headset can restore the user's prior route. User selection
+continues to change the default normally. This applies to input and output.
+
+--- a/panels/sound/cc-device-combo-row.c
++++ b/panels/sound/cc-device-combo-row.c
+@@ -220,8 +220,13 @@
+   GvcMixerUIDevice *device = lookup_device_id (self, id);
+   guint position;
+ 
++  /* Model changes must not turn the fallback selection into a user choice. */
++  g_signal_handlers_block_by_func (self, selection_changed_cb, self);
++
+   if (g_list_store_find (self->device_list, device, &position))
+     g_list_store_remove (self->device_list, position);
++
++  g_signal_handlers_unblock_by_func (self, selection_changed_cb, self);
+ }
+ 
+ static void
