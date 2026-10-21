@@ -1,0 +1,77 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] bearer-qmi: disable unused WDS event reports
+
+Bearer clients subscribe to twelve optional report types, but their callback
+only logs receipt. Live SDX55 traces show current/extended bearer technology,
+preferred-system and data-system reports delivered on these clients without
+updating bearer state. They add control traffic and potential host wakeups.
+
+Explicitly disable these unused reports on setup and cleanup. Keep the
+existing completion/cleanup bookkeeping; packet-service status indications
+remain responsible for disconnects. The modem-level WDS data-system
+subscription, NAS registrations, voice and messaging are unchanged.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+
+--- a/src/mm-bearer-qmi.c
++++ b/src/mm-bearer-qmi.c
+@@ -1504,23 +1504,28 @@
+ }
+ 
+ static QmiMessageWdsSetEventReportInput *
+-event_report_input_new (gboolean enable)
++event_report_input_new (void)
+ {
+     QmiMessageWdsSetEventReportInput *input;
+ 
++    /* This bearer's event-report handler does not consume any fields. Disable
++     * the optional reports explicitly, including on an existing WDS client,
++     * to avoid waking the host for information that is discarded. The modem's
++     * global data-system reports and packet-service status are separate.
++     */
+     input = qmi_message_wds_set_event_report_input_new ();
+-    qmi_message_wds_set_event_report_input_set_extended_data_bearer_technology (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_limited_data_system_status (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_uplink_flow_control (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_data_systems (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_evdo_pm_change (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_preferred_data_system (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_data_call_status (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_current_data_bearer_technology (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_mip_status (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_dormancy_status (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_data_bearer_technology (input, enable, NULL);
+-    qmi_message_wds_set_event_report_input_set_channel_rate (input, enable, NULL);
++    qmi_message_wds_set_event_report_input_set_extended_data_bearer_technology (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_limited_data_system_status (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_uplink_flow_control (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_data_systems (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_evdo_pm_change (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_preferred_data_system (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_data_call_status (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_current_data_bearer_technology (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_mip_status (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_dormancy_status (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_data_bearer_technology (input, FALSE, NULL);
++    qmi_message_wds_set_event_report_input_set_channel_rate (input, FALSE, NULL);
+ 
+     return input;
+ }
+@@ -1532,7 +1537,7 @@
+                                        GAsyncReadyCallback callback,
+                                        gpointer user_data)
+ {
+-    QmiMessageWdsSetEventReportInput *input = event_report_input_new (TRUE);
++    QmiMessageWdsSetEventReportInput *input = event_report_input_new ();
+ 
+     qmi_client_wds_set_event_report (client,
+                                      input,
+@@ -1554,7 +1559,7 @@
+     g_signal_handler_disconnect (client, *indication_id);
+     *indication_id = 0;
+ 
+-    input = event_report_input_new (FALSE);
++    input = event_report_input_new ();
+     qmi_client_wds_set_event_report (client,
+                                      input,
+                                      5,

@@ -44,12 +44,14 @@ let
       ./patches/modemmanager-polkit-lifetime.patch
       ./patches/modemmanager-count-multiplexed-on-sleep.patch
       ./patches/modemmanager-discard-stale-udev-ports.patch
+      ./patches/modemmanager-disable-unused-wds-reports.patch
     ];
     postInstallCheck = (old.postInstallCheck or "") + ''
       ${pkgs.python3}/bin/python ${../tests/modemmanager-uim-startup-budget.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/modemmanager-sms-ims.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/modemmanager-bearer-count.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/modemmanager-udev-stale-events.py} "$NIX_BUILD_TOP/$sourceRoot"
+      ${pkgs.python3}/bin/python ${../tests/modemmanager-wds-reports.py} "$NIX_BUILD_TOP/$sourceRoot"
     '';
   });
   modemmanager =

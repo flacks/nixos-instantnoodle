@@ -62,3 +62,7 @@ direct external owner-firmware bundle therefore needs the documented standard
 `nix build --impure` / `nixos-rebuild --impure` workflow instead. Supporting an
 explicit impurity option in the helper is a separate follow-up; this extraction
 does not silently enable it.
+
+The opt-in [SDX55 retained-link sleep candidate](modem-suspend-candidate.md)
+documents the wake implementation, source tests, hardware evidence and remaining
+power/audio qualification. It does not enable automatic suspend.

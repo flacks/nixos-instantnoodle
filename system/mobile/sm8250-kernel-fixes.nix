@@ -53,6 +53,22 @@ let
       ./tests/mhi-resume-wake.c
     ];
   };
+  mhiFastTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/mhi-fast-link-on.py
+      ./tests/mhi-fast-link-on.c
+      ./tests/mhi-fast-wake.py
+      ./tests/mhi-fast-wake.c
+      ./tests/mhi-fast-pci.py
+      ./tests/mhi-fast-pci.c
+      ./tests/mhi-fast-qrtr.c
+      ./tests/mhi-fast-tx.py
+      ./tests/mhi-fast-tx.c
+      ./tests/qcom-pcie-fast-sleep.py
+      ./tests/qcom-pcie-fast-sleep.c
+    ];
+  };
   pcieLifecycleTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -88,6 +104,7 @@ in
 
   options.mobile.development.sdx55D3hotShutdown = lib.mkEnableOption "embedded SDX55 D3hot before PCI link removal";
   options.mobile.development.sdx55ResumeWakeVote = lib.mkEnableOption "experimental embedded SDX55 device-wake hold during M3 exit";
+  options.mobile.development.sdx55FastLinkOn = lib.mkEnableOption "experimental host-owned SDX55 fast system sleep with PCI D0 retained";
   options.mobile.development.geniSerialSuspendIrqGuard = lib.mkEnableOption "experimental GENI UART interrupt guard during system suspend";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
@@ -111,6 +128,7 @@ in
               sdx55ResetSequence = config.mobile.development.sdx55ResetSequence;
               sdx55D3hotShutdown = config.mobile.development.sdx55D3hotShutdown;
               sdx55ResumeWakeVote = config.mobile.development.sdx55ResumeWakeVote;
+              sdx55FastLinkOn = config.mobile.development.sdx55FastLinkOn;
               geniSerialSuspendIrqGuard = config.mobile.development.geniSerialSuspendIrqGuard;
             };
           };
@@ -142,10 +160,21 @@ in
               ./patches/mhi-resume-register-validity.patch
               ./patches/qcom-pcie-resume-diagnostics.patch
             ]
+            ++ lib.optional config.mobile.development.sdx55FastLinkOn ./patches/mhi-sdx55-fast-link-on.patch
           );
           nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
           postPatch =
-            (old.postPatch or "")
+            (
+              if config.mobile.development.sdx55FastLinkOn then
+                # extendModules can inherit the already-added legacy fixture.
+                # Its replacement covers all legacy cases plus fast retention.
+                lib.replaceStrings
+                  [ "${qrtrResumeTests}/qrtr-mhi-resume.py ." ]
+                  [ "${mhiFastTests}/mhi-fast-link-on.py ." ]
+                  (old.postPatch or "")
+              else
+                old.postPatch or ""
+            )
             +
               lib.optionalString
                 (config.mobile.oneplus8.touchWake.enable && !(lib.hasInfix "test-driver.py" (old.postPatch or "")))
@@ -193,7 +222,7 @@ in
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${mhiRecoveryTests}/mhi-state-read.py .
             ''
-            + lib.optionalString (!(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))) ''
+            + lib.optionalString (!config.mobile.development.sdx55FastLinkOn && !(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${qrtrResumeTests}/qrtr-mhi-resume.py .
@@ -213,6 +242,25 @@ in
                   printf '%s\n' 'CFLAGS_qcom_geni_serial.o += -Werror' >> drivers/tty/serial/Makefile
                   CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                     ${geniSuspendTests}/geni-suspend-irq.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.sdx55FastLinkOn
+                  && !(lib.hasInfix "mhi-fast-link-on.py" (old.postPatch or ""))
+                )
+                ''
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiFastTests}/mhi-fast-link-on.py .
+                  printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiFastTests}/mhi-fast-wake.py .
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiFastTests}/mhi-fast-pci.py .
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiFastTests}/mhi-fast-tx.py .
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${mhiFastTests}/qcom-pcie-fast-sleep.py .
                 ''
             +
               lib.optionalString
