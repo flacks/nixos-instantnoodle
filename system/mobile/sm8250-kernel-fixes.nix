@@ -13,6 +13,13 @@ let
       ./tests/ufs-clock-order.c
     ];
   };
+  ufsLaneClockTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/ufs-lane-clocks.py
+      ./tests/ufs-lane-clocks.c
+    ];
+  };
   framebufferTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -138,6 +145,7 @@ in
               ./patches/sm8250-display-handoff-recovery.patch
               ./patches/qcom-smp2p-reset-only-on-restart.patch
               ./patches/ufs-clock-query-order.patch
+              ./patches/ufs-qcom-lane-clock-balance.patch
               ./patches/msm-framebuffer-pin-lifetime.patch
               ./patches/dpu-writeback-prepare-errors.patch
               ./patches/mhi-embedded-recovery-power-up.patch
@@ -197,6 +205,11 @@ in
               printf '%s\n' 'CFLAGS_ufshcd.o += -Werror' >> drivers/ufs/core/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${ufsClockTests}/ufs-clock-order.py .
+            ''
+            + lib.optionalString (!(lib.hasInfix "ufs-lane-clocks.py" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_ufs-qcom.o += -Werror' >> drivers/ufs/host/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${ufsLaneClockTests}/ufs-lane-clocks.py .
             ''
             + lib.optionalString (!(lib.hasInfix "CFLAGS_msm_fb.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_msm_fb.o += -Werror' >> drivers/gpu/drm/msm/Makefile
