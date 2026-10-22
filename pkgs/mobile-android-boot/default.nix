@@ -12,7 +12,13 @@
 stdenvNoCC.mkDerivation {
   pname = "mobile-android-boot";
   version = "0.1.0";
-  src = ./.;
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./boot.py
+      ./test_boot_trials.py
+    ];
+  };
   nativeBuildInputs = [ makeWrapper ];
   dontBuild = true;
   doCheck = true;
