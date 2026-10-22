@@ -6,6 +6,15 @@
 }:
 
 let
+  lpassClockTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/lpass-idle-clocks.py
+      ./tests/lpass-idle-clocks.c
+      ./tests/lpass-pinctrl-clocks.py
+      ./tests/lpass-pinctrl-clocks.c
+    ];
+  };
   ufsClockTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -113,6 +122,7 @@ in
   options.mobile.development.sdx55ResumeWakeVote = lib.mkEnableOption "experimental embedded SDX55 device-wake hold during M3 exit";
   options.mobile.development.sdx55FastLinkOn = lib.mkEnableOption "experimental host-owned SDX55 fast system sleep with PCI D0 retained";
   options.mobile.development.geniSerialSuspendIrqGuard = lib.mkEnableOption "experimental GENI UART interrupt guard during system suspend";
+  options.mobile.development.lpassIdleVotes = lib.mkEnableOption "experimental LPASS runtime clock-vote balancing";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
   # Extensions may inherit an already transformed package, so deduplicate.
@@ -137,6 +147,7 @@ in
               sdx55ResumeWakeVote = config.mobile.development.sdx55ResumeWakeVote;
               sdx55FastLinkOn = config.mobile.development.sdx55FastLinkOn;
               geniSerialSuspendIrqGuard = config.mobile.development.geniSerialSuspendIrqGuard;
+              lpassIdleVotes = config.mobile.development.lpassIdleVotes;
             };
           };
           patches = lib.unique (
@@ -169,6 +180,7 @@ in
               ./patches/qcom-pcie-resume-diagnostics.patch
             ]
             ++ lib.optional config.mobile.development.sdx55FastLinkOn ./patches/mhi-sdx55-fast-link-on.patch
+            ++ lib.optional config.mobile.development.lpassIdleVotes ./patches/lpass-idle-votes.patch
           );
           nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
           postPatch =
@@ -201,6 +213,19 @@ in
             + lib.optionalString (!(lib.hasInfix "CFLAGS_smp2p.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_smp2p.o += -Werror' >> drivers/soc/qcom/Makefile
             ''
+            + lib.optionalString
+              (config.mobile.development.lpassIdleVotes && !(lib.hasInfix "lpass-idle-clocks.py" (old.postPatch or "")))
+              ''
+                printf '%s\n' 'CFLAGS_lpass-rx-macro.o += -Werror' \
+                  'CFLAGS_lpass-tx-macro.o += -Werror' 'CFLAGS_lpass-va-macro.o += -Werror' \
+                  >> sound/soc/codecs/Makefile
+                printf '%s\n' 'CFLAGS_pinctrl-lpass-lpi.o += -Werror' \
+                  'CFLAGS_pinctrl-sm8250-lpass-lpi.o += -Werror' >> drivers/pinctrl/qcom/Makefile
+                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                  ${lpassClockTests}/lpass-idle-clocks.py .
+                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                  ${lpassClockTests}/lpass-pinctrl-clocks.py .
+              ''
             + lib.optionalString (!(lib.hasInfix "CFLAGS_ufshcd.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_ufshcd.o += -Werror' >> drivers/ufs/core/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
