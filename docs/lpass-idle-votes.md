@@ -131,3 +131,50 @@ not model firmware-issued handles or APR response correlation. Add that boundary
 coverage before another hardware candidate. Preserve the current failed-state
 evidence, restore the qualified image with scoped approval, and do not attempt
 live unload/rebind of the shared audio clock provider.
+
+### Restoration and protocol correction
+
+The pre-trial image was restored and booted once. Its direct boot readback,
+kernel and driver identities match the retained system; both OnePlus8 and
+Q6Voice sound cards and the voice/data/IMS services initialize. The working
+baseline also logs one `0x16` vote rejection followed by a timeout. Therefore
+the reply-parsing defect is real, but is not a complete explanation for the
+experimental image's fatal pinctrl startup error.
+
+`mobile.development.q6afeClockVoteTransactions` is a separate, default-off
+qualification switch. It enables only the clock transaction correction.
+`lpassIdleVotes` also includes that correction, but remains default-off and
+unqualified. The first follow-up image should test the protocol correction
+without changing the clock lifetimes.
+
+The correction validates response lengths, reads the one-word client handle,
+copies it while holding the request mutex, completes basic firmware errors,
+and waits for unvote acknowledgement. Clock transactions use their own completion
+and a new token per request. A callback spinlock protects completion versus
+timeout; unrelated, duplicate and late responses cannot complete another vote.
+Port commands and ordinary clock-setting commands keep their existing path.
+
+The reply format is documented in [Val Packett's upstream fix](https://lore.kernel.org/all/20260506204142.659778-2-val@packett.cool/)
+and [Qualcomm's downstream implementation](https://android.googlesource.com/kernel/msm-extra/+/48696dd1a1e9bf42b32045253819137717020aa2/dsp/q6afe.c).
+This patch adds transaction ownership and acknowledgement handling; it is not
+an unchanged upstream backport. It deliberately adds no retry for `0x16` and
+does not suppress failed clock prepares.
+
+The harness compiles the real callback and sender functions. A guard page
+after each reply catches reads beyond its declared payload. Nineteen cases
+cover handles, basic errors, release acknowledgement, send errors, malformed
+replies, stale/wrong/duplicate replies, ordinary clock replies, mutex handoff
+between two clocks, and 100 acquisition/release cycles. The baseline fails
+16 cases; the correction passes all 19. This deterministic transport harness
+does not prove hardware token echo, firmware readiness, real IRQ concurrency,
+or clock release on actual hardware. A timed-out command can still have been
+accepted remotely; no automatic retry is introduced.
+
+Run against a source tree after applying the patch:
+
+```sh
+python3 system/mobile/tests/q6afe-clock-votes.py /path/to/kernel-source
+```
+
+The same check runs during the kernel's patch phase whenever either experiment
+is enabled, and `q6afe.o` is compiled with warnings treated as errors.

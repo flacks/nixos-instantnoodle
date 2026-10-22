@@ -6,6 +6,13 @@
 }:
 
 let
+  q6afeVoteTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/q6afe-clock-votes.py
+      ./tests/q6afe-clock-votes.c
+    ];
+  };
   lpassClockTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -123,6 +130,7 @@ in
   options.mobile.development.sdx55FastLinkOn = lib.mkEnableOption "experimental host-owned SDX55 fast system sleep with PCI D0 retained";
   options.mobile.development.geniSerialSuspendIrqGuard = lib.mkEnableOption "experimental GENI UART interrupt guard during system suspend";
   options.mobile.development.lpassIdleVotes = lib.mkEnableOption "experimental LPASS runtime clock-vote balancing";
+  options.mobile.development.q6afeClockVoteTransactions = lib.mkEnableOption "experimental Q6AFE clock-vote reply handling";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
   # Extensions may inherit an already transformed package, so deduplicate.
@@ -148,6 +156,7 @@ in
               sdx55FastLinkOn = config.mobile.development.sdx55FastLinkOn;
               geniSerialSuspendIrqGuard = config.mobile.development.geniSerialSuspendIrqGuard;
               lpassIdleVotes = config.mobile.development.lpassIdleVotes;
+              q6afeClockVoteTransactions = config.mobile.development.q6afeClockVoteTransactions;
             };
           };
           patches = lib.unique (
@@ -181,6 +190,9 @@ in
             ]
             ++ lib.optional config.mobile.development.sdx55FastLinkOn ./patches/mhi-sdx55-fast-link-on.patch
             ++ lib.optional config.mobile.development.lpassIdleVotes ./patches/lpass-idle-votes.patch
+            ++ lib.optional (
+              config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes
+            ) ./patches/q6afe-clock-vote-transactions.patch
           );
           nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
           postPatch =
@@ -225,6 +237,16 @@ in
                   ${lpassClockTests}/lpass-idle-clocks.py .
                 CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                   ${lpassClockTests}/lpass-pinctrl-clocks.py .
+              ''
+            + lib.optionalString
+              (
+                (config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes)
+                && !(lib.hasInfix "q6afe-clock-votes.py" (old.postPatch or ""))
+              )
+              ''
+                printf '%s\n' 'CFLAGS_q6afe.o += -Werror' >> sound/soc/qcom/qdsp6/Makefile
+                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                  ${q6afeVoteTests}/q6afe-clock-votes.py .
               ''
             + lib.optionalString (!(lib.hasInfix "CFLAGS_ufshcd.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_ufshcd.o += -Werror' >> drivers/ufs/core/Makefile
