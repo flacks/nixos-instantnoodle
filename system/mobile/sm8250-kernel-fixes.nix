@@ -6,6 +6,9 @@
 }:
 
 let
+  geniIrqGuard =
+    config.mobile.development.geniSerialSuspendIrqGuard
+    || config.mobile.development.geniSerialSystemSleep;
   q6afeVoteTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -129,6 +132,7 @@ in
   options.mobile.development.sdx55ResumeWakeVote = lib.mkEnableOption "experimental embedded SDX55 device-wake hold during M3 exit";
   options.mobile.development.sdx55FastLinkOn = lib.mkEnableOption "experimental host-owned SDX55 fast system sleep with PCI D0 retained";
   options.mobile.development.geniSerialSuspendIrqGuard = lib.mkEnableOption "experimental GENI UART interrupt guard during system suspend";
+  options.mobile.development.geniSerialSystemSleep = lib.mkEnableOption "experimental GENI UART resource release during system sleep (includes the IRQ guard)";
   options.mobile.development.lpassIdleVotes = lib.mkEnableOption "experimental LPASS runtime clock-vote balancing";
   options.mobile.development.q6afeClockVoteTransactions = lib.mkEnableOption "experimental Q6AFE clock-vote reply handling";
 
@@ -154,7 +158,8 @@ in
               sdx55D3hotShutdown = config.mobile.development.sdx55D3hotShutdown;
               sdx55ResumeWakeVote = config.mobile.development.sdx55ResumeWakeVote;
               sdx55FastLinkOn = config.mobile.development.sdx55FastLinkOn;
-              geniSerialSuspendIrqGuard = config.mobile.development.geniSerialSuspendIrqGuard;
+              geniSerialSuspendIrqGuard = geniIrqGuard;
+              geniSerialSystemSleep = config.mobile.development.geniSerialSystemSleep;
               lpassIdleVotes = config.mobile.development.lpassIdleVotes;
               q6afeClockVoteTransactions = config.mobile.development.q6afeClockVoteTransactions;
             };
@@ -183,7 +188,8 @@ in
             ++ lib.optional config.mobile.development.sdx55ResetSequence ./patches/sdx55-reset-sequence-diagnostic.patch
             ++ lib.optional config.mobile.development.sdx55D3hotShutdown ./patches/mhi-embedded-d3hot-shutdown.patch
             ++ lib.optional config.mobile.development.sdx55ResumeWakeVote ./patches/mhi-embedded-resume-wake-vote.patch
-            ++ lib.optional config.mobile.development.geniSerialSuspendIrqGuard ./patches/geni-serial-suspend-irq.patch
+            ++ lib.optional geniIrqGuard ./patches/geni-serial-suspend-irq.patch
+            ++ lib.optional config.mobile.development.geniSerialSystemSleep ./patches/geni-serial-system-sleep.patch
             ++ [
               ./patches/mhi-resume-register-validity.patch
               ./patches/qcom-pcie-resume-diagnostics.patch
@@ -293,15 +299,21 @@ in
                 ${mbiWakeTests}/gic-mbi-wake.py .
             ''
             +
-              lib.optionalString
-                (
-                  config.mobile.development.geniSerialSuspendIrqGuard
-                  && !(lib.hasInfix "geni-suspend-irq.py" (old.postPatch or ""))
-                )
+              lib.optionalString (geniIrqGuard && !(lib.hasInfix "geni-suspend-irq.py" (old.postPatch or "")))
                 ''
                   printf '%s\n' 'CFLAGS_qcom_geni_serial.o += -Werror' >> drivers/tty/serial/Makefile
                   CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                     ${geniSuspendTests}/geni-suspend-irq.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.geniSerialSystemSleep
+                  && !(lib.hasInfix "geni-suspend-irq.py . --system-sleep" (old.postPatch or ""))
+                )
+                ''
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${geniSuspendTests}/geni-suspend-irq.py . --system-sleep
                 ''
             +
               lib.optionalString

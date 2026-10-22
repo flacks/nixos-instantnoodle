@@ -1,0 +1,60 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] serial: qcom-geni: release resources across system sleep
+
+An open serdev child can retain a runtime-PM usage or child reference after
+uart_suspend_port() shuts down the UART. Its runtime callback then never
+releases the GENI clocks and interconnect resources during system sleep.
+
+Backport the force-suspend/resume approach from upstream d0cd9c8d0fd5
+(Praveen Talari), including Abel Vesa's paired no_console_suspend correction.
+Preserve our IRQ guard and use serial core's suspended flag to also leave
+wake-enabled ports running. Restore the serial port and console ICC tag
+if force suspend fails: the PM core does not resume a failed device.
+
+Keep this behind a development option until Bluetooth wake, reconnect and
+power measurements qualify it on the OnePlus 8.
+
+Link: https://github.com/torvalds/linux/commit/d0cd9c8d0fd59bc7d140f3d60cf02e1d80376dab
+Link: https://lists.openwall.net/linux-kernel/2026/08/28/1355
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1995,7 +1995,22 @@
+ 	disable_irq(uport->irq);
+ 	ret = uart_suspend_port(private_data->drv, uport);
+ 	enable_irq(uport->irq);
+-
++	if (ret)
++		return ret;
++
++	/* Serial core leaves wake-enabled ports and live consoles running. */
++	if (!uport->suspended)
++		return 0;
++
++	ret = pm_runtime_force_suspend(dev);
++	if (ret) {
++		/* A failed device suspend gets no matching system resume. */
++		uart_resume_port(private_data->drv, uport);
++		if (uart_console(uport)) {
++			geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
++			geni_icc_set_bw(&port->se);
++		}
++	}
+ 	return ret;
+ }
+ 
+@@ -2005,6 +2020,13 @@
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
++
++	/* Pair only the force suspend that serial core allowed above. */
++	if (uport->suspended) {
++		ret = pm_runtime_force_resume(dev);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = uart_resume_port(private_data->drv, uport);
+ 	if (uart_console(uport)) {

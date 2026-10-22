@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -25,14 +26,30 @@ def main():
     # Ignore forward declarations when locating the complete implementations.
     for marker, source, name in (
         ("REAL CORE SUSPEND", core, "uart_suspend_port"),
+        ("REAL CORE RESUME", core, "uart_resume_port"),
+        ("REAL GENI PM", geni, "qcom_geni_serial_pm"),
+        ("REAL GENI RESUME", geni, "qcom_geni_serial_resume"),
         ("REAL GENI SUSPEND", geni, "qcom_geni_serial_suspend"),
         ("REAL GENI SHUTDOWN", geni, "qcom_geni_serial_shutdown"),
         ("REAL GENI STARTUP", geni, "qcom_geni_serial_startup"),
     ):
         harness = harness.replace("/* " + marker + " */", function(source, name))
+    runtime = (root / "drivers/base/power/runtime.c").read_text()
+    for name in ("pm_runtime_force_suspend", "pm_runtime_force_resume", "pm_runtime_need_not_resume"):
+        # Search an actual definition, not a documentation mention.
+        match = re.search(r"^(?:int|bool) " + name + r"\(struct device \*dev\)\n\{", runtime, re.M)
+        if not match:
+            raise SystemExit("Missing runtime PM definition: " + name)
+        definition = runtime[match.start():runtime.index("\n}", match.end()) + 2]
+        harness = harness.replace("/* REAL " + name + " */", definition)
     cases = ("pending-tx", "pending-rx", "pending-drain", "repeat",
              "wakeup", "uninitialized", "console", "console-kept-awake",
              "already-masked", "initial-setup")
+    if "--system-sleep" in sys.argv[2:]:
+        cases += ("busy-child", "busy-usage", "already-runtime-suspended",
+                  "force-suspend-error", "force-resume-error", "system-repeat",
+                  "wakeup-resources", "console-live-resources", "console-sleep-resources",
+                  "runtime-idle", "one-pm-reference", "console-suspend-error")
     with tempfile.TemporaryDirectory(prefix="geni-irq-", dir=os.environ.get("NIX_BUILD_TOP", "/tmp")) as work:
         c, exe = Path(work) / "test.c", Path(work) / "test"
         c.write_text(harness)
@@ -45,8 +62,9 @@ def main():
                 failed.append(case)
         if failed:
             raise SystemExit("FAIL: " + ", ".join(failed))
-    print(f"PASS: {len(cases)} actual serial-core/GENI suspend IRQ cases")
+    print(f"PASS: {len(cases)} actual serial-core/GENI/PM lifecycle cases")
     print("SOURCE: GENI SHA256=" + hashlib.sha256(geni.encode()).hexdigest())
+    print("SOURCE: runtime SHA256=" + hashlib.sha256(runtime.encode()).hexdigest())
     print("SOURCE: serial_core SHA256=" + hashlib.sha256(core.encode()).hexdigest())
 
 
