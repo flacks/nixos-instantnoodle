@@ -1,6 +1,7 @@
 # LPASS idle hardware votes
 
-Status: native ARM build passed; not deployed or power-qualified.
+Status: native ARM build passed; first Chimera canary rejected for audio startup failure.
+Not power-qualified; keep the option disabled.
 The shared option `mobile.development.lpassIdleVotes` defaults to false.
 
 ## Observation
@@ -100,3 +101,33 @@ devices to simulate the fix. Qualification needs a rebooted Chimera candidate:
 Private diagnostic artifacts, exact derivations, upstream patch archives and
 RED/GREEN logs are retained outside the public repository. They contain no phone
 numbers, SIM identifiers, message contents or audio.
+
+## First hardware canary — 2026-10-22
+
+The exact candidate booted on Chimera with the expected kernel and module build
+identities, but no ALSA sound card registered. RX/TX probes failed while applying
+pinctrl settings; LPASS pinctrl entered runtime-PM error state. AudioPD remained
+running and the cellular stack was up, but voice preparation could not complete.
+No playback/call or sleep test was performed. Zero clock counts in this state are
+**not** proof of successful idle power management.
+
+The kernel reported an AFE vote request (`0x100f4`) error `0x16`, followed by a
+three-second vote timeout for block 3; subsequent unvote requests (`0x100f6`)
+reported error `0x1`. SoundWire RX/TX remained deferred for missing interface
+clocks. The candidate's error propagation correctly prevented unclocked pinctrl
+MMIO, but left audio unavailable.
+
+Source inspection found an untested lower-layer boundary: in the baseline
+`q6afe_vote_lpass_core_hw()`, the `client_handle` output argument is never written.
+The response callback discards the first response word, while the clock driver
+passes its still-zero handle to `q6afe_unvote_lpass_core_hw()`. Basic error
+responses for vote/unvote also fall into the unknown-command case instead of
+completing the waiting transaction. This is a concrete source defect and a
+likely explanation for failed vote release/reacquisition; the exact firmware
+response layout and complete causal sequence still need verification.
+
+The existing callback harnesses test local ownership and error unwind; they do
+not model firmware-issued handles or APR response correlation. Add that boundary
+coverage before another hardware candidate. Preserve the current failed-state
+evidence, restore the qualified image with scoped approval, and do not attempt
+live unload/rebind of the shared audio clock provider.
