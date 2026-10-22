@@ -1,9 +1,10 @@
 # LPASS idle hardware votes
 
 Status: after two rejected startup canaries, the corrected cleanup candidate
-passed its first Chimera boot, Earpiece/two-way speech check, and post-call idle
-clock release. Suspend/resume, repeated boots and power savings remain
-unqualified. No clock-vote rejection occurred on this successful boot, so
+passed its first Chimera boot, one RTC suspend/resume and Earpiece/two-way speech
+before and after sleep, with post-call idle clock release. Repeated boots,
+longer suspend qualification and power savings remain unqualified.
+No clock-vote rejection occurred on this successful boot, so
 failed-resume recovery itself has only regression-test coverage. Keep the option
 disabled by default.
 The shared option `mobile.development.lpassIdleVotes` defaults to false.
@@ -274,3 +275,24 @@ does not demonstrate recovery from the earlier firmware error or explain
 `0x16`. The next check is one bounded RTC suspend/resume with audio verification,
 followed by a comparable power measurement if it passes. Automatic suspend
 remains inhibited; Crystal has not received this candidate.
+
+### First RTC resume and post-resume call
+
+Chimera completed one 119-second machine-suspend interval with all eight CPU
+deep-idle counters increasing, one PM success and no new PM failure. The trace
+was complete and both LPASS hardware votes were zero before and after, with no
+LPASS clock activity recorded. The kernel's wake IRQ identified the RTC. Its
+handler ran just after the machine-suspend end marker, so the conservative
+within-interval trace classifier alone remained unattributed.
+
+The modem, data, IMS and voice services remained available, and Wi-Fi recovered
+within the next three-second observation interval. Cleanup restored the sleep
+inhibitor and removed the temporary alarm and trace configuration. The owner
+then confirmed Earpiece and speech both ways. Clock references again rose
+from zero to four for the call and returned to zero after hangup; no new
+matching audio kernel errors or audio-service restarts appeared.
+
+This qualifies that single resume and call, not long-term reliability or
+deeper SoC residency. The `cxsd`, `aosd` and DDR counters still read zero.
+A comparable charge-counter measurement is next; released software votes
+alone do not establish a battery saving. The option remains default-off.
