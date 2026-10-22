@@ -11,7 +11,11 @@
 static const char *kind, *scenario;
 struct clk { int refs, owner_refs, id; };
 struct regmap { bool cache_only, dirty; };
-struct device { void *data; bool suspended, disabled; };
+struct device {
+    void *data;
+    bool suspended, disabled;
+    int runtime_error, resume_calls;
+};
 struct platform_device { struct device dev; };
 struct lpass_macro_pds { struct device *dev; bool released; };
 struct macro {
@@ -30,7 +34,12 @@ static void *dev_get_drvdata(struct device *dev) { return dev->data; }
 static void pm_runtime_disable(struct device *dev) { dev->disabled = true; }
 static void pm_runtime_dont_use_autosuspend(struct device *dev) { (void)dev; }
 static bool pm_runtime_status_suspended(struct device *dev) { return dev->suspended; }
-static void pm_runtime_set_suspended(struct device *dev) { dev->suspended = true; }
+static void pm_runtime_set_suspended(struct device *dev)
+{
+    CHECK(dev->disabled || dev->runtime_error);
+    dev->suspended = true;
+    dev->runtime_error = 0;
+}
 static void regcache_cache_only(struct regmap *r, bool value) { r->cache_only = value; }
 static void regcache_mark_dirty(struct regmap *r) { r->dirty = true; }
 
@@ -99,6 +108,24 @@ static void lpass_macro_pds_exit(struct lpass_macro_pds *pds)
 
 /* DRIVER FUNCTIONS */
 
+/* Model runtime.c's persistent-error contract around the real driver callback.
+ * A failed resume leaves RPM_SUSPENDED and latches non-transient errors. Later
+ * attempts return -EINVAL without invoking the driver. Disabling/re-enabling
+ * PM does not clear that error; __pm_runtime_set_status() does.
+ */
+static int runtime_resume(struct device *dev)
+{
+    CHECK(!dev->disabled && dev->suspended);
+    if (dev->runtime_error)
+        return -22;
+    dev->resume_calls++;
+    int ret = macro_runtime_resume(dev);
+    dev->runtime_error = ret;
+    if (!ret)
+        dev->suspended = false;
+    return ret;
+}
+
 static void expect_idle(void)
 {
     CHECK(cache.cache_only && cache.dirty);
@@ -155,6 +182,40 @@ int main(int argc, char **argv)
         macro_pm_disable(dev);
         CHECK(dev->disabled);
         expect_idle();
+        return 0;
+    }
+
+    if (!strncmp(scenario, "reprobe-", 8)) {
+        bool clock_error = !strcmp(scenario, "reprobe-clock");
+        fail_clock = clock_error ? 0 : -1;
+        fail_sync = !clock_error;
+        CHECK(runtime_resume(dev) == (clock_error ? -5 : -74));
+        expect_idle();
+        CHECK(dev->suspended && dev->resume_calls == 1);
+        fail_clock = -1;
+        fail_sync = 0;
+        /* A retry on the same failed binding must remain blocked. */
+        CHECK(runtime_resume(dev) == -22);
+        CHECK(dev->resume_calls == 1);
+        if (!strcmp(kind, "rx")) {
+            macro_pm_disable(dev);
+        } else {
+            register_cleanup(dev);
+            CHECK(probe_error(dev) == -5);
+            release_actions();
+            CHECK(pds.released);
+        }
+        CHECK(dev->disabled);
+        expect_idle(); /* Failed resume must not be unprepared twice. */
+        /* driver-core pm_runtime_reinit() only resets an ACTIVE device;
+         * this failed resume is already SUSPENDED. Re-enable for a new probe.
+         */
+        dev->disabled = false;
+        CHECK(runtime_resume(dev) == 0);
+        CHECK(dev->resume_calls == 2 && !dev->runtime_error);
+        CHECK(macro_runtime_suspend(dev) == 0);
+        expect_idle();
+        printf("PASS: %s/%s\n", kind, scenario);
         return 0;
     }
 

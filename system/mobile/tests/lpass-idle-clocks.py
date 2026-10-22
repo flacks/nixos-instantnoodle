@@ -37,7 +37,7 @@ def main():
                 "pm_runtime_disable_action", f"{kind}_macro_pm_disable"
             )
         cases = ["idle", "cycles", "shared", "clock-errors", "cache-error",
-                 "remove-active", "remove-idle"]
+                 "remove-active", "remove-idle", "reprobe-clock", "reprobe-cache"]
         lifecycle = ""
         if kind in ("tx", "va"):
             # Model driver-core order (remove, then reverse devres release),
@@ -103,7 +103,7 @@ static int probe_error(struct device *dev) { (void)dev; return -5; }
                     failures.append(f"{kind}/{case}")
     if failures:
         raise SystemExit("FAIL: " + ", ".join(failures))
-    print("PASS: RX/TX/VA idle votes, 100 cycles, shared owners, failure unwind and devres/domain order")
+    print("PASS: RX/TX/VA idle votes, 100 cycles, shared owners, failure unwind, reprobe and devres/domain order")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 # LPASS idle hardware votes
 
-Status: first idle-vote canary rejected for audio startup failure; protocol-only
-correction booted with working Earpiece and two-way speech. The combined idle-vote
-retry is in preparation. Not power-qualified; keep the option disabled.
+Status: both idle-vote canaries rejected for audio startup failure; the accepted
+protocol-only image has been restored. Failed-resume cleanup is corrected in
+source, pending hardware qualification. Not power-qualified; keep the option
+disabled.
 The shared option `mobile.development.lpassIdleVotes` defaults to false.
 
 ## Observation
@@ -209,3 +210,43 @@ The combined retry must retain the accepted protocol-only image as its fallback.
 Check audio initialization and zero idle votes first, then Earpiece and two-way
 speech with release/reacquisition. Do not proceed to sleep or power measurements
 if startup or clock ownership fails.
+
+### Combined retry: failed-resume cleanup
+
+The combined image initialized pinctrl, but its first VA macro vote failed
+with DSP status `0x16`. The following ten VA probes returned `-EINVAL` without
+another clock-vote error being logged. No ALSA card registered. The exact
+accepted protocol-only image was restored; both sound cards, voice, data and
+IMS initialized with no matching audio-protocol error in that boot's log.
+
+The cleanup path explains a source-level reprobe blocker. A non-transient
+runtime-resume failure leaves the device suspended with `runtime_error` set.
+`pm_runtime_disable()` does not clear that error. Driver-core cleanup calls
+`pm_runtime_reinit()`, but it only resets runtime status for an active device.
+Thus re-enabling PM on a new probe can return `-EINVAL` before calling the
+driver, even if its original clock request could now succeed.
+
+RX/TX/VA and pinctrl cleanup now call `pm_runtime_set_suspended()` after
+disabling runtime PM, including when already suspended. Only an active device
+has its clocks released. This clears the error for a future binding without
+double-releasing clocks that the failed resume already unwound. It adds no
+in-place recovery or automatic retry of a possibly accepted firmware command.
+The existing bounded startup reprobe service remains unchanged.
+
+Eight new regression cases failed on the previous cleanup: clock/cache errors
+for each macro, and either clock failure for pinctrl. They execute the actual
+driver callbacks within a model of the kernel's persistent-error contract,
+check that the failed binding cannot retry, then check that cleanup permits a
+new binding to resume and release its votes. Two additional pinctrl active/idle
+cleanup cases check balanced release. All 40 LPASS cases and the separate 19
+Q6AFE cases pass. The model does not execute the complete driver core, a real
+reprobe, or firmware; this is not hardware recovery acceptance.
+
+The initial DSP `0x16` remains unexplained. The inspected downstream
+[error definitions](https://android.googlesource.com/kernel/msm-extra/+/48696dd1a1e9bf42b32045253819137717020aa2/include/dsp/apr_audio-v2.h#11078)
+reserve `0x16` as `ADSP_ERR_MAX`; `ADSP_ENOTREADY` is `0x0a`. Its
+[error mapper](https://android.googlesource.com/kernel/msm-extra/+/48696dd1a1e9bf42b32045253819137717020aa2/dsp/adsp_err.c#104)
+treats that value as unexpected. These headers do not establish the meaning in
+this phone's firmware. Do not label it a transient readiness error or introduce
+blind DSP retries. Hardware qualification must distinguish a fresh firmware
+response from a locally latched PM failure before considering power savings.

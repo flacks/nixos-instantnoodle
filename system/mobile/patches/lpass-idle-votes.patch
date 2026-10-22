@@ -20,7 +20,9 @@ MMIO after a DSP vote fails. Use one shared pinctrl PM implementation for
 all existing SoC variants. Keep clock cleanup managed after component/
 provider teardown, including removal while active; release TX/VA
 power-domain attachments last. Preserve the local TX clocked-ZERO
-voice-pacing fix.
+voice-pacing fix. Clear the runtime-PM error latch during managed cleanup
+even when a failed resume left the device already suspended, so a later
+probe can make a new request without releasing clocks twice.
 
 Signed-off-by: Jean Lucas <jean@4ray.co>
 ---
@@ -89,8 +91,8 @@ diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro
 +		regcache_cache_only(rx->regmap, true);
 +		regcache_mark_dirty(rx->regmap);
 +		rx_macro_disable_clocks(rx);
-+		pm_runtime_set_suspended(dev);
 +	}
++	pm_runtime_set_suspended(dev);
 +	pm_runtime_dont_use_autosuspend(dev);
 +}
 +
@@ -354,8 +356,8 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
 +		regcache_cache_only(tx->regmap, true);
 +		regcache_mark_dirty(tx->regmap);
 +		tx_macro_disable_clocks(tx);
-+		pm_runtime_set_suspended(dev);
 +	}
++	pm_runtime_set_suspended(dev);
 +	pm_runtime_dont_use_autosuspend(dev);
 +}
 +
@@ -652,8 +654,8 @@ diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro
 +		regcache_cache_only(va->regmap, true);
 +		regcache_mark_dirty(va->regmap);
 +		va_macro_disable_clocks(va);
-+		pm_runtime_set_suspended(dev);
 +	}
++	pm_runtime_set_suspended(dev);
 +	pm_runtime_dont_use_autosuspend(dev);
 +}
 +
@@ -960,7 +962,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  #include "../pinctrl-utils.h"
  
-@@ -38,8 +40,42 @@
+@@ -38,8 +40,41 @@
  	const struct lpi_pinctrl_variant_data *data;
  };
  
@@ -993,10 +995,9 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
 +	struct device *dev = data;
 +
 +	pm_runtime_disable(dev);
-+	if (!pm_runtime_status_suspended(dev)) {
++	if (!pm_runtime_status_suspended(dev))
 +		lpass_lpi_runtime_suspend(dev);
-+		pm_runtime_set_suspended(dev);
-+	}
++	pm_runtime_set_suspended(dev);
 +	pm_runtime_dont_use_autosuspend(dev);
 +}
 +
@@ -1005,7 +1006,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  {
  	u32 pin_offset;
  
-@@ -48,22 +84,34 @@
+@@ -48,22 +83,34 @@
  	else
  		pin_offset = LPI_TLMM_REG_OFFSET * pin;
  
@@ -1056,7 +1057,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  }
  
  static const struct pinctrl_ops lpi_gpio_pinctrl_ops = {
-@@ -107,8 +155,8 @@
+@@ -107,8 +154,8 @@
  {
  	struct lpi_pinctrl *pctrl = pinctrl_dev_get_drvdata(pctldev);
  	const struct lpi_pingroup *g = &pctrl->data->groups[group];
@@ -1067,7 +1068,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	for (i = 0; i < g->nfuncs; i++) {
  		if (g->funcs[i] == function)
-@@ -118,8 +166,12 @@
+@@ -118,8 +165,12 @@
  	if (WARN_ON(i == g->nfuncs))
  		return -EINVAL;
  
@@ -1082,7 +1083,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	/*
  	 * If this is the first time muxing to GPIO and the direction is
-@@ -129,24 +181,25 @@
+@@ -129,24 +180,25 @@
  	 */
  	if (i == GPIO_FUNC && (val & LPI_GPIO_OE_MASK) &&
  	    !test_and_set_bit(group, pctrl->ever_gpio)) {
@@ -1117,7 +1118,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  }
  
  static const struct pinmux_ops lpi_gpio_pinmux_ops = {
-@@ -162,11 +215,15 @@
+@@ -162,11 +214,15 @@
  	unsigned int param = pinconf_to_config_param(*config);
  	struct lpi_pinctrl *state = dev_get_drvdata(pctldev->dev);
  	unsigned int arg = 0;
@@ -1136,7 +1137,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	is_out = ctl_reg & LPI_GPIO_OE_MASK;
  	pull = FIELD_GET(LPI_GPIO_PULL_MASK, ctl_reg);
  
-@@ -197,6 +254,7 @@
+@@ -197,6 +253,7 @@
  	}
  
  	*config = pinconf_to_config_packed(param, arg);
@@ -1144,7 +1145,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	return 0;
  }
  
-@@ -206,7 +264,7 @@
+@@ -206,7 +263,7 @@
  {
  	unsigned long sval;
  	void __iomem *reg;
@@ -1153,7 +1154,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	if (slew > LPI_SLEW_RATE_MAX) {
  		dev_err(pctrl->dev, "invalid slew rate %u for pin: %d\n",
-@@ -223,6 +281,10 @@
+@@ -223,6 +280,10 @@
  	else
  		reg = pctrl->slew_base + LPI_SLEW_RATE_CTL_REG;
  
@@ -1164,7 +1165,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	mutex_lock(&pctrl->lock);
  
  	sval = ioread32(reg);
-@@ -232,7 +294,7 @@
+@@ -232,7 +293,7 @@
  
  	mutex_unlock(&pctrl->lock);
  
@@ -1173,7 +1174,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  }
  
  static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
-@@ -242,8 +304,8 @@
+@@ -242,8 +303,8 @@
  	unsigned int param, arg, pullup = LPI_GPIO_BIAS_DISABLE, strength = 2;
  	bool value, output_enabled = false;
  	const struct lpi_pingroup *g;
@@ -1183,7 +1184,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	g = &pctrl->data->groups[group];
  	for (i = 0; i < nconfs; i++) {
-@@ -287,23 +349,26 @@
+@@ -287,23 +348,26 @@
  	 * As per Hardware Programming Guide, when configuring pin as output,
  	 * set the pin value before setting output-enable (OE).
  	 */
@@ -1219,7 +1220,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  }
  
  static const struct pinconf_ops lpi_gpio_pinconf_ops = {
-@@ -352,9 +417,14 @@
+@@ -352,9 +416,14 @@
  static int lpi_gpio_get(struct gpio_chip *chip, unsigned int pin)
  {
  	struct lpi_pinctrl *state = gpiochip_get_data(chip);
@@ -1237,7 +1238,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  }
  
  static int lpi_gpio_set(struct gpio_chip *chip, unsigned int pin, int value)
-@@ -397,7 +467,9 @@
+@@ -397,7 +466,9 @@
  
  	pctldev = pctldev ? : state->ctrl;
  	pindesc = pctldev->desc->pins[offset];
@@ -1248,7 +1249,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	is_out = ctl_reg & LPI_GPIO_OE_MASK;
  
  	func = FIELD_GET(LPI_GPIO_FUNCTION_MASK, ctl_reg);
-@@ -480,9 +552,6 @@
+@@ -480,9 +551,6 @@
  	pctrl->data = data;
  	pctrl->dev = &pdev->dev;
  
@@ -1258,7 +1259,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	pctrl->tlmm_base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(pctrl->tlmm_base))
  		return dev_err_probe(dev, PTR_ERR(pctrl->tlmm_base),
-@@ -495,13 +564,18 @@
+@@ -495,13 +563,18 @@
  					     "Slew resource not provided\n");
  	}
  
@@ -1279,7 +1280,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	pctrl->desc.pctlops = &lpi_gpio_pinctrl_ops;
  	pctrl->desc.pmxops = &lpi_gpio_pinmux_ops;
-@@ -540,7 +614,6 @@
+@@ -540,7 +613,6 @@
  
  err_pinctrl:
  	mutex_destroy(&pctrl->lock);
@@ -1287,7 +1288,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  
  	return ret;
  }
-@@ -552,7 +625,6 @@
+@@ -552,7 +624,6 @@
  	int i;
  
  	mutex_destroy(&pctrl->lock);
