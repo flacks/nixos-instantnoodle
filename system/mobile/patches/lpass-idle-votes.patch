@@ -18,8 +18,9 @@ Use explicit prepare/enable transactions for pinctrl too: pm_clk_resume()
 logs per-clock failures without returning them, which cannot safely guard
 MMIO after a DSP vote fails. Use one shared pinctrl PM implementation for
 all existing SoC variants. Keep clock cleanup managed after component/
-provider teardown, including removal while active; release VA power-domain
-attachments last. Preserve the local TX clocked-ZERO voice-pacing fix.
+provider teardown, including removal while active; release TX/VA
+power-domain attachments last. Preserve the local TX clocked-ZERO
+voice-pacing fix.
 
 Signed-off-by: Jean Lucas <jean@4ray.co>
 ---
@@ -395,7 +396,31 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
  }
  
  static int swclk_gate_is_enabled(struct clk_hw *hw)
-@@ -2324,29 +2390,24 @@
+@@ -2248,6 +2314,11 @@
+ 	.num_dapm_routes = ARRAY_SIZE(tx_audio_map),
+ };
+ 
++static void tx_macro_pds_exit(void *data)
++{
++	lpass_macro_pds_exit(data);
++}
++
+ static int tx_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2287,6 +2358,11 @@
+ 	tx->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(tx->pds))
+ 		return PTR_ERR(tx->pds);
++
++	/* Detach domains only after component/provider and clock cleanup. */
++	ret = devm_add_action_or_reset(dev, tx_macro_pds_exit, tx->pds);
++	if (ret)
++		return ret;
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base)) {
+@@ -2324,29 +2400,24 @@
  	tx->active_decimator[TX_MACRO_AIF3_CAP] = -1;
  
  	/* set MCLK and NPL rates */
@@ -438,7 +463,7 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
  
  	/* reset soundwire block */
  	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
-@@ -2365,30 +2426,21 @@
+@@ -2365,59 +2436,32 @@
  					      tx_macro_dai,
  					      ARRAY_SIZE(tx_macro_dai));
  	if (ret)
@@ -476,22 +501,26 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
 +	if (pm_runtime_put_sync_suspend(dev) < 0)
 +		dev_warn(dev, "runtime PM sync suspend failed in probe unwind\n");
  err:
- 	lpass_macro_pds_exit(tx->pds);
+-	lpass_macro_pds_exit(tx->pds);
+-
+ 	return ret;
+ }
  
-@@ -2399,12 +2451,6 @@
- {
- 	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
- 
+-static void tx_macro_remove(struct platform_device *pdev)
+-{
+-	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
+-
 -	clk_disable_unprepare(tx->macro);
 -	clk_disable_unprepare(tx->dcodec);
 -	clk_disable_unprepare(tx->mclk);
 -	clk_disable_unprepare(tx->npl);
 -	clk_disable_unprepare(tx->fsgen);
 -
- 	lpass_macro_pds_exit(tx->pds);
- }
- 
-@@ -2413,11 +2459,8 @@
+-	lpass_macro_pds_exit(tx->pds);
+-}
+-
+ static int tx_macro_runtime_suspend(struct device *dev)
+ {
  	struct tx_macro *tx = dev_get_drvdata(dev);
  
  	regcache_cache_only(tx->regmap, true);
@@ -504,7 +533,7 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
  
  	return 0;
  }
-@@ -2427,39 +2470,27 @@
+@@ -2427,39 +2471,27 @@
  	struct tx_macro *tx = dev_get_drvdata(dev);
  	int ret;
  
@@ -557,6 +586,14 @@ diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro
  
  static const struct tx_macro_data lpass_ver_9 = {
  	.flags			= LPASS_MACRO_FLAG_HAS_NPL_CLOCK |
+@@ -2543,7 +2575,6 @@
+ 		.pm = pm_ptr(&tx_macro_pm_ops),
+ 	},
+ 	.probe = tx_macro_probe,
+-	.remove = tx_macro_remove,
+ };
+ 
+ module_platform_driver(tx_macro_driver);
 diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
 --- a/sound/soc/codecs/lpass-va-macro.c
 +++ b/sound/soc/codecs/lpass-va-macro.c

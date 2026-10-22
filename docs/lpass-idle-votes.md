@@ -1,7 +1,8 @@
 # LPASS idle hardware votes
 
-Status: native ARM build passed; first Chimera canary rejected for audio startup failure.
-Not power-qualified; keep the option disabled.
+Status: first idle-vote canary rejected for audio startup failure; protocol-only
+correction booted with working Earpiece and two-way speech. The combined idle-vote
+retry is in preparation. Not power-qualified; keep the option disabled.
 The shared option `mobile.development.lpassIdleVotes` defaults to false.
 
 ## Observation
@@ -57,7 +58,7 @@ Local adaptations:
   registered consumers/providers have been removed. `devm_pm_runtime_enable()`
   alone only disables runtime PM; the posted explicit-clock conversion otherwise
   loses the PM-clock framework's final clock cleanup.
-- Keep VA power-domain attachments until after component/provider and clock
+- Keep TX/VA power-domain attachments until after component/provider and clock
   cleanup. This matters when AudioPD recovery removes and recreates devices.
 
 The existing TX clocked-ZERO voice pacing patch and Q6 clock-owner publication
@@ -71,7 +72,7 @@ The regression harness compiles actual source callbacks with counted clocks,
 register-cache state and injected failures. The current source fails idle vote
 release; the posted macro candidate passes idle/failure checks but fails active
 teardown. The pinctrl PM-clock candidate proceeds toward MMIO after a failed
-clock vote. The local candidate passes all 24 scenarios: repeated cycles,
+clock vote. The original local candidate passed 24 scenarios: repeated cycles,
 independent owners, optional VA NPL, each partial-enable failure, regcache error,
 active/idle teardown, and pinctrl MMIO suppression on clock errors.
 
@@ -178,3 +179,33 @@ python3 system/mobile/tests/q6afe-clock-votes.py /path/to/kernel-source
 
 The same check runs during the kernel's patch phase whenever either experiment
 is enabled, and `q6afe.o` is compiled with warnings treated as errors.
+
+### Protocol-only acceptance and combined retry
+
+Chimera booted the protocol-only correction, initialized both sound cards and
+voice/data services, and passed the user's Earpiece/two-way speech check. The
+captured boot logged no Q6AFE clock-vote errors. With streams closed, both DSP
+hardware votes still retained four references, as expected without the idle
+patch. This qualifies one boot and an awake call, not hardware unvote handling,
+repeated-boot reliability or battery savings. The original `0x16` rejection is
+not yet explained conclusively.
+
+Before combining the patches, review found TX's explicit remove/error paths
+still detached power domains before managed PM/clock cleanup. TX now registers
+its domain release action first, matching VA, so it runs after later resources
+are released. This is a shared-driver lifetime correction; SM8250's device tree
+may have no attached macro power domains, and this is not attributed as the
+cause of the earlier startup failure.
+
+Six additional lifecycle cases preserve the actual probe's action-registration
+order, execute the real remove/error callbacks, then release modeled devres
+in reverse order. TX fails active removal, idle removal and failed-resume unwind
+before the correction; TX and VA pass afterward. Together with the existing
+checks, 30 scenarios pass. This model covers PM/domain ordering, not the complete
+probe, component teardown, kernel concurrency or actual DSP behavior. The
+19-case Q6AFE transport harness remains a separate boundary check.
+
+The combined retry must retain the accepted protocol-only image as its fallback.
+Check audio initialization and zero idle votes first, then Earpiece and two-way
+speech with release/reacquisition. Do not proceed to sleep or power measurements
+if startup or clock ownership fails.
