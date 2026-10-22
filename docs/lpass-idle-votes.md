@@ -1,9 +1,11 @@
 # LPASS idle hardware votes
 
-Status: both idle-vote canaries rejected for audio startup failure; the accepted
-protocol-only image has been restored. Failed-resume cleanup is corrected in
-source, pending hardware qualification. Not power-qualified; keep the option
-disabled.
+Status: after two rejected startup canaries, the corrected cleanup candidate
+passed its first Chimera boot, Earpiece/two-way speech check, and post-call idle
+clock release. Suspend/resume, repeated boots and power savings remain
+unqualified. No clock-vote rejection occurred on this successful boot, so
+failed-resume recovery itself has only regression-test coverage. Keep the option
+disabled by default.
 The shared option `mobile.development.lpassIdleVotes` defaults to false.
 
 ## Observation
@@ -250,3 +252,25 @@ treats that value as unexpected. These headers do not establish the meaning in
 this phone's firmware. Do not label it a transient readiness error or introduce
 blind DSP retries. Hardware qualification must distinguish a fresh firmware
 response from a locally latched PM failure before considering power savings.
+
+### Cleanup candidate: first boot and call acceptance
+
+The corrected image booted on Chimera with both sound cards and the modem,
+data, IMS and voice services ready. With all PCM streams closed, both
+`LPASS_HW_MACRO` and `LPASS_HW_DCODEC` reached zero prepare/enable counts.
+RX/TX/VA and pinctrl were runtime-suspended with usage zero.
+
+The owner confirmed Earpiece and speech in both directions. A status-only
+observer saw both clock counts rise from zero to four for the incoming and
+connected call, then fall through three and one to zero after hangup. All PCM
+streams closed and the four devices returned to runtime suspend. The post-call
+snapshot contained no new matching audio kernel log lines, and audio/modem
+services remained active without restarting.
+
+Startup still contains WCD938x ASoC read errors and a no-backend DAI warning;
+the accepted baseline has the same error classes and register addresses.
+These are not claimed fixed. This boot had no Q6AFE vote rejection, so it
+does not demonstrate recovery from the earlier firmware error or explain
+`0x16`. The next check is one bounded RTC suspend/resume with audio verification,
+followed by a comparable power measurement if it passes. Automatic suspend
+remains inhibited; Crystal has not received this candidate.
