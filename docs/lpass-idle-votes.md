@@ -1,9 +1,11 @@
 # LPASS idle hardware votes
 
 Status: after two rejected startup canaries, the corrected cleanup candidate
-passed its first Chimera boot, one RTC suspend/resume and Earpiece/two-way speech
-before and after sleep, with post-call idle clock release. Repeated boots,
-longer suspend qualification and power savings remain unqualified.
+passed its first Chimera boot, RTC suspend/resume and Earpiece/two-way speech
+before and after sleep, with post-call idle clock release. A subsequent
+ten-minute sleep measurement completed normally but showed only a small power
+change. Repeated-boot reliability and a sustained battery benefit remain
+unqualified.
 No clock-vote rejection occurred on this successful boot, so
 failed-resume recovery itself has only regression-test coverage. Keep the option
 disabled by default.
@@ -296,3 +298,35 @@ This qualifies that single resume and call, not long-term reliability or
 deeper SoC residency. The `cxsd`, `aosd` and DDR counters still read zero.
 A comparable charge-counter measurement is next; released software votes
 alone do not establish a battery saving. The option remains default-off.
+
+### Power measurement after LPASS cleanup (C54)
+
+One five-minute screen-off baseline followed by a ten-minute RTC sleep kept
+Power Saver and radio policy unchanged:
+
+| Fuel-gauge estimate | Previous C48 | LPASS candidate C54 |
+| --- | ---: | ---: |
+| Screen off, awake | 0.983 W / 263 mA | 0.953 W / 239 mA |
+| Sleep, including entry and resume | 0.558 W / 150 mA | 0.527 W / 132 mA |
+
+C54 used 20 mAh over 300.643 seconds awake and 22 mAh over the 600.903-second
+sleep entry/resume envelope. The observed power differences are about 3% awake
+and 6% asleep. The newer sample had a higher battery voltage; current alone
+would suggest a larger difference. Short fuel-gauge intervals, charge-state
+differences and background activity limit attribution. This does not establish
+a large or reliably isolated battery benefit from releasing LPASS votes.
+
+The kernel recorded one successful 599.082-second machine-suspend interval,
+increased idle usage on all eight CPUs and no new PM failures. The trace was
+complete. RTC IRQ 141 and the interval timing corroborate RTC wake; its handler
+appeared 23.652 ms after the machine-suspend end marker. The raw trace-only
+`unattributed` result and measurement's conservative `sustained=false` flag are
+retained separately from that corroborating evidence.
+
+LPASS votes were zero at every measured boundary. Modem and voice-service
+owners were unchanged, network connections recovered, and no new matching
+audio kernel errors appeared. Cleanup restored the sleep inhibitor and removed
+the alarm and temporary files. CX/AOSS/DDR counters still read zero: deeper
+collapse is not established. Next investigate the remaining retained resources
+while preserving the qualified modem wake path; do not force clock references
+off or treat every retained resource as unnecessary.
