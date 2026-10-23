@@ -330,3 +330,45 @@ the alarm and temporary files. CX/AOSS/DDR counters still read zero: deeper
 collapse is not established. Next investigate the remaining retained resources
 while preserving the qualified modem wake path; do not force clock references
 off or treat every retained resource as unnecessary.
+
+### Check clock readiness before publishing pin control
+
+A later boot of the GENI system-sleep candidate failed audio startup before
+any suspend. Its audio modules and device trees matched the accepted image;
+this does not attribute the failure to the UART change. Restoring the accepted
+image restored both sound cards, idle clock release and voice readiness.
+
+The failed boot exposed a gap in the runtime-PM conversion: pinctrl registered
+without first enabling its clock suppliers. The first consumer's pin selection
+then encountered a DSP clock-vote rejection and left the already-bound pinctrl
+provider in persistent runtime error. The bounded startup service retries only
+unbound devices, so it retried VA but could not repair pinctrl. The previous
+cleanup correction cannot run while the provider remains bound.
+
+Restore the original probe-time readiness check using a temporary runtime-PM
+reference, acquired before pinctrl/GPIO publication. A clock failure now fails
+probe, allowing managed cleanup to clear runtime error before a later retry.
+Successful publication releases the reference through autosuspend; registration
+failure releases it synchronously while preserving the original error. The
+existing startup retry remains unchanged. No bound provider is forcibly removed,
+and no shared DSP or modem reset is added.
+
+In the failed boot the first rejected vote arrived about 12 ms after AFE
+publication. In the restored boot both cards were ready before the AudioPD
+daemon started. These timings do not establish the meaning of DSP error `0x16`
+or prove that all future runtime errors are recoverable.
+
+The regression fixture now compiles the actual pinctrl probe in addition to its
+runtime callbacks. Six new cases fail against the preceding patch and pass with
+the correction: successful publication, either failed clock, and each of three
+registration failures. They check powered publication, balanced references,
+cleanup and a successful retry on the same modeled device. All 13 pinctrl cases
+and the existing macro tests pass. Four deliberate mutations are rejected:
+omitting readiness, either reference release, or runtime-error cleanup.
+
+The tests model registration and runtime-PM bookkeeping; they do not execute
+the complete kernel driver core or firmware. The full patch applies without
+fuzz to the reconstructed source. Native ARM compilation and a fresh boot are
+still required. The next candidate disables GENI system sleep to isolate this
+startup correction, preserving the accepted modem wake path and idle clock
+policy. Automatic suspend remains inhibited.

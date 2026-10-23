@@ -24,6 +24,12 @@ voice-pacing fix. Clear the runtime-PM error latch during managed cleanup
 even when a failed resume left the device already suspended, so a later
 probe can make a new request without releasing clocks twice.
 
+Validate the pin controller clock suppliers before publishing GPIO/pinctrl
+providers. Otherwise an initial consumer vote failure leaves the bound
+provider with a permanent runtime error, outside the unbound-device retry
+path. Hold a probe reference through publication and balance it on failure
+or autosuspend after success.
+
 Signed-off-by: Jean Lucas <jean@4ray.co>
 ---
 diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
@@ -1249,6 +1255,15 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	is_out = ctl_reg & LPI_GPIO_OE_MASK;
  
  	func = FIELD_GET(LPI_GPIO_FUNCTION_MASK, ctl_reg);
+@@ -462,7 +533,7 @@
+ 	const struct lpi_pinctrl_variant_data *data;
+ 	struct device *dev = &pdev->dev;
+ 	struct lpi_pinctrl *pctrl;
+-	int ret;
++	int ret, rpm_ret;
+ 
+ 	pctrl = devm_kzalloc(dev, sizeof(*pctrl), GFP_KERNEL);
+ 	if (!pctrl)
 @@ -480,9 +551,6 @@
  	pctrl->data = data;
  	pctrl->dev = &pdev->dev;
@@ -1259,7 +1274,7 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	pctrl->tlmm_base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(pctrl->tlmm_base))
  		return dev_err_probe(dev, PTR_ERR(pctrl->tlmm_base),
-@@ -495,13 +563,18 @@
+@@ -495,13 +563,23 @@
  					     "Slew resource not provided\n");
  	}
  
@@ -1277,18 +1292,35 @@ diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pin
  	if (ret)
 -		return dev_err_probe(dev, ret, "Can't enable clocks\n");
 +		return ret;
++
++	/* Verify clock suppliers before consumers can select pin states. */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Cannot enable LPASS clocks\n");
  
  	pctrl->desc.pctlops = &lpi_gpio_pinctrl_ops;
  	pctrl->desc.pmxops = &lpi_gpio_pinmux_ops;
-@@ -540,7 +613,6 @@
+@@ -536,11 +614,18 @@
+ 		goto err_pinctrl;
+ 	}
+ 
++	rpm_ret = pm_runtime_put_autosuspend(dev);
++	if (rpm_ret < 0)
++		dev_warn(dev, "runtime PM put failed after probe: %d\n", rpm_ret);
++
+ 	return 0;
  
  err_pinctrl:
  	mutex_destroy(&pctrl->lock);
 -	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
++	rpm_ret = pm_runtime_put_sync_suspend(dev);
++	if (rpm_ret < 0)
++		dev_warn(dev, "runtime PM suspend failed in probe unwind: %d\n",
++			 rpm_ret);
  
  	return ret;
  }
-@@ -552,7 +624,6 @@
+@@ -552,7 +637,6 @@
  	int i;
  
  	mutex_destroy(&pctrl->lock);

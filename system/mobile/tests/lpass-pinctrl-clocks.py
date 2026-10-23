@@ -1,4 +1,4 @@
-"""Check LPASS pinctrl clock errors before actual driver MMIO accessors run."""
+"""Check LPASS probe readiness, vote cleanup and MMIO clock-error handling."""
 
 import os
 from pathlib import Path
@@ -17,7 +17,7 @@ def main():
     callbacks = "\n".join(function(source, name) for name in (
         "lpass_lpi_runtime_suspend", "lpass_lpi_runtime_resume",
         "lpass_lpi_pm_disable",
-        "lpi_gpio_reg", "lpi_gpio_read_reg", "lpi_gpio_read",
+        "lpi_gpio_reg", "lpi_gpio_read_reg", "lpi_gpio_read", "lpi_pinctrl_probe",
     ))
     if not function(source, "lpass_lpi_runtime_resume"):
         # The upstream SoC callbacks point directly at these PM-clock helpers.
@@ -43,13 +43,15 @@ static void lpass_lpi_pm_disable(void *data) { pm_runtime_disable(data); }
         failures = []
         for case in ("normal", "core-error", "audio-error",
                      "cleanup-active", "cleanup-idle",
-                     "reprobe-core-error", "reprobe-audio-error"):
+                     "reprobe-core-error", "reprobe-audio-error",
+                     "probe-ready", "probe-core-error", "probe-audio-error",
+                     "probe-pinctrl-error", "probe-groups-error", "probe-gpio-error"):
             p = subprocess.run([str(exe), case], timeout=5)
             if p.returncode:
                 failures.append(case)
         if failures:
             raise SystemExit("FAIL: " + ", ".join(failures))
-    print("PASS: pinctrl clock errors suppress MMIO; reads, cleanup and reprobe balance votes")
+    print("PASS: pinctrl clock errors suppress MMIO/publication; probe, cleanup and retry balance votes")
 
 
 if __name__ == "__main__":
