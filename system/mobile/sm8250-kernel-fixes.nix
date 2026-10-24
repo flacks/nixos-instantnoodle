@@ -32,6 +32,13 @@ let
       ./tests/camcc-runtime.c
     ];
   };
+  cpuMemoryTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/cpu-memory-votes.py
+      ./tests/cpu-memory-votes.c
+    ];
+  };
   dsiPhySleepTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -150,6 +157,7 @@ in
   options.mobile.development.lpassIdleVotes = lib.mkEnableOption "experimental LPASS runtime clock-vote balancing";
   options.mobile.development.camccRuntimeIdle = lib.mkEnableOption "experimental SM8250 camera clock-controller runtime PM";
   options.mobile.development.dsiPhySleepClockRelease = lib.mkEnableOption "experimental DSI PHY interface clock release during system sleep";
+  options.mobile.development.cpuMemoryActiveOnly = lib.mkEnableOption "experimental SM8250 CPU memory bandwidth release during sleep";
   options.mobile.development.q6afeClockVoteTransactions = lib.mkEnableOption "experimental Q6AFE clock-vote reply handling";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
@@ -179,6 +187,7 @@ in
               lpassIdleVotes = config.mobile.development.lpassIdleVotes;
               camccRuntimeIdle = config.mobile.development.camccRuntimeIdle;
               dsiPhySleepClockRelease = config.mobile.development.dsiPhySleepClockRelease;
+              cpuMemoryActiveOnly = config.mobile.development.cpuMemoryActiveOnly;
               q6afeClockVoteTransactions = config.mobile.development.q6afeClockVoteTransactions;
             };
           };
@@ -216,11 +225,16 @@ in
             ++ lib.optional config.mobile.development.lpassIdleVotes ./patches/lpass-idle-votes.patch
             ++ lib.optional config.mobile.development.camccRuntimeIdle ./patches/camcc-sm8250-runtime-pm.patch
             ++ lib.optional config.mobile.development.dsiPhySleepClockRelease ./patches/dsi-phy-sleep-clock.patch
+            ++ lib.optional config.mobile.development.cpuMemoryActiveOnly ./patches/sm8250-cpu-memory-active-only.patch
             ++ lib.optional (
               config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes
             ) ./patches/q6afe-clock-vote-transactions.patch
           );
-          nativeBuildInputs = lib.unique ((old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ]);
+          nativeBuildInputs = lib.unique (
+            (old.nativeBuildInputs or [ ])
+            ++ [ pkgs.python3 ]
+            ++ lib.optional config.mobile.development.cpuMemoryActiveOnly pkgs.dtc
+          );
           postPatch =
             (
               if config.mobile.development.sdx55FastLinkOn then
@@ -251,6 +265,15 @@ in
             + lib.optionalString (!(lib.hasInfix "CFLAGS_smp2p.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_smp2p.o += -Werror' >> drivers/soc/qcom/Makefile
             ''
+            + lib.optionalString
+              (
+                config.mobile.development.cpuMemoryActiveOnly
+                && !(lib.hasInfix "cpu-memory-votes.py" (old.postPatch or ""))
+              )
+              ''
+                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                  ${cpuMemoryTests}/cpu-memory-votes.py .
+              ''
             + lib.optionalString
               (config.mobile.development.camccRuntimeIdle && !(lib.hasInfix "camcc-runtime.py" (old.postPatch or "")))
               ''
