@@ -32,6 +32,13 @@ let
       ./tests/camcc-runtime.c
     ];
   };
+  dsiPhySleepTests = lib.fileset.toSource {
+    root = ./tests;
+    fileset = lib.fileset.unions [
+      ./tests/dsi-phy-sleep.py
+      ./tests/dsi-phy-sleep.c
+    ];
+  };
   ufsClockTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -142,6 +149,7 @@ in
   options.mobile.development.geniSerialSystemSleep = lib.mkEnableOption "experimental GENI UART resource release during system sleep (includes the IRQ guard)";
   options.mobile.development.lpassIdleVotes = lib.mkEnableOption "experimental LPASS runtime clock-vote balancing";
   options.mobile.development.camccRuntimeIdle = lib.mkEnableOption "experimental SM8250 camera clock-controller runtime PM";
+  options.mobile.development.dsiPhySleepClockRelease = lib.mkEnableOption "experimental DSI PHY interface clock release during system sleep";
   options.mobile.development.q6afeClockVoteTransactions = lib.mkEnableOption "experimental Q6AFE clock-vote reply handling";
 
   # Apply the same fixes to normal images and extended diagnostic kernels.
@@ -170,6 +178,7 @@ in
               geniSerialSystemSleep = config.mobile.development.geniSerialSystemSleep;
               lpassIdleVotes = config.mobile.development.lpassIdleVotes;
               camccRuntimeIdle = config.mobile.development.camccRuntimeIdle;
+              dsiPhySleepClockRelease = config.mobile.development.dsiPhySleepClockRelease;
               q6afeClockVoteTransactions = config.mobile.development.q6afeClockVoteTransactions;
             };
           };
@@ -206,6 +215,7 @@ in
             ++ lib.optional config.mobile.development.sdx55FastLinkOn ./patches/mhi-sdx55-fast-link-on.patch
             ++ lib.optional config.mobile.development.lpassIdleVotes ./patches/lpass-idle-votes.patch
             ++ lib.optional config.mobile.development.camccRuntimeIdle ./patches/camcc-sm8250-runtime-pm.patch
+            ++ lib.optional config.mobile.development.dsiPhySleepClockRelease ./patches/dsi-phy-sleep-clock.patch
             ++ lib.optional (
               config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes
             ) ./patches/q6afe-clock-vote-transactions.patch
@@ -247,6 +257,16 @@ in
                 printf '%s\n' 'CFLAGS_camcc-sm8250.o += -Werror' >> drivers/clk/qcom/Makefile
                 CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                   ${camccTests}/camcc-runtime.py .
+              ''
+            + lib.optionalString
+              (
+                config.mobile.development.dsiPhySleepClockRelease
+                && !(lib.hasInfix "dsi-phy-sleep.py" (old.postPatch or ""))
+              )
+              ''
+                printf '%s\n' 'CFLAGS_dsi/phy/dsi_phy.o += -Werror' >> drivers/gpu/drm/msm/Makefile
+                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                  ${dsiPhySleepTests}/dsi-phy-sleep.py .
               ''
             + lib.optionalString
               (config.mobile.development.lpassIdleVotes && !(lib.hasInfix "lpass-idle-clocks.py" (old.postPatch or "")))
