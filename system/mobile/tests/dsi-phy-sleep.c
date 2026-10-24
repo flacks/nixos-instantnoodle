@@ -38,6 +38,7 @@ struct phy_config {
 struct clocks { int num; };
 struct msm_dsi_phy {
     /* PHY FIELDS */
+    bool handoff_provider_registration;
     struct platform_device *pdev;
     struct clocks *provided_clocks;
     const struct phy_config *cfg;
@@ -54,6 +55,8 @@ static struct msm_dsi_phy *probed;
 static void (*clock_release)(void *);
 static void *clock_release_data;
 static bool managed_pm;
+/* Existing command-mode handoff is outside this clock-ownership fixture. */
+static bool msm_handoff_preserve;
 static bool is_case(const char *s) { return !strcmp(scenario, s); }
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool clk_is_enabled_when_prepared(struct clk *c) { return c->combined; }
@@ -169,6 +172,7 @@ static int system_resume(struct device *d) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     scenario = argv[1];
+    msm_handoff_preserve = false;
     if (!strncmp(scenario, "probe", 5)) {
         struct platform_device p = { .dev.disable_depth = 1 };
         fail_prepare = is_case("probe-prepare");
