@@ -1,0 +1,74 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] drm/msm: resolve the GMU owner from the bound DRM context
+
+The GMU component follows the GPU in the match order. Pass its owner via
+that successful bind context, rather than publishing a GPU allocation in
+another device before adreno_bind has completed its remaining checks.
+Store GMU drvdata only after GMU initialization succeeds, so a failed
+component bind cannot leave a pointer to a GPU freed by the unwind.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2456,12 +2456,24 @@
+ static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
+ {
+ 	int (*bind)(struct a6xx_gpu *gpu, struct device_node *node) = of_device_get_match_data(dev);
+-	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
+-
+-	if (WARN_ON(!a6xx_gpu))
++	struct drm_device *drm = data;
++	struct msm_drm_private *priv = drm->dev_private;
++	struct a6xx_gpu *a6xx_gpu;
++	struct msm_gpu *gpu;
++	int ret;
++
++	/* GPU binds first; never publish its allocation before that succeeds. */
++	if (WARN_ON(!priv->gpu_pdev))
+ 		return -ENODEV;
+-
+-	return bind(a6xx_gpu, dev->of_node);
++	gpu = dev_to_gpu(&priv->gpu_pdev->dev);
++	if (WARN_ON(!gpu))
++		return -ENODEV;
++	a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
++
++	ret = bind(a6xx_gpu, dev->of_node);
++	if (!ret)
++		dev_set_drvdata(dev, a6xx_gpu);
++	return ret;
+ }
+ 
+ static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -10,7 +10,6 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/devfreq.h>
+-#include <linux/of_platform.h>
+ #include <linux/pm_domain.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+ 
+@@ -2620,7 +2619,6 @@
+ 	struct platform_device *pdev = priv->gpu_pdev;
+ 	struct adreno_platform_config *config = pdev->dev.platform_data;
+ 	const struct adreno_info *info = config->info;
+-	struct platform_device *gmu_pdev;
+ 	struct a6xx_gpu *a6xx_gpu;
+ 	struct adreno_gpu *adreno_gpu;
+ 	struct msm_gpu *gpu;
+@@ -2696,12 +2694,6 @@
+ 
+ 	/* Set up the preemption specific bits and pieces for each ringbuffer */
+ 	a6xx_preempt_init(gpu);
+-
+-	gmu_pdev = of_find_device_by_node(node);
+-	if (gmu_pdev) {
+-		platform_set_drvdata(gmu_pdev, a6xx_gpu);
+-		put_device(&gmu_pdev->dev);
+-	}
+ 
+ 	return gpu;
+ }

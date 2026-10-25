@@ -1,0 +1,55 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] drm/msm: quiesce the GPU before its GMU component unbinds
+
+Components unbind in reverse match order, so the GMU now goes away before
+adreno_unbind can drain GPU work and suspend its runtime hardware. Reuse
+the existing GPU system-suspend path before freeing GMU clocks, mappings,
+IRQs or its power-domain devices. The later GPU unbind sees runtime PM
+disabled by pm_runtime_force_suspend and does not access the retired GMU.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2479,7 +2479,11 @@
+ static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
+-
++	struct msm_gpu *gpu = &a6xx_gpu->base.base;
++
++	/* Reverse component order puts GMU before GPU during teardown. */
++	if (pm_runtime_enabled(&gpu->pdev->dev))
++		WARN_ON_ONCE(adreno_system_suspend(&gpu->pdev->dev));
+ 	a6xx_gmu_destroy(a6xx_gpu);
+ 	dev_set_drvdata(dev, NULL);
+ }
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -250,7 +250,6 @@
+ 	return 0;
+ }
+ 
+-static int adreno_system_suspend(struct device *dev);
+ static void adreno_unbind(struct device *dev, struct device *master,
+ 		void *data)
+ {
+@@ -363,7 +362,7 @@
+ 	}
+ }
+ 
+-static int adreno_system_suspend(struct device *dev)
++int adreno_system_suspend(struct device *dev)
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
+ 	int remaining, ret;
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -642,6 +642,7 @@
+ int adreno_gpu_state_put(struct msm_gpu_state *state);
+ void adreno_show_object(struct drm_printer *p, void **ptr, int len,
+ 		bool *encoded);
++int adreno_system_suspend(struct device *dev);
+ void adreno_gmu_register(void);
+ void adreno_gmu_unregister(void);
+ /*

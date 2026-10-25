@@ -1,0 +1,38 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] drm/msm: retain early initialization of the GMU lock
+
+The GPU constructor publishes devfreq before the later GMU component
+bind. Keep the lock initialized before that publication, as in the
+original constructor, and avoid reinitializing a potentially visible
+mutex in either GMU bind variant.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2213,7 +2213,6 @@
+ 		goto err_mmio;
+ 	}
+ 
+-	mutex_init(&gmu->lock);
+ 
+ 	gmu->initialized = true;
+ 
+@@ -2422,7 +2421,6 @@
+ 	/* Initialize RPMh */
+ 	a6xx_gmu_rpmh_init(gmu);
+ 
+-	mutex_init(&gmu->lock);
+ 	gmu->initialized = true;
+ 
+ 	return 0;
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -2634,6 +2634,7 @@
+ 	adreno_gpu = &a6xx_gpu->base;
+ 	gpu = &adreno_gpu->base;
+ 
++	mutex_init(&a6xx_gpu->gmu.lock);
+ 	spin_lock_init(&a6xx_gpu->aperture_lock);
+ 
+ 	adreno_gpu->registers = NULL;
