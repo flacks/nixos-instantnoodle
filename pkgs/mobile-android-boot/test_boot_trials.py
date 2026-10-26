@@ -282,6 +282,63 @@ class BootTrialTests(unittest.TestCase):
             self.begin()
         self.assertEqual(self.writes, [])
 
+    def command_spec(self, length):
+        selector = "mobile-nixos.generation=" + self.new["system"]
+        system, spec, metadata, initrd = self.systems[self.new["system"]]
+        spec = {**spec, "kernelParams": ["x=" + "a" * (length - len(selector) - 3)]}
+        self.assertEqual(len((spec["kernelParams"][0] + " " + selector).encode()), length)
+        return system, spec, metadata, initrd
+
+    def test_511_byte_command_keeps_selector_and_nul_in_primary_header_field(self):
+        system, spec, metadata, initrd = self.command_spec(511)
+        output = self.root / "boundary.img"
+        self.boot.render(system, spec, metadata, initrd, output)
+        header = output.read_bytes()[:self.boot.PAGE]
+        command = header[64:576].split(b"\0", 1)[0]
+        self.assertEqual(len(command), 511)
+        self.assertEqual(header[575], 0)
+        self.assertEqual(command.decode().split()[-1], "mobile-nixos.generation=" + system)
+        self.assertEqual(header[608:1632], bytes(1024))
+
+    def test_oversized_command_is_rejected_before_creating_an_image(self):
+        for length in (512, 641, 1023):
+            with self.subTest(length=length):
+                system, spec, metadata, initrd = self.command_spec(length)
+                output = self.root / f"oversized-{length}.img"
+                with self.assertRaisesRegex(self.boot.BootError, "511-byte"):
+                    self.boot.render(system, spec, metadata, initrd, output)
+                self.assertFalse(output.exists())
+
+    def test_oversized_install_preserves_partition_and_retained_state(self):
+        self.systems[self.new["system"]] = self.command_spec(641)
+        before = {name: self.state(name) for name in ("current", "previous", "confirmed")}
+        digest = self.boot.file_hash(self.part)
+        with self.assertRaisesRegex(self.boot.BootError, "511-byte"):
+            self.boot.install(self.new["system"], self.policy)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.boot.file_hash(self.part), digest)
+        self.assertEqual({name: self.state(name) for name in before}, before)
+        self.assertFalse((self.boot.STATE / "transaction.json").exists())
+
+    def test_oversized_retained_image_cannot_be_selected(self):
+        system, spec, _, _ = self.command_spec(641)
+        command = (spec["kernelParams"][0] + " mobile-nixos.generation=" + system).encode()
+        # Reproduce an image admitted by the old renderer, including extra_cmdline.
+        raw = bytearray(self.boot.record_image(self.new).read_bytes())
+        raw[64:576] = command[:512]
+        raw[608:1632] = command[512:].ljust(1024, b"\0")
+        temporary = self.root / "legacy-oversized.img"
+        temporary.write_bytes(raw)
+        retained = {**self.new, "sha256": self.boot.keep_image(temporary)}
+        self.seed(self.old, retained, self.old)
+        with self.assertRaisesRegex(self.boot.BootError, "511-byte"):
+            self.boot.select(system, self.policy)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.boot.file_hash(self.part), self.old["sha256"])
+        self.assertEqual(self.state("current"), self.old)
+        self.assertEqual(self.state("previous"), retained)
+        self.assertFalse((self.boot.STATE / "selection-reboot.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

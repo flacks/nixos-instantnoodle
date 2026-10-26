@@ -21,6 +21,8 @@ from pathlib import Path
 
 PAGE = 4096
 LIMIT = 96 * 1024 * 1024
+# Stock OnePlus ABL forwards 511 bytes and ignores Android's extra_cmdline field.
+OEM_COMMAND_LINE_LIMIT = 511
 NAMESPACE = "org.mobile-nixos.android.v1"
 STATE = Path("/var/lib/mobile-nixos/boot")
 ROOTS = Path("/nix/var/nix/gcroots")
@@ -144,8 +146,11 @@ def command_line(spec, system=None):
     if system is not None:
         parameters = [*parameters, "mobile-nixos.generation=" + system]
     data = " ".join(parameters).encode("ascii")
-    # Leave room in ARM64's command line for the OEM bootloader's parameters.
-    require(len(data) < 1024, "Boot parameters exceed the qualified OEM budget")
+    # Include the generation selector and leave its terminating NUL in cmdline.
+    require(
+        len(data) <= OEM_COMMAND_LINE_LIMIT,
+        "Boot parameters exceed the 511-byte OEM command-line limit",
+    )
     return data
 
 
@@ -596,6 +601,10 @@ def bound_record(record, policy):
     image = record_image(record)
     header = image_header(image, policy)
     command = bytes(header[64:576] + header[608:1632]).split(b"\0", 1)[0]
+    require(
+        len(command) <= OEM_COMMAND_LINE_LIMIT,
+        "Retained boot parameters exceed the 511-byte OEM command-line limit",
+    )
     selectors = [
         p
         for p in command.decode("ascii").split()
