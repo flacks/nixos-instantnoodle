@@ -185,6 +185,7 @@ in
               qcomPcieResumeDiagnostics = true;
               qrtrMhiResumeLifecycle = true;
               gicMbiWakeForwarding = true;
+              sm8250Mi2sClockShutdown = true;
               qcomPcieControllerRebind = config.mobile.development.pcieControllerRebind;
               sdx55ResetSequence = config.mobile.development.sdx55ResetSequence;
               sdx55D3hotShutdown = config.mobile.development.sdx55D3hotShutdown;
@@ -213,6 +214,7 @@ in
               ./patches/mhi-embedded-resume-polling.patch
               ./patches/qrtr-mhi-resume-lifecycle.patch
               ./patches/gic-v3-mbi-wake-forwarding.patch
+              ./patches/sm8250-mi2s-clock-shutdown.patch
             ]
             ++ lib.optionals config.mobile.oneplus8.touchWake.enable [
               ./patches/instantnoodle-touch-interrupt-polarity.patch
@@ -283,6 +285,11 @@ in
                 ''
             + lib.optionalString (!(lib.hasInfix "CFLAGS_smp2p.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_smp2p.o += -Werror' >> drivers/soc/qcom/Makefile
+            ''
+            + lib.optionalString (!(lib.hasInfix "sm8250-mi2s-clock-shutdown.py" (old.postPatch or ""))) ''
+              printf '%s\n' 'CFLAGS_sm8250.o += -Werror' >> sound/soc/qcom/Makefile
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${./tests/sm8250-mi2s-clock-shutdown.py} sound/soc/qcom/sm8250.c
             ''
             + lib.optionalString
               (
