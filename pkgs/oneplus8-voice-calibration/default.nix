@@ -19,14 +19,20 @@
 let
   mailboxTests = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [ ./mailbox-test.py ./mailbox-test.c ];
+    fileset = lib.fileset.unions [
+      ./mailbox-test.py
+      ./mailbox-test.c
+    ];
   };
 in
 assert kernel.system == "aarch64-linux";
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname = "oneplus8-voice-modules";
-  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 buildPackages.stdenv.cc ];
+  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+    python3
+    buildPackages.stdenv.cc
+  ];
   postConfigure = (old.postConfigure or "") + ''
     cmp "$buildRoot/.config" ${kernel}/build.config
     test -s ${kernel}/Module.symvers
