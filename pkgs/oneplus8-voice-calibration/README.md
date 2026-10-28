@@ -30,8 +30,9 @@ The mailbox normally permits only one publication per boot. Its read-only,
 default-off `recover=1` module parameter permits re-publication when the MHI voice
 child returns on the original registered PCI device. It requires an acknowledged
 previous publication, unchanged strict DMA domains and every original mapping.
-ADSP shutdown, original PCI removal, domain/translation drift or an unacknowledged
-publication permanently prevents recovery. Re-publication retains the original
+ADSP shutdown, original PCI removal or an unacknowledged publication permanently
+prevents recovery. A failed identity or mapping check rejects that probe; a later
+probe must pass every check again. Re-publication retains the original
 pages, both mappings and the single module pin; it never clears or remaps them.
 This is a source-tested prerequisite for retained-controller recovery, not proof
 that a failed PCIe link can recover. No phone configuration enables this option.
