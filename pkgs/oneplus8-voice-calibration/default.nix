@@ -1,5 +1,6 @@
 {
   kernel,
+  buildPackages,
   lib,
   python3,
   requireFile,
@@ -15,11 +16,17 @@
   },
 }:
 
+let
+  mailboxTests = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [ ./mailbox-test.py ./mailbox-test.c ];
+  };
+in
 assert kernel.system == "aarch64-linux";
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname = "oneplus8-voice-modules";
-  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 ];
+  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 buildPackages.stdenv.cc ];
   postConfigure = (old.postConfigure or "") + ''
     cmp "$buildRoot/.config" ${kernel}/build.config
     test -s ${kernel}/Module.symvers
@@ -44,6 +51,8 @@ kernel.overrideAttrs (old: {
     cp ${./volume.h} voice-modules/volume.h
     cp ../sound/soc/qcom/qdsp6/*.h voice-modules/
     cp ${./Makefile} voice-modules/Makefile
+    HOST_CC=${buildPackages.stdenv.cc}/bin/cc \
+      python3 -B ${mailboxTests}/mailbox-test.py --source voice-modules/mailbox.c
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \
       KCFLAGS=-Werror M="$PWD/voice-modules" modules
     python3 -B ${./lifetime-test.py} --source voice-modules/provider.c --data factory-data
