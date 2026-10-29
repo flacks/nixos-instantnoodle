@@ -1,0 +1,180 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] wwan: detect loss of the connection-owned bearer
+
+An unrelated connected IMS bearer keeps ModemManager globally CONNECTED
+when NetworkManager's data bearer disconnects. NM then retains an activated
+connection and stale IP interface instead of entering its failure policy.
+
+Observe Connected on the owned bearer and signal per-connection loss to
+the device. Detach the observer before synchronous failure cleanup, normal
+deactivation, replacement or disposal. Refuse an already disconnected
+connect result. Preserve the aggregate radio state, deliberate Data Off,
+selected profiles and existing autoconnect policy.
+
+This fixes the stale activation, not the original bearer-loss cause or the
+legacy abort-all handling of a failed pending Simple.Connect operation.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/src/core/devices/wwan/nm-modem.h
++++ b/src/core/devices/wwan/nm-modem.h
+@@ -35,6 +35,7 @@
+ /* Signals */
+ #define NM_MODEM_PPP_STATS      "ppp-stats"
+ #define NM_MODEM_PPP_FAILED     "ppp-failed"
++#define NM_MODEM_DATA_DISCONNECTED "data-disconnected"
+ #define NM_MODEM_PREPARE_RESULT "prepare-result"
+ #define NM_MODEM_NEW_CONFIG     "new-config"
+ #define NM_MODEM_AUTH_REQUESTED "auth-requested"
+@@ -226,6 +227,8 @@
+ 
+ void nm_modem_emit_ppp_failed(NMModem *self, NMDeviceStateReason reason);
+ 
++void nm_modem_emit_data_disconnected(NMModem *self);
++
+ GArray *nm_modem_get_connection_ip_type(NMModem *self, NMConnection *connection, GError **error);
+ 
+ NMModemIPType nm_modem_get_initial_eps_bearer_ip_type(const GArray *connection_ip_types);
+--- a/src/core/devices/wwan/nm-modem.c
++++ b/src/core/devices/wwan/nm-modem.c
+@@ -45,6 +45,7 @@
+ enum {
+     PPP_STATS,
+     PPP_FAILED,
++    DATA_DISCONNECTED,
+     PREPARE_RESULT,
+     NEW_CONFIG,
+     AUTH_REQUESTED,
+@@ -425,6 +426,15 @@
+     g_signal_emit(self, signals[PPP_FAILED], 0, (guint) reason);
+ }
+ 
++void
++nm_modem_emit_data_disconnected(NMModem *self)
++{
++    nm_assert(NM_IS_MODEM(self));
++
++    _LOGD("signal: data-disconnected");
++    g_signal_emit(self, signals[DATA_DISCONNECTED], 0);
++}
++
+ NMModemIPType
+ nm_modem_get_supported_ip_types(NMModem *self)
+ {
+@@ -1926,6 +1936,16 @@
+                                        G_TYPE_NONE,
+                                        1,
+                                        G_TYPE_UINT);
++
++    signals[DATA_DISCONNECTED] = g_signal_new(NM_MODEM_DATA_DISCONNECTED,
++                                             G_OBJECT_CLASS_TYPE(object_class),
++                                             G_SIGNAL_RUN_FIRST,
++                                             0,
++                                             NULL,
++                                             NULL,
++                                             NULL,
++                                             G_TYPE_NONE,
++                                             0);
+ 
+     /*
+      * This signal is emitted when IP configuration has completed or failed.
+--- a/src/core/devices/wwan/nm-modem-broadband.c
++++ b/src/core/devices/wwan/nm-modem-broadband.c
+@@ -363,6 +363,29 @@
+ static void connect_context_step(NMModemBroadband *self);
+ 
+ static void
++clear_bearer(NMModemBroadband *self)
++{
++    if (!self->_priv.bearer)
++        return;
++
++    g_signal_handlers_disconnect_by_data(self->_priv.bearer, self);
++    g_clear_object(&self->_priv.bearer);
++}
++
++static void
++bearer_connected_changed(MMBearer *bearer, GParamSpec *pspec, NMModemBroadband *self)
++{
++    if (bearer != self->_priv.bearer || mm_bearer_get_connected(bearer))
++        return;
++
++    /* Other bearers (for example IMS) can keep the aggregate modem state
++     * CONNECTED. Report loss of this connection without falsifying that state.
++     * Disconnect first: failing the device can synchronously clear our bearer. */
++    g_signal_handlers_disconnect_by_data(bearer, self);
++    nm_modem_emit_data_disconnected(NM_MODEM(self));
++}
++
++static void
+ connect_ready(MMModemSimple *simple_iface, GAsyncResult *res, NMModemBroadband *self)
+ {
+     ConnectContext           *ctx;
+@@ -418,6 +441,18 @@
+             ctx->ip_type_tries = 0;
+         }
+         connect_context_step(self);
++        return;
++    }
++
++    g_signal_connect_object(self->_priv.bearer,
++                            "notify::connected",
++                            G_CALLBACK(bearer_connected_changed),
++                            self,
++                            0);
++    if (!mm_bearer_get_connected(self->_priv.bearer)) {
++        _LOGW("data bearer disconnected before activation completed");
++        nm_modem_emit_prepare_result(NM_MODEM(self), FALSE, NM_DEVICE_STATE_REASON_MODEM_NO_CARRIER);
++        connect_context_clear(self);
+         return;
+     }
+ 
+@@ -1441,7 +1476,7 @@
+         nm_clear_g_free(&self->_priv.disconnect_bearer_path);
+         self->_priv.disconnect_bearer_path = g_strdup(mm_bearer_get_path(self->_priv.bearer));
+     }
+-    g_clear_object(&self->_priv.bearer);
++    clear_bearer(self);
+ 
+     self->_priv.pin_tries = 0;
+ 
+@@ -1710,7 +1745,7 @@
+     connect_context_clear(self);
+     g_clear_object(&priv->ipv4_config);
+     g_clear_object(&priv->ipv6_config);
+-    g_clear_object(&priv->bearer);
++    clear_bearer(self);
+     nm_clear_g_free(&priv->disconnect_bearer_path);
+ 
+     if (priv->modem_iface) {
+--- a/src/core/devices/wwan/nm-device-modem.c
++++ b/src/core/devices/wwan/nm-device-modem.c
+@@ -65,6 +65,20 @@
+     NMDeviceStateReason reason = i_reason;
+ 
+     nm_device_state_changed(device, NM_DEVICE_STATE_FAILED, reason);
++}
++
++static void
++data_disconnected_cb(NMModem *modem, gpointer user_data)
++{
++    NMDevice      *device = NM_DEVICE(user_data);
++    NMDeviceState  state  = nm_device_get_state(device);
++
++    /* Normal deactivation and deliberate Data Off remain intentional.
++     * Let the existing failure/autoconnect policy own unexpected loss. */
++    if (state >= NM_DEVICE_STATE_PREPARE && state <= NM_DEVICE_STATE_ACTIVATED)
++        nm_device_state_changed(device,
++                                NM_DEVICE_STATE_FAILED,
++                                NM_DEVICE_STATE_REASON_MODEM_NO_CARRIER);
+ }
+ 
+ static void
+@@ -672,6 +686,7 @@
+     priv->modem = nm_modem_claim(modem);
+ 
+     g_signal_connect(modem, NM_MODEM_PPP_FAILED, G_CALLBACK(ppp_failed), self);
++    g_signal_connect(modem, NM_MODEM_DATA_DISCONNECTED, G_CALLBACK(data_disconnected_cb), self);
+     g_signal_connect(modem, NM_MODEM_PREPARE_RESULT, G_CALLBACK(modem_prepare_result), self);
+     g_signal_connect(modem, NM_MODEM_NEW_CONFIG, G_CALLBACK(modem_new_config), self);
+     g_signal_connect(modem, NM_MODEM_AUTH_REQUESTED, G_CALLBACK(modem_auth_requested), self);

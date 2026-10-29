@@ -63,11 +63,13 @@ let
     patches = (old.patches or [ ]) ++ [
       ./patches/networkmanager-qcom-selected-initial-eps.patch
       ./patches/networkmanager-owned-bearer-disconnect.patch
+      ./patches/networkmanager-owned-bearer-liveness.patch
     ];
     postInstallCheck = (old.postInstallCheck or "") + ''
       PKG_CONFIG_PATH="$dev/lib/pkgconfig:$PKG_CONFIG_PATH" \
         ${pkgs.python3}/bin/python ${../tests/networkmanager-initial-eps.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/networkmanager-owned-bearer.py} "$NIX_BUILD_TOP/$sourceRoot"
+      ${pkgs.python3}/bin/python ${../tests/networkmanager-bearer-liveness.py} "$NIX_BUILD_TOP/$sourceRoot"
     '';
   });
 in
