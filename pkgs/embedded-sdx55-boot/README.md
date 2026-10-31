@@ -70,8 +70,8 @@ clients requires consumed current Mission, a stopped prior invocation and no
 pending unit job. The manager call uses fail mode and is made once after durable
 admission. Lost replies remain recorded. A lost stop reply cannot certify join
 just because the process happened to exit; an unjoined method process never
-produces a receipt. Absolute deadlines and owner/intent rechecks apply at the
-effect and completion boundaries.
+produces a receipt. Absolute deadlines guard dispatch and unresolved waits;
+owner and generation checks apply at both effect and completion boundaries.
 
 Join proof uses cgroup v2's descendant-aware `populated` field, including for
 the runtime provider. Empty top-level `cgroup.procs` alone is insufficient.
@@ -106,3 +106,11 @@ its metadata through systemd garbage collection: the exact empty, inactive
 metadata state is accepted only after the known stop job and the pinned old
 subtree are joined. A cleared current cgroup never hides old descendants, and
 a different invocation or partially cleared process identity is refused.
+
+Completion observation grants no new effect. A current owned start that
+actually ran within its deadline can be reconciled after a wait timeout or
+Cellular Off; that receipt still does not enable the line or establish Serving.
+A known finished start job with fully joined processes is journaled as rejected
+and raises `ServiceRejected`, so a future coordinator can apply its bounded
+service-only policy. Unknown replies, unjoined children and pending jobs retain
+ownership; an actual start after its admission deadline never qualifies.

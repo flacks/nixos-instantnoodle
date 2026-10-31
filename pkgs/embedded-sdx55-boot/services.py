@@ -213,6 +213,7 @@ class ServiceJournal(recovery.ActionJournal):
                        service_action=ticket.record(), service_job=None,
                        service_call_joined=False)
         details.pop("service_receipt", None)
+        details.pop("service_failure", None)
         self.save("service-dispatch", None, details)
 
     def current_service(self, ticket):
@@ -276,17 +277,42 @@ class ServiceReceipt:
     previous_group: str
 
 
+class ServiceRejected(boot.BootFailure):
+    """A known finished job failed; no process/manager effect remains unknown."""
+
+    def __init__(self, ticket):
+        self.unit, self.generation = ticket.unit, ticket.attempt.generation
+        super().__init__("Generation-owned service startup finished without a usable owner")
+
+
+def _pending(ticket):
+    _deadline(ticket)
+    return None
+
+
+def _final_observation(ticket, journal, state, current):
+    _context(ticket)
+    boot.require(_observe(ticket.unit) == (current, 0), "Service owner changed before receipt")
+    boot.require(journal.current_service(ticket) == state, "Service journal changed before receipt")
+
+
 def finish(ticket, journal):
+    """Reconcile completed ownership, including after Off or a wait timeout.
+
+    This observation grants no new service start or radio enable. Unknown
+    jobs retain their deadline/ownership; an actually late start cannot qualify.
+    """
     state = journal.current_service(ticket)
     _context(ticket)
-    _deadline(ticket)
+    boot.require(time.monotonic_ns() // 1000 >= ticket.attempt.not_before_us,
+                 "Service observation predates admission")
     if not state["details"]["service_call_joined"]:
-        return None
+        return _pending(ticket)
     current, job = _observe(ticket.unit)
     if job:
         boot.require(state["details"]["service_job"] in (None, job),
                      "A replacement service job is pending")
-        return None
+        return _pending(ticket)
     if ticket.action == "stop":
         unloaded = (current.invocation == "" and current.active == "inactive"
             and current.substate == "dead" and current.result == "success"
@@ -298,23 +324,28 @@ def finish(ticket, journal):
         # start replacement clients on the strength of a coincidental exit.
         if (state["details"]["service_job"] is None or not _stopped(current)
                 or not _empty(replace(current, group=ticket.previous_group))):
-            return None
+            return _pending(ticket)
     else:
+        if (state["details"]["service_job"] is not None and _stopped(current)
+                and _empty(replace(current, group=ticket.previous_group))):
+            _final_observation(ticket, journal, state, current)
+            journal._write(dict(state, phase="service-rejected", details=dict(state["details"],
+                service_failure=dict(unit=ticket.unit, generation=ticket.attempt.generation,
+                                     invocation=current.invocation))))
+            raise ServiceRejected(ticket)
         if current.invocation == ticket.attempt.previous_invocation:
             boot.require(_stopped(current), "A fresh service owner is required")
-            return None
+            return _pending(ticket)
         boot.require(ticket.attempt.not_before_us <= current.started_us
-                     <= time.monotonic_ns() // 1000, "Service start is not fresh")
+                     <= min(ticket.deadline_us, time.monotonic_ns() // 1000),
+                     "Service start is not fresh or exceeds its deadline")
         boot.require(current.active not in ("inactive", "failed"), "New service owner failed")
         if current.active == "activating":
-            return None
+            return _pending(ticket)
         provider._usable(current)
         if current.substate == "exited":
             boot.require(_empty(current), "Finite service still owns child processes")
-        _intent(ticket.unit)
-    _context(ticket)
-    boot.require(_observe(ticket.unit) == (current, 0), "Service owner changed before receipt")
-    _deadline(ticket)
+    _final_observation(ticket, journal, state, current)
     receipt = ServiceReceipt(ticket.unit, ticket.action, ticket.attempt.generation,
                               current.invocation, current.exec_pid, current.started_us,
                               current.group, ticket.previous_group)

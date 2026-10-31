@@ -174,9 +174,73 @@ class ServiceTests(unittest.TestCase):
 
     def test_deadline_cannot_admit_a_late_start_or_hide_an_unknown_job(self):
         ticket = self.dispatched()
+        self.job = [12, "/org/freedesktop/systemd1/job/12"]
         self.now_us = ticket.deadline_us + 1
         with self.assertRaisesRegex(boot.BootFailure, "deadline"):
             services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_known_failed_job_is_settled_without_hardware_recovery(self):
+        ticket = self.dispatched()
+        self.started(ActiveState="failed", SubState="failed", MainPID="0",
+                     Result="exit-code", ExecMainCode="1", ExecMainStatus="1")
+        with self.assertRaises(services.ServiceRejected):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-rejected")
+        # A new service attempt is permitted; no kernel reset or APN effect.
+        next_ticket = self.ticket()
+        self.assertEqual(next_ticket.attempt.previous_invocation, "a" * 32)
+
+    def test_off_after_an_admitted_start_does_not_erase_completed_owner_observation(self):
+        ticket = self.dispatched()
+        self.started()
+        self.enabled = False
+        receipt = services.finish(ticket, self.journal)
+        self.assertEqual(receipt.generation, 1)
+        self.assertEqual(self.journal.read()["phase"], "service-applied")
+        with self.assertRaises(recovery.IntentOff):
+            self.ticket()
+
+    def test_late_completion_can_be_observed_without_replaying_an_effect(self):
+        ticket = self.dispatched()
+        self.started()
+        self.now_us = ticket.deadline_us + 1
+        self.assertEqual(services.finish(ticket, self.journal).invocation, "a" * 32)
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
+
+    def test_actual_service_start_after_deadline_never_becomes_readiness(self):
+        ticket = self.dispatched()
+        self.started(ExecMainStartTimestampMonotonic=str(ticket.deadline_us + 1))
+        self.now_us = ticket.deadline_us + 2
+        with self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_failed_job_keeps_ownership_until_its_descendants_are_joined(self):
+        ticket = self.dispatched()
+        self.started(ActiveState="failed", SubState="failed", MainPID="0",
+                     Result="exit-code", ExecMainCode="1", ExecMainStatus="1")
+        group = provider.CGROUP / self.service["ControlGroup"].lstrip("/")
+        group.mkdir(parents=True)
+        (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        with self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+        (group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        with self.assertRaises(services.ServiceRejected):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-rejected")
+
+    def test_unknown_start_reply_cannot_be_discarded_as_a_failed_job(self):
+        ticket = self.ticket()
+        self.reply = {}
+        with self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        try:
+            result = services.finish(ticket, self.journal)
+        except services.ServiceRejected:
+            self.fail("An unknown manager reply is not a definitive failed job")
+        self.assertIsNone(result)
         self.assertEqual(self.journal.read()["phase"], "service-dispatch")
 
     def test_all_descendant_processes_must_be_joined_for_stop(self):
