@@ -192,6 +192,7 @@ let
             config,
             lib,
             pkgs,
+            options,
             ...
           }:
           let
@@ -204,7 +205,10 @@ let
               import
                 "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/diagnostics/retained-controller"
                 {
-                  kernel = voiceKernel;
+                  # Power-management additions normally run in the option's
+                  # apply hook after this constructor. Apply that same
+                  # deduplicating hook before checking the qualified baseline.
+                  kernel = options.mobile.boot.stage-1.kernel.package.apply voiceKernel;
                   inherit lib;
                   inherit (pkgs) python3 buildPackages;
                   # Refuse a different baseline until its DMA/lifetime contracts
