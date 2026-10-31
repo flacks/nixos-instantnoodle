@@ -1,0 +1,90 @@
+--- a/src/quick-settings.c
++++ b/src/quick-settings.c
+@@ -21,0 +22 @@
++#include "wwan/wwan-manager.h"
+@@ -61 +62 @@
+-  enabled = phosh_wwan_is_enabled (wwan);
++  enabled = phosh_wwan_manager_get_radio_enabled (PHOSH_WWAN_MANAGER (wwan));
+--- a/src/wwan/wwan-manager.c
++++ b/src/wwan/wwan-manager.c
+@@ -34,0 +35,2 @@
++  PROP_RADIO_AVAILABLE,
++  PROP_RADIO_ENABLED,
+@@ -196,0 +199,6 @@
++  case PROP_RADIO_AVAILABLE:
++    g_value_set_boolean (value, phosh_wwan_manager_get_radio_available (self));
++    break;
++  case PROP_RADIO_ENABLED:
++    g_value_set_boolean (value, phosh_wwan_manager_get_radio_enabled (self));
++    break;
+@@ -333,0 +342,8 @@
++on_radio_intent_changed (PhoshWWanManager *self, GParamSpec *pspec, NMClient *client)
++{
++  g_object_notify_by_pspec (G_OBJECT (self), props[PROP_RADIO_AVAILABLE]);
++  g_object_notify_by_pspec (G_OBJECT (self), props[PROP_RADIO_ENABLED]);
++}
++
++
++static void
+@@ -350,0 +367,5 @@
++  g_signal_connect_swapped (priv->nmclient, "notify::wwan-enabled",
++                            G_CALLBACK (on_radio_intent_changed), self);
++  g_signal_connect_swapped (priv->nmclient, "notify::nm-running",
++                            G_CALLBACK (on_radio_intent_changed), self);
++  on_radio_intent_changed (self, NULL, priv->nmclient);
+@@ -432,0 +454,9 @@
++  /* This build declares a fixed cellular device. Keep its intent control
++   * available while ModemManager has no current object, including cold Off. */
++  props[PROP_RADIO_AVAILABLE] =
++    g_param_spec_boolean ("radio-available", "", "", FALSE,
++                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
++  props[PROP_RADIO_ENABLED] =
++    g_param_spec_boolean ("radio-enabled", "", "", FALSE,
++                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
++
+@@ -467,0 +498,23 @@
++gboolean
++phosh_wwan_manager_get_radio_available (PhoshWWanManager *self)
++{
++  PhoshWWanManagerPrivate *priv;
++
++  g_return_val_if_fail (PHOSH_IS_WWAN_MANAGER (self), FALSE);
++  priv = phosh_wwan_manager_get_instance_private (self);
++  return priv->nmclient && nm_client_get_nm_running (priv->nmclient);
++}
++
++
++gboolean
++phosh_wwan_manager_get_radio_enabled (PhoshWWanManager *self)
++{
++  PhoshWWanManagerPrivate *priv;
++
++  g_return_val_if_fail (PHOSH_IS_WWAN_MANAGER (self), FALSE);
++  priv = phosh_wwan_manager_get_instance_private (self);
++  return phosh_wwan_manager_get_radio_available (self) &&
++         nm_client_wwan_get_enabled (priv->nmclient);
++}
++
++
+--- a/src/wwan/wwan-manager.h
++++ b/src/wwan/wwan-manager.h
+@@ -21,0 +22,2 @@
++gboolean           phosh_wwan_manager_get_radio_available (PhoshWWanManager *self);
++gboolean           phosh_wwan_manager_get_radio_enabled (PhoshWWanManager *self);
+--- a/src/wwan-info.c
++++ b/src/wwan-info.c
+@@ -145 +145 @@
+-  gboolean present, enabled, data_enabled;
++  gboolean present, modem_present, enabled, data_enabled;
+@@ -148 +148,2 @@
+-  present = phosh_wwan_is_present (self->wwan);
++  modem_present = phosh_wwan_is_present (self->wwan);
++  present = phosh_wwan_manager_get_radio_available (PHOSH_WWAN_MANAGER (self->wwan));
+@@ -157,2 +158,2 @@
+-  enabled = phosh_wwan_is_enabled (self->wwan);
+-  if (!present) {
++  enabled = phosh_wwan_manager_get_radio_enabled (PHOSH_WWAN_MANAGER (self->wwan));
++  if (!modem_present) {
+@@ -237,0 +239,2 @@
++                               "notify::radio-available",
++                               "notify::radio-enabled",

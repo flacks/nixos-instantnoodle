@@ -116,6 +116,13 @@ let
 in
 {
   config = lib.mkIf enabled {
+    # Expose the known board's NM intent control even when cold Off or a lost
+    # modem means there is no current MM object. Generic Phosh stays unchanged.
+    nixpkgs.overlays = [
+      (final: previous: {
+        phosh = final.callPackage ../../../pkgs/phosh-cellular-intent { phosh = previous.phosh; };
+      })
+    ];
     assertions = [
       {
         assertion =
@@ -130,6 +137,11 @@ in
       {
         assertion = lib.elem "mhi_pci_generic.operational_recovery=1" config.boot.kernelParams;
         message = "Operational modem startup requires its immutable kernel-mode parameter.";
+      }
+      {
+        assertion =
+          config.services.xserver.desktopManager.phosh.package.features.declaredCellularIntent or false;
+        message = "Operational recovery requires Phosh's declared-hardware Cellular intent control.";
       }
       {
         assertion =
