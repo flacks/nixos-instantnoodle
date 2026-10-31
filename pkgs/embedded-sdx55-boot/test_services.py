@@ -212,6 +212,44 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(boot.BootFailure, "owner"):
             services.finish(ticket, self.journal)
 
+    def test_unloaded_stopped_unit_requires_the_pinned_old_cgroup_to_be_empty(self):
+        self.started()
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        old_group = provider.CGROUP / self.service["ControlGroup"].lstrip("/")
+        old_group.mkdir(parents=True)
+        (old_group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        self.service.update(InvocationID="", MainPID="0", ControlPID="0",
+                            ExecMainPID="0", ExecMainCode="0", ExecMainStatus="0",
+                            ExecMainStartTimestampMonotonic="0", ControlGroup="",
+                            ActiveState="inactive", SubState="dead")
+        self.assertIsNone(services.finish(ticket, self.journal))
+        (old_group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        self.assertEqual(services.finish(ticket, self.journal).action, "stop")
+
+    def test_cleared_current_cgroup_does_not_hide_old_descendants(self):
+        self.started()
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        old_group = provider.CGROUP / self.service["ControlGroup"].lstrip("/")
+        old_group.mkdir(parents=True)
+        (old_group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        self.service.update(MainPID="0", ControlPID="0", ControlGroup="",
+                            ActiveState="inactive", SubState="dead")
+        self.assertIsNone(services.finish(ticket, self.journal))
+
+    def test_empty_invocation_with_retained_process_metadata_is_not_unloaded(self):
+        self.started()
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.service.update(InvocationID="", MainPID="0", ControlPID="0",
+                            ActiveState="inactive", SubState="dead", ControlGroup="")
+        with self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+
     def test_lost_manager_reply_is_retained_and_never_replayed(self):
         ticket = self.ticket()
         self.reply = {"type": "o", "data": ["/unexpected/12"]}

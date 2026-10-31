@@ -5,7 +5,7 @@ data/IMS bearers, voice qualification and location are separate readiness gates.
 No controller reset, radio/APN edit, audio-server restart or reboot lives here.
 """
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
 from pathlib import Path
@@ -108,14 +108,16 @@ class ServiceTicket:
     unit: str
     action: str
     attempt: provider.ProviderAttempt
+    previous_group: str
     deadline_us: int
     nonce: str
 
     def __post_init__(self):
         _unit(self.unit)
-        boot.require(type(self.version) is int and self.version == 1
+        boot.require(type(self.version) is int and self.version == 2
                      and self.action in ("start", "stop")
-                     and type(self.attempt) is provider.ProviderAttempt,
+                     and type(self.attempt) is provider.ProviderAttempt
+                     and provider._group_path_valid(self.previous_group, self.unit),
                      "Invalid service action admission")
         boot.require(type(self.deadline_us) is int
                      and self.attempt.not_before_us < self.deadline_us
@@ -170,9 +172,12 @@ def admit(unit, action, generation, *, timeout=120):
     boot.require(job == 0, "An earlier service job is still pending")
     if action == "start":
         boot.require(_stopped(before), "Previous service owner is not quiesced")
+    boot.require(not (before.main_pid or before.control_pid) or before.group,
+                 "Cannot pin the old service process subtree")
     now = time.monotonic_ns() // 1000
-    ticket = ServiceTicket(1, unit, action,
+    ticket = ServiceTicket(2, unit, action,
         provider.ProviderAttempt(*identity, generation, before.invocation, now),
+        before.group,
         now + timeout * 1_000_000, secrets.token_hex(16))
     _context(ticket)
     boot.require(_observe(unit) == (before, job), "Service owner changed during admission")
@@ -267,6 +272,8 @@ class ServiceReceipt:
     invocation: str
     pid: int
     started_us: int
+    group: str
+    previous_group: str
 
 
 def finish(ticket, journal):
@@ -281,11 +288,16 @@ def finish(ticket, journal):
                      "A replacement service job is pending")
         return None
     if ticket.action == "stop":
-        boot.require(current.invocation == ticket.attempt.previous_invocation,
+        unloaded = (current.invocation == "" and current.active == "inactive"
+            and current.substate == "dead" and current.result == "success"
+            and not current.exec_pid and not current.started_us and not current.group
+            and current.exit_code == current.exit_status == 0)
+        boot.require(current.invocation == ticket.attempt.previous_invocation or unloaded,
                      "Stopped service owner changed")
         # A lost StopUnit reply may still be queued at the manager. Do not
         # start replacement clients on the strength of a coincidental exit.
-        if state["details"]["service_job"] is None or not _stopped(current):
+        if (state["details"]["service_job"] is None or not _stopped(current)
+                or not _empty(replace(current, group=ticket.previous_group))):
             return None
     else:
         if current.invocation == ticket.attempt.previous_invocation:
@@ -304,7 +316,8 @@ def finish(ticket, journal):
     boot.require(_observe(ticket.unit) == (current, 0), "Service owner changed before receipt")
     _deadline(ticket)
     receipt = ServiceReceipt(ticket.unit, ticket.action, ticket.attempt.generation,
-                              current.invocation, current.exec_pid, current.started_us)
+                              current.invocation, current.exec_pid, current.started_us,
+                              current.group, ticket.previous_group)
     journal._write(dict(state, phase="service-applied",
                         details=dict(state["details"], service_receipt=asdict(receipt))))
     return receipt

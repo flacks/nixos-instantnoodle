@@ -104,6 +104,12 @@ def _number(text, maximum):
     return value
 
 
+def _group_path_valid(group, unit):
+    return type(group) is str and (group == "" or (group.startswith("/")
+        and str(PurePosixPath(group)) == group and ".." not in PurePosixPath(group).parts
+        and group.endswith("/" + unit)))
+
+
 def _service(unit=UNIT):
     boot.require(type(unit) is str and bool(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit)),
                  "Invalid service unit")
@@ -119,9 +125,7 @@ def _service(unit=UNIT):
     boot.require(_invocation(data["InvocationID"], empty=True),
                  "Invalid runtime provider invocation")
     group = data["ControlGroup"]
-    boot.require(group == "" or (group.startswith("/")
-        and str(PurePosixPath(group)) == group and ".." not in PurePosixPath(group).parts
-        and group.endswith("/" + unit)), "Unexpected runtime provider cgroup")
+    boot.require(_group_path_valid(group, unit), "Unexpected runtime provider cgroup")
     return _Service(data["InvocationID"], _number(data["MainPID"], (1 << 31) - 1),
         _number(data["ControlPID"], (1 << 31) - 1), data["ActiveState"],
         data["SubState"], data["Result"], _number(data["ExecMainPID"], (1 << 31) - 1),

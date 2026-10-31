@@ -100,3 +100,9 @@ Directory identity, file identity and full retirement proof are rechecked
 before unlink and receipt publication. Unknown marker contents remain intact.
 This routine does not alter voice qualification or GNSS permission journals;
 GNSS still needs its existing restore-only helper after fresh firmware.
+
+Version-2 service tickets also pin the old cgroup path. A stopped unit may lose
+its metadata through systemd garbage collection: the exact empty, inactive
+metadata state is accepted only after the known stop job and the pinned old
+subtree are joined. A cleared current cgroup never hides old descendants, and
+a different invocation or partially cleared process identity is refused.
