@@ -7,6 +7,12 @@
 #include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/mhi.h>
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+#include <linux/mhi-recovery-client.h>
+#define MAILBOX_GENERATION_BOUND true
+#else
+#define MAILBOX_GENERATION_BOUND false
+#endif
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -65,9 +71,81 @@ static DEFINE_MUTEX(mailbox_lock);
 /* Notification callbacks cannot wait for the APR command's mutex. */
 static DEFINE_SPINLOCK(mailbox_state_lock);
 static bool audio_invalidated, pci_invalidated;
+static unsigned long long attempted_generation, publication_generation;
+static unsigned long long publication_sequence;
 static unsigned long vote_deadline;
 static void release_vote(struct work_struct *work);
 static DECLARE_DELAYED_WORK(vote_work, release_vote);
+
+/* Probe runs while Mission children are being created, before the final
+ * transport-ready callback. Bind to the real child, not that later receipt.
+ * The short lease joins reset/closure across the external APR command.
+ */
+static bool mailbox_generation_current(struct mhi_device *mhi_dev, u64 generation)
+{
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+	struct mhi_controller *c = mhi_dev->mhi_cntrl;
+
+	return generation && c->recovery && !mhi_recovery_blocked(c) &&
+		!READ_ONCE(mhi_dev->recovery_retired) &&
+		READ_ONCE(mhi_dev->recovery_generation) == generation &&
+		mhi_recovery_context_generation(c) == generation;
+#else
+	return !generation;
+#endif
+}
+
+static int mailbox_generation_get(struct mhi_device *mhi_dev, u64 *generation)
+{
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+	struct mhi_controller *c = mhi_dev->mhi_cntrl;
+	int token = mhi_recovery_operation_get(c);
+
+	if (token <= 0)
+		return token ? token : -EOPNOTSUPP;
+	*generation = mhi_recovery_context_generation(c);
+	if (!mailbox_generation_current(mhi_dev, *generation)) {
+		mhi_recovery_operation_put(c, token);
+		return -ESHUTDOWN;
+	}
+	return token;
+#else
+	*generation = 0;
+	return 0;
+#endif
+}
+
+static void mailbox_generation_put(struct mhi_device *mhi_dev, int token)
+{
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+	mhi_recovery_operation_put(mhi_dev->mhi_cntrl, token);
+#endif
+}
+
+/* One atomic, metadata-only observation; no caller can label a publication. */
+static int publication_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int length;
+
+	spin_lock_irqsave(&mailbox_state_lock, flags);
+	length = scnprintf(buf, PAGE_SIZE,
+		"{\"version\":1,\"generation_bound\":%s,\"attempt_generation\":%llu,"
+		"\"generation\":%llu,\"sequence\":%llu,\"result\":%d,"
+		"\"submitted\":%s,\"invalidated\":%s,\"permanent_fault\":%s}\n",
+		MAILBOX_GENERATION_BOUND ? "true" : "false", attempted_generation,
+		publication_generation, publication_sequence, result,
+		submitted ? "true" : "false", invalidated ? "true" : "false",
+		(audio_invalidated || pci_invalidated) ? "true" : "false");
+	spin_unlock_irqrestore(&mailbox_state_lock, flags);
+	return length;
+}
+
+static const struct kernel_param_ops publication_ops = {
+	.get = publication_get,
+};
+module_param_cb(publication, &publication_ops, NULL, 0400);
+MODULE_PARM_DESC(publication, "Versioned acknowledged mailbox publication identity");
 
 static void release_vote(struct work_struct *work)
 {
@@ -100,6 +178,10 @@ static int renew_vote(const char *value, const struct kernel_param *kp)
 
 	mutex_lock(&mailbox_lock);
 	if (!voice || !submitted || READ_ONCE(result) || READ_ONCE(invalidated)) {
+		ret = -ESHUTDOWN;
+		goto unlock;
+	}
+	if (!mailbox_generation_current(voice, publication_generation)) {
 		ret = -ESHUTDOWN;
 		goto unlock;
 	}
@@ -207,16 +289,28 @@ static int mailbox_publish(struct mhi_device *mhi_dev)
 {
 	struct mailbox_command command = {};
 	unsigned long flags;
-	int ret;
+	u64 generation;
+	bool current;
+	int token, ret;
 
 	if (mailbox_faulted())
 		return -ESHUTDOWN;
+	token = mailbox_generation_get(mhi_dev, &generation);
+	if (token < 0)
+		return token;
+	if (publication_sequence == ~0ULL ||
+	    (MAILBOX_GENERATION_BOUND && generation <= attempted_generation)) {
+		ret = -ESTALE;
+		goto put_generation;
+	}
 	ret = mhi_device_get_sync(mhi_dev);
 	if (ret)
-		return ret;
-	if (mailbox_faulted() || (READ_ONCE(invalidated) && !submitted)) {
+		goto put_generation;
+	if (mailbox_faulted() || (READ_ONCE(invalidated) && !submitted) ||
+	    !mailbox_generation_current(mhi_dev, generation)) {
 		mhi_device_put(mhi_dev);
-		return -ESHUTDOWN;
+		ret = -ESHUTDOWN;
+		goto put_generation;
 	}
 	voice = mhi_dev;
 	wake_vote = true;
@@ -231,19 +325,30 @@ static int mailbox_publish(struct mhi_device *mhi_dev)
 		__module_get(THIS_MODULE);
 	spin_lock_irqsave(&mailbox_state_lock, flags);
 	submitted = true;
+	attempted_generation = generation;
+	publication_sequence++;
+	publication_generation = 0;
+	WRITE_ONCE(result, -EINPROGRESS);
+	WRITE_ONCE(invalidated, true);
 	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	ret = q6voice_service_command(Q6VOICE_SERVICE_MVM, &command.hdr);
+	current = mailbox_generation_current(mhi_dev, generation);
 	spin_lock_irqsave(&mailbox_state_lock, flags);
 	if (!ret && (audio_invalidated || pci_invalidated))
 		ret = -ESHUTDOWN;
 	WRITE_ONCE(result, ret);
-	WRITE_ONCE(invalidated, !!ret);
+	WRITE_ONCE(invalidated, !!ret || !current);
+	if (!ret && current)
+		publication_generation = generation;
 	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	pr_info("oneplus8-voice-mailbox: configuration result %d; 128 KiB retained until reboot\n",
 		ret);
-	vote_deadline = jiffies + (ret ? 0 : hold_seconds * HZ);
-	schedule_delayed_work(&vote_work, ret ? 0 : hold_seconds * HZ);
-	return 0;
+	vote_deadline = jiffies + ((ret || !current) ? 0 : hold_seconds * HZ);
+	schedule_delayed_work(&vote_work, (ret || !current) ? 0 : hold_seconds * HZ);
+	ret = 0; /* Submitted memory is retained even after an uncertain reply. */
+put_generation:
+	mailbox_generation_put(mhi_dev, token);
+	return ret;
 }
 
 static int mailbox_probe(struct mhi_device *mhi_dev,
@@ -253,6 +358,7 @@ static int mailbox_probe(struct mhi_device *mhi_dev,
 	struct of_phandle_args args;
 	struct device_node *node;
 	phys_addr_t physical;
+	unsigned long flags;
 	int ret;
 
 	static_assert(sizeof(struct mailbox_command) == APR_HDR_SIZE + 20);
@@ -367,16 +473,22 @@ put_audio:
 	put_device(&audio->dev);
 put_modem:
 	pci_dev_put(modem);
+	spin_lock_irqsave(&mailbox_state_lock, flags);
 	WRITE_ONCE(result, ret);
+	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	mutex_unlock(&mailbox_lock);
 	return ret;
 }
 
 static void mailbox_remove(struct mhi_device *mhi_dev)
 {
+	unsigned long flags;
+
 	cancel_delayed_work_sync(&vote_work);
 	mutex_lock(&mailbox_lock);
+	spin_lock_irqsave(&mailbox_state_lock, flags);
 	WRITE_ONCE(invalidated, true);
+	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	if (wake_vote) {
 		mhi_device_put(mhi_dev);
 		wake_vote = false;

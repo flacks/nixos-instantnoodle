@@ -4,6 +4,7 @@
   lib,
   python3,
   requireFile,
+  operationalModem ? false,
   calibrationData ? requireFile {
     name = "oneplus8-voice-calibration-v1.tar.xz";
     sha256 = "6a55ad2215c4518acd606ebccf73cf0b12611830d0eed8901aca5acf274a0e85";
@@ -26,6 +27,7 @@ let
   };
 in
 assert kernel.system == "aarch64-linux";
+assert !operationalModem || (kernel.features.operationalModemRecovery or false);
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname = "oneplus8-voice-modules";
@@ -59,8 +61,14 @@ kernel.overrideAttrs (old: {
     cp ${./Makefile} voice-modules/Makefile
     HOST_CC=${buildPackages.stdenv.cc}/bin/cc \
       python3 -B ${mailboxTests}/mailbox-test.py --source voice-modules/mailbox.c
+    ${lib.optionalString operationalModem ''
+      HOST_CC=${buildPackages.stdenv.cc}/bin/cc \
+        python3 -B ${mailboxTests}/mailbox-test.py --source voice-modules/mailbox.c \
+          --operational --kernel-source "$PWD/.."
+    ''}
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \
-      KCFLAGS=-Werror M="$PWD/voice-modules" modules
+      KCFLAGS="-Werror${lib.optionalString operationalModem " -DONEPLUS8_OPERATIONAL_MODEM"}" \
+      M="$PWD/voice-modules" modules
     python3 -B ${./lifetime-test.py} --source voice-modules/provider.c --data factory-data
     python3 -B ${./volume-test.py} --source voice-modules/provider.c --header voice-modules/volume.h
     cmp "$buildRoot/.config" ${kernel}/build.config

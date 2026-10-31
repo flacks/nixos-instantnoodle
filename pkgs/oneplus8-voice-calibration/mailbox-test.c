@@ -4,12 +4,14 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32, __le32;
+typedef uint64_t u64;
 typedef uint64_t __le64, dma_addr_t, phys_addr_t;
 #define __packed __attribute__((packed))
 #define __init
@@ -29,7 +31,8 @@ typedef uint64_t __le64, dma_addr_t, phys_addr_t;
 #define cpu_to_le64(v) (v)
 #define cpu_to_le32(v) (v)
 #define READ_ONCE(v) (v)
-#define WRITE_ONCE(v, x) ((v) = (x))
+static void publication_write_locked(const char *name);
+#define WRITE_ONCE(v, x) (publication_write_locked(#v), ((v) = (x)))
 #define IS_ERR(v) ((uintptr_t)(v) >= (uintptr_t)-4095)
 #define PTR_ERR(v) ((intptr_t)(v))
 #define THIS_MODULE 0
@@ -38,7 +41,11 @@ typedef uint64_t __le64, dma_addr_t, phys_addr_t;
 #define MODULE_LICENSE(...)
 #define module_init(...)
 #define module_exit(...)
-#define module_param_cb(...)
+struct kernel_param_ops;
+static const struct kernel_param_ops *publication_ops_test;
+#define module_param_cb(n, ops, arg, mode) \
+ static void __attribute__((constructor)) cb_parameter_##n(void) \
+ { if (!strcmp(#n, "publication")) { assert((mode)==0400); publication_ops_test=(ops); } }
 #define pr_info(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define QCOM_SSR_BEFORE_SHUTDOWN 1
@@ -68,8 +75,8 @@ struct iommu_domain { int type; };
 struct device { void *driver; struct iommu_domain *domain; bool registered; };
 struct platform_device { struct device dev; };
 struct pci_dev { struct device dev; unsigned int vendor, device; };
-struct mhi_controller { struct device *cntrl_dev; };
-struct mhi_device { struct mhi_controller *mhi_cntrl; };
+struct mhi_controller { struct device *cntrl_dev; void *recovery; u64 generation; bool blocked, detached; };
+struct mhi_device { struct mhi_controller *mhi_cntrl; u64 recovery_generation; bool recovery_retired; };
 struct mhi_device_id { const char *chan; };
 struct mhi_driver {
 	const struct mhi_device_id *id_table;
@@ -83,7 +90,7 @@ struct of_phandle_args { struct device_node *np; int args_count, args[2]; };
 struct page { phys_addr_t physical; };
 struct apr_hdr { uint16_t pkt_size; u8 unused[14]; u32 opcode; } __packed;
 struct kernel_param { int unused; };
-struct kernel_param_ops { int (*set)(const char *, const struct kernel_param *); };
+struct kernel_param_ops { int (*set)(const char *, const struct kernel_param *); int (*get)(char *, const struct kernel_param *); };
 struct mutex { bool locked; };
 #define DEFINE_MUTEX(n) struct mutex n
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
@@ -107,7 +114,7 @@ static struct iommu_domain audio_domain_fixture = {.type = IOMMU_DOMAIN_DMA};
 static struct iommu_domain modem_domain_fixture = {.type = IOMMU_DOMAIN_DMA};
 static struct platform_device audio_fixture = {.dev = {.driver = (void *)1, .domain = &audio_domain_fixture, .registered = true}};
 static struct pci_dev modem_fixture = {.dev = {.driver = (void *)1, .domain = &modem_domain_fixture, .registered = true}, .vendor = 0x17cb, .device = 0x0306};
-static struct mhi_controller controller_fixture = {.cntrl_dev = &modem_fixture.dev};
+static struct mhi_controller controller_fixture = {.cntrl_dev = &modem_fixture.dev, .recovery=(void *)1, .generation=1};
 static struct mhi_device voices[5];
 static struct device_node node_fixture;
 static struct page *allocated_page;
@@ -116,6 +123,19 @@ static int pci_bus_type;
 static int allocations, frees, maps, unmaps, pins, commands, votes;
 static int audio_references, modem_references, audio_device_locks;
 static int fail_command, audio_reset_command, pci_remove_command, fail_vote;
+static int blocked_command, operation_readers, fail_operation;
+#define PAGE_SIZE_TEST 4096
+static int scnprintf(char *buf, size_t length, const char *format, ...)
+{ va_list args; va_start(args,format); int n=vsnprintf(buf,length,format,args); va_end(args); assert(n>=0&&(size_t)n<length); return n; }
+/* MHI CLIENT API */
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+int mhi_recovery_operation_get(struct mhi_controller *c)
+{ if (!c->recovery) return 0; if(c->detached||fail_operation)return -ESHUTDOWN; operation_readers++; return 1; }
+void mhi_recovery_operation_put(struct mhi_controller *c,int token)
+{ assert(c->recovery&&token==1&&operation_readers==1); operation_readers--; }
+bool mhi_recovery_blocked(struct mhi_controller *c) { return c->blocked; }
+u64 mhi_recovery_context_generation(struct mhi_controller *c) { return c->generation; }
+#endif
 static int fail_bus_register, fail_driver_register;
 static bool driver_registered;
 static struct iommu_domain *bad_translation;
@@ -163,6 +183,10 @@ static int q6voice_service_command(int service, struct apr_hdr *header)
 	if (!commands) memcpy(first_command, header, sizeof(first_command));
 	else assert(!memcmp(first_command, header, sizeof(first_command)));
 	++commands;
+#ifdef ONEPLUS8_OPERATIONAL_MODEM
+	assert(operation_readers==1);
+#endif
+	if (commands == blocked_command) controller_fixture.blocked=true;
 	if (commands == audio_reset_command) audio_listener->notifier_call(audio_listener, QCOM_SSR_BEFORE_SHUTDOWN, NULL);
 	if (commands == pci_remove_command && pci_listener) pci_listener->notifier_call(pci_listener, BUS_NOTIFY_DEL_DEVICE, &modem_fixture.dev);
 	return commands == fail_command ? -ETIMEDOUT : 0;
@@ -170,22 +194,104 @@ static int q6voice_service_command(int service, struct apr_hdr *header)
 
 /* MAILBOX SOURCE */
 
+static void publication_write_locked(const char *name)
+{
+ if (!strcmp(name, "result") || !strcmp(name, "invalidated"))
+  assert(mailbox_state_lock.locked);
+}
+
+
 static int probe_voice(int n) { return mailbox_probe(&voices[n], &mailbox_ids[0]); }
 static void fixture_start(bool recovery)
 {
 	assert(set_parameter("arm", true));
 	if (recovery) set_parameter("recover", true);
-	for (int i = 0; i < 5; ++i) voices[i].mhi_cntrl = &controller_fixture;
+	for (int i = 0; i < 5; ++i) { voices[i].mhi_cntrl = &controller_fixture; voices[i].recovery_generation=i+1; }
 	assert(mailbox_init() == 0);
 	assert(probe_voice(0) == 0);
 	assert(commands == 1 && submitted && !result && !invalidated && votes == 1);
+}
+
+static void publication_expect(unsigned long long generation,
+                               unsigned long long sequence, bool unavailable)
+{
+ assert(publication_ops_test && publication_ops_test->get && !publication_ops_test->set);
+ char output[PAGE_SIZE_TEST], expected[80];
+ assert(publication_ops_test->get(output,NULL)>0);
+ snprintf(expected,sizeof(expected),"\"generation\":%llu,",generation);
+ assert(strstr(output,expected));
+ snprintf(expected,sizeof(expected),"\"sequence\":%llu,",sequence);
+ assert(strstr(output,expected));
+ assert(strstr(output,unavailable?"\"invalidated\":true":"\"invalidated\":false"));
+ assert(strstr(output,"\"generation_bound\":true"));
+ assert(!operation_readers);
+ printf("STATUS:%s",output);
+}
+
+static void generation_case(const char *name)
+{
+ fixture_start(true);
+ if(!strcmp(name,"gen-status")) { publication_expect(1,1,false); return; }
+ if(!strcmp(name,"gen-renew-stale")) {
+  controller_fixture.generation=2;
+  assert(renew_vote("2",NULL)==-ESHUTDOWN && commands==1 && votes==1);
+  publication_expect(1,1,false); return;
+ }
+ if(!strcmp(name,"gen-repeated")) {
+  for(int i=1;i<5;i++) {
+   mailbox_remove(&voices[i-1]); controller_fixture.generation=i+1;
+   assert(probe_voice(i)==0 && commands==i+1 && votes==1 && !operation_readers);
+  }
+  publication_expect(5,5,false); return;
+ }
+ mailbox_remove(&voices[0]); controller_fixture.generation=2;
+ if(!strcmp(name,"gen-stale")) voices[1].recovery_generation=1;
+ else if(!strcmp(name,"gen-zero")) controller_fixture.generation=voices[1].recovery_generation=0;
+ else if(!strcmp(name,"gen-no-runtime")) controller_fixture.recovery=NULL;
+ else if(!strcmp(name,"gen-blocked")) controller_fixture.blocked=true;
+ else if(!strcmp(name,"gen-detached")) controller_fixture.detached=true;
+ else if(!strcmp(name,"gen-retired")) voices[1].recovery_retired=true;
+ else if(!strcmp(name,"gen-mismatch")) voices[1].recovery_generation=3;
+ else if(!strcmp(name,"gen-duplicate")) controller_fixture.generation=voices[1].recovery_generation=1;
+ else if(!strcmp(name,"gen-vote-refusal")) fail_vote=1;
+ else if(!strcmp(name,"gen-operation-refusal")) fail_operation=1;
+ else if(!strcmp(name,"gen-closure-during-ack")) blocked_command=2;
+ else if(!strcmp(name,"gen-timeout")) fail_command=2;
+ else if(!strcmp(name,"gen-adsp-invalid")) audio_reset_command=2;
+ else assert(!strcmp(name,"gen-next"));
+ int ret=probe_voice(1);
+ if(!strcmp(name,"gen-next")) {
+  assert(!ret && commands==2 && !result && !invalidated && votes==1);
+  publication_expect(2,2,false);
+ }else if(!strcmp(name,"gen-closure-during-ack")) {
+  assert(!ret && commands==2 && !result && invalidated);
+  publication_expect(0,2,true);
+  mailbox_remove(&voices[1]); controller_fixture.blocked=false; controller_fixture.generation=3;
+  assert(!probe_voice(2) && commands==3 && !invalidated && !result);
+  publication_expect(3,3,false);
+ }else if(!strcmp(name,"gen-timeout")||!strcmp(name,"gen-adsp-invalid")) {
+  assert(!ret && commands==2 && result<0 && invalidated);
+  publication_expect(0,2,true);
+  mailbox_remove(&voices[1]); controller_fixture.generation=3;
+  assert(probe_voice(2)==-ESHUTDOWN && commands==2);
+ }else{
+  assert(ret<0 && commands==1 && !votes && invalidated);
+  publication_expect(1,1,true);
+  if(!strcmp(name,"gen-vote-refusal")||!strcmp(name,"gen-operation-refusal")) {
+   fail_vote=fail_operation=0;
+   assert(!probe_voice(1) && commands==2 && !invalidated);
+   publication_expect(2,2,false);
+  }
+ }
 }
 
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
 	const char *name = argv[1];
-	if (!strcmp(name, "initial")) {
+	if (!strncmp(name, "gen-", 4)) {
+        generation_case(name);
+    } else if (!strcmp(name, "initial")) {
 		fixture_start(false);
 	} else if (!strcmp(name, "default-off")) {
 		fixture_start(false); mailbox_remove(&voices[0]);
@@ -245,7 +351,7 @@ int main(int argc, char **argv)
 		assert(probe_voice(1) == 0 && !invalidated && !result && votes == 1 && commands == 2);
 	} else if (!strcmp(name, "initial-timeout") || !strcmp(name, "initial-adsp-reset")) {
 		assert(set_parameter("arm", true)); set_parameter("recover", true);
-		for (int i = 0; i < 5; ++i) voices[i].mhi_cntrl = &controller_fixture;
+		for (int i = 0; i < 5; ++i) { voices[i].mhi_cntrl = &controller_fixture; voices[i].recovery_generation=i+1; }
 		assert(mailbox_init() == 0);
 		if (!strcmp(name, "initial-timeout")) fail_command = 1;
 		else audio_reset_command = 1;
