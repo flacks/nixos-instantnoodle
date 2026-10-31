@@ -1,0 +1,306 @@
+"""Generation-bound systemd handoffs for the single recovery coordinator.
+
+Unit activation is only a process-lifecycle receipt. Modem capabilities, owned
+data/IMS bearers, voice qualification and location are separate readiness gates.
+No controller reset, radio/APN edit, audio-server restart or reboot lives here.
+"""
+
+from dataclasses import asdict, dataclass, fields
+import json
+import re
+import secrets
+import time
+
+import boot
+import firmware
+import provider
+import recovery
+
+
+# Consumers first. The stable AudioPD and NetworkManager owners are excluded.
+STOP_ORDER = (
+    "oneplus8-voice-route.service", "oneplus8-voice-runtime.service",
+    "oneplus8-voice-pcm.service", "oneplus8-voice-prepare.service",
+    "oneplus8-ims.service", "ModemManager.service",
+    "embedded-sdx55-online.service", "embedded-sdx55-runtime.service",
+    "embedded-sdx55-efs-service.service",
+)
+# Once START has already been consumed, these owners finish the admitted
+# firmware handshake and the existing intent-aware low-power/online policy.
+# This does not grant a new START/reset or enable ModemManager/voice while Off.
+BOOTSTRAP_UNITS = (
+    "embedded-sdx55-efs-service.service", "embedded-sdx55-runtime.service",
+    "embedded-sdx55-online.service",
+)
+MANAGER = "org.freedesktop.systemd1"
+MANAGER_PATH = "/org/freedesktop/systemd1"
+JOB_PREFIX = MANAGER_PATH + "/job/"
+BUS = ["busctl", "--system", "--json=short", "--timeout=5"]
+
+
+def _unit(unit):
+    boot.require(type(unit) is str and unit in STOP_ORDER,
+                 "Unit is outside the modem generation")
+
+
+def _intent(unit):
+    if unit not in BOOTSTRAP_UNITS:
+        recovery._intent()
+    else:
+        boot.require(type(boot.desired_enabled()) is bool, "Unknown Cellular intent")
+
+
+def _json_reply(text, signature):
+    try:
+        value = json.loads(text, object_pairs_hook=recovery._unique,
+                           parse_constant=recovery._finite_json)
+    except (ValueError, UnicodeError) as error:
+        raise boot.BootFailure("Malformed systemd bus reply") from error
+    boot.require(type(value) is dict and set(value) == {"type", "data"}
+                 and value["type"] == signature and type(value["data"]) is list,
+                 "Unexpected systemd bus reply schema")
+    return value["data"]
+
+
+def _job_path(number):
+    return JOB_PREFIX + str(number)
+
+
+def _job(unit):
+    # systemd's D-Bus label escape, verified against the real Unit.Job API.
+    label = "".join(chr(c) if chr(c).isascii() and chr(c).isalnum()
+                    else f"_{c:02x}" for c in unit.encode("ascii"))
+    data = _json_reply(boot.read_command([
+        *BUS, "get-property", MANAGER, MANAGER_PATH + "/unit/" + label,
+        MANAGER + ".Unit", "Job"]), "(uo)")
+    boot.require(len(data) == 2 and provider._counter(data[0], (1 << 32) - 1, zero=True)
+                 and data[1] == (_job_path(data[0]) if data[0] else "/"),
+                 "Invalid current systemd job")
+    return data[0]
+
+
+def _empty(service):
+    """cgroup.events includes descendants; empty cgroup.procs alone does not."""
+    return provider._group_empty(service)
+
+
+def _stopped(service):
+    return (service.active in ("inactive", "failed") and not service.main_pid
+            and not service.control_pid and _empty(service))
+
+
+def _observe(unit):
+    _unit(unit)
+    before = provider._service(unit)
+    job = _job(unit)
+    after = provider._service(unit)
+    boot.require(before == after, "Service owner changed during observation")
+    return after, job
+
+
+@dataclass(frozen=True)
+class ServiceTicket:
+    version: int
+    unit: str
+    action: str
+    attempt: provider.ProviderAttempt
+    deadline_us: int
+    nonce: str
+
+    def __post_init__(self):
+        _unit(self.unit)
+        boot.require(type(self.version) is int and self.version == 1
+                     and self.action in ("start", "stop")
+                     and type(self.attempt) is provider.ProviderAttempt,
+                     "Invalid service action admission")
+        boot.require(type(self.deadline_us) is int
+                     and self.attempt.not_before_us < self.deadline_us
+                     <= self.attempt.not_before_us + 180_000_000
+                     and type(self.nonce) is str
+                     and bool(re.fullmatch(r"[0-9a-f]{32}", self.nonce)),
+                     "Invalid service deadline or nonce")
+
+    def record(self):
+        return asdict(self)
+
+    @classmethod
+    def from_record(cls, value):
+        try:
+            boot.require(type(value) is dict and set(value) == {f.name for f in fields(cls)},
+                         "Invalid recorded service action schema")
+            attempt = value["attempt"]
+            boot.require(type(attempt) is dict
+                         and set(attempt) == {f.name for f in fields(provider.ProviderAttempt)},
+                         "Invalid recorded service generation")
+            return cls(**dict(value, attempt=provider.ProviderAttempt(**attempt)))
+        except (TypeError, ValueError) as error:
+            raise boot.BootFailure("Invalid recorded service action") from error
+
+
+def _context(ticket):
+    context = ticket.attempt
+    boot.require(recovery._identity() == (context.boot_id, context.kernel, context.controller),
+                 "Service boot, kernel or controller owner changed")
+    if ticket.action == "start":
+        provider._same_context(context)
+    else:
+        current = recovery._status()
+        boot.require(recovery._retired(current) and current.generation == context.generation,
+                     "Old service cleanup requires the complete kernel retirement receipt")
+
+
+def _deadline(ticket):
+    now = time.monotonic_ns() // 1000
+    boot.require(ticket.attempt.not_before_us <= now <= ticket.deadline_us,
+                 "Service action deadline is not current")
+
+
+def admit(unit, action, generation, *, timeout=120):
+    _unit(unit)
+    boot.require(action in ("start", "stop") and type(timeout) is int and 1 <= timeout <= 180,
+                 "Invalid service action or budget")
+    if action == "start":
+        _intent(unit)
+    identity = recovery._identity()
+    before, job = _observe(unit)
+    boot.require(job == 0, "An earlier service job is still pending")
+    if action == "start":
+        boot.require(_stopped(before), "Previous service owner is not quiesced")
+    now = time.monotonic_ns() // 1000
+    ticket = ServiceTicket(1, unit, action,
+        provider.ProviderAttempt(*identity, generation, before.invocation, now),
+        now + timeout * 1_000_000, secrets.token_hex(16))
+    _context(ticket)
+    boot.require(_observe(unit) == (before, job), "Service owner changed during admission")
+    return ticket
+
+
+class ServiceJournal(recovery.ActionJournal):
+    """The same coordinator record protects both kernel and service intents."""
+
+    @staticmethod
+    def _validate(value):
+        recovery.ActionJournal._validate(value)
+        if value["phase"].startswith("service-"):
+            boot.require(value["ticket"] is None
+                         and "service_action" in value["details"]
+                         and "service_job" in value["details"]
+                         and type(value["details"].get("service_call_joined")) is bool,
+                         "Incomplete service journal")
+            ServiceTicket.from_record(value["details"]["service_action"])
+            job = value["details"]["service_job"]
+            boot.require(job is None or provider._counter(job, (1 << 32) - 1),
+                         "Invalid recorded systemd job")
+
+    def save(self, phase, ticket, details):
+        current = self.read()
+        boot.require(current is None or current["phase"] != "service-dispatch",
+                     "Unresolved service action cannot be replaced")
+        super().save(phase, ticket, details)
+
+    def arm_service(self, ticket):
+        current = self.read()
+        details = dict(current["details"] if current else {},
+                       service_action=ticket.record(), service_job=None,
+                       service_call_joined=False)
+        details.pop("service_receipt", None)
+        self.save("service-dispatch", None, details)
+
+    def current_service(self, ticket):
+        state = self.read()
+        boot.require(state is not None and state["phase"] == "service-dispatch"
+                     and state["details"]["service_action"] == ticket.record(),
+                     "Service action journal owner changed")
+        return state
+
+    def call_joined(self, ticket):
+        state = self.current_service(ticket)
+        self._write(dict(state, details=dict(state["details"], service_call_joined=True)))
+
+    def job_submitted(self, ticket, job):
+        state = self.current_service(ticket)
+        boot.require(state["details"]["service_call_joined"]
+                     and state["details"]["service_job"] is None,
+                     "Systemd job already submitted")
+        self._write(dict(state, details=dict(state["details"], service_job=job)))
+
+
+def dispatch(ticket, journal, lock_fd):
+    firmware._lock(lock_fd)
+    journal.arm_service(ticket)  # Fsync before the only manager method call.
+    _context(ticket)
+    before, job = _observe(ticket.unit)
+    boot.require(job == 0 and before.invocation == ticket.attempt.previous_invocation,
+                 "Service owner changed before effect")
+    if ticket.action == "start":
+        boot.require(_stopped(before), "Old service process is not joined")
+        _intent(ticket.unit)
+    _context(ticket)
+    _deadline(ticket)
+    remaining = (ticket.deadline_us - time.monotonic_ns() // 1000) / 1_000_000
+    boot.require(remaining > 0, "Service action deadline leaves no command budget")
+    status, reply = boot.command([
+        *BUS, "call", MANAGER, MANAGER_PATH, MANAGER + ".Manager",
+        "StartUnit" if ticket.action == "start" else "StopUnit", "ss", ticket.unit, "fail"],
+        min(5, remaining),
+        capture=True, pass_fds=(lock_fd,))
+    journal.call_joined(ticket)  # Only a terminal method process proves this.
+    boot.require(status == 0, "Service manager reply lost; observe without replay")
+    data = _json_reply(reply, "o")
+    boot.require(len(data) == 1 and type(data[0]) is str
+                 and bool(re.fullmatch(re.escape(JOB_PREFIX) + r"[1-9][0-9]{0,9}", data[0])),
+                 "Invalid submitted systemd job")
+    job = int(data[0][len(JOB_PREFIX):])
+    boot.require(provider._counter(job, (1 << 32) - 1), "Systemd job out of range")
+    journal.job_submitted(ticket, job)
+
+
+@dataclass(frozen=True)
+class ServiceReceipt:
+    unit: str
+    action: str
+    generation: int
+    invocation: str
+    pid: int
+    started_us: int
+
+
+def finish(ticket, journal):
+    state = journal.current_service(ticket)
+    _context(ticket)
+    _deadline(ticket)
+    if not state["details"]["service_call_joined"]:
+        return None
+    current, job = _observe(ticket.unit)
+    if job:
+        boot.require(state["details"]["service_job"] in (None, job),
+                     "A replacement service job is pending")
+        return None
+    if ticket.action == "stop":
+        boot.require(current.invocation == ticket.attempt.previous_invocation,
+                     "Stopped service owner changed")
+        # A lost StopUnit reply may still be queued at the manager. Do not
+        # start replacement clients on the strength of a coincidental exit.
+        if state["details"]["service_job"] is None or not _stopped(current):
+            return None
+    else:
+        if current.invocation == ticket.attempt.previous_invocation:
+            boot.require(_stopped(current), "A fresh service owner is required")
+            return None
+        boot.require(ticket.attempt.not_before_us <= current.started_us
+                     <= time.monotonic_ns() // 1000, "Service start is not fresh")
+        boot.require(current.active not in ("inactive", "failed"), "New service owner failed")
+        if current.active == "activating":
+            return None
+        provider._usable(current)
+        if current.substate == "exited":
+            boot.require(_empty(current), "Finite service still owns child processes")
+        _intent(ticket.unit)
+    _context(ticket)
+    boot.require(_observe(ticket.unit) == (current, 0), "Service owner changed before receipt")
+    _deadline(ticket)
+    receipt = ServiceReceipt(ticket.unit, ticket.action, ticket.attempt.generation,
+                              current.invocation, current.exec_pid, current.started_us)
+    journal._write(dict(state, phase="service-applied",
+                        details=dict(state["details"], service_receipt=asdict(receipt))))
+    return receipt

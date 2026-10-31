@@ -62,3 +62,22 @@ The private journal cannot discard an unresolved action. Cancellation is not
 a join receipt, and a surviving writer retains the ownership lock after its
 parent closes it. This is a default-off source primitive; the complete service,
 APN/intent and capability coordinator is not yet wired into either phone.
+
+`services.py` extends that same private journal with one generation-bound
+systemd operation. Its explicit unit set excludes AudioPD and NetworkManager.
+Only complete old-retirement receipts admit stopping old clients; starting
+clients requires consumed current Mission, a stopped prior invocation and no
+pending unit job. The manager call uses fail mode and is made once after durable
+admission. Lost replies remain recorded. A lost stop reply cannot certify join
+just because the process happened to exit; an unjoined method process never
+produces a receipt. Absolute deadlines and owner/intent rechecks apply at the
+effect and completion boundaries.
+
+Join proof uses cgroup v2's descendant-aware `populated` field, including for
+the runtime provider. Empty top-level `cgroup.procs` alone is insufficient.
+Fresh service receipts bind invocation, process/start identity and modem
+generation, but do not establish business readiness. An already consumed
+firmware startup may finish its EFS/runtime/intent-aware low-power handoff while
+Cellular is Off; new ModemManager/IMS/voice startup remains suppressed. This
+internal layer has no automatic entry point. Generation gates, IMS/GNSS lease
+reconciliation, capability checks and full Nix/coordinator integration remain.

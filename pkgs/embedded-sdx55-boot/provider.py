@@ -104,8 +104,10 @@ def _number(text, maximum):
     return value
 
 
-def _service():
-    output = boot.read_command(["systemctl", "show", UNIT,
+def _service(unit=UNIT):
+    boot.require(type(unit) is str and bool(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit)),
+                 "Invalid service unit")
+    output = boot.read_command(["systemctl", "show", unit,
                                *["--property=" + name for name in PROPERTIES]])
     data = {}
     for line in output.splitlines():
@@ -119,7 +121,7 @@ def _service():
     group = data["ControlGroup"]
     boot.require(group == "" or (group.startswith("/")
         and str(PurePosixPath(group)) == group and ".." not in PurePosixPath(group).parts
-        and group.endswith("/" + UNIT)), "Unexpected runtime provider cgroup")
+        and group.endswith("/" + unit)), "Unexpected runtime provider cgroup")
     return _Service(data["InvocationID"], _number(data["MainPID"], (1 << 31) - 1),
         _number(data["ControlPID"], (1 << 31) - 1), data["ActiveState"],
         data["SubState"], data["Result"], _number(data["ExecMainPID"], (1 << 31) - 1),
@@ -132,10 +134,20 @@ def _group_empty(service):
     if not service.group:
         return True
     try:
-        return not (CGROUP / service.group.lstrip("/") / "cgroup.procs").read_bytes().strip()
+        values = {}
+        for line in (CGROUP / service.group.lstrip("/") / "cgroup.events").read_text().splitlines():
+            key, value = line.split()
+            boot.require(key not in values, "Duplicate runtime provider cgroup event")
+            values[key] = value
+        boot.require(values.get("populated") in ("0", "1"),
+                     "No descendant runtime provider process proof")
+        return values["populated"] == "0"
     except FileNotFoundError:
-        # systemd removes the cgroup after a joined finite worker exits.
-        return True
+        # systemd removes the cgroup after joining the whole subtree. A
+        # remaining directory without events cannot establish quiescence.
+        return not (CGROUP / service.group.lstrip("/")).exists()
+    except ValueError as error:
+        raise boot.BootFailure("Malformed runtime provider cgroup events") from error
 
 
 def _quiesced(service):

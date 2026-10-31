@@ -20,16 +20,21 @@ from pathlib import Path
 import sys
 library = Path(sys.argv[1]).resolve(strict=True)
 sys.path.insert(0, str(library))
-for name in ('boot', 'kernel_control', 'firmware', 'provider', 'recovery'):
+for name in ('boot', 'kernel_control', 'firmware', 'provider', 'recovery', 'services'):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve(strict=True) == library / (name + '.py')
 assert sys.modules['provider'].boot is sys.modules['boot']
 assert sys.modules['provider'].firmware is sys.modules['firmware']
 assert sys.modules['recovery'].boot is sys.modules['boot']
+assert sys.modules['services'].boot is sys.modules['boot']
+assert sys.modules['services'].provider is sys.modules['provider']
+assert sys.modules['services'].recovery is sys.modules['recovery']
+assert issubclass(sys.modules['services'].ServiceJournal, sys.modules['recovery'].ActionJournal)
 """, str(library)], text=True, capture_output=True, timeout=5,
 )
 assert result.returncode == 0, result.stderr
 print("PASS: installed isolated provider imports and shared module identities")
+print("PASS: installed isolated service imports and shared journal identity")
 
 result = subprocess.run(
     [sys.argv[1], "--operational-action-child", "0", "recover", "01", "a" * 32],

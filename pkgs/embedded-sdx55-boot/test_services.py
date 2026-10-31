@@ -1,0 +1,321 @@
+"""Real journal, systemd protocol and descendant-cgroup recovery boundaries."""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import boot
+import kernel_control
+import provider
+import recovery
+import services
+from test_kernel_control import SAMPLES, raw
+import test_provider as fixture
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        fixture.ProviderTests.setUp(self)
+        self.unit = "oneplus8-ims.service"
+        self.job = [0, "/"]
+        self.reply = {"type": "o", "data": ["/org/freedesktop/systemd1/job/12"]}
+        self.enabled = True
+        self.commands = []
+        self.call_hook = None
+        self.status_path.write_bytes(raw(self.ready))
+        self.journal = services.ServiceJournal(self.state / "operational.json", owner_uid=os.getuid())
+        for module, name, value in (
+            (boot, "read_command", self.read_command),
+            (boot, "command", self.command),
+            (boot, "desired_enabled", lambda: self.enabled),
+            (services.recovery, "BOOT_ID", self.boot_id),
+        ):
+            stub = patch.object(module, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def read_command(self, argv):
+        self.commands.append(list(argv))
+        if argv[0] == "systemctl":
+            self.assertEqual(argv[:3], ["systemctl", "show", self.unit])
+            return "\n".join(key + "=" + value for key, value in self.service.items())
+        self.assertEqual(argv[-2:], ["org.freedesktop.systemd1.Unit", "Job"])
+        return json.dumps({"type": "(uo)", "data": self.job})
+
+    def command(self, argv, timeout, capture=False, pass_fds=()):
+        self.commands.append(list(argv))
+        self.assertEqual(pass_fds, (self.lock.fileno(),))
+        current = self.journal.read()
+        self.assertEqual(current["phase"], "service-dispatch")
+        self.assertEqual(current["details"]["service_action"]["unit"], self.unit)
+        action = current["details"]["service_action"]["action"]
+        self.assertEqual(argv[-4:], ["StartUnit" if action == "start" else "StopUnit",
+                                    "ss", self.unit, "fail"])
+        if self.call_hook:
+            self.call_hook()
+        return 0, json.dumps(self.reply)
+
+    def started(self, **changes):
+        fixture.ProviderTests.started(self)
+        self.service["ControlGroup"] = "/system.slice/" + self.unit
+        self.service.update(changes)
+
+    def retired(self):
+        value = dict(self.ready, phase="old-retired", generation=2,
+            context_generation=1, source_generation=1, handoff_generation=2,
+            retired_generation=1, joined_generation=1, result=0,
+            reset_attempted=True, effect_consumed=True, dma_fenced=True,
+            old_retired=True, retirement_verified=True, blocked=True,
+            requested=False, transport_ready=False, irqs_enabled=False)
+        self.status_path.write_bytes(raw(value))
+
+    def ticket(self, action="start", generation=1):
+        return services.admit(self.unit, action, generation, timeout=100)
+
+    def dispatched(self):
+        ticket = self.ticket()
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        return ticket
+
+    def test_start_is_durable_before_one_fail_mode_manager_call(self):
+        ticket = self.dispatched()
+        self.assertEqual(self.journal.read()["details"]["service_job"], 12)
+        with self.assertRaisesRegex(boot.BootFailure, "Unresolved"):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
+        self.assertEqual(services.ServiceTicket.from_record(ticket.record()), ticket)
+
+    def test_active_old_invocation_or_pending_job_cannot_be_admitted(self):
+        self.started()
+        with self.assertRaises(boot.BootFailure):
+            self.ticket()
+        self.service.update(MainPID="0", ControlPID="0", ActiveState="inactive", SubState="dead")
+        self.job = [12, "/org/freedesktop/systemd1/job/12"]
+        with self.assertRaisesRegex(boot.BootFailure, "job"):
+            self.ticket()
+
+    def test_stop_requires_actual_retirement_not_a_missing_daemon(self):
+        with self.assertRaisesRegex(boot.BootFailure, "retir"):
+            self.ticket("stop", 1)
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        self.assertEqual(ticket.action, "stop")
+        self.assertEqual(ticket.attempt.generation, 2)
+
+    def test_off_blocks_new_service_start_but_allows_already_fenced_cleanup(self):
+        self.enabled = False
+        with self.assertRaises(recovery.IntentOff):
+            self.ticket()
+        self.retired()
+        self.assertEqual(self.ticket("stop", 2).action, "stop")
+
+    def test_already_consumed_firmware_can_finish_safe_off_cleanup(self):
+        self.enabled = False
+        for unit in ("embedded-sdx55-efs-service.service", "embedded-sdx55-runtime.service",
+                     "embedded-sdx55-online.service"):
+            self.unit = unit
+            self.assertEqual(self.ticket().unit, unit)
+        self.enabled = None
+        with self.assertRaises(boot.BootFailure):
+            self.ticket()
+
+    def test_live_intent_is_checked_again_after_durable_admission(self):
+        ticket = self.ticket()
+        self.enabled = False
+        with self.assertRaises(recovery.IntentOff):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+
+    def test_current_generation_is_rechecked_at_effect_and_receipt_boundaries(self):
+        ticket = self.ticket()
+        self.status_path.write_bytes(raw(dict(self.ready, generation=2, context_generation=2,
+            start_generation=2, power_up_generation=2)))
+        with self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+        self.status_path.write_bytes(raw(self.ready))
+        # The unexecuted admission remains a durable unknown, rather than being erased.
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_pending_or_activating_service_is_not_completed(self):
+        ticket = self.dispatched()
+        self.started(ActiveState="activating", SubState="start")
+        self.assertIsNone(services.finish(ticket, self.journal))
+        self.service["ActiveState"] = "active"
+        self.service["SubState"] = "running"
+        self.job = [12, "/org/freedesktop/systemd1/job/12"]
+        self.assertIsNone(services.finish(ticket, self.journal))
+        self.job = [0, "/"]
+        receipt = services.finish(ticket, self.journal)
+        self.assertEqual(receipt.invocation, "a" * 32)
+        self.assertEqual(receipt.generation, 1)
+        self.assertEqual(self.journal.read()["phase"], "service-applied")
+
+    def test_old_or_too_early_invocation_cannot_be_rebound(self):
+        self.service["InvocationID"] = "a" * 32
+        ticket = self.dispatched()
+        self.started()
+        with self.assertRaisesRegex(boot.BootFailure, "fresh"):
+            services.finish(ticket, self.journal)
+        self.service["InvocationID"] = "b" * 32
+        self.service["ExecMainStartTimestampMonotonic"] = str(ticket.attempt.not_before_us - 1)
+        with self.assertRaisesRegex(boot.BootFailure, "fresh"):
+            services.finish(ticket, self.journal)
+
+    def test_deadline_cannot_admit_a_late_start_or_hide_an_unknown_job(self):
+        ticket = self.dispatched()
+        self.now_us = ticket.deadline_us + 1
+        with self.assertRaisesRegex(boot.BootFailure, "deadline"):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_all_descendant_processes_must_be_joined_for_stop(self):
+        self.started()
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.service.update(MainPID="0", ControlPID="0", ActiveState="inactive", SubState="dead")
+        group = provider.CGROUP / self.service["ControlGroup"].lstrip("/")
+        group.mkdir(parents=True)
+        (group / "cgroup.procs").write_text("")
+        (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        self.assertIsNone(services.finish(ticket, self.journal))
+        (group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        self.assertEqual(services.finish(ticket, self.journal).action, "stop")
+
+    def test_empty_procs_without_population_proof_does_not_certify_join(self):
+        self.started()
+        group = provider.CGROUP / self.service["ControlGroup"].lstrip("/")
+        group.mkdir(parents=True)
+        (group / "cgroup.procs").write_text("")
+        self.service.update(MainPID="0", ControlPID="0", ActiveState="inactive", SubState="dead")
+        with self.assertRaises(boot.BootFailure):
+            self.ticket()
+
+    def test_unit_replacement_during_stop_cannot_certify_the_old_owner(self):
+        self.started()
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.service.update(InvocationID="b" * 32, MainPID="0", ControlPID="0",
+                            ActiveState="inactive", SubState="dead")
+        with self.assertRaisesRegex(boot.BootFailure, "owner"):
+            services.finish(ticket, self.journal)
+
+    def test_lost_manager_reply_is_retained_and_never_replayed(self):
+        ticket = self.ticket()
+        self.reply = {"type": "o", "data": ["/unexpected/12"]}
+        with self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertIsNone(self.journal.read()["details"]["service_job"])
+        with self.assertRaisesRegex(boot.BootFailure, "Unresolved"):
+            self.journal.save("serving", None, {})
+        with self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
+
+    def test_lost_start_reply_can_be_observed_from_a_fresh_completed_owner(self):
+        ticket = self.ticket()
+        self.reply = {}
+        with self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.started()
+        self.assertEqual(services.finish(ticket, self.journal).invocation, "a" * 32)
+
+    def test_lost_stop_reply_remains_unknown_even_when_unit_is_inactive(self):
+        self.retired()
+        ticket = self.ticket("stop", 2)
+        self.journal.arm_service(ticket)
+        self.assertIsNone(services.finish(ticket, self.journal))
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_unjoined_method_process_never_qualifies_even_a_fresh_owner(self):
+        ticket = self.ticket()
+        with patch.object(boot, "command", side_effect=boot.UnjoinedChildError("still running")):
+            with self.assertRaises(boot.UnjoinedChildError):
+                services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.started()
+        self.assertIsNone(services.finish(ticket, self.journal))
+        self.assertFalse(self.journal.read()["details"]["service_call_joined"])
+
+    def test_finite_oneshot_completion_requires_real_success_and_empty_group(self):
+        ticket = self.dispatched()
+        self.started()
+        fixture.ProviderTests.completed(self)
+        self.assertEqual(services.finish(ticket, self.journal).pid, 42)
+
+    def test_failure_or_changed_boot_cannot_yield_service_readiness(self):
+        ticket = self.dispatched()
+        self.started(ActiveState="failed", SubState="failed", Result="exit-code", ExecMainStatus="1")
+        with self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+        self.started()
+        self.boot_id.write_text("22222222-2222-2222-2222-222222222222\n")
+        with self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+
+    def test_effect_cannot_start_after_slow_intent_observation_expires(self):
+        ticket = self.ticket()
+        def slow_intent():
+            self.now_us = ticket.deadline_us + 1
+            return True
+        with patch.object(boot, "desired_enabled", slow_intent), self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+
+    def test_zero_remaining_command_budget_never_launches_a_method(self):
+        ticket = self.ticket()
+        self.now_us = ticket.deadline_us
+        with self.assertRaisesRegex(boot.BootFailure, "deadline"):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+
+    def test_context_change_during_intent_read_prevents_manager_effect(self):
+        ticket = self.ticket()
+        def changing_intent():
+            self.status_path.write_bytes(raw(dict(self.ready, generation=2, context_generation=2,
+                start_generation=2, power_up_generation=2)))
+            return True
+        with patch.object(boot, "desired_enabled", changing_intent), self.assertRaises(boot.BootFailure):
+            services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+
+    def test_service_job_schema_rejects_coercions_mismatched_ids_and_paths(self):
+        for job in ([True, "/org/freedesktop/systemd1/job/1"], [1, "/"],
+                    [1, "/org/freedesktop/systemd1/job/2"], [0, "/", "extra"]):
+            self.job = job
+            with self.subTest(job=job), self.assertRaises(boot.BootFailure):
+                self.ticket()
+
+    def test_only_explicit_modem_generation_units_are_permitted(self):
+        for unit in ("oneplus8-audio-pd.service", "NetworkManager.service", "reboot.target",
+                     "../ModemManager.service", "ModemManager.service --now"):
+            with self.subTest(unit=unit), self.assertRaises(boot.BootFailure):
+                services.admit(unit, "start", 1)
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+
+    def test_invalid_ticket_and_journal_cannot_replace_an_unresolved_service(self):
+        ticket = self.dispatched()
+        before = self.journal.path.read_bytes()
+        for value in (dict(ticket.record(), action="restart"),
+                      dict(ticket.record(), deadline_us=True), dict(ticket.record(), extra=1)):
+            with self.assertRaises(boot.BootFailure):
+                services.ServiceTicket.from_record(value)
+        self.status_path.write_bytes(raw(SAMPLES["booting"]))
+        kernel_ticket = recovery.prepare_action(kernel_control.Action.START, 1)
+        with self.assertRaisesRegex(boot.BootFailure, "Unresolved service"):
+            self.journal.arm(kernel_ticket)
+        self.assertEqual(self.journal.path.read_bytes(), before)
+
+    def test_failed_atomic_admission_never_calls_the_manager(self):
+        ticket = self.ticket()
+        with patch.object(recovery.os, "replace", side_effect=OSError("commit failed")):
+            with self.assertRaises(OSError):
+                services.dispatch(ticket, self.journal, self.lock.fileno())
+        self.assertFalse(any("StartUnit" in c for c in self.commands))
+        self.assertIsNone(self.journal.read())
+
+
+if __name__ == "__main__":
+    unittest.main()
