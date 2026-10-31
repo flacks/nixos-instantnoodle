@@ -227,7 +227,10 @@ let
                     kernel = retainedKernel;
                     inherit lib;
                     inherit (pkgs) python3 buildPackages;
-                    expectedKernelDrv = "/nix/store/30zxmlp847vvs5sxcbx7n04920ncw1kr-linux-oneplus8-voice-7.1.9.drv";
+                    # The public profile includes the current compatibility
+                    # fixtures; hardware patch/config/compiler inputs match
+                    # the qualified retained-controller build.
+                    expectedKernelDrv = "/nix/store/64jm899m6iwy4j41ndwsqxlzgg0s1v32-linux-oneplus8-voice-7.1.9.drv";
                   }
               else
                 voiceKernel
