@@ -25,6 +25,8 @@ class ServiceTests(unittest.TestCase):
         self.enabled = True
         self.commands = []
         self.call_hook = None
+        self.stack = None
+        self.mm_present = False
         self.status_path.write_bytes(raw(self.ready))
         self.journal = services.ServiceJournal(self.state / "operational.json", owner_uid=os.getuid())
         for module, name, value in (
@@ -32,6 +34,7 @@ class ServiceTests(unittest.TestCase):
             (boot, "command", self.command),
             (boot, "desired_enabled", lambda: self.enabled),
             (services.recovery, "BOOT_ID", self.boot_id),
+            (services, "IMS_STATE", self.root / "ims"),
         ):
             stub = patch.object(module, name, value)
             stub.start()
@@ -40,8 +43,12 @@ class ServiceTests(unittest.TestCase):
     def read_command(self, argv):
         self.commands.append(list(argv))
         if argv[0] == "systemctl":
+            if self.stack is not None:
+                return "\n".join(key + "=" + value for key, value in self.stack[argv[2]].items())
             self.assertEqual(argv[:3], ["systemctl", "show", self.unit])
             return "\n".join(key + "=" + value for key, value in self.service.items())
+        if argv[-3:] == ["NameHasOwner", "s", "org.freedesktop.ModemManager1"]:
+            return json.dumps({"type": "b", "data": [self.mm_present]})
         self.assertEqual(argv[-2:], ["org.freedesktop.systemd1.Unit", "Job"])
         return json.dumps({"type": "(uo)", "data": self.job})
 
@@ -388,6 +395,121 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Invalid service gate arguments", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def retired_stack(self):
+        self.retired()
+        self.stack = {unit: dict(self.service) for unit in services.STOP_ORDER}
+        self.journal.save("old-services-joined", None, {})
+        services.IMS_STATE.mkdir(mode=0o700)
+        marker = services.IMS_STATE / "unclean"
+        marker.touch(mode=0o600)
+        return marker
+
+    def test_ims_marker_is_archived_only_after_complete_old_owner_retirement(self):
+        marker = self.retired_stack()
+        identity = marker.stat().st_ino
+        receipt = services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertFalse(marker.exists())
+        archive = services.IMS_STATE / ".retired-generation-1.marker"
+        self.assertEqual(archive.stat().st_ino, identity)
+        self.assertEqual(receipt, services.retire_ims_marker(2, self.journal, self.lock.fileno()))
+
+    def test_ims_marker_is_not_touched_without_the_kernel_dma_fence(self):
+        marker = self.retired_stack()
+        self.status_path.write_bytes(raw(self.ready))
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+
+    def test_ims_marker_is_retained_while_a_service_job_or_bus_owner_remains(self):
+        marker = self.retired_stack()
+        self.mm_present = True
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.mm_present = False
+        self.stack["ModemManager.service"]["ControlPID"] = "99"
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.stack["ModemManager.service"]["ControlPID"] = "0"
+        self.job = [12, "/org/freedesktop/systemd1/job/12"]
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+
+    def test_ims_marker_cannot_be_retired_while_a_new_start_is_authorized(self):
+        marker = self.retired_stack()
+        # A pending start is a competing execution grant, even before a PID exists.
+        self.status_path.write_bytes(raw(self.ready))
+        self.journal.arm_service(self.ticket())
+        self.retired()
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+
+    def test_ims_archive_recovers_a_crash_between_link_and_unlink(self):
+        marker = self.retired_stack()
+        archive = services.IMS_STATE / ".retired-generation-1.marker"
+        archive.hardlink_to(marker)
+        receipt = services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertFalse(marker.exists())
+        self.assertTrue(receipt.archived)
+        self.assertEqual(archive.stat().st_nlink, 1)
+
+    def test_ims_archive_never_replaces_evidence_or_unlinks_an_unrelated_marker(self):
+        marker = self.retired_stack()
+        archive = services.IMS_STATE / ".retired-generation-1.marker"
+        archive.touch(mode=0o600)
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+        self.assertNotEqual(marker.stat().st_ino, archive.stat().st_ino)
+
+    def test_ims_marker_with_unknown_contents_permissions_or_symlink_is_retained(self):
+        marker = self.retired_stack()
+        marker.write_text("unknown schema")
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        marker.write_text("")
+        marker.chmod(0o666)
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        marker.unlink()
+        marker.symlink_to(self.status_path)
+        with self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.is_symlink())
+
+    def test_missing_ims_marker_needs_no_file_creation(self):
+        marker = self.retired_stack()
+        marker.unlink()
+        receipt = services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertFalse(receipt.archived)
+        self.assertEqual(list(services.IMS_STATE.iterdir()), [])
+
+    def test_ims_proof_change_after_archiving_preserves_the_live_marker(self):
+        marker = self.retired_stack()
+        link = services.os.link
+        def raced_link(*args, **kwargs):
+            link(*args, **kwargs)
+            self.mm_present = True
+        with patch.object(services.os, "link", raced_link), self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.stat().st_nlink, 2)
+
+    def test_replaced_ims_directory_cannot_retire_a_new_owner_marker(self):
+        marker = self.retired_stack()
+        link = services.os.link
+        old = services.IMS_STATE.with_name("old-ims")
+        def moved_link(*args, **kwargs):
+            link(*args, **kwargs)
+            services.IMS_STATE.rename(old)
+            services.IMS_STATE.mkdir(mode=0o700)
+            (services.IMS_STATE / "unclean").touch(mode=0o600)
+        with patch.object(services.os, "link", moved_link), self.assertRaises(boot.BootFailure):
+            services.retire_ims_marker(2, self.journal, self.lock.fileno())
+        self.assertTrue(marker.exists())
+        self.assertTrue((old / "unclean").exists())
 
 
 if __name__ == "__main__":

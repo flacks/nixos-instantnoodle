@@ -8,8 +8,10 @@ No controller reset, radio/APN edit, audio-server restart or reboot lives here.
 from dataclasses import asdict, dataclass, fields
 import json
 import os
+from pathlib import Path
 import re
 import secrets
+import stat
 import time
 
 import boot
@@ -37,6 +39,7 @@ MANAGER = "org.freedesktop.systemd1"
 MANAGER_PATH = "/org/freedesktop/systemd1"
 JOB_PREFIX = MANAGER_PATH + "/job/"
 BUS = ["busctl", "--system", "--json=short", "--timeout=5"]
+IMS_STATE = Path("/run/oneplus8-ims")
 
 
 def _unit(unit):
@@ -353,3 +356,128 @@ def gate_child(unit):
     boot.require(type(unit) is str and unit in STOP_ORDER, "Invalid service gate arguments")
     boot.require(os.geteuid() == 0, "Service generation gate requires root")
     gate(unit, ServiceJournal(boot.STATE / "operational.json"))
+
+
+def _retirement_proof(generation, journal, deadline):
+    """No service execution grant, old clients or ModemManager bus owner."""
+    boot.require(provider._counter(generation), "Invalid IMS retirement generation")
+    state = journal.read()
+    boot.require(state is not None and state["phase"] not in (
+        "kernel-dispatch", "service-dispatch"), "A competing execution grant is still pending")
+    identity = recovery._identity()
+    current = recovery._status()
+    boot.require(recovery._retired(current) and current.generation == generation,
+                 "IMS marker retirement requires the full kernel DMA retirement receipt")
+    owners = []
+    for unit in STOP_ORDER:
+        boot.require(time.monotonic_ns() < deadline, "IMS retirement observation deadline expired")
+        owner, job = _observe(unit)
+        boot.require(not job and _stopped(owner), "Old modem service is not joined")
+        owners.append(owner)
+    data = _json_reply(boot.read_command([
+        *BUS, "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner", "s", "org.freedesktop.ModemManager1"]), "b")
+    boot.require(data == [False] and len(data) == 1 and type(data[0]) is bool,
+                 "An old or replacement ModemManager bus owner remains")
+    boot.require(time.monotonic_ns() < deadline, "IMS retirement observation deadline expired")
+    boot.require(recovery._identity() == identity and journal.read() == state,
+                 "IMS retirement owner or execution grants changed")
+    after = recovery._status()
+    boot.require(recovery._retired(after) and after.generation == generation,
+                 "IMS retirement hardware boundary changed")
+    return identity, current.context_generation, state, tuple(owners)
+
+
+def _marker(directory, name, owner_uid):
+    try:
+        value = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    # This is the exact existing 81voltd empty crash-marker schema. Unknown
+    # contents/links are never interpreted as disposable modem state.
+    boot.require(stat.S_ISREG(value.st_mode) and value.st_uid == owner_uid
+                 and stat.S_IMODE(value.st_mode) == 0o600 and value.st_size == 0
+                 and value.st_nlink in (1, 2), "Unrecognized IMS ownership marker")
+    return value
+
+
+@dataclass(frozen=True)
+class IMSRetirementReceipt:
+    boot_id: str
+    kernel: str
+    controller: str
+    generation: int
+    retired_generation: int
+    archived: bool
+    inode: int
+
+
+def retire_ims_marker(generation, journal, lock_fd):
+    """Retire only the obsolete empty IMS marker, preserving its inode.
+
+    A completed hardware fence and joined old clients invalidate their old
+    bearers. Keep crash evidence in the same private directory. Link/unlink
+    cannot overwrite an archive and is recoverable after either crash point.
+    Voice qualification and GNSS permission journals are never touched.
+    """
+    firmware._lock(lock_fd)
+    deadline = time.monotonic_ns() + 30_000_000_000
+    proof = _retirement_proof(generation, journal, deadline)
+    old_generation = proof[1]
+    try:
+        directory = os.open(IMS_STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        boot.require(_retirement_proof(generation, journal, deadline) == proof,
+                     "IMS retirement proof changed")
+        return IMSRetirementReceipt(*proof[0], generation, old_generation, False, 0)
+    try:
+        parent = os.fstat(directory)
+        boot.require(parent.st_uid == journal.owner_uid and not parent.st_mode & 0o077,
+                     "Unsafe IMS marker directory")
+        archive = f".retired-generation-{old_generation}.marker"
+
+        def directory_current():
+            current = IMS_STATE.stat(follow_symlinks=False)
+            boot.require(stat.S_ISDIR(current.st_mode)
+                         and (current.st_dev, current.st_ino) == (parent.st_dev, parent.st_ino)
+                         and current.st_uid == journal.owner_uid and not current.st_mode & 0o077,
+                         "IMS marker directory owner changed")
+
+        directory_current()
+
+        def markers():
+            return (_marker(directory, "unclean", journal.owner_uid),
+                    _marker(directory, archive, journal.owner_uid))
+
+        source, retired = markers()
+        if source is None:
+            boot.require(retired is None or retired.st_nlink == 1,
+                         "Unexpected retired IMS marker links")
+        else:
+            if retired is None:
+                boot.require(source.st_nlink == 1, "Unexpected IMS marker links")
+                os.link("unclean", archive, src_dir_fd=directory, dst_dir_fd=directory,
+                        follow_symlinks=False)
+                os.fsync(directory)
+            source, retired = markers()
+            boot.require(source is not None and retired is not None
+                         and (source.st_dev, source.st_ino) == (retired.st_dev, retired.st_ino)
+                         and source.st_nlink == retired.st_nlink == 2,
+                         "IMS archive belongs to another ownership marker")
+            boot.require(_retirement_proof(generation, journal, deadline) == proof,
+                         "IMS retirement proof changed before unlink")
+            directory_current()
+            # Re-read through the pinned directory after all slow observations.
+            boot.require(markers() == (source, retired), "IMS marker changed before unlink")
+            os.unlink("unclean", dir_fd=directory)
+            os.fsync(directory)
+        source, retired = markers()
+        boot.require(source is None and (retired is None or retired.st_nlink == 1),
+                     "IMS marker retirement did not complete")
+        boot.require(_retirement_proof(generation, journal, deadline) == proof,
+                     "IMS retirement proof changed before receipt")
+        directory_current()
+        return IMSRetirementReceipt(*proof[0], generation, old_generation, retired is not None,
+                                    retired.st_ino if retired else 0)
+    finally:
+        os.close(directory)

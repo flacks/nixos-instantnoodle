@@ -89,3 +89,14 @@ actual condition process PID, current Mission and Cellular policy. It briefly
 waits for the coordinator's durable manager reply; it never writes the journal
 or adopts an unknown job. An expired, completed or replaced admission cannot
 start a unit. No existing Nix unit uses this gate yet.
+
+After hardware retirement and the complete old-service join, the coordinator
+can call `retire_ims_marker`. It also requires no pending execution grant and
+no ModemManager bus owner. Only 81voltd's known empty root-private marker is
+accepted: the helper preserves its inode under a generation-specific archive,
+then removes the obsolete active name. It never replaces existing evidence.
+The same operation safely resumes after interruption between link and unlink.
+Directory identity, file identity and full retirement proof are rechecked
+before unlink and receipt publication. Unknown marker contents remain intact.
+This routine does not alter voice qualification or GNSS permission journals;
+GNSS still needs its existing restore-only helper after fresh firmware.
