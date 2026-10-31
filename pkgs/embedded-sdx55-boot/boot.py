@@ -671,6 +671,13 @@ def rc2_child(action):
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["--operational-service-gate"]:
+        require(len(sys.argv) == 3, "Invalid service gate arguments")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.modules["boot"] = sys.modules[__name__]
+        from services import gate_child
+        gate_child(sys.argv[2])
+        return
     if sys.argv[1:2] == ["--operational-action-child"]:
         require(len(sys.argv) == 6, "Invalid action child arguments")
         sys.path.insert(0, str(Path(__file__).resolve().parent))

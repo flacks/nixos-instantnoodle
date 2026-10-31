@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -315,6 +317,77 @@ class ServiceTests(unittest.TestCase):
                 services.dispatch(ticket, self.journal, self.lock.fileno())
         self.assertFalse(any("StartUnit" in c for c in self.commands))
         self.assertIsNone(self.journal.read())
+
+    def gate_admission(self):
+        ticket = self.ticket()
+        self.journal.arm_service(ticket)
+        self.journal.call_joined(ticket)
+        self.journal.job_submitted(ticket, 12)
+        self.started(ActiveState="activating", SubState="condition", MainPID="0",
+                     ExecMainPID="0", ControlPID=str(os.getpid()))
+        self.job = [12, "/org/freedesktop/systemd1/job/12"]
+        return ticket
+
+    def test_generation_gate_requires_the_exact_job_and_condition_process(self):
+        self.gate_admission()
+        with patch.dict(os.environ, INVOCATION_ID="a" * 32):
+            services.gate(self.unit, self.journal)
+            for changes in (dict(ControlPID=str(os.getpid() + 1)),
+                            dict(InvocationID="b" * 32), dict(ActiveState="active")):
+                before = dict(self.service)
+                self.service.update(changes)
+                with self.subTest(changes=changes), self.assertRaises(boot.BootFailure):
+                    services.gate(self.unit, self.journal)
+                self.service = before
+            self.job = [13, "/org/freedesktop/systemd1/job/13"]
+            with self.assertRaises(boot.BootFailure):
+                services.gate(self.unit, self.journal)
+
+    def test_generation_gate_cannot_be_reused_after_completion(self):
+        ticket = self.gate_admission()
+        self.job = [0, "/"]
+        self.service.update(ControlPID="0", MainPID="42", ExecMainPID="42",
+                            ActiveState="active", SubState="running")
+        services.finish(ticket, self.journal)
+        with patch.dict(os.environ, INVOCATION_ID="a" * 32), self.assertRaises(boot.BootFailure):
+            services.gate(self.unit, self.journal)
+
+    def test_generation_gate_rejects_off_and_a_changed_modem(self):
+        self.gate_admission()
+        with patch.dict(os.environ, INVOCATION_ID="a" * 32):
+            self.enabled = False
+            with self.assertRaises(recovery.IntentOff):
+                services.gate(self.unit, self.journal)
+            self.enabled = True
+            self.retired()
+            with self.assertRaises(boot.BootFailure):
+                services.gate(self.unit, self.journal)
+
+    def test_gate_waits_for_durable_manager_reply_without_modifying_the_journal(self):
+        ticket = self.gate_admission()
+        state = self.journal.read()
+        self.journal._write(dict(state, details=dict(state["details"], service_job=None,
+                                                     service_call_joined=False)))
+        calls = []
+        def submitted(_duration):
+            calls.append(True)
+            self.journal.call_joined(ticket)
+            self.journal.job_submitted(ticket, 12)
+        with patch.dict(os.environ, INVOCATION_ID="a" * 32), patch.object(services.time, "sleep", submitted):
+            services.gate(self.unit, self.journal)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_isolated_gate_rejects_bad_units_and_argument_count_before_state_access(self):
+        for arguments in (("--operational-service-gate",),
+                          ("--operational-service-gate", "reboot.target"),
+                          ("--operational-service-gate", self.unit, "extra")):
+            result = subprocess.run([sys.executable, "-I", "-B", boot.__file__, *arguments],
+                                    capture_output=True, text=True, timeout=5)
+            with self.subTest(arguments=arguments):
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Invalid service gate arguments", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

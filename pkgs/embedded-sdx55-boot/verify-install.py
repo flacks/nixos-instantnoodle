@@ -44,3 +44,12 @@ assert result.returncode == 1
 assert "Invalid action child arguments" in result.stderr
 assert "Traceback" not in result.stderr
 print("PASS: installed isolated action worker imports and pre-effect argument guard")
+
+result = subprocess.run(
+    [sys.argv[1], "--operational-service-gate", "reboot.target"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5,
+)
+assert result.returncode == 1
+assert "Invalid service gate arguments" in result.stderr
+assert "Traceback" not in result.stderr
+print("PASS: installed isolated service gate rejects invalid units before state access")

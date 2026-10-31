@@ -47,6 +47,7 @@ stdenvNoCC.mkDerivation {
     generationBoundProvider = true;
     generationBoundKernelActions = true;
     generationBoundServiceActions = true;
+    generationBoundServiceGates = true;
   };
   meta = {
     description = "Manifest-bound embedded SDX55 boot and bounded modem recovery";

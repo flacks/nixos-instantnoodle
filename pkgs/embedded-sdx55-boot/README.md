@@ -79,5 +79,13 @@ Fresh service receipts bind invocation, process/start identity and modem
 generation, but do not establish business readiness. An already consumed
 firmware startup may finish its EFS/runtime/intent-aware low-power handoff while
 Cellular is Off; new ModemManager/IMS/voice startup remains suppressed. This
-internal layer has no automatic entry point. Generation gates, IMS/GNSS lease
-reconciliation, capability checks and full Nix/coordinator integration remain.
+internal layer has no automatic activation. IMS/GNSS lease reconciliation,
+capability checks and full Nix/coordinator integration remain.
+
+The internal `--operational-service-gate UNIT` entry is a read-only systemd
+ExecCondition for the future opt-in graph. It requires a pending durable start
+for that unit, its exact submitted job, a fresh matching InvocationID and the
+actual condition process PID, current Mission and Cellular policy. It briefly
+waits for the coordinator's durable manager reply; it never writes the journal
+or adopts an unknown job. An expired, completed or replaced admission cannot
+start a unit. No existing Nix unit uses this gate yet.

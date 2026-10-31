@@ -7,6 +7,7 @@ No controller reset, radio/APN edit, audio-server restart or reboot lives here.
 
 from dataclasses import asdict, dataclass, fields
 import json
+import os
 import re
 import secrets
 import time
@@ -304,3 +305,51 @@ def finish(ticket, journal):
     journal._write(dict(state, phase="service-applied",
                         details=dict(state["details"], service_receipt=asdict(receipt))))
     return receipt
+
+
+def gate(unit, journal):
+    """Read-only ExecCondition: only the durably submitted current job runs.
+
+    StartUnit returns before systemd finishes this condition. Wait briefly for
+    the coordinator to persist that reply, without becoming another journal
+    writer. Lost replies fail closed rather than admitting an unowned start.
+    """
+    _unit(unit)
+    invocation = os.environ.get("INVOCATION_ID", "")
+    boot.require(provider._invocation(invocation), "Missing service gate invocation")
+    deadline = time.monotonic_ns() // 1000 + 5_000_000
+    for _ in range(100):
+        state = journal.read()
+        boot.require(state is not None and state["phase"] == "service-dispatch",
+                     "No current service start admission")
+        ticket = ServiceTicket.from_record(state["details"]["service_action"])
+        boot.require(ticket.unit == unit and ticket.action == "start",
+                     "Service gate admission belongs to another owner")
+        _deadline(ticket)
+        boot.require(time.monotonic_ns() // 1000 < deadline,
+                     "Service gate manager receipt deadline expired")
+        job = state["details"]["service_job"]
+        if state["details"]["service_call_joined"] and job is not None:
+            break
+        time.sleep(0.05)
+    else:
+        raise boot.BootFailure("Service gate manager receipt deadline expired")
+    _context(ticket)
+    _intent(unit)
+    condition = provider._service(unit)
+    boot.require(condition.invocation == invocation != ticket.attempt.previous_invocation
+                 and condition.control_pid == os.getpid()
+                 and condition.active == "activating", "Service gate process owner changed")
+    boot.require(_job(unit) == job, "Service gate systemd job changed")
+    _context(ticket)
+    _deadline(ticket)
+    current = journal.current_service(ticket)
+    boot.require(current["details"]["service_job"] == job
+                 and provider._service(unit) == condition,
+                 "Service gate admission changed before startup")
+
+
+def gate_child(unit):
+    boot.require(type(unit) is str and unit in STOP_ORDER, "Invalid service gate arguments")
+    boot.require(os.geteuid() == 0, "Service generation gate requires root")
+    gate(unit, ServiceJournal(boot.STATE / "operational.json"))
