@@ -55,7 +55,11 @@ let
       # once for the instance instead of copying the original generated value
       # and appending a second default path during the new submodule merge.
       enableDefaultPath = false;
-      environment = builtins.removeAttrs source.environment [ "PATH" ];
+      environment =
+        builtins.removeAttrs source.environment [ "PATH" ]
+        // lib.optionalAttrs (role == "oneplus8-voice-route") {
+          ONEPLUS8_VOICE_RUNTIME_UNIT = "oneplus8-voice-runtime@%i.service";
+        };
       restartIfChanged = false;
       stopIfChanged = false;
       # ExecStart/Pre/Post below are the already generated script paths.
@@ -169,6 +173,13 @@ in
           && config.mobile.oneplus8.ims.enable
           && config.mobile.oneplus8.gnss.enable;
         message = "Operational modem Serving requires qualified data, IMS, voice, PCM routes and GNSS restoration.";
+      }
+      {
+        assertion =
+          (config.system.build.oneplus8VoiceRoute.features.generationBoundRuntimeOwner or false)
+          && (config.systemd.services."oneplus8-voice-route@".environment.ONEPLUS8_VOICE_RUNTIME_UNIT or "")
+          == "oneplus8-voice-runtime@%i.service";
+        message = "Operational call routes require the matching generation-bound voice-runtime instance.";
       }
     ];
 

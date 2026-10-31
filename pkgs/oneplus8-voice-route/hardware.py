@@ -27,6 +27,30 @@ def read_root_json(path):
         return json.load(source)
 
 
+def runtime_unit(config):
+    mode = config.get("operational_modem", False)
+    if mode is False:
+        return "oneplus8-voice-runtime"
+    if mode is not True:
+        raise RuntimeError("Invalid operational voice mode")
+    identity = config.get("modem")
+    generation = identity.get("generation") if type(identity) is dict else None
+    unit = os.environ.get("ONEPLUS8_VOICE_RUNTIME_UNIT", "")
+    match = re.fullmatch(
+        r"oneplus8-voice-runtime@g([1-9][0-9]*)-[0-9a-f]{32}\.service", unit
+    )
+    if (
+        type(generation) is not int
+        or generation <= 0
+        or not match
+        or match[1] != str(generation)
+    ):
+        raise RuntimeError(
+            "Voice runtime instance does not match the qualified modem generation"
+        )
+    return unit
+
+
 class Hardware:
     def __init__(self, runtime, bridge, args):
         self.runtime, self.bridge, self.args = runtime, bridge, args
@@ -52,6 +76,7 @@ class Hardware:
 
     def validate(self):
         runtime, manifest = self.runtime, self.manifest
+        unit_name = runtime_unit(self.config)
         runtime.validate_boot(self.config)
         if self.mixer(INHIBIT) not in ("on", "off"):
             raise RuntimeError("Independent transmit inhibition is unavailable")
@@ -82,13 +107,17 @@ class Hardware:
             state.get("phase") != "ready"
             or state.get("boot") != self.config["boot"]
             or state.get("audio_pd") != audio
+            or (
+                self.config.get("operational_modem") is True
+                and state.get("modem") != self.config["modem"]
+            )
         ):
             raise RuntimeError("Voice runtime is not ready")
         unit = self.bridge.command(
             [
                 "systemctl",
                 "show",
-                "oneplus8-voice-runtime",
+                unit_name,
                 "-p",
                 "MainPID",
                 "-p",
