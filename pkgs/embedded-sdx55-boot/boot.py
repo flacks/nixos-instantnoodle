@@ -22,6 +22,8 @@ TOPOLOGY = Path(
     "/sys/devices/platform/soc@0/1c10000.pcie/pci0002:00/0002:00:00.0/0002:01:00.0"
 )
 STATE = Path("/run/embedded-sdx55-boot")
+SAHARA = Path("/dev/embedded-sdx55-sahara")
+WWAN = Path("/sys/class/wwan")
 LOADER = "@loader@/bin/mhi-sahara-readonly"
 KERNEL = "@kernel@"
 HOST = Path("/sys/bus/platform/devices/1c10000.pcie")
@@ -140,10 +142,13 @@ def validate_device(reset_policy="bus"):
     require(
         (PCI / "driver").resolve().name == "mhi-pci-generic", "Unexpected PCI driver"
     )
-    require(
-        (PCI / "reset_method").read_text().strip() == reset_policy,
-        "Unexpected reset method",
-    )
+    # The operational owner shares identity validation but never invokes a
+    # generic PCI reset. Legacy callers retain their exact method requirement.
+    if reset_policy is not None:
+        require(
+            (PCI / "reset_method").read_text().strip() == reset_policy,
+            "Unexpected reset method",
+        )
     # A bus reset must not affect another function, endpoint or PCI bridge.
     siblings = {
         p.name
@@ -157,9 +162,9 @@ def validate_device(reset_policy="bus"):
 
 
 def transport(controller):
-    node = Path("/dev/embedded-sdx55-sahara").resolve(strict=True)
+    node = SAHARA.resolve(strict=True)
     require(stat.S_ISCHR(node.stat().st_mode), "Missing Sahara character device")
-    sysfs = Path("/sys/class/wwan") / node.name
+    sysfs = WWAN / node.name
     require(
         sysfs.resolve(strict=True).is_relative_to(controller), "Wrong Sahara endpoint"
     )
@@ -666,6 +671,16 @@ def rc2_child(action):
 
 def main():
     os.umask(0o077)
+    if len(sys.argv) == 4 and sys.argv[1] == "--operational-transfer-child":
+        # -I excludes script directories. Import only the packaged sibling
+        # modules from this immutable script location, never the caller's cwd.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        # Helpers share this entry's constants and exception class rather than
+        # importing a second copy named boot while this one is __main__.
+        sys.modules["boot"] = sys.modules[__name__]
+        from firmware import child
+        child(sys.argv[2], sys.argv[3])
+        return
     if sys.argv[1:] == ["--radio-intent"]:
         sys.exit(0 if desired_enabled() else 3)
     if sys.argv[1:] == ["--runtime-ready"]:
