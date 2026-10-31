@@ -290,7 +290,7 @@ static int mailbox_publish(struct mhi_device *mhi_dev)
 	struct mailbox_command command = {};
 	unsigned long flags;
 	u64 generation;
-	bool current;
+	bool generation_current;
 	int token, ret;
 
 	if (mailbox_faulted())
@@ -332,19 +332,19 @@ static int mailbox_publish(struct mhi_device *mhi_dev)
 	WRITE_ONCE(invalidated, true);
 	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	ret = q6voice_service_command(Q6VOICE_SERVICE_MVM, &command.hdr);
-	current = mailbox_generation_current(mhi_dev, generation);
+	generation_current = mailbox_generation_current(mhi_dev, generation);
 	spin_lock_irqsave(&mailbox_state_lock, flags);
 	if (!ret && (audio_invalidated || pci_invalidated))
 		ret = -ESHUTDOWN;
 	WRITE_ONCE(result, ret);
-	WRITE_ONCE(invalidated, !!ret || !current);
-	if (!ret && current)
+	WRITE_ONCE(invalidated, !!ret || !generation_current);
+	if (!ret && generation_current)
 		publication_generation = generation;
 	spin_unlock_irqrestore(&mailbox_state_lock, flags);
 	pr_info("oneplus8-voice-mailbox: configuration result %d; 128 KiB retained until reboot\n",
 		ret);
-	vote_deadline = jiffies + ((ret || !current) ? 0 : hold_seconds * HZ);
-	schedule_delayed_work(&vote_work, (ret || !current) ? 0 : hold_seconds * HZ);
+	vote_deadline = jiffies + ((ret || !generation_current) ? 0 : hold_seconds * HZ);
+	schedule_delayed_work(&vote_work, (ret || !generation_current) ? 0 : hold_seconds * HZ);
 	ret = 0; /* Submitted memory is retained even after an uncertain reply. */
 put_generation:
 	mailbox_generation_put(mhi_dev, token);

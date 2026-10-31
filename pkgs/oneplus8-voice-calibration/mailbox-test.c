@@ -30,6 +30,9 @@ typedef uint64_t __le64, dma_addr_t, phys_addr_t;
 #define PCI_DEVFN(a, b) 0
 #define cpu_to_le64(v) (v)
 #define cpu_to_le32(v) (v)
+/* arch/arm64/include/asm/current.h reserves this kernel identifier. */
+static void *get_current(void) { return NULL; }
+#define current get_current()
 #define READ_ONCE(v) (v)
 static void publication_write_locked(const char *name);
 #define WRITE_ONCE(v, x) (publication_write_locked(#v), ((v) = (x)))
