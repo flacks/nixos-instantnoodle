@@ -22,8 +22,10 @@ stdenvNoCC.mkDerivation {
   ];
   dontBuild = true;
   doCheck = true;
+  doInstallCheck = true;
   checkPhase = ''
-    python3 -B -m unittest discover -p 'test_*.py'
+    ONEPLUS8_TEST_RUNTIME=${runtimePackage}/share/oneplus8-voice-runtime \
+      python3 -B -m unittest discover -p 'test_*.py'
   '';
   postPatch = ''
     substituteInPlace main.py \
@@ -45,6 +47,9 @@ stdenvNoCC.mkDerivation {
           systemd
         ]
       }
+  '';
+  installCheckPhase = ''
+    python3 -I -B ${./verify-install.py} "$out" ${runtimePackage} ${bridgePackage}
   '';
   meta = {
     description = "Supervised, call-bound OnePlus 8 audio route executor";
