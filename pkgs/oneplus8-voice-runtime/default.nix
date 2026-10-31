@@ -26,6 +26,7 @@ stdenvNoCC.mkDerivation {
   doCheck = true;
   doInstallCheck = true;
   passthru.features.generationBoundQualification = true;
+  passthru.features.retiredRouteProof = true;
   checkPhase = ''
     python3 -B runtime-test.py
     python3 -B prepare-test.py

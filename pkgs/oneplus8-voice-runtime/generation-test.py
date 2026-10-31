@@ -57,7 +57,7 @@ class PublicationTests(unittest.TestCase):
                 generation.parse_publication(encoded(partial))
 
 
-class CurrentGenerationTests(unittest.TestCase):
+class GenerationFixture:
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -75,6 +75,8 @@ class CurrentGenerationTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(encoded(value))
 
+
+class CurrentGenerationTests(GenerationFixture, unittest.TestCase):
     def test_current_mission_and_publication_produce_only_scalar_identity(self):
         self.assertEqual(generation.observe(self.root),
                          dict(version=1, generation=1, mailbox_sequence=1))
@@ -144,6 +146,94 @@ class CurrentGenerationTests(unittest.TestCase):
                       dict(valid, mailbox_sequence="1"), dict(valid, extra=1)):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
                 generation.validate_identity(value)
+
+
+class RetiredRouteTests(GenerationFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.status.update(
+            generation=2, context_generation=2, power_up_generation=2,
+            start_generation=2, source_generation=1, retired_generation=1,
+            dma_fenced=True, old_retired=True, retirement_verified=True,
+        )
+        self.publication.update(generation=2, attempt_generation=2, sequence=2)
+        self.write()
+        self.previous = dict(
+            boot="same-boot", dirty=True, clean=False,
+            modem=dict(version=1, generation=1, mailbox_sequence=1),
+        )
+        self.config = dict(
+            boot="same-boot", operational_modem=True,
+            modem=dict(version=1, generation=2, mailbox_sequence=2),
+        )
+
+    def require_retired(self):
+        return generation.require_retired_route(self.previous, self.config, self.root)
+
+    def test_retired_predecessor_is_admitted_without_changing_its_evidence(self):
+        before = {p.relative_to(self.root): p.read_bytes()
+                  for p in self.root.rglob("*") if p.is_file()}
+        self.assertIsNone(self.require_retired())
+        after = {p.relative_to(self.root): p.read_bytes()
+                 for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertTrue(self.previous["dirty"])
+        self.assertFalse(self.previous["clean"])
+
+    def test_dma_retirement_must_be_complete(self):
+        for flag in ("dma_fenced", "old_retired", "retirement_verified"):
+            with self.subTest(flag=flag):
+                self.status[flag] = False
+                self.write()
+                with self.assertRaises(RuntimeError):
+                    self.require_retired()
+                self.status[flag] = True
+
+    def test_retirement_must_cover_the_previous_generation(self):
+        for changes in (dict(retired_generation=0), dict(source_generation=0)):
+            original = dict(self.status)
+            self.status.update(changes)
+            self.write()
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                self.require_retired()
+            self.status = original
+
+    def test_same_generation_or_foreign_boot_is_not_a_retired_route(self):
+        for changes in (
+            dict(boot="another-boot"), dict(modem=self.config["modem"]),
+            dict(modem=None), dict(dirty=False), dict(clean=True), dict(dirty=1), dict(clean=0),
+        ):
+            original = dict(self.previous)
+            self.previous.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                self.require_retired()
+            self.previous = original
+
+    def test_new_runtime_must_have_the_current_acknowledged_publication(self):
+        for change in (dict(sequence=3), dict(invalidated=True)):
+            original = dict(self.publication)
+            self.publication.update(change)
+            self.write()
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.require_retired()
+            self.publication = original
+
+    def test_current_generation_cannot_authorize_its_own_retirement(self):
+        self.previous["modem"] = dict(self.config["modem"])
+        self.status.update(source_generation=2, retired_generation=2)
+        self.write()
+        with self.assertRaises(RuntimeError):
+            self.require_retired()
+
+    def test_generation_change_after_publication_check_is_rejected(self):
+        current = parse_status(encoded(self.status))
+        following = parse_status(encoded(dict(
+            self.status, generation=3, context_generation=3,
+            power_up_generation=3, start_generation=3,
+        )))
+        with patch.object(generation, "current_status", side_effect=(current, current, following)):
+            with self.assertRaises(RuntimeError):
+                self.require_retired()
 
 
 unittest.main()

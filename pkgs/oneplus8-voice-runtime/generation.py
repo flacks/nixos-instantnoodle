@@ -116,6 +116,23 @@ def require_owner(config, root=Path("/")):
             raise RuntimeError("Qualified modem generation or publication changed")
 
 
+def require_retired_route(previous, config, root=Path("/")):
+    if not (enabled(config) and type(previous) is dict
+            and previous.get("boot") == config["boot"]
+            and previous.get("dirty") is True and previous.get("clean") is False):
+        raise RuntimeError("Previous route is not a qualified same-boot dirty owner")
+    old = validate_identity(previous.get("modem"))
+    current = validate_identity(config.get("modem"))
+    require_owner(config, root)
+    status = current_status(root)
+    if not (
+        status.context_generation == current["generation"] > old["generation"]
+        and status.source_generation == status.retired_generation >= old["generation"]
+        and status.dma_fenced and status.old_retired and status.retirement_verified
+    ):
+        raise RuntimeError("Kernel retirement does not cover the previous route generation")
+
+
 @contextmanager
 def retired_runtime(previous, root=Path("/")):
     old = validate_identity(previous.get("modem"))

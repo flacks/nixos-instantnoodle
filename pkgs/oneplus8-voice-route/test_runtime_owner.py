@@ -1,6 +1,9 @@
 """A masked static runtime must not hide the current generation's owner."""
 
 import copy
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -108,6 +111,27 @@ class RuntimeOwnerTests(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             self.h.check()
+
+    def test_dirty_record_carries_the_qualified_modem_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                qualification="qualification", manifest="manifest",
+                state=str(Path(directory) / "state.json"),
+            )
+            self.h.runtime.read_configuration = lambda path: self.h.config
+            def read(path):
+                return self.h.manifest if str(path) == "manifest" else self.state
+            with (
+                patch.dict("hardware.os.environ", {"ONEPLUS8_VOICE_RUNTIME_UNIT": UNIT}),
+                patch("hardware.Path.read_text", return_value="Y\n"),
+                patch("hardware.read_root_json", side_effect=read),
+            ):
+                owner = Hardware(self.h.runtime, self.h.bridge, args)
+                owner.dirty()
+            saved = json.loads(Path(args.state).read_text())
+            self.assertEqual(saved["modem"], {"version": 1, "generation": 7, "mailbox_sequence": 3})
+            self.assertTrue(saved["dirty"])
+            self.assertFalse(saved["clean"])
 
 
 if __name__ == "__main__":

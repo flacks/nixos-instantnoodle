@@ -65,6 +65,14 @@ class Hardware:
             "controls": {},
             "clean": True,
         }
+        if self.config.get("operational_modem") is True:
+            self.record["modem"] = dict(self.config["modem"])
+        self.validate()
+
+    def require_retired(self, previous):
+        self.runtime.generation.require_retired_route(previous, self.config)
+        if not self.pcm_closed():
+            raise RuntimeError("Previous route PCM is not closed")
         self.validate()
 
     def save(self):

@@ -24,6 +24,7 @@ stdenvNoCC.mkDerivation {
   doCheck = true;
   doInstallCheck = true;
   passthru.features.generationBoundRuntimeOwner = true;
+  passthru.features.retiredRouteAdmission = runtimePackage.features.retiredRouteProof or false;
   checkPhase = ''
     ONEPLUS8_TEST_RUNTIME=${runtimePackage}/share/oneplus8-voice-runtime \
       python3 -B -m unittest discover -p 'test_*.py'

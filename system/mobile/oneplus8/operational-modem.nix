@@ -177,6 +177,7 @@ in
       {
         assertion =
           (config.system.build.oneplus8VoiceRoute.features.generationBoundRuntimeOwner or false)
+          && (config.system.build.oneplus8VoiceRoute.features.retiredRouteAdmission or false)
           && (config.systemd.services."oneplus8-voice-route@".environment.ONEPLUS8_VOICE_RUNTIME_UNIT or "")
           == "oneplus8-voice-runtime@%i.service";
         message = "Operational call routes require the matching generation-bound voice-runtime instance.";
