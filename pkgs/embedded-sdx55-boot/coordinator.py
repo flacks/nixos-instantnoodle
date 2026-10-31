@@ -143,6 +143,12 @@ def _notify(text):
             channel.sendall(text.encode())
 
 
+def _budget(flow, limit=180):
+    seconds = (flow.deadline_ns - time.monotonic_ns()) // 1_000_000_000
+    boot.require(seconds >= 1, "Coordinator phase deadline expired before a new effect")
+    return min(limit, seconds)
+
+
 class Machine:
     def __init__(self, journal, lock_fd, *, worker_factory=recovery.KernelWorker, qualify=None):
         firmware._lock(lock_fd)
@@ -184,7 +190,7 @@ class Machine:
 
     def unavailable(self, reason):
         flow = self.flow()
-        self.save(replace(flow, phase="unavailable"))
+        self.save(replace(flow, phase="unavailable"), unavailable_reason=reason, ready=None)
         self.notice = reason
 
     def launch(self, ticket, target):
@@ -202,7 +208,9 @@ class Machine:
                 old_generation=status.context_generation, old_nonce=flow.nonce,
                 generation=status.context_generation + 1, nonce=secrets.token_hex(16),
                 index=0, attempts=0, recoveries=flow.recoveries + 1)
-        ticket = recovery.prepare_action(Action.RECOVER, status.context_generation, failure=failure)
+        ticket = recovery.prepare_action(Action.RECOVER, status.context_generation, failure=failure,
+                                         timeout=_budget(target, 120))
+        ticket = replace(ticket, deadline_ns=min(ticket.deadline_ns, target.deadline_ns))
         self.launch(ticket, target)
         self.notice = "Fencing the failed modem generation"
 
@@ -219,7 +227,9 @@ class Machine:
         self.worker = None
         flow = self.flow()
         if result is recovery.Resolution.APPLIED:
-            self.save(flow)
+            # The next phase starts when the completed kernel operation is
+            # reconciled. Its own action ticket kept the prior absolute limit.
+            self.save(self.changed(flow, "transfer") if ticket.action is Action.START else flow)
         elif result is recovery.Resolution.NOT_APPLIED and flow.attempts < 3:
             if ticket.action is Action.START:
                 self.save(self.changed(flow, "start", attempts=flow.attempts + 1))
@@ -331,7 +341,8 @@ class Machine:
             if not enabled:
                 self.save(replace(flow, phase="off"))
                 return
-            ticket = recovery.prepare_action(Action.START, flow.generation)
+            ticket = recovery.prepare_action(Action.START, flow.generation, timeout=_budget(flow, 120))
+            ticket = replace(ticket, deadline_ns=min(ticket.deadline_ns, flow.deadline_ns))
             self.launch(ticket, self.changed(flow, "transfer"))
             return
         if flow.phase == "transfer":
@@ -339,6 +350,8 @@ class Machine:
             if state["details"].get("transfer_dispatched") == flow.generation:
                 receipt = firmware.wait_mission(flow.generation)
             else:
+                boot.require(_budget(flow) >= 110,
+                             "Coordinator phase deadline cannot cover the bounded firmware worker")
                 self.save(flow, transfer_dispatched=flow.generation)
                 receipt = firmware.transfer(self.lock_fd, flow.generation)
             if type(receipt) is firmware.TransferFailure:
@@ -357,7 +370,9 @@ class Machine:
                          "No complete retirement for old-service cleanup")
             if flow.index < len(services.STOP_ORDER):
                 role = services.STOP_ORDER[flow.index]
-                ticket = services.admit(flow.unit(role, old=True), "stop", flow.generation, timeout=180)
+                ticket = services.admit(flow.unit(role, old=True), "stop", flow.generation,
+                                        timeout=_budget(flow))
+                ticket = replace(ticket, deadline_us=min(ticket.deadline_us, flow.deadline_ns // 1000))
                 services.dispatch(ticket, self.journal, self.lock_fd)
             else:
                 interrupted = self.journal.read()["details"].get("interrupted", [])
@@ -383,7 +398,8 @@ class Machine:
             if role == "embedded-sdx55-runtime.service":
                 attempt = provider.admit(flow.generation, unit=flow.unit(role))
                 self.save(flow, provider_attempt=asdict(attempt), provider_owner=None)
-            ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=180)
+            ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=_budget(flow))
+            ticket = replace(ticket, deadline_us=min(ticket.deadline_us, flow.deadline_ns // 1000))
             services.dispatch(ticket, self.journal, self.lock_fd)
             return
         if flow.phase == "ack":
@@ -430,7 +446,7 @@ class Machine:
                 self.notice = "Current modem data, SMS, IMS, voice and location are ready"
             else:
                 if flow.phase != "waiting":
-                    self.save(replace(flow, phase="waiting"))
+                    self.save(replace(flow, phase="waiting"), ready=None)
                 self.notice = "Firmware and services are ready; waiting for line or data policy"
 
 

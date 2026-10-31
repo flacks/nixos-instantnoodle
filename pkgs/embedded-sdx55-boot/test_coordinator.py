@@ -285,6 +285,38 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2),
                                         ("recover", 2), ("start", 3)])
 
+    def test_expired_cold_start_cannot_create_a_new_kernel_effect(self):
+        self.now_us = self.machine.flow().deadline_ns // 1000 + 1
+        with self.assertRaisesRegex(boot.BootFailure, "phase deadline"):
+            self.machine.advance()
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.control.read_bytes(), b"")
+
+    def test_expired_service_step_cannot_create_a_fresh_manager_job(self):
+        self.run_to(lambda: self.machine.flow().phase == "services" and self.machine.flow().index == 4)
+        starts = sum("StartUnit" in c for c in self.commands)
+        self.now_us = self.machine.flow().deadline_ns // 1000 + 1
+        with self.assertRaisesRegex(boot.BootFailure, "phase deadline"):
+            self.machine.advance()
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), starts)
+
+    def test_new_service_ticket_cannot_outlive_the_current_step_budget(self):
+        self.run_to(lambda: self.machine.flow().phase == "services" and self.machine.flow().index == 4)
+        deadline = self.now_us * 1000 + 5_500_000_000
+        self.machine.save(replace(self.machine.flow(), deadline_ns=deadline))
+        self.machine.advance()
+        record = self.journal.read()["details"]["service_action"]
+        self.assertLessEqual(record["deadline_us"] * 1000, deadline)
+
+    def test_timely_service_receipt_can_be_observed_after_step_deadline(self):
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        self.settle()
+        old = self.machine.flow()
+        self.now_us = old.deadline_ns // 1000 + 1
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().index, old.index + 1)
+        self.assertGreater(self.machine.flow().deadline_ns, self.now_us * 1000)
+
 
 if __name__ == "__main__":
     unittest.main()
