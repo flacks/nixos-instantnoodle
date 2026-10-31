@@ -161,6 +161,17 @@ in
     ];
 
     boot.kernelParams = [ "mhi_pci_generic.operational_recovery=1" ];
+    # This mode deliberately defers all MHI children until stage 2. They cannot
+    # autoload their drivers during the initrd as normal startup did, and the
+    # stage-1 module tree is then gone. Register clients before the inert PCI
+    # owner and before the coordinator installs its dynamic WWAN device filter.
+    mobile.boot.stage-1.kernel.modules = lib.mkAfter [
+      "mhi_efs"
+      "mhi_wwan_ctrl"
+      "mhi_net"
+      "qrtr_mhi"
+      "mhi_pci_generic"
+    ];
     # These are part of the exact baseline used for native kernel and lifetime
     # qualification. Keep the opt-in path reproducible rather than silently
     # rebasing it onto an older power-management patch selection.
