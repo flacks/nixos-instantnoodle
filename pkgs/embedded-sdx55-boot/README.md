@@ -36,3 +36,15 @@ and modem generation. No phone reboot fallback is provided.
 Run `python3 -B -m unittest discover -p 'test_*.py'` in this directory. The native
 package also checks its installed isolated entry with invalid arguments, before
 any device or runtime-state access.
+
+`provider.py` observes runtime-module readiness separately. The coordinator must
+journal an admission before starting one new service invocation, then persist
+the pinned invocation/process/start-time owner. Admission requires the old
+provider and its cgroup to be quiesced. Acknowledgment reuses the existing
+immutable-module/complete-ELF-range parser on that exact invocation's journal,
+with matching boot, kernel, controller and current Mission generation before
+and after observation. A successful finite exit is valid after fresh startup
+and complete ACKs; failed exits, stale processes, partial reads and leftover
+cgroup processes cannot produce a receipt. This module issues no reset, radio,
+service-start or service-restart commands. Its receipt does not establish
+DATA, IMS, voice or location readiness, and ordinary boot policy is unchanged.
