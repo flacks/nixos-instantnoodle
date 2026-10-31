@@ -214,6 +214,7 @@ in
             "local-fs.target"
             "dbus.service"
             "NetworkManager.service"
+            "systemd-modules-load.service"
           ];
           restartIfChanged = false;
           stopIfChanged = false;
@@ -235,6 +236,18 @@ in
             UMask = "0077";
             LimitCORE = 0;
             NoNewPrivileges = true;
+            CapabilityBoundingSet = "CAP_SYS_ADMIN";
+            AmbientCapabilities = "";
+            # Preserve the manifest loader's device boundary. The ordinary
+            # EFS service has its own read-only backing-device filter.
+            DevicePolicy = "closed";
+            DeviceAllow = [
+              "char-wwan_port rw"
+              "/dev/disk/by-partlabel/mdmddr r"
+              "/dev/disk/by-partlabel/mdm1m9kefs1 r"
+              "/dev/disk/by-partlabel/mdm1m9kefs2 r"
+              "/dev/disk/by-partlabel/mdm1m9kefs3 r"
+            ];
             ProtectSystem = "full";
             ProtectHome = true;
             PrivateTmp = true;
