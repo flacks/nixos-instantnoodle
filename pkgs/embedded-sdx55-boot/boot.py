@@ -671,6 +671,13 @@ def rc2_child(action):
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["--operational-action-child"]:
+        require(len(sys.argv) == 6, "Invalid action child arguments")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.modules["boot"] = sys.modules[__name__]
+        from recovery import child
+        child(*sys.argv[2:])
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--operational-transfer-child":
         # -I excludes script directories. Import only the packaged sibling
         # modules from this immutable script location, never the caller's cwd.

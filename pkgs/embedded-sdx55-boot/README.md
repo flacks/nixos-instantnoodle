@@ -48,3 +48,17 @@ and complete ACKs; failed exits, stale processes, partial reads and leftover
 cgroup processes cannot produce a receipt. This module issues no reset, radio,
 service-start or service-restart commands. Its receipt does not establish
 DATA, IMS, voice or location readiness, and ordinary boot policy is unchanged.
+
+`recovery.py` supplies the coordinator's kernel-action transaction layer. It
+persists an immutable, generation-specific ticket atomically before spawning
+the isolated writer. The child inherits the exact ownership lock and rechecks
+the ticket, current board/kernel/controller, hardware admission, deadline and
+Cellular intent before one versioned control write. Kernel counters distinguish
+unconsumed refusals from consumed reset/startup; a lost reply is reconciled
+without directly replaying it. Retirement completion requires the full kernel
+DMA/join/handoff receipt. It does not establish firmware or service readiness.
+
+The private journal cannot discard an unresolved action. Cancellation is not
+a join receipt, and a surviving writer retains the ownership lock after its
+parent closes it. This is a default-off source primitive; the complete service,
+APN/intent and capability coordinator is not yet wired into either phone.

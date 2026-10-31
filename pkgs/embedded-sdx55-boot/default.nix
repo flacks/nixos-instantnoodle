@@ -29,7 +29,7 @@ stdenvNoCC.mkDerivation {
   '';
   installPhase = ''
     install -Dm0444 boot.py "$out/share/embedded-sdx55-boot/boot.py"
-    install -m0444 kernel_control.py firmware.py provider.py "$out/share/embedded-sdx55-boot/"
+    install -m0444 kernel_control.py firmware.py provider.py recovery.py "$out/share/embedded-sdx55-boot/"
     makeWrapper ${python3}/bin/python3 "$out/bin/embedded-sdx55-boot" \
       --add-flags "-I -B $out/share/embedded-sdx55-boot/boot.py" \
       --prefix PATH : ${
@@ -45,6 +45,7 @@ stdenvNoCC.mkDerivation {
   passthru.features = {
     generationBoundTransfer = true;
     generationBoundProvider = true;
+    generationBoundKernelActions = true;
   };
   meta = {
     description = "Manifest-bound embedded SDX55 boot and bounded modem recovery";
