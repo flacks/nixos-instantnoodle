@@ -26,9 +26,18 @@ class FirmwareTests(unittest.TestCase):
         self.root = Path(self.work.name)
         self.pci = self.root / "pci/0002:00:00.0/0002:01:00.0"
         self.controller = self.pci / "mhi0"
-        self.port = self.controller / "mhi0_FIREHOSE/wwan/null"
+        # mhi_wwan_ctrl registers the port against the MHI controller, not
+        # against its channel device. WWAN core adds the shared WWAN parent.
+        self.child = self.controller / "mhi0_FIREHOSE"
+        self.child.mkdir(parents=True)
+        self.driver = self.root / "drivers/mhi_wwan_ctrl"
+        self.driver.mkdir(parents=True)
+        (self.child / "driver").symlink_to(self.driver)
+        self.port = self.controller / "wwan/wwan0/null"
         self.port.mkdir(parents=True)
         (self.port / "dev").write_text("1:3\n")
+        (self.port / "type").write_text("FIREHOSE\n")
+        (self.port.parent / "device").symlink_to(self.controller)
         for name, value in (("vendor", "0x17cb"), ("device", "0x0306"),
                             ("subsystem_vendor", "0x17cb"), ("subsystem_device", "0x010c")):
             (self.pci / name).write_text(value)
@@ -56,6 +65,11 @@ class FirmwareTests(unittest.TestCase):
             start_attempted=True, power_up_generation=1, irqs_enabled=True)
         self.ready = dict(self.loading, phase="transport-ready", transport_ready=True)
         self.status_path.write_bytes(raw(self.loading))
+        # A missing validation must fail the test, never replace the test
+        # process with the real loader. The positive fd test overrides this.
+        no_exec = patch.object(firmware.os, "execv", side_effect=AssertionError("Unexpected loader exec"))
+        no_exec.start()
+        self.addCleanup(no_exec.stop)
         for module, name, value in (
             (boot, "PCI", self.pci), (boot, "TOPOLOGY", self.pci),
             (boot, "SAHARA", self.channel), (boot, "WWAN", self.wwan),
@@ -133,13 +147,50 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
 
     def test_wrong_mhi_child_is_not_a_sahara_transport(self):
-        wrong = self.controller / "mhi0_DIAG/wwan/null"
-        wrong.mkdir(parents=True)
-        (wrong / "dev").write_text("1:3\n")
-        (self.wwan / "null").unlink()
-        (self.wwan / "null").symlink_to(wrong)
+        self.child.rename(self.controller / "mhi0_DIAG")
         with self.assertRaises(boot.BootFailure):
             firmware.exec_transfer(self.lock.fileno(), 1)
+
+    def test_controller_descendant_outside_wwan_group_is_rejected(self):
+        wrong = self.controller / "mhi0_DIAG/wwan/wwan0/null"
+        wrong.mkdir(parents=True)
+        (wrong / "dev").write_text("1:3\n")
+        (wrong / "type").write_text("FIREHOSE\n")
+        (wrong.parent / "device").symlink_to(self.controller)
+        (self.wwan / "null").unlink()
+        (self.wwan / "null").symlink_to(wrong)
+        with patch.object(firmware.os, "open", wraps=os.open) as opened:
+            with self.assertRaisesRegex(boot.BootFailure, "WWAN parent"):
+                firmware.exec_transfer(self.lock.fileno(), 1)
+            self.assertFalse(any(call.args[0] == self.channel for call in opened.call_args_list))
+
+    def test_wrong_port_type_or_controller_parent_never_opens_channel(self):
+        for change in ("type", "parent", "driver", "ambiguous"):
+            with self.subTest(change=change):
+                if change == "type":
+                    (self.port / "type").write_text("QMI\n")
+                elif change == "parent":
+                    (self.port.parent / "device").unlink()
+                    (self.port.parent / "device").symlink_to(self.pci)
+                elif change == "driver":
+                    (self.child / "driver").unlink()
+                    (self.child / "driver").symlink_to(self.root / "mhi-diag")
+                else:
+                    other = self.port.parent / "another-port"
+                    other.mkdir()
+                    (other / "type").write_text("FIREHOSE\n")
+                with patch.object(firmware.os, "open", wraps=os.open) as opened:
+                    with self.assertRaises(boot.BootFailure):
+                        firmware.exec_transfer(self.lock.fileno(), 1)
+                    self.assertFalse(any(call.args[0] == self.channel for call in opened.call_args_list))
+                (self.port / "type").write_text("FIREHOSE\n")
+                (self.port.parent / "device").unlink()
+                (self.port.parent / "device").symlink_to(self.controller)
+                (self.child / "driver").unlink()
+                (self.child / "driver").symlink_to(self.driver)
+                if change == "ambiguous":
+                    (other / "type").unlink()
+                    other.rmdir()
 
     def test_generation_change_after_open_cannot_exec(self):
         real_open = os.open
@@ -162,15 +213,34 @@ class FirmwareTests(unittest.TestCase):
         def opened(path, flags, *args, **kwargs):
             descriptor = real_open(path, flags, *args, **kwargs)
             if path == self.channel:
-                self.port.rename(self.port.parent / "retired")
+                self.port.rename(self.root / "retired-port")
                 self.port.mkdir()
                 (self.port / "dev").write_text("1:3\n")
+                (self.port / "type").write_text("FIREHOSE\n")
             return descriptor
 
         with patch.object(firmware.os, "open", side_effect=opened), patch.object(firmware.os, "execv") as execv:
             with self.assertRaises(boot.BootFailure):
                 firmware.exec_transfer(self.lock.fileno(), 1)
             execv.assert_not_called()
+
+    def test_logical_mhi_channel_replacement_after_open_cannot_exec(self):
+        real_open = os.open
+
+        def opened(path, flags, *args, **kwargs):
+            descriptor = real_open(path, flags, *args, **kwargs)
+            if path == self.channel:
+                self.child.rename(self.controller / "retired-FIREHOSE")
+                self.child.mkdir()
+                (self.child / "driver").symlink_to(self.driver)
+            return descriptor
+
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        with patch.object(firmware.os, "open", side_effect=opened), patch.object(firmware.os, "execv") as execv:
+            with self.assertRaises(boot.BootFailure):
+                firmware.exec_transfer(self.lock.fileno(), 1)
+            execv.assert_not_called()
+        self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
 
     def test_parent_bounds_one_worker_and_checks_actual_mission(self):
         self.mission_children()

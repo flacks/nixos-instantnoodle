@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import fcntl
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -78,6 +79,29 @@ def _loading(status, generation):
                  "Modem is not awaiting its ordinary firmware transfer")
 
 
+def _sahara_binding(controller, port):
+    # mhi_wwan_ctrl passes its controller to wwan_create_port(). WWAN core
+    # groups the character port separately from the logical MHI channel.
+    resolved = port.resolve(strict=True)
+    group = resolved.parent
+    boot.require(group.parent == controller / "wwan"
+                 and re.fullmatch(r"wwan[0-9]+", group.name)
+                 and (group / "device").resolve(strict=True) == controller,
+                 "Wrong ordinary Sahara WWAN parent")
+    boot.require((resolved / "type").read_bytes() == b"FIREHOSE\n",
+                 "Wrong ordinary Sahara port type")
+    ports = [path for path in group.iterdir()
+             if path.is_dir() and (path / "type").is_file()
+             and (path / "type").read_bytes() == b"FIREHOSE\n"]
+    boot.require(ports == [resolved], "Ambiguous ordinary Sahara port")
+    channel = controller / (controller.name + "_FIREHOSE")
+    boot.require(channel.is_dir() and channel.resolve(strict=True).parent == controller
+                 and (channel / "driver").is_dir()
+                 and (channel / "driver").resolve(strict=True).name == "mhi_wwan_ctrl",
+                 "Wrong current MHI Sahara channel")
+    return resolved, channel
+
+
 def exec_transfer(lock_fd, generation):
     """Internal joined worker: validate, pin, recheck, then exec exactly once."""
     encode_action(Action.START, generation)  # Shared canonical u64 validation.
@@ -94,11 +118,16 @@ def exec_transfer(lock_fd, generation):
 
         boot.bounded_wait(available, 30, "Fresh ordinary Sahara channel did not appear")
         port, inode = boot.transport(controller)
-        resolved = port.resolve(strict=True)
-        boot.require(resolved.is_relative_to(controller / (controller.name + "_FIREHOSE")),
-                     "Wrong ordinary Sahara child")
+        resolved, channel = _sahara_binding(controller, port)
         before = port.stat()
+        channel_before = channel.stat()
         boot.require(before.st_ino == inode, "Sahara port changed before pin")
+        channel_fd = os.open(channel, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        descriptors.callback(os.close, channel_fd)
+        channel_pinned = os.fstat(channel_fd)
+        boot.require((channel_pinned.st_dev, channel_pinned.st_ino)
+                     == (channel_before.st_dev, channel_before.st_ino),
+                     "Sahara MHI channel changed during pin")
         directory = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         descriptors.callback(os.close, directory)
         pinned = os.fstat(directory)
@@ -116,8 +145,13 @@ def exec_transfer(lock_fd, generation):
         boot.require(number == f"{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}\n".encode(),
                      "Opened Sahara channel does not match its pinned port")
         current, current_inode = boot.transport(controller)
-        boot.require(current.resolve(strict=True) == resolved and current_inode == pinned.st_ino,
+        current_resolved, current_channel = _sahara_binding(controller, current)
+        boot.require(current_resolved == resolved and current_inode == pinned.st_ino,
                      "Sahara port changed after open")
+        current_child = current_channel.stat()
+        boot.require((current_child.st_dev, current_child.st_ino)
+                     == (channel_pinned.st_dev, channel_pinned.st_ino),
+                     "Sahara MHI channel changed after open")
         boot.require(_owner() == controller, "MHI controller changed after open")
         _loading(source.read(), generation)
         # Metadata descriptors close on exec. Only the exact channel and the
