@@ -59,8 +59,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(current["phase"], "service-dispatch")
         self.assertEqual(current["details"]["service_action"]["unit"], self.unit)
         action = current["details"]["service_action"]["action"]
+        mode = "replace" if action == "stop" and "@" in self.unit else "fail"
         self.assertEqual(argv[-4:], ["StartUnit" if action == "start" else "StopUnit",
-                                    "ss", self.unit, "fail"])
+                                    "ss", self.unit, mode])
         if self.call_hook:
             self.call_hook()
         return 0, json.dumps(self.reply)

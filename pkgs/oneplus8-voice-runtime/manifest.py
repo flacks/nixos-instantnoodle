@@ -23,6 +23,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("kernel", type=Path)
 parser.add_argument("modules", type=Path)
 parser.add_argument("release")
+parser.add_argument("--operational-modem", action="store_true")
 args = parser.parse_args()
 base = args.kernel / "lib/modules" / args.release / "kernel"
 extra = args.modules / "lib/modules" / args.release / "extra"
@@ -41,6 +42,7 @@ provider = extra / "oneplus8_voice_calibration.ko"
 print(
     json.dumps(
         {
+            **({"operational_modem": True} if args.operational_modem else {}),
             "boot": "",
             "kernel": str(args.kernel),
             "provider": str(provider),

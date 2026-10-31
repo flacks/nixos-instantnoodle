@@ -25,7 +25,8 @@ STOP_ORDER = (
     "oneplus8-voice-route.service", "oneplus8-voice-runtime.service",
     "oneplus8-voice-pcm.service", "oneplus8-voice-prepare.service",
     "oneplus8-ims.service", "ModemManager.service",
-    "embedded-sdx55-online.service", "embedded-sdx55-runtime.service",
+    "embedded-sdx55-online.service", "embedded-sdx55-location-restore.service",
+    "embedded-sdx55-runtime.service",
     "embedded-sdx55-efs-service.service",
 )
 # Once START has already been consumed, these owners finish the admitted
@@ -34,6 +35,7 @@ STOP_ORDER = (
 BOOTSTRAP_UNITS = (
     "embedded-sdx55-efs-service.service", "embedded-sdx55-runtime.service",
     "embedded-sdx55-online.service",
+    "embedded-sdx55-location-restore.service",
 )
 MANAGER = "org.freedesktop.systemd1"
 MANAGER_PATH = "/org/freedesktop/systemd1"
@@ -43,12 +45,24 @@ IMS_STATE = Path("/run/oneplus8-ims")
 
 
 def _unit(unit):
-    boot.require(type(unit) is str and unit in STOP_ORDER,
-                 "Unit is outside the modem generation")
+    boot.require(type(unit) is str, "Unit is outside the modem generation")
+    if unit in STOP_ORDER:
+        return unit, None
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+)@g([1-9][0-9]{0,19})-([0-9a-f]{32})\.service", unit)
+    boot.require(match is not None and match[1] + ".service" in STOP_ORDER
+                 and provider._counter(int(match[2])), "Unit is outside the modem generation")
+    return match[1] + ".service", (int(match[2]), match[3])
+
+
+def unit(role, generation, nonce):
+    boot.require(role in STOP_ORDER and provider._counter(generation)
+                 and type(nonce) is str and bool(re.fullmatch(r"[0-9a-f]{32}", nonce)),
+                 "Invalid service generation identity")
+    return role[:-8] + f"@g{generation}-{nonce}.service"
 
 
 def _intent(unit):
-    if unit not in BOOTSTRAP_UNITS:
+    if _unit(unit)[0] not in BOOTSTRAP_UNITS:
         recovery._intent()
     else:
         boot.require(type(boot.desired_enabled()) is bool, "Unknown Cellular intent")
@@ -109,14 +123,17 @@ class ServiceTicket:
     action: str
     attempt: provider.ProviderAttempt
     previous_group: str
+    previous_job: int
     deadline_us: int
     nonce: str
 
     def __post_init__(self):
         _unit(self.unit)
-        boot.require(type(self.version) is int and self.version == 2
+        boot.require(type(self.version) is int and self.version == 3
                      and self.action in ("start", "stop")
                      and type(self.attempt) is provider.ProviderAttempt
+                     and self.attempt.unit == self.unit
+                     and provider._counter(self.previous_job, (1 << 32) - 1, zero=True)
                      and provider._group_path_valid(self.previous_group, self.unit),
                      "Invalid service action admission")
         boot.require(type(self.deadline_us) is int
@@ -149,10 +166,16 @@ def _context(ticket):
                  "Service boot, kernel or controller owner changed")
     if ticket.action == "start":
         provider._same_context(context)
+        boot.require(_unit(ticket.unit)[1] is None
+                     or _unit(ticket.unit)[1][0] == context.generation,
+                     "Service instance belongs to another generation")
     else:
         current = recovery._status()
         boot.require(recovery._retired(current) and current.generation == context.generation,
                      "Old service cleanup requires the complete kernel retirement receipt")
+        boot.require(_unit(ticket.unit)[1] is None
+                     or _unit(ticket.unit)[1][0] == current.context_generation,
+                     "Cannot stop a replacement service instance")
 
 
 def _deadline(ticket):
@@ -169,15 +192,16 @@ def admit(unit, action, generation, *, timeout=120):
         _intent(unit)
     identity = recovery._identity()
     before, job = _observe(unit)
-    boot.require(job == 0, "An earlier service job is still pending")
+    boot.require(job == 0 or (action == "stop" and _unit(unit)[1] is not None),
+                 "An earlier service job is still pending")
     if action == "start":
         boot.require(_stopped(before), "Previous service owner is not quiesced")
     boot.require(not (before.main_pid or before.control_pid) or before.group,
                  "Cannot pin the old service process subtree")
     now = time.monotonic_ns() // 1000
-    ticket = ServiceTicket(2, unit, action,
-        provider.ProviderAttempt(*identity, generation, before.invocation, now),
-        before.group,
+    ticket = ServiceTicket(3, unit, action,
+        provider.ProviderAttempt(*identity, generation, before.invocation, now, unit),
+        before.group, job,
         now + timeout * 1_000_000, secrets.token_hex(16))
     _context(ticket)
     boot.require(_observe(unit) == (before, job), "Service owner changed during admission")
@@ -240,7 +264,7 @@ def dispatch(ticket, journal, lock_fd):
     journal.arm_service(ticket)  # Fsync before the only manager method call.
     _context(ticket)
     before, job = _observe(ticket.unit)
-    boot.require(job == 0 and before.invocation == ticket.attempt.previous_invocation,
+    boot.require(job == ticket.previous_job and before.invocation == ticket.attempt.previous_invocation,
                  "Service owner changed before effect")
     if ticket.action == "start":
         boot.require(_stopped(before), "Old service process is not joined")
@@ -249,9 +273,10 @@ def dispatch(ticket, journal, lock_fd):
     _deadline(ticket)
     remaining = (ticket.deadline_us - time.monotonic_ns() // 1000) / 1_000_000
     boot.require(remaining > 0, "Service action deadline leaves no command budget")
+    mode = "replace" if ticket.action == "stop" and _unit(ticket.unit)[1] is not None else "fail"
     status, reply = boot.command([
         *BUS, "call", MANAGER, MANAGER_PATH, MANAGER + ".Manager",
-        "StartUnit" if ticket.action == "start" else "StopUnit", "ss", ticket.unit, "fail"],
+        "StartUnit" if ticket.action == "start" else "StopUnit", "ss", ticket.unit, mode],
         min(5, remaining),
         capture=True, pass_fds=(lock_fd,))
     journal.call_joined(ticket)  # Only a terminal method process proves this.
@@ -318,7 +343,8 @@ def finish(ticket, journal):
             and current.substate == "dead" and current.result == "success"
             and not current.exec_pid and not current.started_us and not current.group
             and current.exit_code == current.exit_status == 0)
-        boot.require(current.invocation == ticket.attempt.previous_invocation or unloaded,
+        boot.require(current.invocation == ticket.attempt.previous_invocation or unloaded
+                     or _unit(ticket.unit)[1] is not None,
                      "Stopped service owner changed")
         # A lost StopUnit reply may still be queued at the manager. Do not
         # start replacement clients on the strength of a coincidental exit.
@@ -372,6 +398,11 @@ def gate(unit, journal):
         ticket = ServiceTicket.from_record(state["details"]["service_action"])
         boot.require(ticket.unit == unit and ticket.action == "start",
                      "Service gate admission belongs to another owner")
+        if "flow" in state["details"]:
+            flow = state["details"]["flow"]
+            boot.require(type(flow) is dict and flow.get("phase") == "services"
+                         and _unit(unit)[1] == (flow.get("generation"), flow.get("nonce")),
+                         "Coordinator revoked this service generation")
         _deadline(ticket)
         boot.require(time.monotonic_ns() // 1000 < deadline,
                      "Service gate manager receipt deadline expired")
@@ -397,12 +428,15 @@ def gate(unit, journal):
 
 
 def gate_child(unit):
-    boot.require(type(unit) is str and unit in STOP_ORDER, "Invalid service gate arguments")
+    try:
+        _unit(unit)
+    except boot.BootFailure as error:
+        raise boot.BootFailure("Invalid service gate arguments") from error
     boot.require(os.geteuid() == 0, "Service generation gate requires root")
     gate(unit, ServiceJournal(boot.STATE / "operational.json"))
 
 
-def _retirement_proof(generation, journal, deadline):
+def _retirement_proof(generation, journal, deadline, units=None):
     """No service execution grant, old clients or ModemManager bus owner."""
     boot.require(provider._counter(generation), "Invalid IMS retirement generation")
     state = journal.read()
@@ -412,8 +446,17 @@ def _retirement_proof(generation, journal, deadline):
     current = recovery._status()
     boot.require(recovery._retired(current) and current.generation == generation,
                  "IMS marker retirement requires the full kernel DMA retirement receipt")
+    units = STOP_ORDER if units is None else units
+    boot.require(type(units) is tuple and len(units) == len(STOP_ORDER)
+                 and {_unit(name)[0] for name in units} == set(STOP_ORDER),
+                 "Incomplete old service generation")
+    if units != STOP_ORDER:
+        identities = {_unit(name)[1] for name in units}
+        boot.require(len(identities) == 1 and None not in identities
+                     and next(iter(identities))[0] == current.context_generation,
+                     "Old service namespace does not match hardware retirement")
     owners = []
-    for unit in STOP_ORDER:
+    for unit in units:
         boot.require(time.monotonic_ns() < deadline, "IMS retirement observation deadline expired")
         owner, job = _observe(unit)
         boot.require(not job and _stopped(owner), "Old modem service is not joined")
@@ -456,7 +499,7 @@ class IMSRetirementReceipt:
     inode: int
 
 
-def retire_ims_marker(generation, journal, lock_fd):
+def retire_ims_marker(generation, journal, lock_fd, *, units=None):
     """Retire only the obsolete empty IMS marker, preserving its inode.
 
     A completed hardware fence and joined old clients invalidate their old
@@ -466,12 +509,12 @@ def retire_ims_marker(generation, journal, lock_fd):
     """
     firmware._lock(lock_fd)
     deadline = time.monotonic_ns() + 30_000_000_000
-    proof = _retirement_proof(generation, journal, deadline)
+    proof = _retirement_proof(generation, journal, deadline, units)
     old_generation = proof[1]
     try:
         directory = os.open(IMS_STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
-        boot.require(_retirement_proof(generation, journal, deadline) == proof,
+        boot.require(_retirement_proof(generation, journal, deadline, units) == proof,
                      "IMS retirement proof changed")
         return IMSRetirementReceipt(*proof[0], generation, old_generation, False, 0)
     try:
@@ -508,7 +551,7 @@ def retire_ims_marker(generation, journal, lock_fd):
                          and (source.st_dev, source.st_ino) == (retired.st_dev, retired.st_ino)
                          and source.st_nlink == retired.st_nlink == 2,
                          "IMS archive belongs to another ownership marker")
-            boot.require(_retirement_proof(generation, journal, deadline) == proof,
+            boot.require(_retirement_proof(generation, journal, deadline, units) == proof,
                          "IMS retirement proof changed before unlink")
             directory_current()
             # Re-read through the pinned directory after all slow observations.
@@ -518,7 +561,7 @@ def retire_ims_marker(generation, journal, lock_fd):
         source, retired = markers()
         boot.require(source is None and (retired is None or retired.st_nlink == 1),
                      "IMS marker retirement did not complete")
-        boot.require(_retirement_proof(generation, journal, deadline) == proof,
+        boot.require(_retirement_proof(generation, journal, deadline, units) == proof,
                      "IMS retirement proof changed before receipt")
         directory_current()
         return IMSRetirementReceipt(*proof[0], generation, old_generation, retired is not None,

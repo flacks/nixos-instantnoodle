@@ -20,7 +20,8 @@ from pathlib import Path
 import sys
 library = Path(sys.argv[1]).resolve(strict=True)
 sys.path.insert(0, str(library))
-for name in ('boot', 'kernel_control', 'firmware', 'provider', 'recovery', 'services'):
+for name in ('boot', 'kernel_control', 'firmware', 'provider', 'recovery', 'services',
+             'coordinator', 'readiness', 'voice_generation'):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve(strict=True) == library / (name + '.py')
 assert sys.modules['provider'].boot is sys.modules['boot']
@@ -30,6 +31,8 @@ assert sys.modules['services'].boot is sys.modules['boot']
 assert sys.modules['services'].provider is sys.modules['provider']
 assert sys.modules['services'].recovery is sys.modules['recovery']
 assert issubclass(sys.modules['services'].ServiceJournal, sys.modules['recovery'].ActionJournal)
+assert issubclass(sys.modules['coordinator'].CoordinatorJournal, sys.modules['services'].ServiceJournal)
+assert sys.modules['coordinator'].boot is sys.modules['boot']
 """, str(library)], text=True, capture_output=True, timeout=5,
 )
 assert result.returncode == 0, result.stderr
@@ -53,3 +56,9 @@ assert result.returncode == 1
 assert "Invalid service gate arguments" in result.stderr
 assert "Traceback" not in result.stderr
 print("PASS: installed isolated service gate rejects invalid units before state access")
+
+result = subprocess.run([sys.argv[1], "--operational-coordinator", "unexpected"],
+                        stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+assert result.returncode == 1 and "Invalid coordinator arguments" in result.stderr
+assert "Traceback" not in result.stderr
+print("PASS: installed isolated coordinator rejects invalid arguments before state access")

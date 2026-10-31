@@ -194,19 +194,45 @@ let
             pkgs,
             ...
           }:
+          let
+            operational = config.hardware.embeddedSdx55.operationalRecovery.enable;
+            voiceKernel = import ../pkgs/oneplus8-voice-kernel {
+              inherit lib;
+              kernel = configured.config.mobile.boot.stage-1.kernel.package;
+            };
+            retainedKernel =
+              import
+                "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/diagnostics/retained-controller"
+                {
+                  kernel = voiceKernel;
+                  inherit lib;
+                  inherit (pkgs) python3 buildPackages;
+                  # Refuse a different baseline until its DMA/lifetime contracts
+                  # have been qualified with this default-off development slice.
+                  expectedKernelDrv = "/nix/store/vcbb2c8kb40j7xn4b2cg3b6y751kfby3-linux-oneplus8-voice-7.1.9.drv";
+                };
+          in
           {
             mobile.boot.stage-1.kernel.package = lib.mkOverride 10 (
               # Keep the kernel's override API for boot.kernelPackages.
               # callPackage would replace it with this wrapper's arguments.
-              import ../pkgs/oneplus8-voice-kernel {
-                inherit lib;
-                kernel = configured.config.mobile.boot.stage-1.kernel.package;
-              }
+              if operational then
+                import
+                  "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/recovery/retained-modem"
+                  {
+                    kernel = retainedKernel;
+                    inherit lib;
+                    inherit (pkgs) python3 buildPackages;
+                    expectedKernelDrv = "/nix/store/30zxmlp847vvs5sxcbx7n04920ncw1kr-linux-oneplus8-voice-7.1.9.drv";
+                  }
+              else
+                voiceKernel
             );
             # Buildable preparation only. Boot activation follows the
             # mailbox, firmware and transport lifecycle qualification.
             system.build.oneplus8VoiceModules = pkgs.callPackage ../pkgs/oneplus8-voice-calibration {
               kernel = config.mobile.boot.stage-1.kernel.package;
+              operationalModem = operational;
             };
           }
         )

@@ -87,7 +87,7 @@ def recovery_transfer(device):
     return device.transfer()
 
 
-def command(argv, timeout, capture=False, pass_fds=()):
+def command(argv, timeout, capture=False, pass_fds=(), quiet_stderr=False):
     """Bound child execution and cleanup; never retry an ambiguous effect."""
     child = subprocess.Popen(
         argv,
@@ -95,6 +95,7 @@ def command(argv, timeout, capture=False, pass_fds=()):
         start_new_session=True,
         pass_fds=pass_fds,
         stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.DEVNULL if quiet_stderr else None,
     )
     try:
         output, _ = child.communicate(timeout=timeout)
@@ -671,6 +672,13 @@ def rc2_child(action):
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:2] == ["--operational-coordinator"]:
+        require(len(sys.argv) == 2, "Invalid coordinator arguments")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.modules["boot"] = sys.modules[__name__]
+        from coordinator import main as run_coordinator
+        run_coordinator()
+        return
     if sys.argv[1:2] == ["--operational-service-gate"]:
         require(len(sys.argv) == 3, "Invalid service gate arguments")
         sys.path.insert(0, str(Path(__file__).resolve().parent))

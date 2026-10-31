@@ -41,6 +41,7 @@ class ProviderAttempt:
     generation: int
     previous_invocation: str
     not_before_us: int
+    unit: str = UNIT
 
     def __post_init__(self):
         boot.require(type(self.boot_id) is str and bool(re.fullmatch(
@@ -52,6 +53,8 @@ class ProviderAttempt:
         boot.require(_counter(self.generation) and _counter(self.not_before_us)
                      and _invocation(self.previous_invocation, empty=True),
                      "Invalid provider admission")
+        boot.require(type(self.unit) is str and bool(re.fullmatch(
+            r"[A-Za-z0-9_.@:-]+\.service", self.unit)), "Invalid provider unit identity")
 
 
 @dataclass(frozen=True)
@@ -194,16 +197,20 @@ def _same_context(attempt):
                  "Runtime provider boot, kernel or controller changed")
 
 
-def admit(expected_generation):
+def admit(expected_generation, *, unit=UNIT):
     """Return an observation to journal before one coordinator-owned start."""
+    pattern = re.escape(UNIT[:-8]) + r"@g([1-9][0-9]{0,19})-[0-9a-f]{32}\.service"
+    instance = re.fullmatch(pattern, unit) if type(unit) is str else None
+    boot.require(unit == UNIT or (instance and int(instance[1]) == expected_generation),
+                 "Wrong runtime provider unit generation")
     context = _context(expected_generation)
-    previous = _service()
+    previous = _service(unit)
     boot.require(_quiesced(previous), "Previous runtime provider is not quiesced")
     not_before = time.monotonic_ns() // 1000
     attempt = ProviderAttempt(*context, expected_generation,
-                              previous.invocation, not_before)
+                              previous.invocation, not_before, unit)
     _same_context(attempt)
-    boot.require(_service() == previous, "Runtime provider changed during admission")
+    boot.require(_service(unit) == previous, "Runtime provider changed during admission")
     return attempt
 
 
@@ -218,7 +225,7 @@ def _same_owner(owner, service):
 def pin(attempt):
     """Pin the new invocation, or report not-started without reading old logs."""
     _same_context(attempt)
-    service = _service()
+    service = _service(attempt.unit)
     if service.invocation == attempt.previous_invocation:
         boot.require(_quiesced(service), "A fresh runtime provider invocation is required")
         _same_context(attempt)
@@ -229,7 +236,7 @@ def pin(attempt):
                  "Runtime provider start is not fresh for this generation")
     owner = ProviderOwner(attempt, service.invocation, service.exec_pid, service.started_us)
     _same_context(attempt)
-    _same_owner(owner, _service())
+    _same_owner(owner, _service(attempt.unit))
     return owner
 
 
@@ -237,13 +244,13 @@ def acknowledge(owner):
     """Observe real current-invocation ACKs; never restart or retry a provider."""
     boot.require(type(owner) is ProviderOwner, "Missing pinned runtime provider owner")
     _same_context(owner.attempt)
-    _same_owner(owner, _service())
+    _same_owner(owner, _service(owner.attempt.unit))
     log = boot.read_command(["journalctl", "-b",
         "_SYSTEMD_INVOCATION_ID=" + owner.invocation, "-o", "cat", "--no-pager"])
     acknowledged = ("runtime module advertised " in log
                     and boot.runtime_acknowledged(log))
     _same_context(owner.attempt)
-    _same_owner(owner, _service())
+    _same_owner(owner, _service(owner.attempt.unit))
     if not acknowledged:
         return None
     return ProviderReceipt(owner, boot.MODULE_SHA256,

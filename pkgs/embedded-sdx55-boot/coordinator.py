@@ -1,0 +1,469 @@
+"""One durable owner for operational modem generations and their services.
+
+Kernel retirement, current firmware and usable line readiness remain separate
+boundaries. A stopped/failed service never authorizes a hardware reset.
+"""
+
+from dataclasses import asdict, dataclass, fields, replace
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import time
+
+import boot
+import firmware
+import provider
+import recovery
+import services
+from kernel_control import Action, RuntimeStatus, StatusFile, U64_MAX
+
+
+START_ORDER = (
+    "embedded-sdx55-efs-service.service", "embedded-sdx55-runtime.service",
+    "embedded-sdx55-online.service", "embedded-sdx55-location-restore.service",
+    "ModemManager.service", "oneplus8-ims.service", "oneplus8-voice-prepare.service",
+    "oneplus8-voice-pcm.service", "oneplus8-voice-runtime.service", "oneplus8-voice-route.service",
+)
+PHASES = frozenset(("start", "transfer", "services", "ack", "drain", "qualify",
+                    "ready", "off", "waiting", "unavailable"))
+
+
+@dataclass(frozen=True)
+class Flow:
+    version: int
+    boot_id: str
+    kernel: str
+    controller: str
+    generation: int
+    nonce: str
+    old_generation: int
+    old_nonce: str
+    phase: str
+    index: int
+    deadline_ns: int
+    recoveries: int
+    attempts: int
+
+    def __post_init__(self):
+        boot.require(type(self.version) is int and self.version == 1
+                     and self.phase in PHASES and provider._counter(self.generation),
+                     "Invalid coordinator generation or phase")
+        provider.ProviderAttempt(self.boot_id, self.kernel, self.controller,
+                                  self.generation, "", 1)
+        boot.require(type(self.nonce) is str and bool(re.fullmatch(r"[0-9a-f]{32}", self.nonce))
+                     and type(self.old_generation) is int
+                     and (self.old_generation == 0 and self.old_nonce == "" or
+                          self.old_generation == self.generation - 1
+                          and bool(re.fullmatch(r"[0-9a-f]{32}", self.old_nonce))),
+                     "Invalid coordinator service namespace")
+        boot.require(type(self.index) is int and 0 <= self.index <= len(START_ORDER)
+                     and provider._counter(self.deadline_ns)
+                     and type(self.recoveries) is int and 0 <= self.recoveries <= 2
+                     and type(self.attempts) is int and 0 <= self.attempts <= 3,
+                     "Invalid coordinator budget")
+
+    @classmethod
+    def from_record(cls, value):
+        boot.require(type(value) is dict and set(value) == {f.name for f in fields(cls)},
+                     "Invalid coordinator journal schema")
+        try:
+            return cls(**value)
+        except (TypeError, ValueError) as error:
+            raise boot.BootFailure("Malformed coordinator flow") from error
+
+    def unit(self, role, *, old=False):
+        return services.unit(role, self.old_generation if old else self.generation,
+                             self.old_nonce if old else self.nonce)
+
+
+class CoordinatorJournal(services.ServiceJournal):
+    """Retain interrupted service ownership while the kernel fences hardware."""
+
+    action_flow = None
+
+    @staticmethod
+    def _validate(value):
+        services.ServiceJournal._validate(value)
+        if "flow" in value["details"]:
+            Flow.from_record(value["details"]["flow"])
+        interrupted = value["details"].get("interrupted", [])
+        boot.require(type(interrupted) is list and len(interrupted) <= 2,
+                     "Invalid interrupted service ownership")
+        for record in interrupted:
+            boot.require(type(record) is dict and set(record) == {
+                "service_action", "service_job", "service_call_joined"}
+                and type(record["service_call_joined"]) is bool,
+                "Invalid interrupted service record")
+            services.ServiceTicket.from_record(record["service_action"])
+            job = record["service_job"]
+            boot.require(job is None or provider._counter(job, (1 << 32) - 1),
+                         "Invalid interrupted job")
+
+    def arm(self, ticket):
+        current = self.read()
+        boot.require(current is not None and current["phase"] != "kernel-dispatch"
+                     and type(self.action_flow) is Flow, "Missing coordinator action transition")
+        old = Flow.from_record(current["details"]["flow"])
+        target = self.action_flow
+        boot.require((target.boot_id, target.kernel, target.controller) == (
+            ticket.boot_id, ticket.kernel, ticket.controller), "Coordinator action owner changed")
+        details = dict(current["details"], flow=asdict(target))
+        if current["phase"] == "service-dispatch":
+            service = services.ServiceTicket.from_record(details["service_action"])
+            boot.require(ticket.action is Action.RECOVER
+                and service.attempt.generation == ticket.expected_generation == old.generation
+                and services._unit(service.unit)[1] == (old.generation, old.nonce),
+                "Only a current hardware recovery can preempt this service")
+            interrupted = list(details.get("interrupted", []))
+            interrupted.append({name: details[name] for name in (
+                "service_action", "service_job", "service_call_joined")})
+            details["interrupted"] = interrupted
+        if ticket.action is Action.RECOVER:
+            boot.require(target.phase == "drain"
+                and target.old_generation == ticket.expected_generation
+                and target.generation == ticket.expected_generation + 1,
+                "Invalid recovery target generation")
+        else:
+            boot.require(target.phase == "transfer" and target.generation == ticket.expected_generation,
+                         "Invalid startup target generation")
+        self._write(dict(version=1, phase="kernel-dispatch", ticket=ticket.record(), details=details))
+        self.action_flow = None
+
+
+def _notify(text):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+            channel.connect("\0" + address[1:] if address.startswith("@") else address)
+            channel.sendall(text.encode())
+
+
+class Machine:
+    def __init__(self, journal, lock_fd, *, worker_factory=recovery.KernelWorker, qualify=None):
+        firmware._lock(lock_fd)
+        self.journal, self.lock_fd = journal, lock_fd
+        self.worker_factory, self.worker, self.qualify = worker_factory, None, qualify
+        self.notice = "Initializing modem owner"
+        identity = recovery._identity()
+        record = journal.read()
+        if record is None:
+            status = recovery._status()
+            # There is no silent adoption of an unjournaled operational stack.
+            boot.require(status.generation == status.context_generation == 1
+                         and status.start_generation == 0 and status.phase == "booting",
+                         "Operational startup already has another or unknown owner")
+            flow = Flow(1, *identity, 1, secrets.token_hex(16), 0, "", "start", 0,
+                        time.monotonic_ns() + 180_000_000_000, 0, 0)
+            journal.save("coordinator", None, {"flow": asdict(flow), "owners": {}, "interrupted": []})
+        flow = self.flow()
+        boot.require(identity == (flow.boot_id, flow.kernel, flow.controller),
+                     "Coordinator boot, kernel or controller changed")
+
+    def flow(self):
+        return Flow.from_record(self.journal.read()["details"]["flow"])
+
+    def save(self, flow, **updates):
+        state = self.journal.read()
+        details = dict(state["details"], **updates, flow=asdict(flow))
+        if state["phase"] in ("kernel-dispatch", "service-dispatch", "kernel-unavailable"):
+            # Observation/cancellation never erases an unresolved effect owner.
+            self.journal._write(dict(state, details=details))
+        else:
+            if state["ticket"] is not None:
+                details["last_kernel"] = state["ticket"]
+            self.journal.save("coordinator", None, details)
+
+    def changed(self, flow, phase, *, seconds=180, **updates):
+        return replace(flow, phase=phase, deadline_ns=time.monotonic_ns() + seconds * 1_000_000_000,
+                       **updates)
+
+    def unavailable(self, reason):
+        flow = self.flow()
+        self.save(replace(flow, phase="unavailable"))
+        self.notice = reason
+
+    def launch(self, ticket, target):
+        self.journal.action_flow = target
+        self.worker = self.worker_factory(ticket, self.journal, self.lock_fd)
+
+    def recover(self, status, *, failure=None):
+        flow = self.flow()
+        if flow.old_generation == status.context_generation and flow.generation == status.context_generation + 1:
+            boot.require(flow.attempts < 3, "Kernel pre-effect refusal budget exhausted")
+            target = replace(flow, attempts=flow.attempts + 1)
+        else:
+            boot.require(flow.recoveries < 2, "Unserved hardware recovery budget exhausted")
+            target = self.changed(flow, "drain", seconds=600,
+                old_generation=status.context_generation, old_nonce=flow.nonce,
+                generation=status.context_generation + 1, nonce=secrets.token_hex(16),
+                index=0, attempts=0, recoveries=flow.recoveries + 1)
+        ticket = recovery.prepare_action(Action.RECOVER, status.context_generation, failure=failure)
+        self.launch(ticket, target)
+        self.notice = "Fencing the failed modem generation"
+
+    def _kernel_result(self):
+        state = self.journal.read()
+        ticket = recovery.ActionTicket.from_record(state["ticket"])
+        joined = self.worker.joined if self.worker is not None else True
+        if self.worker is not None:
+            self.worker.cancel_expired()
+        result = self.journal.finish(ticket, joined=joined)
+        if result is recovery.Resolution.WAIT:
+            self.notice = "Waiting for the admitted kernel operation to settle"
+            return
+        self.worker = None
+        flow = self.flow()
+        if result is recovery.Resolution.APPLIED:
+            self.save(flow)
+        elif result is recovery.Resolution.NOT_APPLIED and flow.attempts < 3:
+            if ticket.action is Action.START:
+                self.save(self.changed(flow, "start", attempts=flow.attempts + 1))
+            else:
+                self.recover(recovery._status())
+        elif result is recovery.Resolution.REJECTED and recovery._status().requested:
+            self.recover(recovery._status())
+        else:
+            self.unavailable("Kernel ownership is unavailable; no reset replay or reboot")
+
+    def _service_result(self):
+        state = self.journal.read()
+        ticket = services.ServiceTicket.from_record(state["details"]["service_action"])
+        try:
+            receipt = services.finish(ticket, self.journal)
+        except services.ServiceRejected:
+            self._rejected_service(ticket)
+            return
+        if receipt is None:
+            self.notice = "Waiting for the owned service job and processes"
+            return
+        self._commit_service(ticket, receipt)
+
+    def _rejected_service(self, ticket):
+        flow = self.flow()
+        role = services._unit(ticket.unit)[0]
+        if role in ("embedded-sdx55-runtime.service", "embedded-sdx55-efs-service.service"):
+            self.unavailable("Firmware provider failed; its effects will not be replayed")
+        elif flow.attempts < 2:
+            self.save(replace(flow, attempts=flow.attempts + 1))
+        else:
+            self.unavailable("Service startup retry budget exhausted")
+
+    def _commit_service(self, ticket, receipt):
+        flow = self.flow()
+        role = services._unit(ticket.unit)[0]
+        expected = (services.STOP_ORDER if ticket.action == "stop" else START_ORDER)[flow.index]
+        boot.require(role == expected and receipt.unit == ticket.unit
+                     and receipt.generation == ticket.attempt.generation,
+                     "Completed service does not match the coordinator step")
+        details = self.journal.read()["details"]
+        if ticket.action == "stop":
+            self.save(replace(flow, index=flow.index + 1, attempts=0))
+        else:
+            owners = dict(details.get("owners", {}), **{services._unit(ticket.unit)[0]: asdict(receipt)})
+            if services._unit(ticket.unit)[0] == "embedded-sdx55-runtime.service":
+                self.save(self.changed(flow, "ack", attempts=0), owners=owners)
+            else:
+                self.save(self.changed(flow, "services", index=flow.index + 1, attempts=0), owners=owners)
+
+    def _owned(self, role, flow):
+        receipt = self.journal.read()["details"].get("owners", {}).get(role)
+        if receipt is None or receipt.get("unit") != flow.unit(role):
+            return False
+        current, job = services._observe(receipt["unit"])
+        if (current.invocation, current.exec_pid, current.started_us) != (
+                receipt["invocation"], receipt["pid"], receipt["started_us"]) or job:
+            return False
+        try:
+            provider._usable(current)
+        except boot.BootFailure:
+            return False
+        return True
+
+    def advance(self):
+        flow = self.flow()
+        status = recovery._status()
+        state = self.journal.read()
+        if state["phase"] == "kernel-dispatch":
+            self._kernel_result()
+            return
+        try:
+            enabled = boot.desired_enabled()
+            boot.require(type(enabled) is bool, "Unknown Cellular intent")
+        except (boot.BootFailure, OSError, ValueError):
+            enabled = None
+        if (status.requested and status.generation == status.context_generation
+                and status.phase in ("booting", "starting", "start-failed", "transport-ready")
+                and enabled is True):
+            self.recover(status)
+            return
+        if state["phase"] == "service-dispatch":
+            self._service_result()
+            return
+        if state["phase"] == "service-applied":
+            ticket = services.ServiceTicket.from_record(state["details"]["service_action"])
+            receipt = services.ServiceReceipt(**state["details"]["service_receipt"])
+            self._commit_service(ticket, receipt)
+            return
+        if state["phase"] == "service-rejected":
+            self._rejected_service(services.ServiceTicket.from_record(state["details"]["service_action"]))
+            return
+        if enabled is None:
+            self.notice = "Waiting for authoritative Cellular intent"
+            return
+        if flow.phase == "unavailable":
+            self.notice = "Modem unavailable; ownership and diagnostics retained"
+            return
+        if flow.phase == "off":
+            if not enabled:
+                self.notice = "Cellular is intentionally off"
+                return
+            phase = "start" if status.start_generation == 0 else (
+                "drain" if flow.old_generation else
+                "services" if flow.index < len(START_ORDER) else "qualify")
+            self.save(self.changed(flow, phase, seconds=600 if phase == "drain" else 180))
+            return
+        if flow.phase == "start":
+            if not enabled:
+                self.save(replace(flow, phase="off"))
+                return
+            ticket = recovery.prepare_action(Action.START, flow.generation)
+            self.launch(ticket, self.changed(flow, "transfer"))
+            return
+        if flow.phase == "transfer":
+            # Admission is durable before the real loader can see the channel.
+            if state["details"].get("transfer_dispatched") == flow.generation:
+                receipt = firmware.wait_mission(flow.generation)
+            else:
+                self.save(flow, transfer_dispatched=flow.generation)
+                receipt = firmware.transfer(self.lock_fd, flow.generation)
+            if type(receipt) is firmware.TransferFailure:
+                self.save(flow, transfer_failure=asdict(receipt))
+                current = recovery._status()
+                if enabled and (receipt.exit_status == boot.DEBUG_MODE or current.requested):
+                    self.recover(current, failure=receipt if receipt.exit_status == boot.DEBUG_MODE else None)
+                else:
+                    self.unavailable("Firmware startup failed; no blind image replay")
+            else:
+                self.save(self.changed(flow, "services", index=0), mission=dict(
+                    generation=receipt.generation, efs_inode=receipt.efs_inode, ip_inode=receipt.ip_inode))
+            return
+        if flow.phase == "drain":
+            boot.require(recovery._retired(status) and status.generation == flow.generation,
+                         "No complete retirement for old-service cleanup")
+            if flow.index < len(services.STOP_ORDER):
+                role = services.STOP_ORDER[flow.index]
+                ticket = services.admit(flow.unit(role, old=True), "stop", flow.generation, timeout=180)
+                services.dispatch(ticket, self.journal, self.lock_fd)
+            else:
+                interrupted = self.journal.read()["details"].get("interrupted", [])
+                boot.require(all(r["service_call_joined"] for r in interrupted),
+                             "An interrupted manager method remains unjoined")
+                receipt = services.retire_ims_marker(flow.generation, self.journal, self.lock_fd,
+                    units=tuple(flow.unit(role, old=True) for role in services.STOP_ORDER))
+                self.save(self.changed(flow, "start", old_generation=0, old_nonce="", index=0),
+                          owners={}, interrupted=[], ims_retirement=asdict(receipt),
+                          provider_attempt=None, provider_owner=None)
+            return
+        if flow.phase == "services":
+            if flow.index == len(START_ORDER):
+                self.save(self.changed(flow, "qualify"))
+                return
+            role = START_ORDER[flow.index]
+            if not enabled and role not in services.BOOTSTRAP_UNITS:
+                self.save(replace(flow, phase="off"))
+                return
+            if self._owned(role, flow):
+                self.save(self.changed(flow, "services", index=flow.index + 1))
+                return
+            if role == "embedded-sdx55-runtime.service":
+                attempt = provider.admit(flow.generation, unit=flow.unit(role))
+                self.save(flow, provider_attempt=asdict(attempt), provider_owner=None)
+            ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=180)
+            services.dispatch(ticket, self.journal, self.lock_fd)
+            return
+        if flow.phase == "ack":
+            details = state["details"]
+            raw = details.get("provider_owner")
+            owner = provider.restore_owner(raw) if raw else provider.pin(
+                provider.ProviderAttempt(**details["provider_attempt"]))
+            if owner is not None:
+                if raw is None:
+                    self.save(flow, provider_owner=asdict(owner))
+                receipt = provider.acknowledge(owner)
+                if receipt is not None:
+                    self.save(self.changed(flow, "services", index=flow.index + 1),
+                              runtime_receipt=asdict(receipt))
+                    return
+            boot.require(time.monotonic_ns() < flow.deadline_ns, "Current runtime module ACK deadline expired")
+            self.notice = "Waiting for current-generation runtime firmware ACKs"
+            return
+        if flow.phase in ("qualify", "waiting", "ready"):
+            if not enabled:
+                self.save(replace(flow, phase="off"))
+                return
+            for index, role in enumerate(START_ORDER):
+                if not self._owned(role, flow):
+                    if role in ("embedded-sdx55-runtime.service", "embedded-sdx55-efs-service.service"):
+                        self.unavailable("Firmware owner changed without a hardware recovery")
+                    else:
+                        self.save(self.changed(flow, "services", index=index, attempts=0))
+                    return
+            try:
+                if self.qualify is None:
+                    from readiness import observe
+                    result = observe(flow)
+                else:
+                    result = self.qualify(flow)
+            except (boot.BootFailure, OSError, ValueError):
+                # A disappearing bus name or registration reply revokes
+                # readiness, not ownership. Keep observing without replaying
+                # firmware or requiring a new hardware fault to retry reads.
+                result = None
+            if result is not None:
+                if flow.phase != "ready":
+                    self.save(replace(flow, phase="ready", recoveries=0, attempts=0), ready=result)
+                self.notice = "Current modem data, SMS, IMS, voice and location are ready"
+            else:
+                if flow.phase != "waiting":
+                    self.save(replace(flow, phase="waiting"))
+                self.notice = "Firmware and services are ready; waiting for line or data policy"
+
+
+def main():
+    boot.require(os.geteuid() == 0, "Operational modem coordinator requires root")
+    boot.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(boot.STATE / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    stop = False
+    def stopping(_signum, _frame):
+        nonlocal stop
+        stop = True
+    signal.signal(signal.SIGTERM, stopping)
+    signal.signal(signal.SIGINT, stopping)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal = CoordinatorJournal(boot.STATE / "operational.json")
+        machine = Machine(journal, descriptor)
+        _notify("READY=1\nSTATUS=Modem generation owner initialized")
+        with StatusFile(boot.PCI) as events:
+            last = None
+            while not stop:
+                events.read()  # Acknowledge notifications on this retained fd.
+                try:
+                    machine.advance()
+                except (boot.BootFailure, OSError, ValueError):
+                    machine.unavailable("Modem transition unavailable; ownership retained")
+                if machine.notice != last:
+                    _notify("STATUS=" + machine.notice)
+                    last = machine.notice
+                events.wait(30_000 if machine.flow().phase in ("ready", "waiting", "off", "unavailable") else 1_000)
+        if machine.worker is not None:
+            while not machine.worker.joined:
+                machine.worker.cancel_expired()
+                time.sleep(0.1)
+    finally:
+        os.close(descriptor)

@@ -1,0 +1,195 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  enabled = config.hardware.embeddedSdx55.operationalRecovery.enable;
+  supervisor = config.system.build.embeddedSdx55Boot;
+  kernel = config.mobile.boot.stage-1.kernel.package;
+  loader = lib.findFirst (
+    p: lib.getName p == "mhi-sahara-manifest-loader"
+  ) null config.environment.systemPackages;
+  # Match the coordinator's bounded service graph. Instance identities include
+  # the hardware generation and a fresh nonce; an old manager job can never
+  # acquire a replacement generation's unit name.
+  roles = [
+    "embedded-sdx55-efs-service"
+    "embedded-sdx55-runtime"
+    "embedded-sdx55-online"
+    "embedded-sdx55-location-restore"
+    "ModemManager"
+    "oneplus8-ims"
+    "oneplus8-voice-prepare"
+    "oneplus8-voice-pcm"
+    "oneplus8-voice-runtime"
+    "oneplus8-voice-route"
+  ];
+  dependency =
+    name:
+    if lib.elem name (map (role: "${role}.service") roles) then
+      "${lib.removeSuffix ".service" name}@%i.service"
+    else
+      name;
+  dependencies =
+    names: map dependency (lib.filter (name: name != "embedded-sdx55-boot-transfer.service") names);
+  template =
+    role:
+    let
+      source = config.systemd.services.${role};
+      runtime = role == "embedded-sdx55-runtime";
+      manager = role == "ModemManager";
+    in
+    {
+      inherit (source)
+        description
+        environment
+        path
+        enableDefaultPath
+        ;
+      restartIfChanged = false;
+      stopIfChanged = false;
+      # ExecStart/Pre/Post below are the already generated script paths.
+      # Copying script/preStart too would generate and run each effect twice.
+      after = dependencies source.after;
+      before = dependencies source.before;
+      requires =
+        dependencies source.requires ++ lib.optional runtime "embedded-sdx55-efs-service@%i.service";
+      wants = dependencies source.wants;
+      bindsTo = dependencies source.bindsTo;
+      partOf = dependencies source.partOf;
+      unitConfig = source.unitConfig;
+      serviceConfig =
+        source.serviceConfig
+        // {
+          ExecCondition = [
+            "${supervisor}/bin/embedded-sdx55-boot --operational-service-gate %n"
+          ]
+          ++ (source.serviceConfig.ExecCondition or [ ]);
+          Restart = "no";
+        }
+        // lib.optionalAttrs runtime {
+          # The coordinator owns Mission proof and the runtime ACK receipt.
+          # Neither the static boot unit nor its old readiness journal applies.
+          ExecStartPre = [ ];
+          ExecStartPost = [ ];
+        }
+        // lib.optionalAttrs manager {
+          Type = "dbus";
+          BusName = "org.freedesktop.ModemManager1";
+          User = "root";
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = [
+            "CAP_SYS_ADMIN"
+            "CAP_NET_ADMIN"
+          ];
+          RestrictAddressFamilies = [
+            "AF_NETLINK"
+            "AF_UNIX"
+            "AF_QIPCRTR"
+          ];
+        };
+    };
+in
+{
+  config = lib.mkIf enabled {
+    assertions = [
+      {
+        assertion =
+          config.hardware.embeddedSdx55.bootTransfer.enable
+          && !config.hardware.embeddedSdx55.bootTransfer.recoverDebugMode
+          && (kernel.features.operationalModemRecovery or false)
+          && loader != null
+          && (loader.features.inheritedSaharaTransport or false)
+          && (supervisor.features.operationalCoordinator or false);
+        message = "Operational modem recovery requires the qualified kernel, inherited-fd loader and sole coordinator.";
+      }
+      {
+        assertion =
+          config.mobile.oneplus8.voiceRuntime.enable
+          && config.mobile.oneplus8.voiceRuntime.prepareAtBoot
+          && config.mobile.oneplus8.voicePCM.enable
+          && config.mobile.oneplus8.voicePCM.routeExecutor.enable
+          && config.mobile.oneplus8.ims.enable
+          && config.mobile.oneplus8.gnss.enable;
+        message = "Operational modem Serving requires qualified data, IMS, voice, PCM routes and GNSS restoration.";
+      }
+    ];
+
+    boot.kernelParams = [ "mhi_pci_generic.operational_recovery=1" ];
+
+    # This phase restores unresolved AFW ownership before the new manager
+    # starts. It does not enable location or remove an unresolved GNSS journal.
+    systemd.services = lib.mkMerge [
+      {
+        embedded-sdx55-location-restore = {
+          description = "Restore retained GNSS permissions before modem publication";
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${config.networking.modemmanager.package}/lib/ModemManager/mm-gnss-restore";
+            TimeoutStartSec = 75;
+            StateDirectory = "ModemManager/gnss";
+            StateDirectoryMode = "0700";
+            UMask = "0077";
+            LimitCORE = 0;
+          };
+        };
+      }
+      (lib.genAttrs roles (_: {
+        enable = lib.mkForce false;
+      }))
+      (lib.listToAttrs (
+        map (role: {
+          name = "${role}@";
+          value =
+            template role
+            // lib.optionalAttrs (role == "embedded-sdx55-online") {
+              environment = config.systemd.services.embedded-sdx55-online.environment // {
+                EMBEDDED_SDX55_RUNTIME = "embedded-sdx55-runtime@%i.service";
+                EMBEDDED_SDX55_EFS = "embedded-sdx55-efs-service@%i.service";
+              };
+            };
+        }) roles
+      ))
+      {
+        embedded-sdx55-operational = {
+          description = "Generation-owned embedded modem recovery";
+          wantedBy = [ "multi-user.target" ];
+          wants = [ "NetworkManager.service" ];
+          after = [
+            "local-fs.target"
+            "dbus.service"
+            "NetworkManager.service"
+          ];
+          restartIfChanged = false;
+          stopIfChanged = false;
+          environment.EMBEDDED_SDX55_VOICE_QUALIFICATION =
+            config.mobile.oneplus8.voiceRuntime.qualificationFile;
+          serviceConfig = {
+            Type = "notify";
+            ExecStart = "${supervisor}/bin/embedded-sdx55-boot --operational-coordinator";
+            Restart = "on-failure";
+            RestartSec = 5;
+            # Wait for the admitted worker to join before releasing its flock.
+            TimeoutStopSec = "infinity";
+            KillMode = "mixed";
+            RuntimeDirectory = "embedded-sdx55-boot";
+            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = true;
+            User = "root";
+            Group = "root";
+            UMask = "0077";
+            LimitCORE = 0;
+            NoNewPrivileges = true;
+            ProtectSystem = "full";
+            ProtectHome = true;
+            PrivateTmp = true;
+          };
+        };
+      }
+    ];
+  };
+}

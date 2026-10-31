@@ -7,6 +7,7 @@
 
 let
   cfg = config.hardware.embeddedSdx55.bootTransfer;
+  operational = config.hardware.embeddedSdx55.operationalRecovery.enable;
   rc2Recovery = cfg.recoverDebugMode && cfg.recoveryMethod == "rc2-power-cycle";
   loader = lib.findFirst (
     package: lib.getName package == "mhi-sahara-manifest-loader"
@@ -50,6 +51,9 @@ in
 
   options.hardware.embeddedSdx55.bootTransfer.recoverDebugMode =
     lib.mkEnableOption "one modem-only reset per boot after a validated Sahara debug HELLO";
+
+  options.hardware.embeddedSdx55.operationalRecovery.enable =
+    lib.mkEnableOption "the qualified generation-owned embedded modem recovery coordinator";
 
   options.hardware.embeddedSdx55.bootTransfer.recoveryMethod = lib.mkOption {
     type = lib.types.enum [
@@ -106,10 +110,12 @@ in
     '';
 
     services.udev.extraRules = lib.mkIf cfg.enable ''
-      SUBSYSTEM=="wwan", KERNEL=="wwan*firehose*", ATTRS{vendor}=="0x17cb", ATTRS{device}=="0x0306", ATTRS{subsystem_vendor}=="0x17cb", ATTRS{subsystem_device}=="0x010c", SYMLINK+="embedded-sdx55-sahara", TAG+="systemd", ENV{SYSTEMD_WANTS}+="embedded-sdx55-boot-transfer.service"
+      SUBSYSTEM=="wwan", KERNEL=="wwan*firehose*", ATTRS{vendor}=="0x17cb", ATTRS{device}=="0x0306", ATTRS{subsystem_vendor}=="0x17cb", ATTRS{subsystem_device}=="0x010c", SYMLINK+="embedded-sdx55-sahara", TAG+="systemd"${
+        lib.optionalString (!operational) ", ENV{SYSTEMD_WANTS}+=\"embedded-sdx55-boot-transfer.service\""
+      }
     '';
 
-    systemd.services.embedded-sdx55-boot-transfer = lib.mkIf cfg.enable {
+    systemd.services.embedded-sdx55-boot-transfer = lib.mkIf (cfg.enable && !operational) {
       description = "Manifest-bound embedded SDX55 Sahara boot transfer";
       # Firmware ownership survives stage-2 switches. A changed supervisor is
       # picked up on the next boot, not against an already running modem.
