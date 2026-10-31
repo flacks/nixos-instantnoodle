@@ -120,7 +120,12 @@ in
     # modem means there is no current MM object. Generic Phosh stays unchanged.
     nixpkgs.overlays = [
       (final: previous: {
-        phosh = final.callPackage ../../../pkgs/phosh-cellular-intent { phosh = previous.phosh; };
+        # Preserve Phosh's original dependency override API for the existing
+        # schema/minimal wrappers further up the package chain.
+        phosh = import ../../../pkgs/phosh-cellular-intent {
+          phosh = previous.phosh;
+          inherit (final) lib python3;
+        };
       })
     ];
     assertions = [
