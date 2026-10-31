@@ -43,12 +43,12 @@ let
       manager = role == "ModemManager";
     in
     {
-      inherit (source)
-        description
-        environment
-        path
-        enableDefaultPath
-        ;
+      inherit (source) description path;
+      # The evaluated path already contains NixOS's defaults. Generate PATH
+      # once for the instance instead of copying the original generated value
+      # and appending a second default path during the new submodule merge.
+      enableDefaultPath = false;
+      environment = builtins.removeAttrs source.environment [ "PATH" ];
       restartIfChanged = false;
       stopIfChanged = false;
       # ExecStart/Pre/Post below are the already generated script paths.
@@ -154,10 +154,12 @@ in
           value =
             template role
             // lib.optionalAttrs (role == "embedded-sdx55-online") {
-              environment = config.systemd.services.embedded-sdx55-online.environment // {
-                EMBEDDED_SDX55_RUNTIME = "embedded-sdx55-runtime@%i.service";
-                EMBEDDED_SDX55_EFS = "embedded-sdx55-efs-service@%i.service";
-              };
+              environment =
+                builtins.removeAttrs config.systemd.services.embedded-sdx55-online.environment [ "PATH" ]
+                // {
+                  EMBEDDED_SDX55_RUNTIME = "embedded-sdx55-runtime@%i.service";
+                  EMBEDDED_SDX55_EFS = "embedded-sdx55-efs-service@%i.service";
+                };
             };
         }) roles
       ))
