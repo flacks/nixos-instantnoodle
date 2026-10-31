@@ -35,6 +35,13 @@ let
       name;
   dependencies =
     names: map dependency (lib.filter (name: name != "embedded-sdx55-boot-transfer.service") names);
+  # Generation-owned peers must only be started/stopped by the journalled
+  # coordinator. A Requires/Wants edge can start an unadmitted peer, while
+  # BindsTo/PartOf can tear one down before the kernel's DMA retirement fence.
+  # Retain stable platform/device dependencies and peer ordering separately.
+  stableDependencies =
+    names:
+    dependencies (lib.filter (name: !(lib.elem name (map (role: "${role}.service") roles))) names);
   template =
     role:
     let
@@ -53,13 +60,15 @@ let
       stopIfChanged = false;
       # ExecStart/Pre/Post below are the already generated script paths.
       # Copying script/preStart too would generate and run each effect twice.
-      after = dependencies source.after;
+      after =
+        dependencies source.after
+        ++ lib.optional runtime "embedded-sdx55-efs-service@%i.service"
+        ++ lib.optional manager "polkit.service";
       before = dependencies source.before;
-      requires =
-        dependencies source.requires ++ lib.optional runtime "embedded-sdx55-efs-service@%i.service";
-      wants = dependencies source.wants;
-      bindsTo = dependencies source.bindsTo;
-      partOf = dependencies source.partOf;
+      requires = stableDependencies source.requires;
+      wants = stableDependencies source.wants ++ lib.optional manager "polkit.service";
+      bindsTo = stableDependencies source.bindsTo;
+      partOf = stableDependencies source.partOf;
       # NixOS has already rendered these from the static service's typed
       # fields. Regenerate them from the remapped instance fields above;
       # retaining them would reintroduce static owners and switch metadata.
@@ -102,6 +111,9 @@ let
           BusName = "org.freedesktop.ModemManager1";
           User = "root";
           NoNewPrivileges = true;
+          ProtectSystem = true;
+          ProtectHome = true;
+          PrivateTmp = true;
           CapabilityBoundingSet = [
             "CAP_SYS_ADMIN"
             "CAP_NET_ADMIN"
