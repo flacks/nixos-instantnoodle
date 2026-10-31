@@ -230,7 +230,7 @@ let
                     # The public profile includes the current compatibility
                     # fixtures; hardware patch/config/compiler inputs match
                     # the qualified retained-controller build.
-                    expectedKernelDrv = "/nix/store/64jm899m6iwy4j41ndwsqxlzgg0s1v32-linux-oneplus8-voice-7.1.9.drv";
+                    expectedKernelDrv = "/nix/store/dxs3zblc1yh1b1qhdj8gypd1d2m76vcq-linux-oneplus8-voice-7.1.9.drv";
                   }
               else
                 voiceKernel
