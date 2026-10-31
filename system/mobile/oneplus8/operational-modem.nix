@@ -119,6 +119,13 @@ in
     ];
 
     boot.kernelParams = [ "mhi_pci_generic.operational_recovery=1" ];
+    # These are part of the exact baseline used for native kernel and lifetime
+    # qualification. Keep the opt-in path reproducible rather than silently
+    # rebasing it onto an older power-management patch selection.
+    mobile.development = {
+      cpuMemoryActiveOnly = lib.mkDefault true;
+      gmuSupplierSync = lib.mkDefault true;
+    };
 
     # This phase restores unresolved AFW ownership before the new manager
     # starts. It does not enable location or remove an unresolved GNSS journal.
