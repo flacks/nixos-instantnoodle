@@ -24,11 +24,15 @@ stdenvNoCC.mkDerivation {
   ];
   dontBuild = true;
   doCheck = true;
+  doInstallCheck = true;
+  passthru.features.generationBoundQualification = true;
   checkPhase = ''
     python3 -B runtime-test.py
     python3 -B prepare-test.py
+    python3 -B generation-test.py
   '';
   postPatch = ''
+    cp ${../embedded-sdx55-boot/kernel_control.py} kernel_control.py
     cp ${../../system/mobile/oneplus8/audio/VoiceCall.conf} VoiceCall.conf
     substituteInPlace runtime.py \
       --replace-fail '@transport@' '${transport}' \
@@ -39,6 +43,7 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$out/bin" "$out/share/oneplus8-voice-runtime"
     install -m 0444 runtime.py "$out/share/oneplus8-voice-runtime/"
     install -m 0444 prepare.py "$out/share/oneplus8-voice-runtime/"
+    install -m 0444 generation.py kernel_control.py "$out/share/oneplus8-voice-runtime/"
     makeWrapper ${python3}/bin/python3 "$out/bin/oneplus8-voice-runtime" \
       --add-flags "-B $out/share/oneplus8-voice-runtime/runtime.py" \
       --prefix PATH : ${
@@ -56,6 +61,9 @@ stdenvNoCC.mkDerivation {
           systemd
         ]
       }
+  '';
+  installCheckPhase = ''
+    python3 -I -B ${./verify-install.py} "$out"
   '';
   meta = {
     description = "Continuous OnePlus 8 call audio on a qualified kernel boot";
