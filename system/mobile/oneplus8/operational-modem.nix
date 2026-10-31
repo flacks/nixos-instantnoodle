@@ -60,7 +60,28 @@ let
       wants = dependencies source.wants;
       bindsTo = dependencies source.bindsTo;
       partOf = dependencies source.partOf;
-      unitConfig = source.unitConfig;
+      # NixOS has already rendered these from the static service's typed
+      # fields. Regenerate them from the remapped instance fields above;
+      # retaining them would reintroduce static owners and switch metadata.
+      unitConfig = builtins.removeAttrs source.unitConfig [
+        "After"
+        "Before"
+        "Requires"
+        "Requisite"
+        "Wants"
+        "BindsTo"
+        "PartOf"
+        "Conflicts"
+        "OnFailure"
+        "OnSuccess"
+        "Upholds"
+        "StartLimitBurst"
+        "StartLimitIntervalSec"
+        "X-RestartIfChanged"
+        "X-StopIfChanged"
+        "X-ReloadIfChanged"
+        "X-NotSocketActivated"
+      ];
       serviceConfig =
         source.serviceConfig
         // {
@@ -105,6 +126,10 @@ in
           && (loader.features.inheritedSaharaTransport or false)
           && (supervisor.features.operationalCoordinator or false);
         message = "Operational modem recovery requires the qualified kernel, inherited-fd loader and sole coordinator.";
+      }
+      {
+        assertion = lib.elem "mhi_pci_generic.operational_recovery=1" config.boot.kernelParams;
+        message = "Operational modem startup requires its immutable kernel-mode parameter.";
       }
       {
         assertion =
