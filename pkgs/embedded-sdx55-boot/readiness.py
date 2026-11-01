@@ -17,7 +17,7 @@ import services
 ROOT = Path("/")
 QUALIFICATION = Path(os.environ.get("EMBEDDED_SDX55_VOICE_QUALIFICATION", "/run/oneplus8-voice-qualification.json"))
 OWNER_UID = 0
-QMICLI = "@libqmi@/bin/qmicli"
+IMSA_STATUS = "@imsaStatus@/bin/oneplus8-imsa-bound-status"
 MM = "org.freedesktop.ModemManager1"
 NM = "org.freedesktop.NetworkManager"
 DBUS = "org.freedesktop.DBus"
@@ -37,7 +37,24 @@ def _call(owner, path, interface, method, signature, *arguments, result):
 
 
 def _property(owner, path, interface, name, signature):
-    return _value([*services.BUS, "get-property", owner, path, interface, name], signature)
+    # Unlike a method reply, get-property's data is the value itself, including
+    # for arrays. Do not unwrap a singleton array or accept a method body here.
+    text = boot.read_command([*services.BUS, "get-property", owner, path, interface, name])
+    try:
+        reply = json.loads(text, object_pairs_hook=recovery._unique,
+                           parse_constant=recovery._finite_json)
+    except (ValueError, UnicodeError) as error:
+        raise boot.BootFailure("Malformed readiness property reply") from error
+    boot.require(type(reply) is dict and set(reply) == {"type", "data"}
+                 and reply["type"] == signature, "Unexpected readiness property schema")
+    kind = {"s": str, "o": str, "i": int, "u": int, "b": bool,
+            "ao": list, "a(su)": list, "aa{sv}": list}.get(signature)
+    boot.require(kind is not None and type(reply["data"]) is kind,
+                 "Invalid readiness property type")
+    if signature in ("i", "u"):
+        lower, upper = (-(1 << 31), (1 << 31) - 1) if signature == "i" else (0, (1 << 32) - 1)
+        boot.require(lower <= reply["data"] <= upper, "Invalid readiness property integer")
+    return reply["data"]
 
 
 def _name(name):
@@ -118,7 +135,7 @@ def _data(modem):
             continue
         name = _property(owner, device, iface, "IpInterface", "s")
         boot.require(type(name) is str, "Invalid modem IP interface")
-        if not base_valid or not (name == "mhi_hwip0" or re.fullmatch(r"qmapmux[0-9]+", name)
+        if not base_valid or not (name == "mhi_hwip0" or re.fullmatch(r"qmapmux[0-9]+(?:\.[0-9]+)?", name)
             and (ROOT / "sys/class/net" / name / "lower_mhi_hwip0").resolve() == base.resolve()):
             continue
         active = _property(owner, device, iface, "ActiveConnection", "o")
@@ -167,19 +184,23 @@ def _data(modem):
 
 
 def _ims():
-    values = []
-    for argument in ("--imsa-get-ims-registration-status", "--imsa-get-ims-services-status"):
-        code, output = boot.command([QMICLI, "-d", "qrtr://3", argument], 15,
-                                    capture=True, quiet_stderr=True)
-        if code:
-            return False
-        boot.require(type(output) is str and len(output) <= 16384, "Invalid IMS status output")
-        values.append(output)
-    registration = re.findall(r"^\s+Status: '([^']+)'\s*$", values[0], re.M)
-    sections = re.findall(r"^\s*(SMS|Voice) service\s*\n\s*Status: '([^']+)'", values[1], re.M)
-    boot.require(len(registration) == 1 and len(sections) == 2 and {v[0] for v in sections} == {"SMS", "Voice"},
-                 "Incomplete or duplicate IMS status fields")
-    return registration == ["registered"] and all(value == "available" for _, value in sections)
+    # This firmware requires binding 0 on the same client as both reads.
+    # Separate unbound qmicli requests return InvalidOperation even with IMS up.
+    code, output = boot.command([IMSA_STATUS, "0"], 60, capture=True, quiet_stderr=True)
+    if code:
+        return False
+    boot.require(type(output) is str and len(output) <= 2048, "Invalid IMS status output")
+    required = {"bind", "registration", "sms-service", "voice-service"}
+    fields = {}
+    for line in output.splitlines():
+        name, separator, value = line.partition(": ")
+        boot.require(separator and name in required | {"technology", "registration-error-code"}
+                     and name not in fields and value, "Incomplete or duplicate IMS status fields")
+        fields[name] = value
+    boot.require(required <= fields.keys() and fields["bind"] == "success (value 0)",
+                 "Missing bound IMS status fields")
+    return (fields["registration"] == "registered"
+            and fields["sms-service"] == fields["voice-service"] == "available")
 
 
 def _voice(flow):

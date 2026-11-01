@@ -62,3 +62,19 @@ result = subprocess.run([sys.argv[1], "--operational-coordinator", "unexpected"]
 assert result.returncode == 1 and "Invalid coordinator arguments" in result.stderr
 assert "Traceback" not in result.stderr
 print("PASS: installed isolated coordinator rejects invalid arguments before state access")
+
+result = subprocess.run(
+    [sys.executable, "-I", "-B", "-c", """
+from pathlib import Path
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+import readiness
+reader = Path(readiness.IMSA_STATUS)
+assert reader.is_absolute() and '@' not in str(reader) and reader.is_file()
+result = subprocess.run([str(reader)], capture_output=True, text=True, timeout=5)
+assert result.returncode == 2 and result.stderr.startswith('Usage: oneplus8-imsa-bound-status ')
+""", str(library)], text=True, capture_output=True, timeout=10,
+)
+assert result.returncode == 0, result.stderr
+print("PASS: installed readiness resolves the bound IMS reader and its no-device argument guard")

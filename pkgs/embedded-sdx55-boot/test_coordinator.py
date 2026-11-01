@@ -255,6 +255,29 @@ class LifecycleTests(unittest.TestCase):
         for _ in range(5): self.machine.advance()
         self.assertEqual(self.actions, [("start", 1)])
 
+    def test_waiting_and_ready_coordinator_reentry_preserves_all_existing_owners(self):
+        self.line_ready = False
+        self.run_to(lambda: self.machine.flow().phase == "waiting")
+        before = self.journal.read()["details"]
+        actions = list(self.actions)
+        effects = [c for c in self.commands if any(x in c for x in
+                   ("StartUnit", "StopUnit", "--operational-transfer-child"))]
+        for line_ready in (False, True, True):
+            self.line_ready = line_ready
+            # Reopen the durable journal, as a new process does after the old
+            # owner releases its lifetime lock. No process-local state is reused.
+            self.journal = coordinator.CoordinatorJournal(self.journal.path, owner_uid=os.getuid())
+            self.machine = self.new_machine()
+            self.machine.advance()
+            after = self.journal.read()["details"]
+            self.assertEqual(self.machine.flow().phase, "ready" if line_ready else "waiting")
+            self.assertEqual(after["owners"], before["owners"])
+            self.assertEqual(after["flow"]["nonce"], before["flow"]["nonce"])
+            self.assertEqual(after["flow"]["generation"], before["flow"]["generation"])
+            self.assertEqual(self.actions, actions)
+            self.assertEqual([c for c in self.commands if any(x in c for x in
+                ("StartUnit", "StopUnit", "--operational-transfer-child"))], effects)
+
     def test_transient_readiness_bus_loss_remains_observable_and_recovers(self):
         self.run_to(lambda: self.machine.flow().phase == "ready")
         def unavailable(_flow):

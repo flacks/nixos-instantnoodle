@@ -25,6 +25,90 @@ if "voice_generation" not in sys.modules:
     spec.loader.exec_module(module)
 
 
+class PropertyWireTests(unittest.TestCase):
+    def property(self, signature, text):
+        with patch.object(boot, "read_command", return_value=text) as read:
+            value = readiness._property(":1.20", "/modem", "modem.Interface", "Property", signature)
+        self.assertEqual(read.call_args.args[0], [*readiness.services.BUS, "get-property",
+                         ":1.20", "/modem", "modem.Interface", "Property"])
+        return value
+
+    def test_actual_busctl_property_shapes_preserve_scalars_and_arrays(self):
+        # busctl get-property returns the property's value; call returns a body
+        # array. These shapes were captured on the booted target, without IDs.
+        for signature, value in (("s", "qcom-soc"), ("i", 11), ("u", 1),
+                ("b", False), ("o", "/modem"), ("ao", []),
+                ("ao", ["/modem/1", "/modem/2"]),
+                ("a(su)", [["mhi_hwip0", 2], ["3", 6]]),
+                ("aa{sv}", [{"prefix": {"type": "u", "data": 24}}])):
+            with self.subTest(signature=signature, value=value):
+                self.assertEqual(self.property(signature, json.dumps(
+                    {"type": signature, "data": value})), value)
+
+    def test_malformed_or_mismatched_property_envelopes_are_rejected(self):
+        for text in ('', 'null', '[]', '{"type":"s"}',
+                '{"type":"s","data":"ok","extra":0}',
+                '{"type":"u","data":1}',
+                '{"type":"s","type":"s","data":"ok"}',
+                '{"type":"s","data":NaN}',
+                '{"type":"s","data":"first","data":"second"}'):
+            with self.subTest(text=text), self.assertRaises(boot.BootFailure):
+                self.property("s", text)
+
+    def test_wrong_property_value_types_are_rejected(self):
+        for signature, value in (("s", ["qcom-soc"]), ("s", None),
+                ("o", ["/modem"]), ("b", 0), ("b", [False]),
+                ("i", True), ("u", False), ("i", "11"),
+                ("i", -(1 << 31) - 1), ("i", 1 << 31),
+                ("u", -1), ("u", 1 << 32),
+                ("ao", "/modem"), ("a(su)", {}), ("aa{sv}", {})):
+            with self.subTest(signature=signature, value=value), self.assertRaises(boot.BootFailure):
+                self.property(signature, json.dumps({"type": signature, "data": value}))
+
+    def test_method_reply_body_contract_stays_separate(self):
+        with patch.object(boot, "read_command", return_value='{"type":"s","data":[":1.20"]}'):
+            self.assertEqual(readiness._name(readiness.MM), ":1.20")
+        for data in (":1.20", [], [":1.20", ":1.21"]):
+            with self.subTest(data=data), patch.object(boot, "read_command", return_value=json.dumps(
+                    {"type": "s", "data": data})), self.assertRaises(boot.BootFailure):
+                readiness._name(readiness.MM)
+
+
+class ImsStatusTests(unittest.TestCase):
+    STATUS = ("bind: success (value 0)\nregistration: registered\ntechnology: wwan\n"
+              "sms-service: available\nvoice-service: available\n")
+
+    def status(self, text=STATUS, code=0):
+        with patch.object(boot, "command", return_value=(code, text)) as command:
+            ready = readiness._ims()
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(command.call_args.args[0], [readiness.IMSA_STATUS, "0"])
+        self.assertTrue(command.call_args.kwargs["capture"])
+        self.assertTrue(command.call_args.kwargs["quiet_stderr"])
+        return ready
+
+    def test_one_bound_client_supplies_both_registration_and_services(self):
+        self.assertTrue(self.status())
+        self.assertTrue(self.status(self.STATUS + "registration-error-code: 0\n"))
+
+    def test_unavailable_registration_or_service_is_not_ready(self):
+        for old, new in (("registration: registered", "registration: not-registered"),
+                         ("sms-service: available", "sms-service: unavailable"),
+                         ("voice-service: available", "voice-service: unavailable")):
+            with self.subTest(old=old):
+                self.assertFalse(self.status(self.STATUS.replace(old, new)))
+        self.assertFalse(self.status(code=1))
+
+    def test_wrong_binding_missing_duplicate_and_unknown_status_are_rejected(self):
+        for text in ("", self.STATUS.replace("(value 0)", "(value 1)"),
+                     self.STATUS.replace("voice-service: available\n", ""),
+                     self.STATUS + "voice-service: available\n",
+                     self.STATUS + "release: error-domain=unknown code=1\n",
+                     self.STATUS + "unrecognized status\n"):
+            with self.subTest(text=text), self.assertRaises(boot.BootFailure):
+                self.status(text)
+
+
 class ReadinessTests(unittest.TestCase):
     def setUp(self):
         fixture.ServiceTests.setUp(self)
@@ -47,10 +131,10 @@ class ReadinessTests(unittest.TestCase):
             (":1.20", self.mm, "Capabilities"): 4,
             (":1.20", self.mm, "Bearers"): [self.bearer],
             (":1.20", self.bearer, "Connected"): True,
-            (":1.20", self.bearer, "Interface"): "qmapmux0",
+            (":1.20", self.bearer, "Interface"): "qmapmux0.0",
             (":1.21", self.device, "DeviceType"): 8,
             (":1.21", self.device, "State"): 100,
-            (":1.21", self.device, "IpInterface"): "qmapmux0",
+            (":1.21", self.device, "IpInterface"): "qmapmux0.0",
             (":1.21", self.device, "ActiveConnection"): self.active,
             (":1.21", self.active, "State"): 2,
             (":1.21", self.active, "Type"): "gsm",
@@ -72,8 +156,8 @@ class ReadinessTests(unittest.TestCase):
         actual = self.controller / "mhi0_IP_HW0/net/mhi_hwip0"
         actual.mkdir(parents=True)
         (net / "mhi_hwip0").symlink_to(actual)
-        (net / "qmapmux0").mkdir()
-        (net / "qmapmux0/lower_mhi_hwip0").symlink_to(net / "mhi_hwip0")
+        (net / "qmapmux0.0").mkdir()
+        (net / "qmapmux0.0/lower_mhi_hwip0").symlink_to(net / "mhi_hwip0")
         self.qualification = self.root / "voice.json"
         self.config = dict(boot=self.flow.boot_id, kernel=self.flow.kernel, operational_modem=True,
             modem=dict(version=1, generation=1, mailbox_sequence=1),
@@ -109,7 +193,7 @@ class ReadinessTests(unittest.TestCase):
                 "Connected":"b","Interface":"s","DeviceType":"u","IpInterface":"s",
                 "ActiveConnection":"o","Type":"s","Devices":"ao","Ip4Config":"o","Ip6Config":"o",
                 "AddressData":"aa{sv}"}
-            return reply(signatures[name], value)
+            return json.dumps({"type": signatures[name], "data": value})
         if "GetNameOwner" in argv:
             if argv[-1] == readiness.MM:
                 self.name_reads += 1
@@ -124,11 +208,10 @@ class ReadinessTests(unittest.TestCase):
 
     def command(self, argv, timeout, capture=False, pass_fds=(), quiet_stderr=False):
         self.commands.append(list(argv))
-        self.assertEqual(argv[1:3], ["-d", "qrtr://3"])
+        self.assertEqual(argv, [readiness.IMSA_STATUS, "0"])
         self.assertTrue(quiet_stderr)
-        if argv[-1] == "--imsa-get-ims-registration-status":
-            return 0, "[qrtr://3] IMS registration:\n    Status: 'registered'\nTechnology: 'wwan'"
-        return 0, "[qrtr://3] IMS services:\n SMS service\n  Status: 'available'\n Voice service\n  Status: '"+self.ims_voice+"'\n"
+        return 0, ImsStatusTests.STATUS.replace("voice-service: available",
+                                              "voice-service: " + self.ims_voice)
 
     def test_current_data_ims_voice_and_location_are_all_required(self):
         self.assertEqual(readiness.observe(self.flow), dict(version=1, generation=1,
@@ -138,6 +221,30 @@ class ReadinessTests(unittest.TestCase):
     def test_live_ims_cannot_mask_a_missing_nm_owned_data_connection(self):
         self.properties[(":1.21", self.device, "State")] = 20
         self.assertIsNone(readiness.observe(self.flow))
+
+    def test_dotted_qmap_name_requires_the_current_modem_parent_and_matching_bearer(self):
+        lower = self.root / "sys/class/net/qmapmux0.0/lower_mhi_hwip0"
+        lower.unlink()
+        lower.symlink_to(self.root / "unrelated-modem")
+        self.assertIsNone(readiness.observe(self.flow))
+        lower.unlink()
+        lower.symlink_to(self.root / "sys/class/net/mhi_hwip0")
+        self.properties[(":1.20", self.bearer, "Interface")] = "qmapmux0.1"
+        self.assertIsNone(readiness.observe(self.flow))
+
+    def test_direct_modem_and_legacy_undotted_qmap_names_remain_supported(self):
+        for name in ("mhi_hwip0", "qmapmux0"):
+            with self.subTest(name=name):
+                if name == "qmapmux0":
+                    (self.root / "sys/class/net/qmapmux0.0").rename(self.root / "sys/class/net/qmapmux0")
+                self.properties[(":1.21", self.device, "IpInterface")] = name
+                self.properties[(":1.20", self.bearer, "Interface")] = name
+                self.assertEqual(readiness.observe(self.flow)["data"], "connected")
+
+    def test_method_wrapped_property_array_is_not_a_modem_port_list(self):
+        self.properties[(":1.20", self.mm, "Ports")] = [self.properties[(":1.20", self.mm, "Ports")]]
+        with self.assertRaises(boot.BootFailure):
+            readiness.observe(self.flow)
 
     def test_data_off_policy_is_observed_without_activating_or_editing_a_profile(self):
         self.properties[(":1.21", self.device, "State")] = 20

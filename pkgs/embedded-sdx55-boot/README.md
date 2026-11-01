@@ -114,3 +114,16 @@ A known finished start job with fully joined processes is journaled as rejected
 and raises `ServiceRejected`, so a future coordinator can apply its bounded
 service-only policy. Unknown replies, unjoined children and pending jobs retain
 ownership; an actual start after its admission deadline never qualifies.
+
+Readiness uses `busctl`'s distinct wire contracts: method replies contain a
+body array, while property replies contain the value directly. Property arrays
+must retain their nesting and cardinality. The client-local IMS status reader
+binds subscription 0 and performs registration and service queries on that same
+QRTR client before releasing it. Unbound queries return `InvalidOperation` on
+this firmware even when IMS is registered. Missing, duplicate or failed status
+reads do not establish readiness or trigger a reset of healthy hardware.
+
+The opt-in coordinator and generation service graph are now integrated, with
+startup observed on Chimera. Same-boot operational recovery and full hardware
+acceptance remain unqualified. A coordinator reopened in `waiting` or `ready`
+uses its durable journal and existing owners; it does not replay startup.

@@ -6,9 +6,15 @@
   systemd,
   networkmanager,
   libqmi,
+  callPackage,
+  path,
   loader,
   kernel,
   voiceGenerationSource ? ../oneplus8-voice-runtime/generation.py,
+  imsaStatus ? callPackage ./imsa-status.nix {
+    inherit libqmi;
+    qrtr = callPackage "${path}/pkgs/by-name/qr/qrtr/package.nix" { };
+  },
 }:
 stdenvNoCC.mkDerivation {
   pname = "embedded-sdx55-boot";
@@ -26,7 +32,7 @@ stdenvNoCC.mkDerivation {
     substituteInPlace boot.py \
       --replace-fail '@loader@' '${loader}' \
       --replace-fail '@kernel@' '${kernel}'
-    substituteInPlace readiness.py --replace-fail '@libqmi@' '${libqmi}'
+    substituteInPlace readiness.py --replace-fail '@imsaStatus@' '${imsaStatus}'
   '';
   checkPhase = ''
     python3 -B -m unittest discover -p 'test_*.py'
