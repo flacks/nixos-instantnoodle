@@ -4,7 +4,7 @@ autoloaded by phone configurations. Loading without `armed` does nothing.
 
 An armed test requires a positive `expected_generation` and the exact original
 MHI `controller` name. It pins the original Qualcomm17cb:0306 PCI device at
-domain2/bus1/device0, holds its device lock against driver removal, finds the
+domain2/bus1/device0, refuses a busy device lock, holds that lock against driver removal, finds the
 unique MHI controller child, takes the existing short recovery lifetime lease,
 and validates the unblocked current context before one generation-bound
 request. Every reference and lease is released before returning. The exit

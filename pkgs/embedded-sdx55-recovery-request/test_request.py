@@ -46,6 +46,7 @@ const char *dev_name(const struct device *);
 struct device *get_device(struct device *);
 void put_device(struct device *);
 void device_lock(struct device *);
+int device_trylock(struct device *);
 void device_unlock(struct device *);
 struct pci_dev *pci_get_domain_bus_and_slot(int, unsigned, unsigned);
 void pci_dev_put(struct pci_dev *);
@@ -69,7 +70,7 @@ static struct mhi_controller controller;
 static struct mhi_device child, duplicate;
 static struct device *children[2];
 static int child_count = 1, lookup_count, pci_refs, leases, requests;
-static bool device_locked;
+static bool device_locked, lock_available = true;
 static int lease_token = 7, request_result;
 static bool pci_present = true, blocked;
 static u64 generation = 1;
@@ -86,7 +87,9 @@ struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned bus, unsigned d
 }
 void pci_dev_put(struct pci_dev *dev) { assert(dev == &pci && pci_refs == 1); pci_refs--; }
 void device_lock(struct device *dev)
-{ assert(dev == &pci.dev && pci_refs == 1 && !device_locked); device_locked = true; }
+{ assert(dev == &pci.dev && pci_refs == 1 && !device_locked && lock_available); device_locked = true; }
+int device_trylock(struct device *dev)
+{ if (!lock_available) return 0; device_lock(dev); return 1; }
 void device_unlock(struct device *dev)
 { assert(dev == &pci.dev && device_locked); device_locked = false; }
 int device_for_each_child(struct device *parent, void *data, int (*fn)(struct device *, void *))
@@ -131,6 +134,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "missing-generation")) { expected_generation = 0; expected = -EINVAL; }
     else if (!strcmp(mode, "missing-controller")) { expected_controller = NULL; expected = -EINVAL; }
     else if (!strcmp(mode, "no-pci")) { pci_present = false; expected = -ENODEV; }
+    else if (!strcmp(mode, "busy-device")) { lock_available = false; expected = -EBUSY; }
     else if (!strcmp(mode, "wrong-vendor")) { pci.vendor = 0x1234; expected = -ENODEV; }
     else if (!strcmp(mode, "wrong-device")) { pci.device = 0x1234; expected = -ENODEV; }
     else if (!strcmp(mode, "no-driver")) { pci.dev.driver = NULL; expected = -ENODEV; }
@@ -162,7 +166,7 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES = ["default", "missing-generation", "missing-controller", "no-pci",
+CASES = ["default", "missing-generation", "missing-controller", "no-pci", "busy-device",
          "wrong-vendor", "wrong-device", "no-driver", "wrong-driver", "no-controller", "wrong-bus", "wrong-type",
          "foreign-parent", "null-controller", "wrong-controller-name", "ambiguous", "detached", "no-owner", "blocked", "stale",
          "request-rejected", "valid"]

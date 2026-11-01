@@ -72,7 +72,10 @@ static int __init oneplus8_recovery_request_init(void)
 	/* Serialize initial controller acquisition against PCI driver removal.
 	 * The subsequent short MHI lease joins operational recovery teardown.
 	 */
-	device_lock(&pci->dev);
+	if (!device_trylock(&pci->dev)) {
+		result = -EBUSY;
+		goto put_pci;
+	}
 	if (pci->vendor != 0x17cb || pci->device != 0x0306 ||
 	    !pci->dev.driver || strcmp(pci->dev.driver->name, "mhi-pci-generic")) {
 		result = -ENODEV;
@@ -113,6 +116,7 @@ put_child:
 		put_device(&search.found->dev);
 unlock_pci:
 	device_unlock(&pci->dev);
+put_pci:
 	pci_dev_put(pci);
 	return result;
 }
