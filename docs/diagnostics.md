@@ -66,3 +66,36 @@ does not silently enable it.
 The opt-in [SDX55 retained-link sleep candidate](modem-suspend-candidate.md)
 documents the wake implementation, source tests, hardware evidence and remaining
 power/audio qualification. It does not enable automatic suspend.
+
+## Capturing a modem recovery over USB
+
+`sdx55-handoff-trace --kernel-log --expected-boot BOOT_ID --seconds 120`
+adds a private, forward-only `/dev/kmsg` reader and an isolated function trace.
+It retains fault categories and stack symbols/offsets, not raw kernel messages,
+task names, pointers or transferred data. `--recovery-functions` additionally
+requires the operational recovery callbacks to be traceable and captures their
+entry and caller names. It does not request a recovery, reset the modem or change
+radio settings. These options require the exact expected boot ID; a restarted
+phone cannot be adopted as the original capture.
+
+The recorder uses an exclusively created trace instance. It leaves global tracing
+settings alone and requires `devkmsg_read` to be traceable. `ready` reports that
+the readers are configured; the later `capture_verified` event proves the
+recorder observed its own kernel-log read through the function tracer. A caller
+must match their PIDs and boot identity before admitting a separate experiment.
+Function records prove entry, not a completed reset or a valid DMA fence.
+
+Stream the JSON records to a private file on the USB host and flush them to disk
+as they arrive. Keep the actual capture process supervised and check it is still
+running; a stale ready file does not prove a live reader. When using a recovery
+ADB daemon, stage the hash-verified Python sources in a private temporary
+directory and invoke the pinned Python executable explicitly. Do not assume
+`adb exec-out` forwards stdin or that its exit status proves remote success.
+
+Successful cleanup produces `observation_complete` followed by
+`instance_removed`. A premature disconnect, lost trace records, unexpected boot,
+malformed output or missing cleanup event makes the capture incomplete. The
+observation is bounded to 1–1800 seconds, and a blocked USB output fails instead
+of extending that limit indefinitely. Close the trace iterator before changing
+its tracer; tracefs otherwise returns `EBUSY`. No kernel rebuild is needed when
+the required function tracing support is already present.
