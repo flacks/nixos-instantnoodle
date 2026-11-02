@@ -127,3 +127,17 @@ The opt-in coordinator and generation service graph are now integrated, with
 startup observed on Chimera. Same-boot operational recovery and full hardware
 acceptance remain unqualified. A coordinator reopened in `waiting` or `ready`
 uses its durable journal and existing owners; it does not replay startup.
+
+Generation-specific ModemManager units use `Type=exec` without `BusName`.
+systemd reserves a declared bus name for the lifetime of a loaded unit, so a
+stopped generation would otherwise prevent loading a never-started generation
+during cleanup. The coordinator waits for the fresh process to acquire the
+unique ModemManager bus owner, verifies its PID against both current main and
+exec PIDs, and rechecks the name and invocation before the startup receipt.
+Missing bus ownership remains pending under the existing deadline. This does
+not weaken service-stop job, cgroup or retired-generation proofs. The normal
+non-operational service retains its existing D-Bus activation behavior.
+
+The `operational-unit-loading` flake check loads two rendered generation units
+using the real systemd verifier on x86. Executable paths are replaced for that
+load-only check; ARM commands are neither built nor executed by it.

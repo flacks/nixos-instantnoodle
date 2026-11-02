@@ -67,9 +67,9 @@ let
       after =
         dependencies source.after
         ++ lib.optional runtime "embedded-sdx55-efs-service@%i.service"
-        ++ lib.optional manager "polkit.service";
+        ++ lib.optionals manager [ "polkit.service" "dbus.socket" ];
       before = dependencies source.before;
-      requires = stableDependencies source.requires;
+      requires = stableDependencies source.requires ++ lib.optional manager "dbus.socket";
       wants = stableDependencies source.wants ++ lib.optional manager "polkit.service";
       bindsTo = stableDependencies source.bindsTo;
       partOf = stableDependencies source.partOf;
@@ -96,7 +96,7 @@ let
         "X-NotSocketActivated"
       ];
       serviceConfig =
-        source.serviceConfig
+        builtins.removeAttrs source.serviceConfig (lib.optional manager "BusName")
         // {
           ExecCondition = [
             "${supervisor}/bin/embedded-sdx55-boot --operational-service-gate %n"
@@ -111,8 +111,11 @@ let
           ExecStartPost = [ ];
         }
         // lib.optionalAttrs manager {
-          Type = "dbus";
-          BusName = "org.freedesktop.ModemManager1";
+          # systemd reserves BusName while a unit is loaded, even when stopped.
+          # Old and never-started generations must coexist during drain. The
+          # coordinator binds bus ownership to this invocation before its
+          # startup receipt, retaining the old Type=dbus readiness boundary.
+          Type = "exec";
           User = "root";
           NoNewPrivileges = true;
           ProtectSystem = true;

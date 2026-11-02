@@ -116,6 +116,34 @@ def _observe(unit):
     return after, job
 
 
+def _manager_ready(current):
+    """Replace Type=dbus readiness without reserving one name per instance."""
+    def query(method, argument, signature):
+        try:
+            text = boot.read_command([
+                *BUS, "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", method, "s", argument])
+        except boot.BootFailure:
+            # A disappearing or not-yet-acquired name grants no receipt.
+            return None
+        values = _json_reply(text, signature)
+        boot.require(len(values) == 1 and (
+            type(values[0]) is str and bool(re.fullmatch(r":[0-9]+\.[0-9]+", values[0]))
+            if signature == "s" else provider._counter(values[0], (1 << 32) - 1)),
+            "Invalid ModemManager bus owner reply")
+        return values[0]
+
+    owner = query("GetNameOwner", "org.freedesktop.ModemManager1", "s")
+    if owner is None:
+        return False
+    pid = query("GetConnectionUnixProcessID", owner, "u")
+    if pid is None:
+        return False
+    boot.require(pid == current.main_pid == current.exec_pid > 0,
+                 "ModemManager bus and service process differ")
+    return query("GetNameOwner", "org.freedesktop.ModemManager1", "s") == owner
+
+
 @dataclass(frozen=True)
 class ServiceTicket:
     version: int
@@ -371,6 +399,8 @@ def finish(ticket, journal):
         provider._usable(current)
         if current.substate == "exited":
             boot.require(_empty(current), "Finite service still owns child processes")
+        if _unit(ticket.unit)[0] == "ModemManager.service" and not _manager_ready(current):
+            return _pending(ticket)
     _final_observation(ticket, journal, state, current)
     receipt = ServiceReceipt(ticket.unit, ticket.action, ticket.attempt.generation,
                               current.invocation, current.exec_pid, current.started_us,

@@ -27,6 +27,8 @@ class ServiceTests(unittest.TestCase):
         self.call_hook = None
         self.stack = None
         self.mm_present = False
+        self.mm_owner = None
+        self.mm_pid = None
         self.status_path.write_bytes(raw(self.ready))
         self.journal = services.ServiceJournal(self.state / "operational.json", owner_uid=os.getuid())
         for module, name, value in (
@@ -49,6 +51,13 @@ class ServiceTests(unittest.TestCase):
             return "\n".join(key + "=" + value for key, value in self.service.items())
         if argv[-3:] == ["NameHasOwner", "s", "org.freedesktop.ModemManager1"]:
             return json.dumps({"type": "b", "data": [self.mm_present]})
+        if argv[-3:] == ["GetNameOwner", "s", "org.freedesktop.ModemManager1"]:
+            if self.mm_owner is None:
+                raise boot.BootFailure("The bus name has no owner")
+            return json.dumps({"type": "s", "data": [self.mm_owner]})
+        if argv[-3:] == ["GetConnectionUnixProcessID", "s", self.mm_owner]:
+            pid = int(self.service["ExecMainPID"]) if self.mm_pid is None else self.mm_pid
+            return json.dumps({"type": "u", "data": [pid]})
         self.assertEqual(argv[-2:], ["org.freedesktop.systemd1.Unit", "Job"])
         return json.dumps({"type": "(uo)", "data": self.job})
 
@@ -161,6 +170,83 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(receipt.invocation, "a" * 32)
         self.assertEqual(receipt.generation, 1)
         self.assertEqual(self.journal.read()["phase"], "service-applied")
+
+    def test_manager_waits_for_its_bus_owner_before_publishing_start_receipt(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        self.assertIsNone(services.finish(ticket, self.journal))
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+        self.mm_owner = ":1.82"
+        receipt = services.finish(ticket, self.journal)
+        self.assertEqual(receipt.pid, int(self.service["ExecMainPID"]))
+        self.assertEqual(self.journal.read()["phase"], "service-applied")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
+
+    def test_manager_does_not_adopt_another_process_bus_name(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        self.mm_owner, self.mm_pid = ":1.82", 43
+        with self.assertRaisesRegex(boot.BootFailure, "process differ"):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_manager_rejects_malformed_owner_and_pid_replies(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        for owner, pid in (("", 42), ("org.freedesktop.ModemManager1", 42),
+                           (":1.82", True), (":1.82", "42"), (":1.82", 0),
+                           (":1.82", 1 << 32)):
+            self.mm_owner, self.mm_pid = owner, pid
+            with self.subTest(owner=owner, pid=pid), self.assertRaises(boot.BootFailure):
+                services.finish(ticket, self.journal)
+            self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_manager_name_replacement_cannot_publish_receipt(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        self.mm_owner = ":1.82"
+        read_command = self.read_command
+
+        def replacing_owner(argv):
+            text = read_command(argv)
+            if "GetConnectionUnixProcessID" in argv:
+                self.mm_owner = ":1.83"
+            return text
+
+        with patch.object(boot, "read_command", replacing_owner):
+            self.assertIsNone(services.finish(ticket, self.journal))
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_manager_process_replacement_during_bus_read_cannot_publish_receipt(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        self.mm_owner = ":1.82"
+        read_command = self.read_command
+
+        def replacing_process(argv):
+            text = read_command(argv)
+            if "GetConnectionUnixProcessID" in argv:
+                self.service["InvocationID"] = "b" * 32
+            return text
+
+        with patch.object(boot, "read_command", replacing_process), self.assertRaises(boot.BootFailure):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+
+    def test_manager_without_bus_owner_expires_without_replaying_start(self):
+        self.unit = services.unit("ModemManager.service", 1, "1" * 32)
+        ticket = self.dispatched()
+        self.started()
+        self.now_us = ticket.deadline_us + 1
+        with self.assertRaisesRegex(boot.BootFailure, "deadline"):
+            services.finish(ticket, self.journal)
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
 
     def test_old_or_too_early_invocation_cannot_be_rebound(self):
         self.service["InvocationID"] = "a" * 32

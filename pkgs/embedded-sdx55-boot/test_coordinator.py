@@ -111,6 +111,18 @@ class LifecycleTests(unittest.TestCase):
             present = any(services._unit(name)[0] == "ModemManager.service"
                           and state["MainPID"] != "0" for name, state in self.registry.items())
             return json.dumps({"type": "b", "data": [present]})
+        if argv[-3] in ("GetNameOwner", "GetConnectionUnixProcessID"):
+            owners = [state for name, state in self.registry.items()
+                      if services._unit(name)[0] == "ModemManager.service"
+                      and state["MainPID"] != "0"]
+            self.assertEqual(len(owners), 1)
+            pid = int(owners[0]["MainPID"])
+            owner = f":1.{pid}"
+            if argv[-3] == "GetNameOwner":
+                self.assertEqual(argv[-2:], ["s", "org.freedesktop.ModemManager1"])
+                return json.dumps({"type": "s", "data": [owner]})
+            self.assertEqual(argv[-2:], ["s", owner])
+            return json.dumps({"type": "u", "data": [pid]})
         self.assertEqual(argv[-2:], ["org.freedesktop.systemd1.Unit", "Job"])
         label = argv[-3].rsplit("/", 1)[1]
         names = [name for name in self.registry if "".join(
