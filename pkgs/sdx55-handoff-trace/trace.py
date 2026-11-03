@@ -45,6 +45,9 @@ def capture_functions(available, *, recovery):
         controller_boundaries = {
             "qcom_pcie_link_up", "qcom_pcie_retained_gate_config",
             "qcom_pcie_retained_cycle", "__qcom_pcie_retained_diagnostic",
+            "instantnoodle_sdx55_reset_get", "instantnoodle_sdx55_reset_apply",
+            "instantnoodle_sdx55_reset_put", "instantnoodle_sdx55_reset_sequence",
+            "instantnoodle_sdx55_warm_reset",
         }
         chosen.update(name for name in names
                       if name.split(".", 1)[0] in controller_boundaries)
@@ -65,9 +68,12 @@ def parse_function_event(line, functions):
     pid, timestamp, function, caller = match.groups()
     # msleep supplies a boundary after the owner's inline reset write. Its
     # unrelated callers are never retained.
-    if function == "msleep" and not caller.startswith((
-            "mhi_pci_recovery_", "qcom_pcie_recovery_")):
-        return None
+    if function == "msleep":
+        pmic_caller = caller.split(".", 1)[0] in {
+            "instantnoodle_sdx55_reset_sequence", "instantnoodle_sdx55_reset_apply"}
+        if not pmic_caller and not caller.startswith((
+                "mhi_pci_recovery_", "qcom_pcie_recovery_")):
+            return None
     return {"event": "recovery_function", "kernel_monotonic": float(timestamp),
             "pid": int(pid), "function": function, "caller": caller}
 

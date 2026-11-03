@@ -28,6 +28,28 @@ gpiochip1: unrelated:
 
 
 class TraceTest(unittest.TestCase):
+    def test_pmic_boundaries_are_optional_and_exact(self):
+        boundaries = {"instantnoodle_sdx55_reset_get", "instantnoodle_sdx55_reset_apply",
+                      "instantnoodle_sdx55_reset_put", "instantnoodle_sdx55_reset_sequence.constprop.0",
+                      "instantnoodle_sdx55_warm_reset", "mhi_pci_recovery_offline_effect"}
+        available = "\n".join(trace.RECOVERY_FUNCTIONS | boundaries | {
+            "devkmsg_read", "instantnoodle_sdx55_poll", "instantnoodle_sdx55_reset_apply_extra"})
+        chosen = set(trace.capture_functions(available, recovery=True))
+        self.assertTrue(boundaries <= chosen)
+        self.assertNotIn("instantnoodle_sdx55_poll", chosen)
+        self.assertNotIn("instantnoodle_sdx55_reset_apply_extra", chosen)
+        self.assertEqual(trace.capture_functions(available, recovery=False), ("devkmsg_read",))
+        legacy = "\n".join(trace.RECOVERY_FUNCTIONS | {"devkmsg_read"})
+        self.assertTrue(trace.RECOVERY_FUNCTIONS <= set(trace.capture_functions(legacy, recovery=True)))
+
+    def test_pmic_delay_keeps_only_the_reset_caller(self):
+        prefix = "private-task-91 [002] ..... 41.101: msleep <-"
+        for caller in ("instantnoodle_sdx55_reset_sequence", "instantnoodle_sdx55_reset_apply.constprop.0"):
+            item = trace.parse_function_event(prefix + caller, {"msleep"})
+            self.assertEqual(item, {"event": "recovery_function", "kernel_monotonic": 41.101,
+                                   "pid": 91, "function": "msleep", "caller": caller})
+        self.assertIsNone(trace.parse_function_event(prefix + "instantnoodle_sdx55_poll", {"msleep"}))
+
     def test_boot_change_refuses_capture_instead_of_adopting_the_new_boot(self):
         if not hasattr(trace, "validate_boot"):
             self.fail("The capture has no expected-boot admission gate")

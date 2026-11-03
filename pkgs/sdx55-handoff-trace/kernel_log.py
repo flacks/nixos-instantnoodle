@@ -33,6 +33,15 @@ def parse_record(raw):
         return None
     message = body.split(b"\n", 1)[0].decode("ascii", errors="replace")
     metadata = {"sequence": sequence, "kernel_monotonic_us": timestamp}
+    pmic = re.fullmatch(
+        r"instantnoodle-sdx55-lifecycle sdx55-lifecycle: retained PMIC reset "
+        r"source=([0-9]{1,20}) target=([0-9]{1,20}) result=(-?[0-9]{1,10})", message)
+    if pmic:
+        source, target, result = map(int, pmic.groups())
+        if max(source, target) >= 2**64 or not -(2**31) <= result < 2**31:
+            return None
+        return {"event": "pmic-reset", **metadata, "source_generation": source,
+                "target_generation": target, "result": result}
     liveness = re.fullmatch(
         r"mhi-pci-generic 0002:01:00\.0: PCI liveness check: "
         r"generation=([0-9]{1,20}) config_read=([01]) config_result=(-?[0-9]{1,10}) "

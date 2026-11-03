@@ -8,6 +8,36 @@ import unittest
 
 
 class KernelLogTest(unittest.TestCase):
+    def test_pmic_reset_keeps_only_typed_generations_and_result(self):
+        log = self.implementation()
+        for source, target, result in ((1, 2, 0), (2, 3, -5), (2**64 - 2, 2**64 - 1, -2147483648)):
+            body = ("instantnoodle-sdx55-lifecycle sdx55-lifecycle: retained PMIC reset "
+                    f"source={source} target={target} result={result}")
+            with self.subTest(source=source, result=result):
+                self.assertEqual(log.parse_record(b"6,45,459359086,-;" + body.encode()), {
+                    "event": "pmic-reset", "sequence": 45,
+                    "kernel_monotonic_us": 459359086,
+                    "source_generation": source, "target_generation": target,
+                    "result": result,
+                })
+
+    def test_pmic_reset_rejects_foreign_extra_or_out_of_range_contents(self):
+        log = self.implementation()
+        body = ("instantnoodle-sdx55-lifecycle sdx55-lifecycle: retained PMIC reset "
+                "source=1 target=2 result=0")
+        for invalid in (
+            body + " private-data", body.replace("sdx55-lifecycle:", "foreign:"),
+            body.replace("instantnoodle-sdx55-lifecycle ", "foreign "),
+            body.replace("source=1", f"source={2**64}"),
+            body.replace("target=2", f"target={2**64}"),
+            body.replace("source=1", "source=-1"),
+            body.replace("result=0", "result=2147483648"),
+            body.replace("result=0", "result=-2147483649"),
+            body.replace("target=2", "target=not-a-number"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(log.parse_record(b"6,45,1,-;" + invalid.encode()))
+
     def implementation(self):
         path = Path(__file__).with_name("kernel_log.py")
         if not path.is_file():
