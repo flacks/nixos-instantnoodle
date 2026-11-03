@@ -15,11 +15,14 @@ def contents():
 
 before = contents()
 count = 0
-for name, script in scripts.items():
+for case in scripts:
+    name, script, operational = case['state'], case['script'], case['operational']
+    assert type(operational) is bool
     for action in ('boot', 'check', 'switch', 'test', 'dry-activate'):
         result = subprocess.run([shutil.which('bash'), '-eu', script, 'new-system', action],
                                 capture_output=True, text=True, timeout=5)
-        expected = action == 'boot' or name == 'ready'
+        expected = (action == 'boot' or (operational and name == 'ready')
+                    or (not operational and name in {'legacy', 'missing'}))
         assert (result.returncode == 0) == expected, (name, action, result.returncode)
         if not expected:
             assert 'matching boot mode' in result.stderr, (name, action)

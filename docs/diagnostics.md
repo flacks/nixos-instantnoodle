@@ -137,10 +137,14 @@ actual-source/native tests and configuration-equality checks. Sealed diagnostics
 that pass `expectedKernelDrv` continue to require that exact build identity.
 
 
-For the first legacy-to-operational transition, install with the normal `boot`
+For an ownership transition in either direction, install with the normal `boot`
 action and reboot through the reviewed deployment workflow. A pre-switch check
-refuses `switch`, `test` and live checks when the immutable operational/PMIC
-kernel parameters are missing or disabled. The pinned NixOS switch helper runs
-that check before bootloader installation or any service transition. It permits
-boot-only installation and ordinary switches on an already matching operational
-boot. The check only reads the two mode files; it changes no modem state.
+refuses `switch`, `test` and live checks when the running kernel's immutable mode
+does not match the selected ownership. Operational mode requires both operational
+and PMIC reset parameters enabled. Returning to legacy mode requires operational
+recovery disabled; if its parameter file is absent, the boot command line must
+also be free of an operational recovery request. The pinned NixOS switch helper
+runs this check before bootloader installation or any service transition. It
+permits boot-only installation and ordinary switches on a matching boot. It only
+reads mode files and, for older legacy kernels, the command line; it changes no
+modem state.

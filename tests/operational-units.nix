@@ -69,7 +69,9 @@ in
     assert declared.config.hardware.embeddedSdx55.operationalRecovery.enable;
     assert !optedOut.config.hardware.embeddedSdx55.operationalRecovery.enable;
     assert selected optedOut.config == [ ];
-    assert !(optedOut.config.system.preSwitchChecks ? oneplus8OperationalKernelMode);
+    assert pkgs.lib.assertMsg (
+      optedOut.config.system.preSwitchChecks ? oneplus8OperationalKernelMode
+    ) "Returning to legacy ownership must guard the immutable boot mode";
     assert rejects "Operational recovery requires exactly one bare PMIC reset boot option." conflicting;
     assert rejects "Operational recovery requires exactly one bare PMIC reset boot option." duplicate;
     assert pkgs.lib.assertMsg
@@ -85,6 +87,12 @@ in
     assert
       enabled.system.preSwitchChecks.oneplus8OperationalKernelMode
       == import ../system/mobile/oneplus8/operational-switch-check.nix { inherit (pkgs) lib; };
+    assert
+      optedOut.config.system.preSwitchChecks.oneplus8OperationalKernelMode
+      == import ../system/mobile/oneplus8/operational-switch-check.nix {
+        inherit (pkgs) lib;
+        operational = false;
+      };
     assert enabled.systemd.services.embedded-sdx55-operational.restartIfChanged == false;
     assert enabled.systemd.services.embedded-sdx55-operational.stopIfChanged == false;
     pkgs.writeText "operational-modem-boot-policy.json" (
