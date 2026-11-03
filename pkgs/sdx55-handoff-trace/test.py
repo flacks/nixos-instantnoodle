@@ -56,6 +56,21 @@ class TraceTest(unittest.TestCase):
             trace.capture_functions(available.replace("mhi_pci_recovery_before_effect", "absent"), recovery=True)
         self.assertEqual(trace.capture_functions("devkmsg_read", recovery=False), ("devkmsg_read",))
 
+    def test_controller_boundaries_share_the_function_trace_clock(self):
+        boundaries = {
+            "qcom_pcie_link_up", "qcom_pcie_retained_gate_config.constprop.0",
+            "qcom_pcie_retained_cycle", "__qcom_pcie_retained_diagnostic",
+            "mhi_pci_recovery_apply_effect",
+        }
+        available = "\n".join(trace.RECOVERY_FUNCTIONS | boundaries | {
+            "devkmsg_read", "qcom_pcie_unrelated", "qcom_pcie_link_up_extra",
+        })
+        chosen = set(trace.capture_functions(available, recovery=True))
+        self.assertTrue(boundaries <= chosen)
+        self.assertNotIn("qcom_pcie_unrelated", chosen)
+        self.assertNotIn("qcom_pcie_link_up_extra", chosen)
+        self.assertEqual(trace.capture_functions(available, recovery=False), ("devkmsg_read",))
+
     def test_function_event_retains_the_call_boundary_without_task_names(self):
         if not hasattr(trace, "parse_function_event"):
             self.fail("Recovery function entries are not observable")
@@ -231,6 +246,12 @@ class TraceTest(unittest.TestCase):
                 self.assertEqual((instance / "current_tracer").read_text(), "nop")
                 self.assertEqual((instance / "set_ftrace_filter").read_text(), "")
             if mode == "kernel":
+                self.assertEqual((instance / "trace_clock").read_text(), "mono")
+                clocks = [x for x in received if x["event"] == "clock_sources"]
+                self.assertEqual(clocks, [{
+                    "event": "clock_sources", "trace_clock": "mono",
+                    "kernel_log_clock": "local_clock", "synchronized": False,
+                }])
                 self.assertTrue(any(x.get("kind") == "panic" for x in received))
                 self.assertTrue(any(x["event"] == "capture_verified" for x in received))
                 self.assertTrue({"pci-liveness", "pcie-link", "pci-health-failure"}

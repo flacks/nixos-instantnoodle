@@ -40,6 +40,14 @@ def capture_functions(available, *, recovery):
     if recovery:
         chosen.update(name for name in names if name.startswith((
             "mhi_pci_recovery_", "qcom_pcie_recovery_")))
+        # Existing function entries add no PCI/MMIO reads. These boundaries
+        # share trace_clock=mono with the reset owner; kmsg uses another clock.
+        controller_boundaries = {
+            "qcom_pcie_link_up", "qcom_pcie_retained_gate_config",
+            "qcom_pcie_retained_cycle", "__qcom_pcie_retained_diagnostic",
+        }
+        chosen.update(name for name in names
+                      if name.split(".", 1)[0] in controller_boundaries)
         if "msleep" in names:
             chosen.add("msleep")
     return tuple(sorted(chosen))
@@ -163,6 +171,11 @@ def observe(instance, seconds, emit, stopped, ready, gpio_path, controller,
         if kernel_log:
             # This read produces an independently visible devkmsg_read entry.
             kernel_record()
+        if kernel_log:
+            # Preserve the raw timestamp fields for existing readers, but never
+            # imply cross-source ordering without an actual calibration.
+            emit({"event": "clock_sources", "trace_clock": "mono",
+                  "kernel_log_clock": "local_clock", "synchronized": False})
         ready()
         deadline = time.monotonic() + seconds
         pending = b""
