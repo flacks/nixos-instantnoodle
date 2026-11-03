@@ -140,6 +140,13 @@ let
 in
 {
   config = lib.mkIf enabled {
+    # An initial legacy -> operational migration requires immutable kernel
+    # options. Refuse live activation before switch-to-configuration can stop
+    # the old owners; boot-only installation remains available.
+    system.preSwitchChecks.oneplus8OperationalKernelMode = import ./operational-switch-check.nix {
+      inherit lib;
+    };
+
     # Expose the known board's NM intent control even when cold Off or a lost
     # modem means there is no current MM object. Generic Phosh stays unchanged.
     nixpkgs.overlays = [

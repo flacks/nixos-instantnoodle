@@ -104,3 +104,4 @@ in
 // import ./storage-tools.nix { inherit pkgs self; }
 // import ./operational-units.nix { inherit pkgs base self; }
 // import ./operational-kernel-policy.nix { inherit pkgs inputs; }
+// import ./operational-switch-check.nix { inherit pkgs; }

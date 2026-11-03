@@ -135,3 +135,12 @@ hash. Optional netfilter, tracing and USB settings remain part of the owner's
 configuration. Every resulting kernel still runs the existing fuzz-zero patch,
 actual-source/native tests and configuration-equality checks. Sealed diagnostics
 that pass `expectedKernelDrv` continue to require that exact build identity.
+
+
+For the first legacy-to-operational transition, install with the normal `boot`
+action and reboot through the reviewed deployment workflow. A pre-switch check
+refuses `switch`, `test` and live checks when the immutable operational/PMIC
+kernel parameters are missing or disabled. The pinned NixOS switch helper runs
+that check before bootloader installation or any service transition. It permits
+boot-only installation and ordinary switches on an already matching operational
+boot. The check only reads the two mode files; it changes no modem state.
