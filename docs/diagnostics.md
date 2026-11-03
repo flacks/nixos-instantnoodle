@@ -99,3 +99,39 @@ observation is bounded to 1–1800 seconds, and a blocked USB output fails inste
 of extending that limit indefinitely. Close the trace iterator before changing
 its tracer; tracefs otherwise returns `EBUSY`. No kernel rebuild is needed when
 the required function tracing support is already present.
+
+
+## Reboot-free modem recovery in normal phone configurations
+
+Use `lib.mkPhone` for the full profile, or wrap an already configured native-voice
+phone with `lib.mkOnePlus8OperationalModem`. The constructor sets a default rather
+than forcing the owner's choice; an explicit disabled setting wins. Generic base
+and legacy diagnostic outputs do not opt in.
+
+`hardware.embeddedSdx55.operationalRecovery.enable` now selects exactly one
+`mhi_pci_generic.operational_recovery=1` and one bare
+`mhi_pci_generic.operational_pmic_reset` boot option. Do not add the old canary's
+manual backend argument. The module requires both kernel recovery capabilities
+and rejects contradictory or duplicate arguments before building an image.
+
+The same generation owner supervises cold startup and bounded modem-only
+recovery. NetworkManager's live and durable Cellular intent and selected APN
+remain authoritative. Old DMA, service and voice owners must retire before a
+new generation serves calls/data. An unrelated NixOS switch must keep the
+running owner and its generation services; the new boot policy takes effect on
+a later explicitly approved boot. There is no automatic phone-reboot fallback.
+
+The 2026-11-03 Chimera canary recovered from generation 1 to 3 without rebooting
+and passed an owner-confirmed two-way speech check. The first loader exit 75
+specifically means a correctly framed memory-debug HELLO, not a generic timeout:
+the loader closes without sending a dump command, and the coordinator may use
+its remaining bounded recovery round. Full rollout/repeat qualification and
+shutdown after an unsuccessful recovery remain separate acceptance work.
+
+
+Normal kernel composition checks the pinned Linux 7.1.9 source and required
+recovery features rather than matching a private phone's complete derivation
+hash. Optional netfilter, tracing and USB settings remain part of the owner's
+configuration. Every resulting kernel still runs the existing fuzz-zero patch,
+actual-source/native tests and configuration-equality checks. Sealed diagnostics
+that pass `expectedKernelDrv` continue to require that exact build identity.

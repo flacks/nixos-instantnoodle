@@ -7,6 +7,8 @@
 
 let
   enabled = config.hardware.embeddedSdx55.operationalRecovery.enable;
+  modeOption = "mhi_pci_generic.operational_recovery";
+  pmicOption = "mhi_pci_generic.operational_pmic_reset";
   supervisor = config.system.build.embeddedSdx55Boot;
   kernel = config.mobile.boot.stage-1.kernel.package;
   loader = lib.findFirst (
@@ -67,7 +69,10 @@ let
       after =
         dependencies source.after
         ++ lib.optional runtime "embedded-sdx55-efs-service@%i.service"
-        ++ lib.optionals manager [ "polkit.service" "dbus.socket" ];
+        ++ lib.optionals manager [
+          "polkit.service"
+          "dbus.socket"
+        ];
       before = dependencies source.before;
       requires = stableDependencies source.requires ++ lib.optional manager "dbus.socket";
       wants = stableDependencies source.wants ++ lib.optional manager "polkit.service";
@@ -159,8 +164,20 @@ in
         message = "Operational modem recovery requires the qualified kernel, inherited-fd loader and sole coordinator.";
       }
       {
-        assertion = lib.elem "mhi_pci_generic.operational_recovery=1" config.boot.kernelParams;
-        message = "Operational modem startup requires its immutable kernel-mode parameter.";
+        assertion =
+          lib.filter (p: p == modeOption || lib.hasPrefix "${modeOption}=" p) config.boot.kernelParams
+          == [ "${modeOption}=1" ];
+        message = "Operational modem startup requires exactly one enabled kernel-mode parameter.";
+      }
+      {
+        assertion = kernel.features.operationalPmicReset or false;
+        message = "Operational recovery requires the qualified retained PMIC reset kernel.";
+      }
+      {
+        assertion =
+          lib.filter (p: p == pmicOption || lib.hasPrefix "${pmicOption}=" p) config.boot.kernelParams
+          == [ pmicOption ];
+        message = "Operational recovery requires exactly one bare PMIC reset boot option.";
       }
       {
         assertion =
@@ -181,13 +198,17 @@ in
         assertion =
           (config.system.build.oneplus8VoiceRoute.features.generationBoundRuntimeOwner or false)
           && (config.system.build.oneplus8VoiceRoute.features.retiredRouteAdmission or false)
-          && (config.systemd.services."oneplus8-voice-route@".environment.ONEPLUS8_VOICE_RUNTIME_UNIT or "")
-          == "oneplus8-voice-runtime@%i.service";
+          &&
+            (config.systemd.services."oneplus8-voice-route@".environment.ONEPLUS8_VOICE_RUNTIME_UNIT or "")
+            == "oneplus8-voice-runtime@%i.service";
         message = "Operational call routes require the matching generation-bound voice-runtime instance.";
       }
     ];
 
-    boot.kernelParams = [ "mhi_pci_generic.operational_recovery=1" ];
+    boot.kernelParams = [
+      "${modeOption}=1"
+      pmicOption
+    ];
     # This mode deliberately defers all MHI children until stage 2. They cannot
     # autoload their drivers during the initrd as normal startup did, and the
     # stage-1 module tree is then gone. Register clients before the inert PCI

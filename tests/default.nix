@@ -102,4 +102,5 @@ in
 // import ./diagnostics.nix { inherit pkgs; }
 // import ./root-workers.nix { inherit pkgs self; }
 // import ./storage-tools.nix { inherit pkgs self; }
-// import ./operational-units.nix { inherit pkgs base; }
+// import ./operational-units.nix { inherit pkgs base self; }
+// import ./operational-kernel-policy.nix { inherit pkgs inputs; }

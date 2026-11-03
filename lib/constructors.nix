@@ -211,9 +211,6 @@ let
                   kernel = options.mobile.boot.stage-1.kernel.package.apply voiceKernel;
                   inherit lib;
                   inherit (pkgs) python3 buildPackages;
-                  # Refuse a different baseline until its DMA/lifetime contracts
-                  # have been qualified with this default-off development slice.
-                  expectedKernelDrv = "/nix/store/vcbb2c8kb40j7xn4b2cg3b6y751kfby3-linux-oneplus8-voice-7.1.9.drv";
                 };
           in
           {
@@ -227,10 +224,6 @@ let
                     kernel = retainedKernel;
                     inherit lib;
                     inherit (pkgs) python3 buildPackages;
-                    # The public profile includes the current compatibility
-                    # fixtures; hardware patch/config/compiler inputs match
-                    # the qualified retained-controller build.
-                    expectedKernelDrv = "/nix/store/kapjvmyx3v6gysnwlyycd6pl72zqcxza-linux-oneplus8-voice-7.1.9.drv";
                   }
               else
                 voiceKernel
@@ -264,6 +257,16 @@ let
     base:
     base.extendModules {
       modules = [ { mobile.oneplus8.voicePCM.routeExecutor.enable = true; } ];
+    };
+
+  mkOnePlus8OperationalModem =
+    base:
+    base.extendModules {
+      modules = [
+        ({ lib, ... }: {
+          hardware.embeddedSdx55.operationalRecovery.enable = lib.mkDefault true;
+        })
+      ];
     };
   mkOnePlus8CameraExposure =
     base:
@@ -330,6 +333,7 @@ in
     mkOnePlus8VoiceTrial
     mkOnePlus8NativeVoice
     mkOnePlus8CallRoutes
+    mkOnePlus8OperationalModem
     mkOnePlus8CameraExposure
     mkOnePlus8FingerprintRuntime
     mkOnePlus8FingerprintBackend
