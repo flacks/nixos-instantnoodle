@@ -17,6 +17,59 @@ class KernelLogTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_liveness_failure_keeps_typed_read_result_and_generation(self):
+        log = self.implementation()
+        for read, result, vendor, blocked, initializing in (
+            (1, 0, 0xffff, 0, 0), (1, 0, 0, 0, 0),
+            (1, 134, 0x17cb, 0, 0), (0, -108, 0, 1, 0),
+            (0, -108, 0, 0, 1),
+        ):
+            body = ("mhi-pci-generic 0002:01:00.0: PCI liveness check: "
+                    f"generation=3 config_read={read} config_result={result} "
+                    f"vendor={hex(vendor) if vendor else '0'} ee=1 pm=0x4 blocked={blocked} "
+                    f"initializing={initializing}")
+            with self.subTest(body=body):
+                self.assertEqual(log.parse_record(b"3,42,459359083,-;" + body.encode()), {
+                    "event": "pci-liveness", "sequence": 42,
+                    "kernel_monotonic_us": 459359083, "generation": 3,
+                    "config_read": bool(read), "config_result": result,
+                    "vendor": vendor, "ee": 1, "pm": 4,
+                    "blocked": bool(blocked), "initializing": bool(initializing),
+                })
+
+    def test_pcie_link_and_health_boundary_keep_only_fixed_metadata(self):
+        log = self.implementation()
+        for status in (0, 0x42, 0x2042):
+            body = ("qcom-pcie 1c10000.pcie: link check: PCIe capability=0x70 "
+                    f"LNKSTA={hex(status) if status else '0'}")
+            self.assertEqual(log.parse_record(b"7,43,459359084,-;" + body.encode()), {
+                "event": "pcie-link", "sequence": 43,
+                "kernel_monotonic_us": 459359084,
+                "capability": 0x70, "link_status": status,
+            })
+        self.assertEqual(log.parse_record(
+            b"3,44,459359085,-;mhi-pci-generic 0002:01:00.0: Device died"), {
+                "event": "pci-health-failure", "sequence": 44,
+                "kernel_monotonic_us": 459359085,
+            })
+
+    def test_liveness_and_link_reject_foreign_malformed_or_extra_payload(self):
+        log = self.implementation()
+        body = ("mhi-pci-generic 0002:01:00.0: PCI liveness check: generation=3 "
+                "config_read=1 config_result=0 vendor=0 ee=1 pm=0x4 blocked=0 initializing=0")
+        link = "qcom-pcie 1c10000.pcie: link check: PCIe capability=0x70 LNKSTA=0"
+        for invalid in (
+            body + " private-data", body.replace("0002:", "0001:"),
+            body.replace("generation=3", f"generation={2**64}"),
+            body.replace("config_read=1", "config_read=2"),
+            body.replace("vendor=0", "vendor=0x10000"),
+            link + " private-data", link.replace("1c10000", "1c00000"),
+            link.replace("LNKSTA=0", "LNKSTA=0x10000"),
+            "mhi-pci-generic 0002:01:00.0: Device died private-data",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(log.parse_record(b"3,42,1,-;" + invalid.encode()))
+
     def test_fatal_categories_keep_no_free_form_payload(self):
         log = self.implementation()
         for body, kind in (

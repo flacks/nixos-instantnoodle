@@ -148,9 +148,18 @@ class TraceTest(unittest.TestCase):
                     data += f"private-task-{os.getpid()} [007] ..... 71370.769272: devkmsg_read <-vfs_read\n".encode()
                 if mode == "kernel":
                     kernel_writer.send(b"1,42,71370769272,-;Kernel panic - not syncing: private\n")
+                    kernel_writer.send(b"3,43,71370769273,-;mhi-pci-generic 0002:01:00.0: "
+                                       b"PCI liveness check: generation=3 config_read=1 config_result=134 "
+                                       b"vendor=0xffff ee=1 pm=0x4 blocked=0 initializing=0\n")
+                    kernel_writer.send(b"7,44,71370769274,-;qcom-pcie 1c10000.pcie: "
+                                       b"link check: PCIe capability=0x70 LNKSTA=0x42\n")
+                    kernel_writer.send(b"3,45,71370769275,-;mhi-pci-generic 0002:01:00.0: Device died\n")
                 os.write(writer, data)
 
             def stopped():
+                if mode == "kernel":
+                    return {"kernel-fault", "pci-liveness", "pcie-link", "pci-health-failure",
+                            "capture_verified"} <= {x["event"] for x in received}
                 return mode == "cancelled" or any(
                     x["event"] == "mhi_pm_st_transition" for x in received
                 )
@@ -224,6 +233,9 @@ class TraceTest(unittest.TestCase):
             if mode == "kernel":
                 self.assertTrue(any(x.get("kind") == "panic" for x in received))
                 self.assertTrue(any(x["event"] == "capture_verified" for x in received))
+                self.assertTrue({"pci-liveness", "pcie-link", "pci-health-failure"}
+                                <= {x["event"] for x in received})
+                self.assertNotIn("private", str(received))
                 for fd in kernel_fds:
                     with self.assertRaises(OSError):
                         os.fstat(fd)
