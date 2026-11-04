@@ -91,6 +91,9 @@ class CoordinatorJournal(services.ServiceJournal):
         services.ServiceJournal._validate(value)
         if "flow" in value["details"]:
             Flow.from_record(value["details"]["flow"])
+        boot.require("kernel_retry_waiting" not in value["details"]
+                     or value["details"]["kernel_retry_waiting"] is True,
+                     "Invalid kernel retry intent wait")
         interrupted = value["details"].get("interrupted", [])
         boot.require(type(interrupted) is list and len(interrupted) <= 2,
                      "Invalid interrupted service ownership")
@@ -113,6 +116,7 @@ class CoordinatorJournal(services.ServiceJournal):
         boot.require((target.boot_id, target.kernel, target.controller) == (
             ticket.boot_id, ticket.kernel, ticket.controller), "Coordinator action owner changed")
         details = dict(current["details"], flow=asdict(target))
+        details.pop("kernel_retry_waiting", None)
         if current["phase"] == "service-dispatch":
             service = services.ServiceTicket.from_record(details["service_action"])
             boot.require(ticket.action is Action.RECOVER
@@ -231,14 +235,55 @@ class Machine:
             # reconciled. Its own action ticket kept the prior absolute limit.
             self.save(self.changed(flow, "transfer") if ticket.action is Action.START else flow)
         elif result is recovery.Resolution.NOT_APPLIED and flow.attempts < 3:
-            if ticket.action is Action.START:
-                self.save(self.changed(flow, "start", attempts=flow.attempts + 1))
-            else:
-                self.recover(recovery._status())
+            self._retry_not_applied()
         elif result is recovery.Resolution.REJECTED and recovery._status().requested:
             self.recover(recovery._status())
         else:
             self.unavailable("Kernel ownership is unavailable; no reset replay or reboot")
+
+    def _retry_not_applied(self):
+        state = self.journal.read()
+        boot.require(state["phase"] == "kernel-not-applied",
+                     "No joined unapplied kernel action to retry")
+        ticket = recovery.ActionTicket.from_record(state["ticket"])
+        boot.require(recovery._identity() == (ticket.boot_id, ticket.kernel, ticket.controller)
+                     and recovery.classify(ticket, recovery._status(), joined=True)
+                         is recovery.Resolution.NOT_APPLIED,
+                     "Unapplied kernel action evidence changed")
+        flow = self.flow()
+        boot.require(flow.attempts < 3, "Kernel pre-effect refusal budget exhausted")
+
+        def wait_for_intent():
+            current = self.journal.read()
+            boot.require(current["phase"] == "kernel-not-applied"
+                         and current["ticket"] == ticket.record(),
+                         "Kernel retry owner changed while waiting for intent")
+            if "kernel_retry_waiting" not in current["details"]:
+                self.journal._write(dict(current, details=dict(
+                    current["details"], kernel_retry_waiting=True)))
+            self.notice = "Kernel action was not applied; waiting for Cellular intent"
+
+        try:
+            recovery._intent()
+            if state["details"].get("kernel_retry_waiting") is True:
+                # The previous ticket is complete and joined. A recorded intent
+                # pause may renew the next action's deadline, never its count.
+                flow = self.changed(flow, flow.phase,
+                    seconds=600 if ticket.action is Action.RECOVER else 180)
+                self.journal._write(dict(state, details=dict(
+                    state["details"], flow=asdict(flow))))
+            if ticket.action is Action.RECOVER:
+                self.recover(recovery._status())
+            else:
+                target = self.changed(flow, "transfer", attempts=flow.attempts + 1)
+                retry = recovery.prepare_action(Action.START, flow.generation,
+                                                 timeout=_budget(target, 120))
+                retry = replace(retry, deadline_ns=min(retry.deadline_ns, target.deadline_ns))
+                self.launch(retry, target)
+        except (recovery.IntentOff, recovery.IntentUnavailable):
+            # Keep the durable joined/no-effect result. Generic unavailable
+            # handling would discard its retry phase and strand re-enablement.
+            wait_for_intent()
 
     def _service_result(self):
         state = self.journal.read()
@@ -300,6 +345,9 @@ class Machine:
         state = self.journal.read()
         if state["phase"] == "kernel-dispatch":
             self._kernel_result()
+            return
+        if state["phase"] == "kernel-not-applied":
+            self._retry_not_applied()
             return
         try:
             enabled = boot.desired_enabled()

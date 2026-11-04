@@ -352,6 +352,197 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.machine.flow().index, old.index + 1)
         self.assertGreater(self.machine.flow().deadline_ns, self.now_us * 1000)
 
+    def known_no_effect_worker(self, ticket, journal, lock_fd):
+        # Exercise the real durable admission/dispatch and file write. The
+        # fixture kernel leaves status unchanged: finish must prove NOT_APPLIED.
+        journal.arm(ticket)
+        recovery.execute_child(lock_fd, ticket.action, ticket.expected_generation,
+                               ticket.nonce, journal)
+        self.actions.append((ticket.action.value + "-not-applied", ticket.expected_generation))
+
+        class Joined:
+            joined = True
+
+            def cancel_expired(self):
+                return False
+
+        return Joined()
+
+    def main_step(self):
+        self.settle()
+        try:
+            self.last_error = None
+            self.machine.advance()
+        except (boot.BootFailure, OSError, ValueError) as error:
+            self.last_error = str(error)
+            # Same policy as coordinator.main, with no change to the exception
+            # or transition implementation under test.
+            self.machine.unavailable("Modem transition unavailable; ownership retained")
+
+    def check_reenabled(self, intent, *, long_pause=False, reopen=False):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        original_owners = self.journal.read()["details"]["owners"]
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.main_step()
+        self.assertEqual(self.journal.read()["phase"], "kernel-dispatch")
+        self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1)])
+
+        self.machine.worker_factory = self.kernel_worker
+        self.enabled = intent
+        self.main_step()  # Reconcile the joined, definitively unapplied ticket.
+        if intent is not True:
+            self.assertEqual(len(self.actions), 2)  # No new effect while Off/unknown.
+            self.assertEqual(self.journal.read()["details"]["owners"], original_owners)
+            self.assertEqual(kernel_control.parse_status(self.status_path.read_bytes()).generation, 1)
+
+        if long_pause:
+            self.now_us = self.machine.flow().deadline_ns // 1000 + 700_000_000
+        if reopen:
+            self.journal = coordinator.CoordinatorJournal(self.journal.path, owner_uid=os.getuid())
+            self.machine = self.new_machine()
+        self.enabled = True
+        self.machine.worker_factory = self.kernel_worker
+        for _ in range(100):
+            self.main_step()
+            if self.machine.flow().phase == "ready" or self.last_error == "Invalid recovery target generation":
+                break
+        self.assertEqual(self.machine.flow().phase, "ready",
+                         "An intentional Off or transient unknown intent stranded recovery")
+        self.assertEqual(self.machine.flow().generation, 2)
+        self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1),
+                                        ("recover", 1), ("start", 2)])
+
+    def test_intent_off_then_on_after_proven_no_effect(self):
+        self.check_reenabled(False)
+
+    def test_unknown_intent_then_on_after_proven_no_effect(self):
+        self.check_reenabled(None)
+
+    def test_always_enabled_known_no_effect_retry_is_a_working_control(self):
+        self.check_reenabled(True)
+
+
+    def test_long_off_retains_retry_budget_and_resumes_with_fresh_deadline(self):
+        self.check_reenabled(False, long_pause=True)
+
+    def test_off_wait_survives_coordinator_reentry(self):
+        self.check_reenabled(False, long_pause=True, reopen=True)
+
+    def test_unknown_wait_survives_coordinator_reentry(self):
+        self.check_reenabled(None, reopen=True)
+
+    def test_last_moment_intent_change_does_not_discard_known_no_effect(self):
+        for intent in (False, None):
+            with self.subTest(intent=intent):
+                self.run_to(lambda: self.machine.flow().phase == "ready")
+                fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                             blocked=True, transport_ready=False)
+                self.status_path.write_bytes(raw(fault))
+                self.machine.worker_factory = self.known_no_effect_worker
+                self.main_step()
+                before = len(self.actions)
+                self.machine.worker_factory = self.kernel_worker
+                original = recovery.prepare_action
+                def changed(*args, **kwargs):
+                    self.enabled = intent
+                    return original(*args, **kwargs)
+                with patch.object(recovery, "prepare_action", side_effect=changed):
+                    self.main_step()
+                self.assertEqual(len(self.actions), before)
+                self.assertEqual(self.journal.read()["phase"], "kernel-not-applied")
+                self.enabled = True
+                self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_unjoined_worker_cannot_gain_retry_permission_from_intent_changes(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.main_step()
+        worker = self.machine.worker
+        worker.joined = False
+        before = list(self.actions)
+        for intent in (False, True, None, True):
+            self.enabled = intent
+            self.main_step()
+            self.assertIs(self.machine.worker, worker)
+            self.assertEqual(self.journal.read()["phase"], "kernel-dispatch")
+            self.assertEqual(self.actions, before)
+        worker.joined = True
+        self.machine.worker_factory = self.kernel_worker
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_ambiguous_effect_cannot_be_normalized_into_a_retry(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.main_step()
+        unknown = dict(fault, phase="unavailable", generation=2, source_generation=1,
+                       result=-5, effect_consumed=True, reset_attempted=True)
+        self.status_path.write_bytes(raw(unknown))
+        before = list(self.actions)
+        for intent in (False, True, None, True):
+            self.enabled = intent
+            self.main_step()
+            self.assertEqual(self.actions, before)
+        self.assertEqual(self.journal.read()["phase"], "kernel-unavailable")
+
+    def test_intent_pauses_do_not_refill_the_pre_effect_retry_count(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.worker_factory = self.known_no_effect_worker
+        for index in range(30):
+            self.enabled = index % 3 != 1
+            self.main_step()
+        retries = [x for x in self.actions if x[0] == "recover-not-applied"]
+        self.assertEqual(len(retries), 4)  # Initial admission plus three bounded retries.
+        self.assertEqual(self.machine.flow().attempts, 3)
+        self.assertEqual(kernel_control.parse_status(self.status_path.read_bytes()).generation, 1)
+
+    def check_unapplied_start_after_intent(self, intent):
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.main_step()
+        self.assertEqual(self.actions, [("start-not-applied", 1)])
+        self.machine.worker_factory = self.kernel_worker
+        self.enabled = intent
+        self.main_step()
+        self.assertEqual(self.journal.read()["phase"], "kernel-not-applied")
+        self.assertEqual(self.actions, [("start-not-applied", 1)])
+        self.now_us = self.machine.flow().deadline_ns // 1000 + 700_000_000
+        self.enabled = True
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start-not-applied", 1), ("start", 1)])
+
+    def test_unapplied_start_can_wait_for_long_intent_off(self):
+        self.check_unapplied_start_after_intent(False)
+
+    def test_unapplied_start_can_wait_for_unknown_intent(self):
+        self.check_unapplied_start_after_intent(None)
+
+    def test_unreadable_intent_after_unapplied_recovery_keeps_its_ticket(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.main_step()
+        before = list(self.actions)
+        self.machine.worker_factory = self.kernel_worker
+        with patch.object(boot, "desired_enabled", side_effect=OSError("Settings unavailable")):
+            self.main_step()
+        self.assertEqual(self.journal.read()["phase"], "kernel-not-applied")
+        self.assertEqual(self.actions, before)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+
 
 if __name__ == "__main__":
     unittest.main()

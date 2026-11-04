@@ -30,6 +30,10 @@ class IntentOff(boot.BootFailure):
     pass
 
 
+class IntentUnavailable(boot.BootFailure):
+    pass
+
+
 class Resolution(Enum):
     WAIT = "wait"
     NOT_APPLIED = "not-applied"
@@ -39,8 +43,12 @@ class Resolution(Enum):
 
 
 def _intent():
-    value = boot.desired_enabled()
-    boot.require(type(value) is bool, "Unknown Cellular intent")
+    try:
+        value = boot.desired_enabled()
+    except (boot.BootFailure, OSError, ValueError) as error:
+        raise IntentUnavailable("Unknown Cellular intent") from error
+    if type(value) is not bool:
+        raise IntentUnavailable("Unknown Cellular intent")
     if not value:
         raise IntentOff("Cellular is off; kernel action cancelled")
 
