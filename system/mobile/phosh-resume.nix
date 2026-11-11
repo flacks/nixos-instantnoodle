@@ -28,6 +28,7 @@ let
       patch --fuzz=0 -p1 < ${playbackTests}/gvc.patch
       patch --fuzz=0 -p1 < ${playbackTests}/session.patch
       patch --fuzz=0 -p1 < ${playbackTests}/suspend.patch
+      patch --fuzz=0 -p1 < ${playbackTests}/capture.patch
     '';
     # Run the focused callback checks even when upstream's suite is disabled.
     postBuild = (old.postBuild or "") + ''
@@ -36,6 +37,7 @@ let
       ${pkgs.python3}/bin/python3 ${./tests/phosh-lockscreen-idle-test.py} \
         --source ../src/screen-saver-manager.c --brightness-source ../src/brightness-manager.c
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-gvc.py ..
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-capture.py ..
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-session.py ..
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-suspend.py ..
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-init.py ..
