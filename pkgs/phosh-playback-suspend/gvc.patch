@@ -1,0 +1,364 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] gvc: expose authoritative current-server playback state
+
+--- a/subprojects/gvc/gvc-mixer-stream.c
++++ b/subprojects/gvc/gvc-mixer-stream.c
+@@ -50,6 +50,7 @@
+         char          *form_factor;
+         char          *sysfs_path;
+         gboolean       is_muted;
++        gboolean       is_corked;
+         gboolean       can_decibel;
+         gboolean       is_event_stream;
+         gboolean       is_virtual;
+@@ -77,6 +78,7 @@
+         PROP_VOLUME,
+         PROP_DECIBEL,
+         PROP_IS_MUTED,
++        PROP_IS_CORKED,
+         PROP_CAN_DECIBEL,
+         PROP_IS_EVENT_STREAM,
+         PROP_IS_VIRTUAL,
+@@ -309,6 +311,25 @@
+ }
+ 
+ gboolean
++gvc_mixer_stream_get_is_corked (GvcMixerStream *stream)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_STREAM (stream), TRUE);
++        return stream->priv->is_corked;
++}
++
++gboolean
++gvc_mixer_stream_set_is_corked (GvcMixerStream *stream, gboolean is_corked)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_STREAM (stream), FALSE);
++        is_corked = !!is_corked;
++        if (stream->priv->is_corked == is_corked)
++                return FALSE;
++        stream->priv->is_corked = is_corked;
++        g_object_notify_by_pspec (G_OBJECT (stream), obj_props[PROP_IS_CORKED]);
++        return TRUE;
++}
++
++gboolean
+ gvc_mixer_stream_is_event_stream (GvcMixerStream *stream)
+ {
+         g_return_val_if_fail (GVC_IS_MIXER_STREAM (stream), FALSE);
+@@ -781,6 +802,9 @@
+                 break;
+         case PROP_IS_VIRTUAL:
+                 g_value_set_boolean (value, self->priv->is_virtual);
++                break;
++        case PROP_IS_CORKED:
++                g_value_set_boolean (value, self->priv->is_corked);
+                 break;
+         case PROP_CAN_DECIBEL:
+                 g_value_set_boolean (value, self->priv->can_decibel);
+@@ -965,6 +989,11 @@
+                                                          "Whether stream is muted",
+                                                          FALSE,
+                                                          G_PARAM_READWRITE|G_PARAM_CONSTRUCT|G_PARAM_STATIC_STRINGS);
++        obj_props[PROP_IS_CORKED] = g_param_spec_boolean ("is-corked",
++                                                         "is corked",
++                                                         "Whether the server has paused this client stream",
++                                                         TRUE,
++                                                         G_PARAM_READABLE|G_PARAM_STATIC_STRINGS);
+         obj_props[PROP_CAN_DECIBEL] = g_param_spec_boolean ("can-decibel",
+                                                             "can decibel",
+                                                             "Whether stream volume can be converted to decibel units",
+@@ -1004,6 +1033,7 @@
+ gvc_mixer_stream_init (GvcMixerStream *stream)
+ {
+         stream->priv = gvc_mixer_stream_get_instance_private (stream);
++        stream->priv->is_corked = TRUE;
+ }
+ 
+ static void
+--- a/subprojects/gvc/gvc-mixer-stream.h
++++ b/subprojects/gvc/gvc-mixer-stream.h
+@@ -92,6 +92,8 @@
+ gboolean            gvc_mixer_stream_get_can_decibel (GvcMixerStream *stream);
+ gboolean            gvc_mixer_stream_change_is_muted (GvcMixerStream *stream,
+                                                       gboolean        is_muted);
++gboolean            gvc_mixer_stream_get_is_corked   (GvcMixerStream *stream);
++gboolean            gvc_mixer_stream_set_is_corked   (GvcMixerStream *stream, gboolean is_corked);
+ gboolean            gvc_mixer_stream_is_running      (GvcMixerStream *stream);
+ const char *        gvc_mixer_stream_get_name        (GvcMixerStream *stream);
+ const char *        gvc_mixer_stream_get_icon_name   (GvcMixerStream *stream);
+--- a/subprojects/gvc/gvc-mixer-control.c
++++ b/subprojects/gvc/gvc-mixer-control.c
+@@ -55,6 +55,8 @@
+ enum {
+         PROP_0,
+         PROP_NAME,
++        PROP_PLAYBACK_ACTIVE,
++        PROP_PLAYBACK_READY,
+         N_PROPS
+ };
+ static GParamSpec *obj_props[N_PROPS] = { NULL, };
+@@ -67,6 +69,10 @@
+         guint             server_protocol_version;
+         int               n_outstanding;
+         guint             reconnect_id;
++        gboolean          playback_active;
++        gboolean          playback_ready;
++        gboolean          playback_snapshot_ready;
++        gboolean          playback_subscribed;
+         char             *name;
+ 
+         gboolean          default_sink_is_set;
+@@ -141,6 +147,67 @@
+ static void     gvc_mixer_control_finalize   (GObject              *object);
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (GvcMixerControl, gvc_mixer_control, G_TYPE_OBJECT)
++
++static void
++sync_playback_active (GvcMixerControl *control)
++{
++        GHashTableIter iter;
++        gpointer value;
++        gboolean active = FALSE;
++
++        g_hash_table_iter_init (&iter, control->priv->sink_inputs);
++        while (g_hash_table_iter_next (&iter, NULL, &value)) {
++                GvcMixerStream *stream = value;
++                if (!gvc_mixer_stream_is_event_stream (stream) &&
++                    !gvc_mixer_stream_is_virtual (stream) &&
++                    !gvc_mixer_stream_get_is_corked (stream)) {
++                        active = TRUE;
++                        break;
++                }
++        }
++        if (control->priv->playback_active == active)
++                return;
++        control->priv->playback_active = active;
++        g_object_notify_by_pspec (G_OBJECT (control), obj_props[PROP_PLAYBACK_ACTIVE]);
++}
++
++gboolean
++gvc_mixer_control_get_playback_active (GvcMixerControl *control)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_CONTROL (control), FALSE);
++        return control->priv->playback_active;
++}
++
++static void
++set_playback_ready (GvcMixerControl *control, gboolean ready)
++{
++        control->priv->playback_snapshot_ready = ready;
++        ready = ready && control->priv->playback_subscribed;
++        if (control->priv->playback_ready == ready)
++                return;
++        control->priv->playback_ready = ready;
++        g_object_notify_by_pspec (G_OBJECT (control), obj_props[PROP_PLAYBACK_READY]);
++}
++
++gboolean
++gvc_mixer_control_get_playback_ready (GvcMixerControl *control)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_CONTROL (control), FALSE);
++        return control->priv->playback_ready;
++}
++
++static void
++_pa_context_playback_subscribed_cb (pa_context *context, int success, void *userdata)
++{
++        GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
++
++        if (context != control->priv->pa_context)
++                return;
++        control->priv->playback_subscribed = !!success;
++        set_playback_ready (control, control->priv->playback_snapshot_ready);
++        if (!success)
++                g_warning ("Playback event subscription failed; audio state remains unknown");
++}
+ 
+ pa_context *
+ gvc_mixer_control_get_pa_context (GvcMixerControl *control)
+@@ -1802,9 +1869,15 @@
+                                                    map);
+                 g_object_unref (map);
+                 is_new = TRUE;
+-        } else if (gvc_mixer_stream_is_running (stream)) {
+-                /* Ignore events if volume changes are outstanding */
+-                g_debug ("Ignoring event, volume changes are outstanding");
++        }
++
++        /* Server playback state is independent of outstanding volume writes. */
++        gvc_mixer_stream_set_is_corked (stream, info->corked);
++        set_is_event_stream_from_proplist (stream, info->proplist);
++        gvc_mixer_stream_set_is_virtual (stream, info->client == PA_INVALID_INDEX);
++        if (!is_new && gvc_mixer_stream_is_running (stream)) {
++                sync_playback_active (control);
++                g_debug ("Ignoring volume event, volume changes are outstanding");
+                 return;
+         }
+ 
+@@ -1816,11 +1889,9 @@
+         gvc_mixer_stream_set_description (stream, info->name);
+ 
+         set_application_id_from_proplist (stream, info->proplist);
+-        set_is_event_stream_from_proplist (stream, info->proplist);
+         set_icon_name_from_proplist (stream, info->proplist, "application-x-executable");
+         gvc_mixer_stream_set_volume (stream, (guint)max_volume);
+         gvc_mixer_stream_set_is_muted (stream, info->mute);
+-        gvc_mixer_stream_set_is_virtual (stream, info->client == PA_INVALID_INDEX);
+ 
+         if (is_new) {
+                 g_hash_table_insert (control->priv->sink_inputs,
+@@ -1833,6 +1904,7 @@
+                                0,
+                                gvc_mixer_stream_get_id (stream));
+         }
++        sync_playback_active (control);
+ }
+ 
+ static void
+@@ -2755,7 +2827,11 @@
+ {
+         GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
+ 
++        if (context != control->priv->pa_context)
++                return;
++
+         if (eol < 0) {
++                set_playback_ready (control, FALSE);
+                 if (pa_context_errno (context) == PA_ERR_NOENTITY) {
+                         return;
+                 }
+@@ -2770,6 +2846,21 @@
+         }
+ 
+         update_sink_input (control, i);
++}
++
++static void
++_pa_context_get_sink_input_list_cb (pa_context               *context,
++                                   const pa_sink_input_info *info,
++                                   int                       eol,
++                                   void                     *userdata)
++{
++        GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
++
++        if (context != control->priv->pa_context)
++                return;
++        _pa_context_get_sink_input_info_cb (context, info, eol, userdata);
++        if (eol > 0)
++                set_playback_ready (control, TRUE);
+ }
+ 
+ static void
+@@ -3097,8 +3188,9 @@
+         pa_operation *o;
+ 
+         if (index < 0) {
++                set_playback_ready (control, FALSE);
+                 o = pa_context_get_sink_input_info_list (control->priv->pa_context,
+-                                                         _pa_context_get_sink_input_info_cb,
++                                                         _pa_context_get_sink_input_list_cb,
+                                                          control);
+         } else {
+                 o = pa_context_get_sink_input_info (control->priv->pa_context,
+@@ -3108,6 +3200,7 @@
+         }
+ 
+         if (o == NULL) {
++                set_playback_ready (control, FALSE);
+                 g_warning ("pa_context_get_sink_input_info_list() failed");
+                 return;
+         }
+@@ -3301,6 +3394,7 @@
+                              GUINT_TO_POINTER (index));
+ 
+         remove_stream (control, stream);
++        sync_playback_active (control);
+ }
+ 
+ static void
+@@ -3329,6 +3423,9 @@
+                           void                        *userdata)
+ {
+         GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
++
++        if (context != control->priv->pa_context)
++                return;
+ 
+         switch (t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) {
+         case PA_SUBSCRIPTION_EVENT_SINK:
+@@ -3391,6 +3488,9 @@
+ gvc_mixer_control_ready (GvcMixerControl *control)
+ {
+         pa_operation *o;
++
++        control->priv->playback_subscribed = FALSE;
++        set_playback_ready (control, FALSE);
+ 
+         pa_context_set_subscribe_callback (control->priv->pa_context,
+                                            _pa_context_subscribe_cb,
+@@ -3404,8 +3504,8 @@
+                                    PA_SUBSCRIPTION_MASK_CLIENT|
+                                    PA_SUBSCRIPTION_MASK_SERVER|
+                                    PA_SUBSCRIPTION_MASK_CARD),
+-                                  NULL,
+-                                  NULL);
++                                  _pa_context_playback_subscribed_cb,
++                                  control);
+ 
+         if (o == NULL) {
+                 g_warning ("pa_context_subscribe() failed");
+@@ -3539,6 +3639,13 @@
+ {
+         GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
+ 
++        if (context != control->priv->pa_context)
++                return;
++        if (pa_context_get_state (context) != PA_CONTEXT_READY) {
++                control->priv->playback_subscribed = FALSE;
++                set_playback_ready (control, FALSE);
++        }
++
+         switch (pa_context_get_state (context)) {
+         case PA_CONTEXT_UNCONNECTED:
+         case PA_CONTEXT_CONNECTING:
+@@ -3704,6 +3811,12 @@
+         case PROP_NAME:
+                 g_value_set_string (value, self->priv->name);
+                 break;
++        case PROP_PLAYBACK_ACTIVE:
++                g_value_set_boolean (value, self->priv->playback_active);
++                break;
++        case PROP_PLAYBACK_READY:
++                g_value_set_boolean (value, self->priv->playback_ready);
++                break;
+         default:
+                 G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+                 break;
+@@ -3745,6 +3858,16 @@
+                                                     "Name to display for this mixer control",
+                                                     NULL,
+                                                     G_PARAM_READWRITE|G_PARAM_CONSTRUCT_ONLY|G_PARAM_STATIC_STRINGS);
++        obj_props[PROP_PLAYBACK_ACTIVE] = g_param_spec_boolean ("playback-active",
++                                                                 "Playback active",
++                                                                 "An eligible client stream is uncorked",
++                                                                 FALSE,
++                                                                 G_PARAM_READABLE|G_PARAM_STATIC_STRINGS);
++        obj_props[PROP_PLAYBACK_READY] = g_param_spec_boolean ("playback-ready",
++                                                                "Playback ready",
++                                                                "A complete current server playback snapshot is known",
++                                                                FALSE,
++                                                                G_PARAM_READABLE|G_PARAM_STATIC_STRINGS);
+         g_object_class_install_properties (object_class, N_PROPS, obj_props);
+ 
+         signals [STATE_CHANGED] =
+--- a/subprojects/gvc/gvc-mixer-control.h
++++ b/subprojects/gvc/gvc-mixer-control.h
+@@ -148,6 +148,8 @@
+                                                                              guint                 id,
+                                                                              GvcHeadsetPortChoice  choices);
+ 
++gboolean            gvc_mixer_control_get_playback_ready   (GvcMixerControl *control);
++gboolean            gvc_mixer_control_get_playback_active  (GvcMixerControl *control);
+ GvcMixerControlState gvc_mixer_control_get_state            (GvcMixerControl *control);
+ 
+ G_END_DECLS

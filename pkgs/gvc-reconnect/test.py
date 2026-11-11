@@ -10,7 +10,10 @@ from pathlib import Path
 
 source = Path(sys.argv[1]).read_text()
 functions = []
-for name in ("idle_reconnect", "_pa_context_state_cb"):
+names = ("idle_reconnect", "_pa_context_state_cb")
+if "static void\nset_playback_ready (" in source:
+    names = ("set_playback_ready", *names)
+for name in names:
     match = re.search(r"static (?:gboolean|void)\n" + name + r" \(", source)
     if match is None:
         raise RuntimeError("Missing callback: " + name)
@@ -28,6 +31,7 @@ typedef int gboolean;
 #define g_return_val_if_fail(p, v) do { if (!(p)) return (v); } while (0)
 #define g_debug(...) ((void)0)
 #define g_signal_emit(...) ((void)0)
+#define g_object_notify_by_pspec(...) ((void)0)
 #define RECONNECT_DELAY 5
 #define STATE_CHANGED 0
 #define GVC_STATE_FAILED 3
@@ -44,6 +48,7 @@ enum { PA_CONTEXT_UNCONNECTED, PA_CONTEXT_CONNECTING, PA_CONTEXT_AUTHORIZING,
 typedef struct { int state; } pa_context;
 typedef struct {
     unsigned reconnect_id, server_protocol_version;
+    gboolean playback_ready, playback_snapshot_ready, playback_subscribed;
     int state;
     pa_context *pa_context;
 } GvcMixerControlPrivate;
