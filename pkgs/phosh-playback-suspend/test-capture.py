@@ -34,7 +34,7 @@ preamble = r"""
 #define GVC_MIXER_CONTROL(c) ((GvcMixerControl *)(c))
 typedef struct { guint index; gboolean corked,virtual,event; } GvcMixerStream;
 typedef int GvcChannelMap;
-typedef struct { GHashTable *source_outputs,*clients; gboolean capture_active,capture_ready,capture_snapshot_ready,capture_subscribed,capture_failed; pa_context *pa_context; GHashTable *capture_versions; GList *capture_queries; guint64 capture_serial,capture_generation; int n_outstanding,state; guint reconnect_id; gboolean playback_subscribed,playback_snapshot_ready; } ControlPrivate;
+typedef struct { GHashTable *source_outputs,*clients; gboolean capture_active,capture_ready,capture_snapshot_ready,capture_subscribed,capture_failed; pa_context *pa_context; GHashTable *capture_versions; GList *capture_queries; guint64 capture_serial,capture_generation; int n_outstanding,state; guint reconnect_id; gboolean playback_subscribed,playback_snapshot_ready,playback_ready; } ControlPrivate;
 typedef struct { ControlPrivate *priv; } GvcMixerControl;
 struct pa_context { int error; pa_context_state_t state; };
 struct pa_operation { pa_source_output_info_cb_t callback; void *data; };
@@ -54,7 +54,6 @@ pa_operation *pa_context_get_source_output_info(pa_context *c,uint32_t index,pa_
 pa_context_state_t pa_context_get_state(const pa_context *c) { return c->state; }
 #define GVC_STATE_FAILED 3
 #define RECONNECT_DELAY 5
-#define set_playback_ready(c,v) ((void)(c),(void)(v))
 static gboolean idle_reconnect(gpointer p) { (void)p;return FALSE; }
 static void gvc_mixer_control_ready(GvcMixerControl *c) { (void)c; }
 static void req_update_source_output_info(GvcMixerControl *,int);
@@ -66,6 +65,7 @@ static void req_update_source_output_info(GvcMixerControl *,int);
 #define req_update_sink_info(c,i) ((void)(c),(void)(i))
 #define req_update_source_info(c,i) ((void)(c),(void)(i))
 #define req_update_sink_input_info(c,i) ((void)(c),(void)(i))
+#define update_sink_input(c,i) ((void)(c),(void)(i))
 #define req_update_client_info(c,i) ((void)(c),(void)(i))
 #define req_update_server_info(c,i) ((void)(c),(void)(i))
 #define req_update_card(c,i) ((void)(c),(void)(i))
@@ -123,6 +123,27 @@ int main(void) {
     req_update_source_output_info(&c,-1);full=last_operation;
     remove_source_output(&c,1);i.corked=FALSE;full->callback(&context,&i,0,full->data);full->callback(&context,NULL,1,full->data);
     g_assert_false(gvc_mixer_control_get_capture_active(&c));
+    /* A replacement wins over rows belonging to an older full snapshot. */
+    req_update_source_output_info(&c,-1);full=last_operation;
+    remove_source_output(&c,1);req_update_source_output_info(&c,1);second=last_operation;
+    i.corked=TRUE;second->callback(&context,&i,0,second->data);second->callback(&context,NULL,1,second->data);
+    i.corked=FALSE;full->callback(&context,&i,0,full->data);
+    g_assert_false(gvc_mixer_control_get_capture_active(&c));
+    full->callback(&context,NULL,1,full->data);g_assert_true(gvc_mixer_control_get_capture_ready(&c));
+    /* Full snapshot/ack cannot outrun an already admitted indexed query. */
+    for(guint order=0;order<2;order++) {
+        set_capture_subscribed(&c,FALSE);req_update_source_output_info(&c,-1);full=last_operation;
+        req_update_source_output_info(&c,2);second=last_operation;
+        if(order==0)set_capture_subscribed(&c,TRUE);
+        full->callback(&context,NULL,1,full->data);
+        g_assert_false(gvc_mixer_control_get_capture_ready(&c));
+        if(order==1)set_capture_subscribed(&c,TRUE);
+        _pa_context_get_sink_input_list_cb(&context,NULL,1,&c);
+        g_assert_false(gvc_mixer_control_get_capture_ready(&c));
+        i.index=2;i.corked=TRUE;second->callback(&context,&i,0,second->data);second->callback(&context,NULL,1,second->data);
+        g_assert_true(gvc_mixer_control_get_capture_ready(&c));remove_source_output(&c,2);
+    }
+    i.index=1;
     req_update_source_output_info(&c,1);first=last_operation;context.error=PA_ERR_NOENTITY;
     first->callback(&context,NULL,-1,first->data);g_assert_true(gvc_mixer_control_get_capture_ready(&c));
     req_update_source_output_info(&c,1);first=last_operation;context.error=PA_ERR_INTERNAL;
@@ -155,7 +176,7 @@ int main(void) {
 }
 """
 
-names = ["update_source_output", "remove_source_output", "_pa_context_get_source_output_info_cb", "req_update_source_output_info", "_pa_context_playback_subscribed_cb", "_pa_context_subscribe_cb", "_pa_context_state_cb"]
+names = ["update_source_output", "remove_source_output", "_pa_context_get_source_output_info_cb", "req_update_source_output_info", "set_playback_ready", "_pa_context_get_sink_input_info_cb", "_pa_context_get_sink_input_list_cb", "_pa_context_playback_subscribed_cb", "_pa_context_subscribe_cb", "_pa_context_state_cb"]
 start = source.find("/* Capture query ownership. */")
 end = source.find("/* End capture query ownership. */", start)
 assert start >= 0 and end > start, "Missing authoritative capture query ownership"

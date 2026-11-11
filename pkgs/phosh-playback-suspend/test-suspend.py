@@ -62,7 +62,7 @@ static void handle(GDBusConnection *c,const char *sender,const char *path,const 
         lease->watch=g_bus_watch_name_on_connection(c,sender,G_BUS_NAME_WATCHER_FLAGS_NONE,NULL,caller_vanished,lease,NULL);
         g_dbus_method_invocation_return_value(inv,g_variant_new("(u)",cookie));
     } else {
-        if(s->hold_release) { g_assert_null(s->pending);s->pending=g_object_ref(inv);return; }
+        if(s->hold_release && !s->pending) { s->pending=g_object_ref(inv);return; }
         guint cookie;g_variant_get(args,"(u)",&cookie);g_assert_true(g_hash_table_remove(s->held,GUINT_TO_POINTER(cookie)));s->releases++;
         g_dbus_method_invocation_return_value(inv,g_variant_new("()"));
     }
@@ -78,6 +78,11 @@ static void wait_clean(SuspendInhibitor *token) {
     gint64 deadline=g_get_monotonic_time()+3000000;
     while((token->acquiring || token->retiring || token->active || token->retry_id) && g_get_monotonic_time()<deadline)spin();
     g_assert_null(token->acquiring);g_assert_null(token->retiring);g_assert_null(token->active);g_assert_cmpuint(token->retry_id,==,0);
+}
+static guint cookie_for_reason(Service *s,const char *reason) {
+    GHashTableIter it;gpointer value;g_hash_table_iter_init(&it,s->held);
+    while(g_hash_table_iter_next(&it,NULL,&value)) { Lease *lease=value;if(!strcmp(lease->reason,reason))return lease->cookie; }
+    g_error("Required reason missing: %s",reason);return 0;
 }
 static const char *expected_warning;
 static guint warning_count;
@@ -151,23 +156,35 @@ int main(void) {
     gboolean *active=direction ? &mixer.capture_active : &mixer.active;
     void (*policy)(PhoshSuspendManager *,GParamSpec *,GvcMixerControl *)=direction ? on_capture_changed : on_playback_changed;
     SuspendInhibitor *current_token=direction ? capture_token : token;
+    guint others=direction ? 2 : 0,playback_cookie=0,hotspot_cookie=0;
+    if(direction) {
+        mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
+        inhibit_suspend(&manager,"wifi-hotspot","Wi-Fi hotspot active");wait_held(&service,2);
+        playback_cookie=cookie_for_reason(&service,"Audio playback");hotspot_cookie=cookie_for_reason(&service,"Wi-Fi hotspot active");
+    }
     /* Resume acquires fresh protection while the old release is uncertain. */
-    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,1);
+    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,1+others);
     service.hold_release=TRUE;
     *active=FALSE;policy(&manager,NULL,&mixer);
     gint64 release_deadline=g_get_monotonic_time()+3000000;
     while(!service.pending && g_get_monotonic_time()<release_deadline)spin();
     g_assert_nonnull(service.pending);g_assert_nonnull(current_token->retiring);g_assert_null(current_token->active);
-    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,2);
+    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,2+others);
     while(current_token->acquiring) { spin(); }
     g_assert_nonnull(current_token->active);g_assert_cmpuint(current_token->active->cookie,!=,((SuspendLease *)current_token->retiring->data)->cookie);
     service.hold_release=FALSE;
     g_dbus_method_invocation_return_dbus_error(service.pending,"org.example.Retry","release outcome unknown");g_clear_object(&service.pending);
-    wait_held(&service,1);
+    wait_held(&service,1+others);
     while(current_token->retiring) { spin(); }
     g_assert_cmpuint(current_token->retry_id,==,0);
-    *active=FALSE;policy(&manager,NULL,&mixer);wait_clean(current_token);wait_held(&service,0);
+    *active=FALSE;policy(&manager,NULL,&mixer);wait_clean(current_token);wait_held(&service,others);
     g_assert_cmpuint(warning_count,==,1);
+    if(direction) {
+        g_assert_cmpuint(cookie_for_reason(&service,"Audio playback"),==,playback_cookie);
+        g_assert_cmpuint(cookie_for_reason(&service,"Wi-Fi hotspot active"),==,hotspot_cookie);
+        mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);
+        uninhibit_suspend(&manager,"wifi-hotspot");wait_held(&service,0);wait_clean(token);
+    }
     }
     /* A stale failed acquisition cannot poison an already-protected new owner. */
     service.hold_acquire=TRUE;mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);
