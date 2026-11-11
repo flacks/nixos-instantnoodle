@@ -9,7 +9,9 @@ let
   wakeScreen = config.mobile.phosh.wakeScreenOnResume;
   resumeTimeout = config.mobile.phosh.backgroundResumeIdleTimeout;
   fingerprint = config.mobile.phosh.fingerprint.enable;
+  playbackTests = ../../pkgs/phosh-playback-suspend;
   resumePhosh = config.mobile.phosh.basePackage.overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.dbus ];
     patches =
       (old.patches or [ ])
       ++ [
@@ -20,12 +22,23 @@ let
       ]
       ++ lib.optional (!wakeScreen) ./patches/phosh-explicit-power-wake.patch
       ++ [ ./patches/phosh-lockscreen-idle.patch ];
+    # The base package replaces bundled GVC and applies its reconnect fix in
+    # postPatch. Apply the playback changes to that final source, not the bundle.
+    postPatch = (old.postPatch or "") + ''
+      patch --fuzz=0 -p1 < ${playbackTests}/gvc.patch
+      patch --fuzz=0 -p1 < ${playbackTests}/session.patch
+      patch --fuzz=0 -p1 < ${playbackTests}/suspend.patch
+    '';
     # Run the focused callback checks even when upstream's suite is disabled.
     postBuild = (old.postBuild or "") + ''
       ${pkgs.python3}/bin/python3 ${./tests/phosh-proximity-test.py} \
         --source ../src/proximity.c
       ${pkgs.python3}/bin/python3 ${./tests/phosh-lockscreen-idle-test.py} \
         --source ../src/screen-saver-manager.c --brightness-source ../src/brightness-manager.c
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-gvc.py ..
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-session.py ..
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-suspend.py ..
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-init.py ..
     '';
   });
 in

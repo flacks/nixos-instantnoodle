@@ -36,12 +36,12 @@ New package pkgs/phosh-playback-suspend owns gvc.patch, session.patch, suspend.p
 **Consumes:** Exact GVCd2442f455844e5292cb4a74ffc66ecc8d7595a9f after existing reconnect.patch.
 **Produces:** GvcMixerStream read-only is-corked property/getter/setter; GvcMixerControl read-only playback-ready/playback-active booleans and getters. Active means any non-event, non-virtual uncorked sink input; muted/zero volume still counts. Initial/failed context and incomplete/error full lists are not ready.
 
-- [ ] Write and run first RED callback test proving corked changes are not currently represented; failure must name missing playback state, not a harness typo.
-- [ ] Add typed corked state; run RED→GREEN for existing-stream updates during volume operations and initial new-stream state.
-- [ ] Add aggregate playback-active, with event/virtual filters; test pause with retained stream, multiple players, removal, mute and zero volume.
-- [ ] Add successful full-list playback-ready distinct from shared n_outstanding/GVC_STATE_READY; test per-index completion, null operations, eol<0, stale context and reconnect initial unknown.
-- [ ] Run python3 -B pkgs/phosh-playback-suspend/test-gvc.py <materialized-source>. Expected: all actual-callback cases pass with warnings as errors and sanitizers; existing gvc-reconnect test also passes.
-- [ ] Commit bounded task as feat(phosh): expose authoritative playback activity in GVC.
+- [x] Write and run first RED callback test proving corked changes are not currently represented; failure must name missing playback state, not a harness typo.
+- [x] Add typed corked state; run RED→GREEN for existing-stream updates during volume operations and initial new-stream state.
+- [x] Add aggregate playback-active, with event/virtual filters; test pause with retained stream, multiple players, removal, mute and zero volume.
+- [x] Add successful full-list playback-ready distinct from shared n_outstanding/GVC_STATE_READY; test per-index completion, null operations, eol<0, stale context and reconnect initial unknown.
+- [x] Run python3 -B pkgs/phosh-playback-suspend/test-gvc.py <materialized-source>. Expected: all actual-callback cases pass with warnings as errors and sanitizers; existing gvc-reconnect test also passes.
+- [x] Commit bounded task as feat(phosh): expose authoritative playback activity in GVC.
 
 ### Task 2: Owner-bound session cookies
 
@@ -49,11 +49,11 @@ New package pkgs/phosh-playback-suspend owns gvc.patch, session.patch, suspend.p
 **Consumes:** PhoshSessionManager private proxy; unique D-Bus owner identity.
 **Produces:** Owner-change notification and checked unique-owner acquire/release API, preserving existing callers. Tokens retain cookie+unique owner. Never send old-owner tokens to replacement through a moving well-known name.
 
-- [ ] Write RED for loss of Uninhibit result/owner binding in existing public wrappers.
-- [ ] Add owner visibility and checked acquire/release; exercise actual GIO call destination using a private test bus and two controlled service owners where practical.
-- [ ] Test owner replacement during acquire/release, zero-cookie acquire, same-owner release error, confirmed owner disappearance and no close(cookie). Keep failed ownership until acknowledged or confirmed old-owner disappearance.
-- [ ] Run python3 -B pkgs/phosh-playback-suspend/test-session.py <materialized-source>. Expected: all ownership cases pass and no token reaches the replacement service.
-- [ ] Commit as fix(phosh): bind suspend inhibitors to their session owner.
+- [x] Write RED for loss of Uninhibit result/owner binding in existing public wrappers.
+- [x] Add owner visibility and checked acquire/release; exercise actual GIO call destination using a private test bus and two controlled service owners where practical.
+- [x] Test owner replacement during acquire/release, zero-cookie acquire, same-owner release error, confirmed owner disappearance and no close(cookie). Keep failed ownership until acknowledged or confirmed old-owner disappearance.
+- [x] Run python3 -B pkgs/phosh-playback-suspend/test-session.py <materialized-source>. Expected: all ownership cases pass and no token reaches the replacement service.
+- [x] Commit as fix(phosh): bind suspend inhibitors to their session owner.
 
 ### Task 3: Shared playback guard and Nix integration
 
@@ -61,10 +61,10 @@ New package pkgs/phosh-playback-suspend owns gvc.patch, session.patch, suspend.p
 **Consumes:** Task1 playback-ready/active; Task2 owner-bound token API.
 **Produces:** Existing PhoshSuspendManager holds independent playback/hotspot reasons, with provisional playback inhibition on initial/resync unknown state. All signal/retry/lifetime ownership is session scoped and released correctly on disposal. Failed acquisition is visibly unresolved, not reported protected.
 
-- [ ] Write RED for idle timer eligibility during uncorked playback; compile and run actual guard callback with external audio/bus boundary stubs.
-- [ ] Integrate playback aggregate and reconnect unknown handling; tests cover independent hotspot/playback reasons, idempotent callbacks, owner replacement, failed acquire/release, removal/disposal and no display idle flag.
-- [ ] Add shared module patch application after existing GVC replacement/reconnect postPatch and build-time tests; prove generated patch ordering and option evaluation.
-- [ ] Run all new callback suites plus affected existing reconnect/proximity/lockscreen/resume checks. Expected: all focused suites pass; report unrelated canonical-suite limitations rather than inventing a repository-wide pytest runner.
-- [ ] Build only the exact Phosh package natively on Ideal/Pyrocene with explicit builders and max-jobs0; no full-system realization or phone action. Capture derivation/source/log identities.
-- [ ] Commit as feat(phosh): inhibit automatic suspend during audio playback.
+- [x] Write RED for idle timer eligibility during uncorked playback; compile and run actual guard callback with external audio/bus boundary stubs.
+- [x] Integrate playback aggregate and reconnect unknown handling; tests cover independent hotspot/playback reasons, idempotent callbacks, owner replacement, failed acquire/release, removal/disposal and no display idle flag.
+- [x] Add shared module patch application after existing GVC replacement/reconnect postPatch and build-time tests; prove generated patch ordering and option evaluation.
+- [x] Run all new callback suites plus affected existing reconnect/proximity/lockscreen/resume checks. Expected: all focused suites pass; report unrelated canonical-suite limitations rather than inventing a repository-wide pytest runner.
+- [x] Build only the exact Phosh package natively on Ideal/Pyrocene with explicit builders and max-jobs0; no full-system realization or phone action. Capture derivation/source/log identities.
+- [x] Commit as feat(phosh): inhibit automatic suspend during audio playback.
 - [ ] Obtain one fresh whole-branch review of source+tests+native result; handle substantive findings with RED→GREEN tests. No publish, integration or phone rollout without its separate concrete reviewed action.

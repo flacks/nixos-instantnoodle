@@ -74,6 +74,27 @@ in
     assert contract.password == null && contract.keys == [ ];
     assert !contract.phoshRestartsOnSwitch;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
+  phosh-playback-contract =
+    let
+      phosh = c.services.xserver.desktopManager.phosh.package;
+      # Inspect the evaluated ARM build hooks without realizing an ARM closure
+      # as a dependency of this x86 contract check.
+      hooks = pkgs.writeText "phosh-playback-hooks.json" (
+        builtins.toJSON (
+          builtins.mapAttrs (_: builtins.unsafeDiscardStringContext) {
+            postPatch = phosh.postPatch or "";
+            postBuild = phosh.postBuild or "";
+            system = phosh.system;
+          }
+        )
+      );
+    in
+    pkgs.runCommand "instantnoodle-phosh-playback-contract"
+      { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        python3 -B ${../pkgs/phosh-playback-suspend/test-build-contract.py} ${hooks}
+        touch "$out"
+      '';
   operator-session =
     let
       notification = alternativeUser.config.systemd.services.oneplus8-voice-unavailable.serviceConfig;

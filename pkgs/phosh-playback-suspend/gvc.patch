@@ -215,7 +215,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
  }
  
  static void
-@@ -2755,7 +2827,11 @@
+@@ -2755,11 +2827,15 @@
  {
          GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
  
@@ -223,11 +223,15 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
 +                return;
 +
          if (eol < 0) {
-+                set_playback_ready (control, FALSE);
                  if (pa_context_errno (context) == PA_ERR_NOENTITY) {
                          return;
                  }
-@@ -2770,6 +2846,21 @@
+ 
++                set_playback_ready (control, FALSE);
+                 g_warning ("Sink input callback failure");
+                 return;
+         }
+@@ -2770,6 +2846,23 @@
          }
  
          update_sink_input (control, i);
@@ -243,13 +247,15 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
 +
 +        if (context != control->priv->pa_context)
 +                return;
++        if (eol < 0)
++                set_playback_ready (control, FALSE);
 +        _pa_context_get_sink_input_info_cb (context, info, eol, userdata);
 +        if (eol > 0)
 +                set_playback_ready (control, TRUE);
  }
  
  static void
-@@ -3097,8 +3188,9 @@
+@@ -3097,8 +3190,9 @@
          pa_operation *o;
  
          if (index < 0) {
@@ -260,7 +266,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
                                                           control);
          } else {
                  o = pa_context_get_sink_input_info (control->priv->pa_context,
-@@ -3108,6 +3200,7 @@
+@@ -3108,6 +3202,7 @@
          }
  
          if (o == NULL) {
@@ -268,7 +274,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
                  g_warning ("pa_context_get_sink_input_info_list() failed");
                  return;
          }
-@@ -3301,6 +3394,7 @@
+@@ -3301,6 +3396,7 @@
                               GUINT_TO_POINTER (index));
  
          remove_stream (control, stream);
@@ -276,7 +282,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
  }
  
  static void
-@@ -3329,6 +3423,9 @@
+@@ -3329,6 +3425,9 @@
                            void                        *userdata)
  {
          GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
@@ -286,7 +292,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
  
          switch (t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) {
          case PA_SUBSCRIPTION_EVENT_SINK:
-@@ -3391,6 +3488,9 @@
+@@ -3391,6 +3490,9 @@
  gvc_mixer_control_ready (GvcMixerControl *control)
  {
          pa_operation *o;
@@ -296,7 +302,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
  
          pa_context_set_subscribe_callback (control->priv->pa_context,
                                             _pa_context_subscribe_cb,
-@@ -3404,8 +3504,8 @@
+@@ -3404,8 +3506,8 @@
                                     PA_SUBSCRIPTION_MASK_CLIENT|
                                     PA_SUBSCRIPTION_MASK_SERVER|
                                     PA_SUBSCRIPTION_MASK_CARD),
@@ -307,7 +313,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
  
          if (o == NULL) {
                  g_warning ("pa_context_subscribe() failed");
-@@ -3539,6 +3639,13 @@
+@@ -3539,6 +3641,13 @@
  {
          GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
  
@@ -321,7 +327,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
          switch (pa_context_get_state (context)) {
          case PA_CONTEXT_UNCONNECTED:
          case PA_CONTEXT_CONNECTING:
-@@ -3704,6 +3811,12 @@
+@@ -3704,6 +3813,12 @@
          case PROP_NAME:
                  g_value_set_string (value, self->priv->name);
                  break;
@@ -334,7 +340,7 @@ Subject: [PATCH] gvc: expose authoritative current-server playback state
          default:
                  G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
                  break;
-@@ -3745,6 +3858,16 @@
+@@ -3745,6 +3860,16 @@
                                                      "Name to display for this mixer control",
                                                      NULL,
                                                      G_PARAM_READWRITE|G_PARAM_CONSTRUCT_ONLY|G_PARAM_STATIC_STRINGS);

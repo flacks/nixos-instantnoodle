@@ -190,6 +190,13 @@ int main(void) {
     assert(!gvc_mixer_control_get_playback_ready(&control));
     _pa_context_playback_subscribed_cb(&current, TRUE, &control);
     assert(gvc_mixer_control_get_playback_ready(&control));
+    current.error=PA_ERR_NOENTITY;
+    _pa_context_get_sink_input_info_cb(&current, NULL, -1, &control);
+    if(!gvc_mixer_control_get_playback_ready(&control)) {
+        fputs("FAIL: normal per-index disappearance invalidated the whole audio snapshot\n",stderr);return 1;
+    }
+    list_callback(&current,NULL,-1,&control);assert(!gvc_mixer_control_get_playback_ready(&control));
+    current.error=0;list_callback(&current,NULL,1,&control);assert(gvc_mixer_control_get_playback_ready(&control));
     query_failed=TRUE; req_update_sink_input_info(&control, -1);
     assert(!gvc_mixer_control_get_playback_ready(&control));
     query_failed=FALSE; req_update_sink_input_info(&control, -1);

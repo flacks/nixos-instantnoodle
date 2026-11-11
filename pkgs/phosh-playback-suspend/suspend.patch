@@ -1,0 +1,366 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] suspend: own playback and hotspot inhibitors through asynchronous cleanup
+
+--- a/src/suspend-manager.c
++++ b/src/suspend-manager.c
+@@ -15,6 +15,7 @@
+ #include "shell-priv.h"
+ #include "suspend-manager.h"
+ #include "wifi-manager.h"
++#include "audio-manager.h"
+ 
+ #include <gio/gunixfdlist.h>
+ 
+@@ -30,35 +31,274 @@
+   PhoshManager           parent;
+ 
+   PhoshDBusLoginManager *logind_manager_proxy;
+-  GHashTable            *inhibitors; /* key: name, value: fd */
++  GHashTable            *inhibitors; /* key: reason name, value: SuspendInhibitor */
++  GvcMixerControl       *mixer_control;
+ 
+   GCancellable          *cancel;
+ };
+ G_DEFINE_TYPE (PhoshSuspendManager, phosh_suspend_manager, PHOSH_TYPE_MANAGER)
+ 
+ 
++/* Owned session suspend reasons. Tokens outlive pending cleanup, not the shell. */
++typedef struct _SuspendInhibitor SuspendInhibitor;
++typedef struct {
++  char *owner;
++  guint cookie;
++  gboolean releasing;
++  gboolean retry;
++} SuspendLease;
++
++typedef struct {
++  SuspendInhibitor *inhibitor;
++  char *owner;
++  SuspendLease *lease;
++} SuspendOperation;
++
++struct _SuspendInhibitor {
++  guint references;
++  PhoshSessionManager *session;
++  char *reason;
++  gboolean wanted;
++  gboolean stopping;
++  gboolean acquire_retry;
++  SuspendLease *active;
++  GSList *acquiring;
++  GSList *retiring;
++  guint retry_id;
++  gulong owner_handler;
++};
++
++static void suspend_inhibitor_sync (SuspendInhibitor *inhibitor);
++
++static SuspendInhibitor *
++suspend_inhibitor_ref (SuspendInhibitor *inhibitor)
++{
++  inhibitor->references++;
++  return inhibitor;
++}
++
++static void
++suspend_lease_free (SuspendLease *lease)
++{
++  g_free (lease->owner);
++  g_free (lease);
++}
++
++static void
++suspend_inhibitor_unref (gpointer data)
++{
++  SuspendInhibitor *inhibitor = data;
++  if (--inhibitor->references)
++    return;
++  g_assert (!inhibitor->active && !inhibitor->acquiring && !inhibitor->retiring && !inhibitor->retry_id);
++  if (inhibitor->owner_handler)
++    g_signal_handler_disconnect (inhibitor->session, inhibitor->owner_handler);
++  g_object_unref (inhibitor->session);
++  g_free (inhibitor->reason);
++  g_free (inhibitor);
++}
++
++static gboolean
++on_suspend_inhibitor_retry (gpointer data)
++{
++  SuspendInhibitor *inhibitor = data;
++  inhibitor->retry_id = 0;
++  inhibitor->acquire_retry = FALSE;
++  for (GSList *item = inhibitor->retiring; item; item = item->next)
++    ((SuspendLease *) item->data)->retry = FALSE;
++  suspend_inhibitor_sync (inhibitor);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++schedule_suspend_inhibitor_retry (SuspendInhibitor *inhibitor)
++{
++  if (!inhibitor->retry_id)
++    inhibitor->retry_id = g_timeout_add_seconds_full (G_PRIORITY_DEFAULT, 5,
++                                                      on_suspend_inhibitor_retry,
++                                                      suspend_inhibitor_ref (inhibitor),
++                                                      suspend_inhibitor_unref);
++}
++
++static void
++on_suspend_inhibitor_released (GObject *source, GAsyncResult *result, gpointer data)
++{
++  SuspendOperation *operation = data;
++  SuspendInhibitor *inhibitor = operation->inhibitor;
++  SuspendLease *lease = operation->lease;
++  g_autoptr (GError) error = NULL;
++
++  lease->releasing = FALSE;
++  if (phosh_session_manager_uninhibit_owned_finish (PHOSH_SESSION_MANAGER (source), result, &error)) {
++    inhibitor->retiring = g_slist_remove (inhibitor->retiring, lease);
++    suspend_lease_free (lease);
++  } else {
++    lease->retry = TRUE;
++    g_warning ("Suspend inhibitor release remains unresolved: %s", error ? error->message : "no acknowledgement");
++    schedule_suspend_inhibitor_retry (inhibitor);
++  }
++  suspend_inhibitor_sync (inhibitor);
++  suspend_inhibitor_unref (inhibitor);
++  g_free (operation);
++}
++
++static void
++on_suspend_inhibitor_acquired (GObject *source, GAsyncResult *result, gpointer data)
++{
++  SuspendOperation *operation = data;
++  SuspendInhibitor *inhibitor = operation->inhibitor;
++  g_autoptr (GError) error = NULL;
++  g_autofree char *owner = phosh_session_manager_dup_inhibitor_owner (inhibitor->session);
++  guint cookie = phosh_session_manager_inhibit_owned_finish (PHOSH_SESSION_MANAGER (source), result, &error);
++
++  inhibitor->acquiring = g_slist_remove (inhibitor->acquiring, operation);
++  if (cookie) {
++    SuspendLease *lease = g_new0 (SuspendLease, 1);
++    lease->owner = g_strdup (operation->owner);
++    lease->cookie = cookie;
++    if (inhibitor->wanted && !inhibitor->stopping && !inhibitor->active &&
++        g_strcmp0 (owner, lease->owner) == 0) {
++      inhibitor->active = lease;
++      inhibitor->acquire_retry = FALSE;
++    } else {
++      inhibitor->retiring = g_slist_prepend (inhibitor->retiring, lease);
++    }
++  } else if (inhibitor->wanted && !inhibitor->stopping && !inhibitor->active &&
++             g_strcmp0 (owner, operation->owner) == 0) {
++    inhibitor->acquire_retry = TRUE;
++    g_warning ("Suspend inhibitor is not acquired: %s", error ? error->message : "no cookie");
++    schedule_suspend_inhibitor_retry (inhibitor);
++  }
++  suspend_inhibitor_sync (inhibitor);
++  suspend_inhibitor_unref (inhibitor);
++  g_free (operation->owner);
++  g_free (operation);
++}
++
++static void
++suspend_inhibitor_sync (SuspendInhibitor *inhibitor)
++{
++  g_autofree char *owner = phosh_session_manager_dup_inhibitor_owner (inhibitor->session);
++  gboolean pending = FALSE;
++  gboolean retry = inhibitor->wanted && !inhibitor->stopping && inhibitor->acquire_retry;
++
++  if (inhibitor->active && (!inhibitor->wanted || inhibitor->stopping ||
++                            g_strcmp0 (owner, inhibitor->active->owner) != 0)) {
++    inhibitor->retiring = g_slist_prepend (inhibitor->retiring, inhibitor->active);
++    inhibitor->active = NULL;
++  }
++  for (GSList *item = inhibitor->acquiring; item; item = item->next)
++    if (g_strcmp0 (((SuspendOperation *) item->data)->owner, owner) == 0)
++      pending = TRUE;
++  if (inhibitor->wanted && !inhibitor->stopping && owner && !inhibitor->active &&
++      !pending && !inhibitor->acquire_retry) {
++    SuspendOperation *operation = g_new0 (SuspendOperation, 1);
++    operation->inhibitor = suspend_inhibitor_ref (inhibitor);
++    operation->owner = g_strdup (owner);
++    inhibitor->acquiring = g_slist_prepend (inhibitor->acquiring, operation);
++    phosh_session_manager_inhibit_owned_async (inhibitor->session, operation->owner,
++                                                PHOSH_SESSION_INHIBIT_SUSPEND,
++                                                inhibitor->reason, NULL,
++                                                on_suspend_inhibitor_acquired, operation);
++  }
++  for (GSList *item = inhibitor->retiring; item; item = item->next) {
++    SuspendLease *lease = item->data;
++    retry |= lease->retry;
++    if (!lease->releasing && !lease->retry) {
++      SuspendOperation *operation = g_new0 (SuspendOperation, 1);
++      operation->inhibitor = suspend_inhibitor_ref (inhibitor);
++      operation->lease = lease;
++      lease->releasing = TRUE;
++      phosh_session_manager_uninhibit_owned_async (inhibitor->session, lease->owner,
++                                                    lease->cookie, NULL,
++                                                    on_suspend_inhibitor_released, operation);
++    }
++  }
++  if (!retry && inhibitor->retry_id) {
++    guint id = inhibitor->retry_id;
++    inhibitor->retry_id = 0;
++    g_source_remove (id);
++  }
++}
++
++static void
++on_suspend_inhibitor_owner_changed (PhoshSessionManager *session, GParamSpec *pspec,
++                                     SuspendInhibitor *inhibitor)
++{
++  (void) session;
++  (void) pspec;
++  inhibitor->acquire_retry = FALSE;
++  for (GSList *item = inhibitor->retiring; item; item = item->next)
++    ((SuspendLease *) item->data)->retry = FALSE;
++  suspend_inhibitor_sync (inhibitor);
++}
++
++static SuspendInhibitor *
++suspend_inhibitor_new (PhoshSessionManager *session, const char *reason)
++{
++  SuspendInhibitor *inhibitor = g_new0 (SuspendInhibitor, 1);
++  inhibitor->references = 1;
++  inhibitor->session = g_object_ref (session);
++  inhibitor->reason = g_strdup (reason);
++  inhibitor->owner_handler = g_signal_connect (session, "notify::inhibitor-owner",
++                                               G_CALLBACK (on_suspend_inhibitor_owner_changed), inhibitor);
++  return inhibitor;
++}
++
++static void
++suspend_inhibitor_set_wanted (SuspendInhibitor *inhibitor, gboolean wanted)
++{
++  inhibitor->wanted = !!wanted;
++  suspend_inhibitor_sync (inhibitor);
++}
++
++static void
++suspend_inhibitor_shutdown (gpointer data)
++{
++  SuspendInhibitor *inhibitor = data;
++  inhibitor->stopping = TRUE;
++  inhibitor->wanted = FALSE;
++  if (inhibitor->owner_handler) {
++    g_signal_handler_disconnect (inhibitor->session, inhibitor->owner_handler);
++    inhibitor->owner_handler = 0;
++  }
++  suspend_inhibitor_sync (inhibitor);
++  suspend_inhibitor_unref (inhibitor);
++}
++/* End owned session suspend reasons. */
++
++
+ static void
+ inhibit_suspend (PhoshSuspendManager *self, const char *what, const char *reason)
+ {
+-  PhoshSessionManager *sm = phosh_shell_get_session_manager (phosh_shell_get_default ());
+-  guint cookie;
+-
+-  cookie = phosh_session_manager_inhibit (sm, PHOSH_SESSION_INHIBIT_SUSPEND, reason);
+-  g_hash_table_insert (self->inhibitors, g_strdup (what), GUINT_TO_POINTER (cookie));
+-}
+-
++  SuspendInhibitor *inhibitor = g_hash_table_lookup (self->inhibitors, what);
++  if (!inhibitor) {
++    PhoshSessionManager *session = phosh_shell_get_session_manager (phosh_shell_get_default ());
++    inhibitor = suspend_inhibitor_new (session, reason);
++    g_hash_table_insert (self->inhibitors, g_strdup (what), inhibitor);
++  }
++  suspend_inhibitor_set_wanted (inhibitor, TRUE);
++}
+ 
+ static void
+ uninhibit_suspend (PhoshSuspendManager *self, const char *what)
+ {
+-  PhoshSessionManager *sm = phosh_shell_get_session_manager (phosh_shell_get_default ());
+-  gpointer value;
+-
+-  value = g_hash_table_lookup (self->inhibitors, what);
+-  if (value)
+-    phosh_session_manager_uninhibit (sm, GPOINTER_TO_UINT (value));
+-
+-  g_hash_table_remove (self->inhibitors, what);
++  SuspendInhibitor *inhibitor = g_hash_table_lookup (self->inhibitors, what);
++  if (inhibitor)
++    suspend_inhibitor_set_wanted (inhibitor, FALSE);
++}
++
++static void
++on_playback_changed (PhoshSuspendManager *self, GParamSpec *pspec, GvcMixerControl *mixer)
++{
++  g_return_if_fail (PHOSH_IS_SUSPEND_MANAGER (self));
++  g_return_if_fail (GVC_IS_MIXER_CONTROL (mixer));
++  (void) pspec;
++  if (!gvc_mixer_control_get_playback_ready (mixer) ||
++      gvc_mixer_control_get_playback_active (mixer))
++    inhibit_suspend (self, "audio-playback", "Audio playback");
++  else
++    uninhibit_suspend (self, "audio-playback");
+ }
+ 
+ 
+@@ -84,15 +324,6 @@
+ 
+ 
+ 
+-static void
+-uninhibit (gpointer pointer)
+-{
+-  int fd = GPOINTER_TO_INT (pointer);
+-
+-  if (fd >= 0)
+-    close (fd);
+-}
+-
+ 
+ static void
+ on_logind_manager_proxy_new_for_bus_finish (GObject             *source_object,
+@@ -114,10 +345,10 @@
+   self->logind_manager_proxy = proxy;
+ 
+   wifi_manager = phosh_shell_get_wifi_manager (phosh_shell_get_default());
+-  g_signal_connect_swapped (wifi_manager,
++  g_signal_connect_object (wifi_manager,
+                             "notify::is-hotspot-master",
+                             G_CALLBACK (on_is_hotspot_master_changed),
+-                            self);
++                            self, G_CONNECT_SWAPPED);
+   on_is_hotspot_master_changed (self, NULL, wifi_manager);
+ }
+ 
+@@ -126,6 +357,15 @@
+ phosh_suspend_manager_idle_init (PhoshManager *manager)
+ {
+   PhoshSuspendManager *self = PHOSH_SUSPEND_MANAGER (manager);
++  PhoshAudioManager *audio = phosh_audio_manager_get_default ();
++
++  self->mixer_control = g_object_ref (phosh_audio_manager_get_mixer_control (audio));
++  g_signal_connect_object (self->mixer_control, "notify::playback-ready",
++                            G_CALLBACK (on_playback_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (self->mixer_control, "notify::playback-active",
++                            G_CALLBACK (on_playback_changed), self, G_CONNECT_SWAPPED);
++  on_playback_changed (self, NULL, self->mixer_control);
++
+ 
+   phosh_dbus_login_manager_proxy_new_for_bus (
+     G_BUS_TYPE_SYSTEM,
+@@ -147,6 +387,7 @@
+   g_clear_object (&self->cancel);
+   g_clear_object (&self->logind_manager_proxy);
+   g_clear_pointer (&self->inhibitors, g_hash_table_destroy);
++  g_clear_object (&self->mixer_control);
+ 
+   G_OBJECT_CLASS (phosh_suspend_manager_parent_class)->finalize (object);
+ }
+@@ -204,7 +445,7 @@
+   self->inhibitors = g_hash_table_new_full (g_str_hash,
+                                             g_str_equal,
+                                             g_free,
+-                                            uninhibit);
++                                            suspend_inhibitor_shutdown);
+   g_action_map_add_action_entries (G_ACTION_MAP (phosh_shell_get_default ()),
+                                    entries,
+                                    G_N_ELEMENTS (entries),
