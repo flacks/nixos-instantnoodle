@@ -70,10 +70,15 @@ static void g_hash_table_insert(GHashTable *t, void *k, void *v) { t->items[(uin
 typedef int GvcChannelMap;
 typedef struct { int is_corked, is_virtual, is_event_stream, volume_pending; } StreamPrivate;
 typedef struct { StreamPrivate *priv; guint index; } GvcMixerStream;
-typedef struct { GHashTable *sink_inputs, *clients; void *pa_context; gboolean playback_active, playback_ready, playback_snapshot_ready, playback_subscribed; int n_outstanding, state; unsigned reconnect_id; } ControlPrivate;
+typedef struct { GHashTable *sink_inputs, *source_outputs, *clients; void *pa_context; gboolean playback_active, playback_ready, playback_snapshot_ready, playback_subscribed; int n_outstanding, state; unsigned reconnect_id; } ControlPrivate;
 typedef struct { ControlPrivate *priv; } GvcMixerControl;
 typedef struct { int event; } Proplist;
 typedef struct { guint index, client, sink; const char *name; int channel_map; pa_volume_t volume; int mute, corked; Proplist *proplist; } pa_sink_input_info;
+typedef pa_sink_input_info pa_source_output_info;
+#define gvc_mixer_source_output_new gvc_mixer_sink_input_new
+#define sync_capture_active(c) ((void)(c))
+#define set_capture_subscribed(c,v) ((void)(c),(void)(v))
+#define invalidate_capture(c) ((void)(c))
 static GvcMixerStream pool[8]; static StreamPrivate states[8];
 static GvcChannelMap *gvc_channel_map_new_from_pa_channel_map(const int *p) { return (int *)p; }
 static GvcMixerStream *gvc_mixer_sink_input_new(void *c, guint index, GvcChannelMap *m) {
@@ -141,7 +146,7 @@ static __attribute__((unused)) void gvc_mixer_stream_set_is_corked(GvcMixerStrea
 """
 main = r"""
 int main(void) {
-    GHashTable inputs={0}, clients={0}; ControlPrivate private={ .sink_inputs=&inputs, .clients=&clients };
+    GHashTable inputs={0}, outputs={0}, clients={0}; ControlPrivate private={ .sink_inputs=&inputs, .source_outputs=&outputs, .clients=&clients };
     GvcMixerControl control={ .priv=&private }; Proplist props={0};
     pa_sink_input_info info={ .index=1, .client=2, .name="fixture", .volume=1, .corked=FALSE, .proplist=&props };
     update_sink_input(&control, &info);
@@ -225,13 +230,18 @@ int main(void) {
     }
     _pa_context_subscribe_cb(&current, PA_SUBSCRIPTION_EVENT_SINK_INPUT|PA_SUBSCRIPTION_EVENT_REMOVE, 4, &control);
     assert(!inputs.items[4] && !gvc_mixer_control_get_playback_active(&control));
-    puts("Playback, enumeration, volume race and stale callback cases pass");
+    pa_source_output_info capture={ .index=1, .client=2, .name="capture", .volume=1, .corked=FALSE, .proplist=&props };
+    update_source_output(&control,&capture);
+    if(((GvcMixerStream *)outputs.items[1])->priv->is_corked != FALSE) {
+        fputs("FAIL: capture update discarded server uncorked state\n",stderr);return 1;
+    }
+    puts("Playback, capture corked state, enumeration, volume race and stale callback cases pass");
     return 0;
 }
 """
 with tempfile.TemporaryDirectory(prefix="gvc-playback-") as tmp:
     target = Path(tmp) / "callbacks.c"
-    target.write_text(preamble + "\n".join(function(source, n) for n in ("sync_playback_active", "gvc_mixer_control_get_playback_active", "set_playback_ready", "gvc_mixer_control_get_playback_ready", "_pa_context_playback_subscribed_cb", "update_sink_input", "remove_sink_input", "_pa_context_get_sink_input_info_cb", "_pa_context_get_sink_input_list_cb", "req_update_sink_input_info", "_pa_context_state_cb", "_pa_context_subscribe_cb")) + main)
+    target.write_text(preamble + "\n".join(function(source, n) for n in ("sync_playback_active", "gvc_mixer_control_get_playback_active", "set_playback_ready", "gvc_mixer_control_get_playback_ready", "_pa_context_playback_subscribed_cb", "update_sink_input", "update_source_output", "remove_sink_input", "_pa_context_get_sink_input_info_cb", "_pa_context_get_sink_input_list_cb", "req_update_sink_input_info", "_pa_context_state_cb", "_pa_context_subscribe_cb")) + main)
     exe = Path(tmp) / "callbacks"
     subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(target), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)

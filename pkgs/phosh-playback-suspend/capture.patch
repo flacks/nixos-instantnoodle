@@ -1,0 +1,412 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] gvc: track authoritative capture state and own asynchronous queries
+
+--- a/subprojects/gvc/gvc-mixer-control.c
++++ b/subprojects/gvc/gvc-mixer-control.c
+@@ -57,6 +57,8 @@
+         PROP_NAME,
+         PROP_PLAYBACK_ACTIVE,
+         PROP_PLAYBACK_READY,
++        PROP_CAPTURE_ACTIVE,
++        PROP_CAPTURE_READY,
+         N_PROPS
+ };
+ static GParamSpec *obj_props[N_PROPS] = { NULL, };
+@@ -69,6 +71,15 @@
+         guint             server_protocol_version;
+         int               n_outstanding;
+         guint             reconnect_id;
++        gboolean          capture_active;
++        gboolean          capture_ready;
++        gboolean          capture_snapshot_ready;
++        gboolean          capture_subscribed;
++        gboolean          capture_failed;
++        guint64           capture_generation;
++        guint64           capture_serial;
++        GList            *capture_queries;
++        GHashTable       *capture_versions;
+         gboolean          playback_active;
+         gboolean          playback_ready;
+         gboolean          playback_snapshot_ready;
+@@ -178,6 +189,128 @@
+         return control->priv->playback_active;
+ }
+ 
++/* Capture query ownership. */
++typedef struct {
++        GvcMixerControl *control; /* Borrowed: control cancels before disposal. */
++        pa_operation *operation;
++        GHashTable *seen;
++        guint64 generation;
++        guint64 revision;
++        guint index;
++        gboolean full;
++} CaptureQuery;
++
++static void remove_source_output (GvcMixerControl *control, guint index);
++
++static void
++sync_capture_active (GvcMixerControl *control)
++{
++        GHashTableIter iter;
++        gpointer value;
++        gboolean active = FALSE;
++
++        g_hash_table_iter_init (&iter, control->priv->source_outputs);
++        while (g_hash_table_iter_next (&iter, NULL, &value)) {
++                GvcMixerStream *stream = value;
++                if (!gvc_mixer_stream_is_event_stream (stream) &&
++                    !gvc_mixer_stream_is_virtual (stream) &&
++                    !gvc_mixer_stream_get_is_corked (stream)) {
++                        active = TRUE;
++                        break;
++                }
++        }
++        if (control->priv->capture_active == active)
++                return;
++        control->priv->capture_active = active;
++        g_object_notify_by_pspec (G_OBJECT (control), obj_props[PROP_CAPTURE_ACTIVE]);
++}
++
++gboolean
++gvc_mixer_control_get_capture_active (GvcMixerControl *control)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_CONTROL (control), FALSE);
++        return control->priv->capture_active;
++}
++
++static void
++sync_capture_ready (GvcMixerControl *control)
++{
++        gboolean ready = control->priv->capture_snapshot_ready &&
++                         control->priv->capture_subscribed &&
++                         !control->priv->capture_failed &&
++                         control->priv->capture_queries == NULL;
++
++        /* Tombstones are needed only while an old reply can still arrive. */
++        if (control->priv->capture_queries == NULL && control->priv->capture_versions)
++                g_hash_table_remove_all (control->priv->capture_versions);
++        if (control->priv->capture_ready == ready)
++                return;
++        control->priv->capture_ready = ready;
++        g_object_notify_by_pspec (G_OBJECT (control), obj_props[PROP_CAPTURE_READY]);
++}
++
++gboolean
++gvc_mixer_control_get_capture_ready (GvcMixerControl *control)
++{
++        g_return_val_if_fail (GVC_IS_MIXER_CONTROL (control), FALSE);
++        return control->priv->capture_ready;
++}
++
++static guint64
++capture_version (GvcMixerControl *control, guint index)
++{
++        guint64 *version = g_hash_table_lookup (control->priv->capture_versions,
++                                                GUINT_TO_POINTER (index));
++        return version ? *version : 0;
++}
++
++static guint64
++capture_touch (GvcMixerControl *control, guint index)
++{
++        guint64 *version = g_new (guint64, 1);
++        *version = ++control->priv->capture_serial;
++        g_hash_table_replace (control->priv->capture_versions,
++                              GUINT_TO_POINTER (index), version);
++        return *version;
++}
++
++static void
++capture_query_free (CaptureQuery *query)
++{
++        query->control->priv->capture_queries =
++                g_list_remove (query->control->priv->capture_queries, query);
++        if (query->operation)
++                pa_operation_unref (query->operation);
++        g_clear_pointer (&query->seen, g_hash_table_destroy);
++        g_free (query);
++}
++
++static void
++invalidate_capture (GvcMixerControl *control)
++{
++        control->priv->capture_snapshot_ready = FALSE;
++        control->priv->capture_failed = FALSE;
++        control->priv->capture_generation++;
++        sync_capture_ready (control);
++        while (control->priv->capture_queries) {
++                CaptureQuery *query = control->priv->capture_queries->data;
++                /* libpulse cancellation guarantees no more user callbacks. */
++                pa_operation_cancel (query->operation);
++                capture_query_free (query);
++        }
++        if (control->priv->capture_versions)
++                g_hash_table_remove_all (control->priv->capture_versions);
++        control->priv->capture_serial = 0;
++}
++
++static void
++set_capture_subscribed (GvcMixerControl *control, gboolean subscribed)
++{
++        control->priv->capture_subscribed = !!subscribed;
++        sync_capture_ready (control);
++}
++/* End capture query ownership. */
++
+ static void
+ set_playback_ready (GvcMixerControl *control, gboolean ready)
+ {
+@@ -204,6 +337,7 @@
+         if (context != control->priv->pa_context)
+                 return;
+         control->priv->playback_subscribed = !!success;
++        set_capture_subscribed (control, success);
+         set_playback_ready (control, control->priv->playback_snapshot_ready);
+         if (!success)
+                 g_warning ("Playback event subscription failed; audio state remains unknown");
+@@ -1937,6 +2071,9 @@
+                 is_new = TRUE;
+         }
+ 
++        gvc_mixer_stream_set_is_corked (stream, info->corked);
++        gvc_mixer_stream_set_is_virtual (stream, info->client == PA_INVALID_INDEX);
++
+         name = (const char *)g_hash_table_lookup (control->priv->clients,
+                                                   GUINT_TO_POINTER (info->client));
+ 
+@@ -1961,6 +2098,7 @@
+                                0,
+                                gvc_mixer_stream_get_id (stream));
+         }
++        sync_capture_active (control);
+ }
+ 
+ static void
+@@ -2867,27 +3005,52 @@
+ 
+ static void
+ _pa_context_get_source_output_info_cb (pa_context                  *context,
+-                                       const pa_source_output_info *i,
++                                       const pa_source_output_info *info,
+                                        int                          eol,
+                                        void                        *userdata)
+ {
+-        GvcMixerControl *control = GVC_MIXER_CONTROL (userdata);
+-
+-        if (eol < 0) {
+-                if (pa_context_errno (context) == PA_ERR_NOENTITY) {
++        CaptureQuery *query = userdata;
++        GvcMixerControl *control = query->control;
++        gboolean latest;
++
++        if (context != control->priv->pa_context ||
++            query->generation != control->priv->capture_generation)
++                return;
++        latest = query->full || capture_version (control, query->index) == query->revision;
++        if (eol == 0) {
++                if (query->full) {
++                        g_hash_table_add (query->seen, GUINT_TO_POINTER (info->index));
++                        if (capture_version (control, info->index) > query->revision)
++                                return;
++                } else if (!latest) {
+                         return;
+                 }
+-
+-                g_warning ("Source output callback failure");
+-                return;
+-        }
+-
+-        if (eol > 0)  {
++                update_source_output (control, info);
++                return;
++        }
++        if (eol > 0) {
++                if (query->full) {
++                        GList *keys = g_hash_table_get_keys (control->priv->source_outputs);
++                        for (GList *it = keys; it; it = it->next) {
++                                guint index = GPOINTER_TO_UINT (it->data);
++                                if (!g_hash_table_contains (query->seen, it->data) &&
++                                    capture_version (control, index) <= query->revision)
++                                        remove_source_output (control, index);
++                        }
++                        g_list_free (keys);
++                        control->priv->capture_snapshot_ready = TRUE;
++                }
+                 dec_outstanding (control);
+-                return;
+-        }
+-
+-        update_source_output (control, i);
++        } else if (latest) {
++                if (!query->full && pa_context_errno (context) == PA_ERR_NOENTITY)
++                        remove_source_output (control, query->index);
++                else {
++                        control->priv->capture_failed = TRUE;
++                        g_warning ("Capture query failed; capture state remains unknown");
++                }
++        }
++        capture_query_free (query);
++        sync_capture_ready (control);
+ }
+ 
+ static void
+@@ -3213,24 +3376,32 @@
+ req_update_source_output_info (GvcMixerControl *control,
+                                int              index)
+ {
+-        pa_operation *o;
+-
+-        if (index < 0) {
+-                o = pa_context_get_source_output_info_list (control->priv->pa_context,
+-                                                            _pa_context_get_source_output_info_cb,
+-                                                            control);
+-        } else {
+-                o = pa_context_get_source_output_info (control->priv->pa_context,
+-                                                       index,
+-                                                       _pa_context_get_source_output_info_cb,
+-                                                       control);
+-        }
+-
+-        if (o == NULL) {
+-                g_warning ("pa_context_get_source_output_info_list() failed");
+-                return;
+-        }
+-        pa_operation_unref (o);
++        CaptureQuery *query;
++
++        if (index < 0)
++                invalidate_capture (control);
++        query = g_new0 (CaptureQuery, 1);
++        query->control = control;
++        query->generation = control->priv->capture_generation;
++        query->full = index < 0;
++        query->index = index;
++        query->revision = query->full ? control->priv->capture_serial : capture_touch (control, index);
++        if (query->full)
++                query->seen = g_hash_table_new (g_direct_hash, g_direct_equal);
++        control->priv->capture_queries = g_list_prepend (control->priv->capture_queries, query);
++        sync_capture_ready (control);
++        if (query->full)
++                query->operation = pa_context_get_source_output_info_list (control->priv->pa_context,
++                                                                          _pa_context_get_source_output_info_cb, query);
++        else
++                query->operation = pa_context_get_source_output_info (control->priv->pa_context, index,
++                                                                     _pa_context_get_source_output_info_cb, query);
++        if (!query->operation) {
++                control->priv->capture_failed = TRUE;
++                capture_query_free (query);
++                sync_capture_ready (control);
++                g_warning ("Capture query could not start; capture state remains unknown");
++        }
+ }
+ 
+ static void
+@@ -3405,17 +3576,21 @@
+ {
+         GvcMixerStream *stream;
+ 
++        capture_touch (control, index);
+         g_debug ("Removing source output: index=%u", index);
+ 
+         stream = g_hash_table_lookup (control->priv->source_outputs,
+                                       GUINT_TO_POINTER (index));
+         if (stream == NULL) {
++                sync_capture_ready (control);
+                 return;
+         }
+         g_hash_table_remove (control->priv->source_outputs,
+                              GUINT_TO_POINTER (index));
+ 
+         remove_stream (control, stream);
++        sync_capture_active (control);
++        sync_capture_ready (control);
+ }
+ 
+ static void
+@@ -3492,6 +3667,7 @@
+         pa_operation *o;
+ 
+         control->priv->playback_subscribed = FALSE;
++        set_capture_subscribed (control, FALSE);
+         set_playback_ready (control, FALSE);
+ 
+         pa_context_set_subscribe_callback (control->priv->pa_context,
+@@ -3608,6 +3784,7 @@
+ 
+         g_return_val_if_fail (control, FALSE);
+ 
++        invalidate_capture (control);
+         g_debug ("Reconnect: clean up all objects");
+ 
+         remove_all_items (control, control->priv->sinks, remove_sink);
+@@ -3645,6 +3822,8 @@
+                 return;
+         if (pa_context_get_state (context) != PA_CONTEXT_READY) {
+                 control->priv->playback_subscribed = FALSE;
++                set_capture_subscribed (control, FALSE);
++                invalidate_capture (control);
+                 set_playback_ready (control, FALSE);
+         }
+ 
+@@ -3720,6 +3899,7 @@
+                 control->priv->reconnect_id = 0;
+         }
+ 
++        invalidate_capture (control);
+         if (control->priv->pa_context != NULL) {
+                 pa_context_unref (control->priv->pa_context);
+                 control->priv->pa_context = NULL;
+@@ -3756,6 +3936,7 @@
+                 g_hash_table_destroy (control->priv->sink_inputs);
+                 control->priv->sink_inputs = NULL;
+         }
++        g_clear_pointer (&control->priv->capture_versions, g_hash_table_destroy);
+         if (control->priv->source_outputs != NULL) {
+                 g_hash_table_destroy (control->priv->source_outputs);
+                 control->priv->source_outputs = NULL;
+@@ -3812,6 +3993,12 @@
+         switch (prop_id) {
+         case PROP_NAME:
+                 g_value_set_string (value, self->priv->name);
++                break;
++        case PROP_CAPTURE_READY:
++                g_value_set_boolean (value, self->priv->capture_ready);
++                break;
++        case PROP_CAPTURE_ACTIVE:
++                g_value_set_boolean (value, self->priv->capture_active);
+                 break;
+         case PROP_PLAYBACK_ACTIVE:
+                 g_value_set_boolean (value, self->priv->playback_active);
+@@ -3860,6 +4047,12 @@
+                                                     "Name to display for this mixer control",
+                                                     NULL,
+                                                     G_PARAM_READWRITE|G_PARAM_CONSTRUCT_ONLY|G_PARAM_STATIC_STRINGS);
++        obj_props[PROP_CAPTURE_READY] = g_param_spec_boolean ("capture-ready", "capture ready",
++                                                              "Whether current capture enumeration is authoritative", FALSE,
++                                                              G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
++        obj_props[PROP_CAPTURE_ACTIVE] = g_param_spec_boolean ("capture-active", "capture active",
++                                                               "Whether a client capture stream is uncorked", FALSE,
++                                                               G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+         obj_props[PROP_PLAYBACK_ACTIVE] = g_param_spec_boolean ("playback-active",
+                                                                  "Playback active",
+                                                                  "An eligible client stream is uncorked",
+@@ -3995,6 +4188,7 @@
+         control->priv->sinks = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
+         control->priv->sources = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
+         control->priv->sink_inputs = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
++        control->priv->capture_versions = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+         control->priv->source_outputs = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
+         control->priv->cards = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
+         control->priv->ui_outputs = g_hash_table_new_full (NULL, NULL, NULL, (GDestroyNotify)g_object_unref);
+--- a/subprojects/gvc/gvc-mixer-control.h
++++ b/subprojects/gvc/gvc-mixer-control.h
+@@ -149,6 +149,8 @@
+                                                                              GvcHeadsetPortChoice  choices);
+ 
+ gboolean            gvc_mixer_control_get_playback_ready   (GvcMixerControl *control);
++gboolean            gvc_mixer_control_get_capture_ready (GvcMixerControl *control);
++gboolean            gvc_mixer_control_get_capture_active (GvcMixerControl *control);
+ gboolean            gvc_mixer_control_get_playback_active  (GvcMixerControl *control);
+ GvcMixerControlState gvc_mixer_control_get_state            (GvcMixerControl *control);
+ 
