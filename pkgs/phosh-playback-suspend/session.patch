@@ -1,5 +1,5 @@
 From: Jean Lucas <jean@4ray.co>
-Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
+Subject: [PATCH] session: bind suspend leases to private caller lifetimes
 
 --- a/src/session-manager.c
 +++ b/src/session-manager.c
@@ -11,11 +11,19 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
    PHOSH_SESSION_MANAGER_PROP_LAST_PROP,
  };
  static GParamSpec *props[PHOSH_SESSION_MANAGER_PROP_LAST_PROP];
-@@ -149,6 +150,181 @@
+@@ -48,6 +49,7 @@
+   gboolean                              active;
+ 
+   PhoshDBusSessionManager              *proxy;
++  GHashTable                          *owned_inhibitors;
+   GCancellable                         *cancel;
+   PhoshDBusSessionManagerClientPrivate *priv_proxy;
+ 
+@@ -149,6 +151,341 @@
  }
  
  
-+/* Owner-bound suspend inhibition. Requests never follow a replacement service. */
++/* Owner-bound suspend inhibition. Each lease also owns its caller identity. */
 +char *
 +phosh_session_manager_dup_inhibitor_owner (PhoshSessionManager *self)
 +{
@@ -31,27 +39,207 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
 +  g_object_notify_by_pspec (G_OBJECT (self), props[PHOSH_SESSION_MANAGER_PROP_INHIBITOR_OWNER]);
 +}
 +
++static void
++on_unowned_connection_closed (GObject *source, GAsyncResult *result, gpointer data)
++{
++  g_autoptr (GDBusConnection) connection = G_DBUS_CONNECTION (data);
++  g_autoptr (GError) error = NULL;
++  g_dbus_connection_close_finish (G_DBUS_CONNECTION (source), result, &error);
++  if (!g_dbus_connection_is_closed (connection))
++    g_warning ("Private suspend caller did not close: %s", error ? error->message : "no result");
++}
 +
 +static void
-+on_owned_inhibit_finished (GObject *source, GAsyncResult *result, gpointer user_data)
++owned_connection_drop (gpointer data)
 +{
-+  g_autoptr (GTask) task = G_TASK (user_data);
-+  g_autoptr (GError) error = NULL;
-+  g_autoptr (GVariant) reply = NULL;
-+  guint cookie;
++  GDBusConnection *connection = data;
++  if (!g_dbus_connection_is_closed (connection))
++    g_dbus_connection_close (connection, NULL, on_unowned_connection_closed,
++                              g_object_ref (connection));
++  g_object_unref (connection);
++}
 +
-+  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
-+  if (!reply) {
++typedef struct {
++  char *owner;
++  char *reason;
++  char *key;
++  guint flags;
++  GDBusConnection *connection;
++  GCancellable *setup_cancel;
++  guint setup_timeout;
++  guint retire_retry;
++  GError *failure;
++  gboolean release;
++} OwnedRequest;
++
++static void
++owned_request_free (gpointer data)
++{
++  OwnedRequest *request = data;
++  g_assert (!request->setup_timeout && !request->retire_retry);
++  g_clear_object (&request->connection);
++  g_clear_object (&request->setup_cancel);
++  g_clear_error (&request->failure);
++  g_free (request->owner);
++  g_free (request->reason);
++  g_free (request->key);
++  g_free (request);
++}
++
++static void retire_owned_request (GTask *task);
++
++static gboolean
++retry_owned_retirement (gpointer data)
++{
++  GTask *task = G_TASK (data);
++  OwnedRequest *request = g_task_get_task_data (task);
++  request->retire_retry = 0;
++  retire_owned_request (task);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++on_owned_connection_retired (GObject *source, GAsyncResult *result, gpointer data)
++{
++  g_autoptr (GTask) task = G_TASK (data);
++  OwnedRequest *request = g_task_get_task_data (task);
++  g_autoptr (GError) error = NULL;
++
++  g_dbus_connection_close_finish (G_DBUS_CONNECTION (source), result, &error);
++  if (!g_dbus_connection_is_closed (request->connection)) {
++    /* Retain ownership rather than pretending an unclosed caller is retired. */
++    g_warning ("Private suspend caller retirement is unresolved: %s",
++                error ? error->message : "no close acknowledgement");
++    if (!request->retire_retry)
++      request->retire_retry = g_timeout_add_full (G_PRIORITY_DEFAULT, 5000,
++                                                   retry_owned_retirement,
++                                                   g_object_ref (task), g_object_unref);
++    return;
++  }
++  retire_owned_request (task);
++}
++
++static void
++retire_owned_request (GTask *task)
++{
++  OwnedRequest *request = g_task_get_task_data (task);
++  PhoshSessionManager *self = g_task_get_source_object (task);
++
++  if (!g_dbus_connection_is_closed (request->connection)) {
++    g_dbus_connection_close (request->connection, NULL, on_owned_connection_retired,
++                              g_object_ref (task));
++    return;
++  }
++  /* GNOME binds inhibitors to invocation senders and removes them on that
++   * unique caller's disappearance. This also resolves a missing method reply. */
++  if (request->release) {
++    if (self->owned_inhibitors &&
++        g_hash_table_lookup (self->owned_inhibitors, request->key) == request->connection)
++      g_hash_table_remove (self->owned_inhibitors, request->key);
++    g_task_return_boolean (task, TRUE);
++  } else {
++    g_task_return_error (task, g_steal_pointer (&request->failure));
++  }
++}
++
++static void
++on_owned_inhibit_finished (GObject *source, GAsyncResult *result, gpointer data)
++{
++  g_autoptr (GTask) task = G_TASK (data);
++  OwnedRequest *request = g_task_get_task_data (task);
++  PhoshSessionManager *self = g_task_get_source_object (task);
++  g_autoptr (GVariant) reply = NULL;
++  guint cookie = 0;
++
++  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &request->failure);
++  if (reply)
++    g_variant_get (reply, "(u)", &cookie);
++  if (!cookie) {
++    if (!request->failure)
++      request->failure = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                                               "Session manager returned an invalid inhibitor cookie");
++    retire_owned_request (task);
++    return;
++  }
++  if (!self->owned_inhibitors)
++    self->owned_inhibitors = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
++                                                    owned_connection_drop);
++  request->key = g_strdup_printf ("%s/%u", request->owner, cookie);
++  if (g_hash_table_contains (self->owned_inhibitors, request->key)) {
++    request->failure = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                                             "Session manager reused an owned inhibitor cookie");
++    retire_owned_request (task);
++    return;
++  }
++  g_hash_table_insert (self->owned_inhibitors, g_strdup (request->key),
++                        g_object_ref (request->connection));
++  g_task_return_pointer (task, GUINT_TO_POINTER (cookie), NULL);
++}
++
++static gboolean
++on_owned_setup_timeout (gpointer data)
++{
++  OwnedRequest *request = g_task_get_task_data (G_TASK (data));
++  request->setup_timeout = 0;
++  g_cancellable_cancel (request->setup_cancel);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++connect_owned_bus (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
++{
++  g_autoptr (GError) error = NULL;
++  g_autofree char *address = g_dbus_address_get_for_bus_sync (G_BUS_TYPE_SESSION,
++                                                            cancellable, &error);
++  GDBusConnection *connection;
++  (void) source;
++  (void) task_data;
++  if (!address) {
 +    g_task_return_error (task, g_steal_pointer (&error));
 +    return;
 +  }
-+  g_variant_get (reply, "(u)", &cookie);
-+  if (cookie == 0) {
-+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-+                             "Session manager returned an invalid inhibitor cookie");
++  connection = g_dbus_connection_new_for_address_sync (
++    address, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
++               G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
++    NULL, cancellable, &error);
++  if (!connection) {
++    g_task_return_error (task, g_steal_pointer (&error));
 +    return;
 +  }
-+  g_task_return_pointer (task, GUINT_TO_POINTER (cookie), NULL);
++  g_dbus_connection_set_exit_on_close (connection, FALSE);
++  g_task_return_pointer (task, connection, owned_connection_drop);
++}
++
++static void
++on_owned_bus_connected (GObject *source, GAsyncResult *result, gpointer data)
++{
++  g_autoptr (GTask) task = G_TASK (data);
++  OwnedRequest *request = g_task_get_task_data (task);
++  PhoshSessionManager *self = PHOSH_SESSION_MANAGER (source);
++  g_autoptr (GError) error = NULL;
++
++  if (request->setup_timeout) {
++    guint id = request->setup_timeout;
++    request->setup_timeout = 0;
++    g_source_remove (id);
++  }
++  request->connection = g_task_propagate_pointer (G_TASK (result), &error);
++  if (!request->connection) {
++    g_task_return_error (task, g_steal_pointer (&error));
++    return;
++  }
++  if (g_strcmp0 (g_dbus_connection_get_guid (request->connection),
++                 g_dbus_connection_get_guid (g_dbus_proxy_get_connection (G_DBUS_PROXY (self->proxy)))) != 0) {
++    request->failure = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                                             "Selected session bus changed during inhibitor setup");
++    retire_owned_request (task);
++    return;
++  }
++  g_dbus_connection_call (request->connection, request->owner,
++                          "/org/gnome/SessionManager", "org.gnome.SessionManager", "Inhibit",
++                          g_variant_new ("(susu)", PHOSH_APP_ID, 0u, request->reason, request->flags),
++                          G_VARIANT_TYPE ("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000,
++                          NULL, on_owned_inhibit_finished, g_object_ref (task));
 +}
 +
 +void
@@ -61,28 +249,35 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
 +                                            const char *reason,
 +                                            GCancellable *cancellable,
 +                                            GAsyncReadyCallback callback,
-+                                            gpointer user_data)
++                                            gpointer data)
 +{
-+  GTask *task = g_task_new (self, cancellable, callback, user_data);
++  GTask *task = g_task_new (self, cancellable, callback, data);
++  GTask *setup;
++  OwnedRequest *request;
 +  g_task_set_source_tag (task, phosh_session_manager_inhibit_owned_async);
 +  if (g_task_return_error_if_cancelled (task)) {
 +    g_object_unref (task);
 +    return;
 +  }
-+  /* Once sent, finish the bounded transaction even if our caller disposes.
-+   * Discarding its reply can leak an acquired cookie or lose a release ack. */
 +  g_task_set_check_cancellable (task, FALSE);
-+  if (!self->proxy || !owner || owner[0] != ':' || !reason) {
++  if (!self->proxy || !owner || !g_dbus_is_unique_name (owner) || !reason) {
 +    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
 +                             "No selected unique session owner");
 +    g_object_unref (task);
 +    return;
 +  }
-+  g_dbus_connection_call (g_dbus_proxy_get_connection (G_DBUS_PROXY (self->proxy)),
-+                          owner, "/org/gnome/SessionManager", "org.gnome.SessionManager",
-+                          "Inhibit", g_variant_new ("(susu)", PHOSH_APP_ID, 0u, reason, flags),
-+                          G_VARIANT_TYPE ("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000,
-+                          NULL, on_owned_inhibit_finished, task);
++  request = g_new0 (OwnedRequest, 1);
++  request->owner = g_strdup (owner);
++  request->reason = g_strdup (reason);
++  request->flags = flags;
++  request->setup_cancel = g_cancellable_new ();
++  g_task_set_task_data (task, request, owned_request_free);
++  request->setup_timeout = g_timeout_add_full (G_PRIORITY_DEFAULT, 5000,
++                                                on_owned_setup_timeout,
++                                                g_object_ref (task), g_object_unref);
++  setup = g_task_new (self, request->setup_cancel, on_owned_bus_connected, task);
++  g_task_run_in_thread (setup, connect_owned_bus);
++  g_object_unref (setup);
 +}
 +
 +guint
@@ -94,58 +289,15 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
 +  return GPOINTER_TO_UINT (g_task_propagate_pointer (G_TASK (result), error));
 +}
 +
-+typedef struct {
-+  char *owner;
-+  GError *release_error;
-+} OwnedRelease;
-+
 +static void
-+owned_release_free (gpointer data)
++on_owned_uninhibit_finished (GObject *source, GAsyncResult *result, gpointer data)
 +{
-+  OwnedRelease *release = data;
-+  g_clear_error (&release->release_error);
-+  g_free (release->owner);
-+  g_free (release);
-+}
-+
-+static void
-+on_owned_inhibitor_owner_checked (GObject *source, GAsyncResult *result, gpointer user_data)
-+{
-+  g_autoptr (GTask) task = G_TASK (user_data);
++  g_autoptr (GTask) task = G_TASK (data);
 +  g_autoptr (GError) error = NULL;
 +  g_autoptr (GVariant) reply = NULL;
-+  OwnedRelease *release = g_task_get_task_data (task);
-+  gboolean exists = TRUE;
-+
 +  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
-+  if (reply)
-+    g_variant_get (reply, "(b)", &exists);
-+  if (reply && !exists)
-+    g_task_return_boolean (task, TRUE);
-+  else
-+    g_task_return_error (task, g_steal_pointer (&release->release_error));
-+}
-+
-+static void
-+on_owned_uninhibit_finished (GObject *source, GAsyncResult *result, gpointer user_data)
-+{
-+  g_autoptr (GTask) task = G_TASK (user_data);
-+  g_autoptr (GError) error = NULL;
-+  g_autoptr (GVariant) reply = NULL;
-+
-+  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
-+  if (!reply) {
-+    OwnedRelease *release = g_task_get_task_data (task);
-+    release->release_error = g_steal_pointer (&error);
-+    /* Only the bus daemon can confirm that this unique owner has gone. */
-+    g_dbus_connection_call (G_DBUS_CONNECTION (source), "org.freedesktop.DBus",
-+                            "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
-+                            g_variant_new ("(s)", release->owner), G_VARIANT_TYPE ("(b)"),
-+                            G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, NULL,
-+                            on_owned_inhibitor_owner_checked, g_object_ref (task));
-+    return;
-+  }
-+  g_task_return_boolean (task, TRUE);
++  /* A failed or missing reply is reconciled by retiring this private caller. */
++  retire_owned_request (task);
 +}
 +
 +void
@@ -153,31 +305,47 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
 +                                              const char *owner, guint cookie,
 +                                              GCancellable *cancellable,
 +                                              GAsyncReadyCallback callback,
-+                                              gpointer user_data)
++                                              gpointer data)
 +{
-+  GTask *task = g_task_new (self, cancellable, callback, user_data);
++  GTask *task = g_task_new (self, cancellable, callback, data);
++  OwnedRequest *request;
++  GDBusConnection *connection;
++  g_autofree char *key = NULL;
 +  g_task_set_source_tag (task, phosh_session_manager_uninhibit_owned_async);
 +  if (g_task_return_error_if_cancelled (task)) {
 +    g_object_unref (task);
 +    return;
 +  }
-+  /* Once sent, finish the bounded transaction even if our caller disposes.
-+   * Discarding its reply can leak an acquired cookie or lose a release ack. */
 +  g_task_set_check_cancellable (task, FALSE);
-+  if (!self->proxy || !owner || owner[0] != ':' || cookie == 0) {
++  if (!owner || !g_dbus_is_unique_name (owner) || !cookie) {
 +    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
 +                             "No selected unique session inhibitor");
 +    g_object_unref (task);
 +    return;
 +  }
-+  OwnedRelease *release = g_new0 (OwnedRelease, 1);
-+  release->owner = g_strdup (owner);
-+  g_task_set_task_data (task, release, owned_release_free);
-+  g_dbus_connection_call (g_dbus_proxy_get_connection (G_DBUS_PROXY (self->proxy)),
-+                          owner, "/org/gnome/SessionManager", "org.gnome.SessionManager",
-+                          "Uninhibit", g_variant_new ("(u)", cookie), G_VARIANT_TYPE ("()"),
-+                          G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, NULL,
-+                          on_owned_uninhibit_finished, task);
++  key = g_strdup_printf ("%s/%u", owner, cookie);
++  connection = self->owned_inhibitors ? g_hash_table_lookup (self->owned_inhibitors, key) : NULL;
++  if (!connection) {
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                             "The inhibitor has no owned caller connection");
++    g_object_unref (task);
++    return;
++  }
++  request = g_new0 (OwnedRequest, 1);
++  request->owner = g_strdup (owner);
++  request->key = g_steal_pointer (&key);
++  request->connection = g_object_ref (connection);
++  request->release = TRUE;
++  g_task_set_task_data (task, request, owned_request_free);
++  if (g_dbus_connection_is_closed (connection)) {
++    retire_owned_request (task);
++    g_object_unref (task);
++    return;
++  }
++  g_dbus_connection_call (connection, owner, "/org/gnome/SessionManager",
++                          "org.gnome.SessionManager", "Uninhibit", g_variant_new ("(u)", cookie),
++                          G_VARIANT_TYPE ("()"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000,
++                          NULL, on_owned_uninhibit_finished, task);
 +}
 +
 +gboolean
@@ -193,7 +361,7 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
  static void
  phosh_session_manager_get_property (GObject    *object,
                                      guint       property_id,
-@@ -160,6 +336,9 @@
+@@ -160,6 +497,9 @@
    switch (property_id) {
    case PHOSH_SESSION_MANAGER_PROP_ACTIVE:
      g_value_set_boolean (value, self->active);
@@ -203,7 +371,7 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
      break;
    default:
      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
-@@ -365,6 +544,8 @@
+@@ -365,6 +705,8 @@
                                "notify::session-is-active",
                                G_CALLBACK (on_session_active_changed),
                                self);
@@ -212,7 +380,15 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
      on_session_active_changed (self, NULL, self->proxy);
    }
  
-@@ -412,6 +593,11 @@
+@@ -385,6 +727,7 @@
+ 
+   g_clear_pointer (&self->dialog, phosh_cp_widget_destroy);
+   g_clear_object (&self->priv_proxy);
++  g_clear_pointer (&self->owned_inhibitors, g_hash_table_unref);
+   g_clear_object (&self->proxy);
+ 
+   G_OBJECT_CLASS (phosh_session_manager_parent_class)->dispose (object);
+@@ -412,6 +755,11 @@
                            FALSE,
                            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
  
@@ -224,7 +400,7 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
    g_object_class_install_properties (object_class, PHOSH_SESSION_MANAGER_PROP_LAST_PROP, props);
  }
  
-@@ -505,6 +691,8 @@
+@@ -505,6 +853,8 @@
                                      END_SESSION_DIALOG_OBJECT_PATH,
                                      NULL);
  }
@@ -235,13 +411,16 @@ Subject: [PATCH] session: bind checked asynchronous inhibitors to unique owners
  phosh_session_manager_inhibit (PhoshSessionManager      *self,
 --- a/src/session-manager.h
 +++ b/src/session-manager.h
-@@ -40,4 +40,28 @@
+@@ -40,4 +40,31 @@
  void     phosh_session_manager_export_end_session (PhoshSessionManager *self,
                                                     GDBusConnection *connection);
  
 +/* The caller owns each returned cookie and its selected unique backend owner.
 + * Pre-cancelled calls have no side effects. Once queued, the bounded operation
 + * completes even on cancellation so cookie/release acknowledgements are retained.
++ * Owned leases use private caller connections; release completes on explicit
++ * acknowledgement or confirmed local caller closure. GNOME removes that caller's
++ * inhibitors on disappearance, resolving unknown/lost method outcomes as well.
 + */
 +char *phosh_session_manager_dup_inhibitor_owner (PhoshSessionManager *self);
 +void phosh_session_manager_inhibit_owned_async (PhoshSessionManager *self,

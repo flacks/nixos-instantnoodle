@@ -13,8 +13,12 @@ remain unknown and request protection until authoritative state returns.
 
 Phosh's suspend manager owns separate playback/hotspot tokens. Asynchronous GNOME
 requests target the selected unique owner; old tokens are never sent to its
-replacement. Pending requests finish on shutdown so returned cookies can be
-released. Release failure retains ownership for retry or confirmed owner removal.
+replacement. Each lease has its own private D-Bus caller connection: GNOME removes its
+inhibitors when that caller disappears. A missing acquisition or release reply
+therefore retires the private caller before local cleanup completes. The shared
+session connection stays open. Setup and method calls have bounded timeouts; a
+failed local close retains ownership for retry. This avoids losing an unknown
+cookie or retrying a release that the server already completed.
 A pause followed quickly by playback acquires fresh protection independently of an
 uncertain earlier release. No session cookie is treated as a file descriptor.
 
@@ -23,7 +27,10 @@ the existing reconnect patch, and runs the focused checks during native
 Phosh compilation. `test-gvc.py` extracts actual GVC callbacks and stubs only audio /
 object boundaries. `test-session.py` and `test-suspend.py` compile actual new code
 against GLib/GIO and drive a private D-Bus, including replacement, cancellation,
-failed acquire/release, late replies and shutdown. They require a native C compiler,
+failed acquisition, pending release, late replies and shutdown.
+`test-uncertain.py` independently delays both state-changing replies past the
+production timeout and verifies backend/local cleanup while the shared client
+connection remains open. Its service models GNOME's caller-disappearance cleanup. They require a native C compiler,
 GIO development files, pkg-config, Python and dbus-daemon. Host builds can supply
 `GIO_TEST_CFLAGS` and `GIO_TEST_LIBS`; ARM checks run on the native ARM builder.
 `test-init.py` also compiles the real initialization callback against the actual
@@ -36,6 +43,7 @@ python3 -B test-gvc.py /path/to/phosh-source
 python3 -B test-session.py /path/to/phosh-source
 python3 -B test-suspend.py /path/to/phosh-source
 python3 -B test-init.py /path/to/phosh-source
+python3 -B test-uncertain.py /path/to/phosh-source
 ```
 
 This does not enable automatic suspend. Active/held calls, microphone-only capture,

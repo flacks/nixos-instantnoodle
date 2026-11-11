@@ -39,6 +39,7 @@ let
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-session.py ..
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-suspend.py ..
       ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-init.py ..
+      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-uncertain.py ..
     '';
   });
 in

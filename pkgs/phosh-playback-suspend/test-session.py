@@ -20,7 +20,7 @@ preamble=r"""
 #include <string.h>
 #define PHOSH_APP_ID "mobi.phosh.Shell"
 typedef guint PhoshSessionManagerFlags;
-typedef struct { GObject parent; GDBusProxy *proxy; } PhoshSessionManager;
+typedef struct { GObject parent; GDBusProxy *proxy; GHashTable *owned_inhibitors; } PhoshSessionManager;
 typedef struct { GObjectClass parent; } PhoshSessionManagerClass;
 G_DEFINE_TYPE(PhoshSessionManager, phosh_session_manager, G_TYPE_OBJECT)
 static void phosh_session_manager_init(PhoshSessionManager *s) { (void)s; }
@@ -28,8 +28,13 @@ char *phosh_session_manager_dup_inhibitor_owner(PhoshSessionManager *s);
 #define PHOSH_SESSION_MANAGER_PROP_INHIBITOR_OWNER 2
 static GParamSpec *props[3];
 static void owner_property(GObject *o,guint id,GValue *v,GParamSpec *p) { (void)id;(void)p;g_value_take_string(v,phosh_session_manager_dup_inhibitor_owner((PhoshSessionManager *)o)); }
+static void fixture_dispose(GObject *object) {
+    PhoshSessionManager *s=(PhoshSessionManager *)object;
+    g_clear_pointer(&s->owned_inhibitors,g_hash_table_unref);
+    G_OBJECT_CLASS(phosh_session_manager_parent_class)->dispose(object);
+}
 static void phosh_session_manager_class_init(PhoshSessionManagerClass *c) {
-    GObjectClass *object=G_OBJECT_CLASS(c);object->get_property=owner_property;
+    GObjectClass *object=G_OBJECT_CLASS(c);object->get_property=owner_property;object->dispose=fixture_dispose;
     props[2]=g_param_spec_string("inhibitor-owner","Owner","Owner",NULL,G_PARAM_READABLE);
     g_object_class_install_property(object,2,props[2]);
 }
@@ -85,10 +90,15 @@ int main(void) {
     phosh_session_manager_uninhibit_owned_async(sm,sa.unique,cookie,NULL,done,NULL);wait_done();
     g_assert_true(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_no_error(error);g_clear_object(&finished);
     g_assert_cmpuint(sa.acquired,==,1);g_assert_cmpuint(sa.released,==,1);g_assert_cmpuint(sb.released,==,0);
+    phosh_session_manager_inhibit_owned_async(sm,sb.unique,4,"Audio playback",NULL,done,NULL);wait_done();
+    g_assert_cmpuint(phosh_session_manager_inhibit_owned_finish(sm,finished,&error),==,83);g_assert_no_error(error);g_clear_object(&finished);
     sb.fail_release=TRUE;
     phosh_session_manager_uninhibit_owned_async(sm,sb.unique,83,NULL,done,NULL);wait_done();
-    g_assert_false(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_nonnull(error);g_clear_error(&error);g_clear_object(&finished);
+    g_assert_true(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_no_error(error);g_clear_object(&finished);
+    g_assert_cmpuint(g_hash_table_size(sm->owned_inhibitors),==,0);
     g_assert_cmpuint(sb.released,==,0);sb.fail_release=FALSE;
+    phosh_session_manager_inhibit_owned_async(sm,sb.unique,4,"Audio playback",NULL,done,NULL);wait_done();
+    g_assert_cmpuint(phosh_session_manager_inhibit_owned_finish(sm,finished,&error),==,83);g_assert_no_error(error);g_clear_object(&finished);
     phosh_session_manager_uninhibit_owned_async(sm,sb.unique,83,NULL,done,NULL);wait_done();
     g_assert_true(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_no_error(error);g_clear_object(&finished);
     sb.cookie=0;
@@ -110,14 +120,19 @@ int main(void) {
     g_assert_cmpuint(sb.acquired,==,acquired_before);
     phosh_session_manager_uninhibit_owned_async(sm,sb.unique,0,NULL,done,NULL);wait_done();
     g_assert_false(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_error(error,G_IO_ERROR,G_IO_ERROR_INVALID_ARGUMENT);g_clear_error(&error);g_clear_object(&finished);
+    phosh_session_manager_inhibit_owned_async(sm,sa.unique,4,"Audio playback",NULL,done,NULL);wait_done();
+    g_assert_cmpuint(phosh_session_manager_inhibit_owned_finish(sm,finished,&error),==,71);g_assert_no_error(error);g_clear_object(&finished);
     g_dbus_connection_close_sync(a,NULL,NULL);
     phosh_session_manager_uninhibit_owned_async(sm,sa.unique,71,NULL,done,NULL);wait_done();
     gboolean retired=phosh_session_manager_uninhibit_owned_finish(sm,finished,&error);
     if(!retired) { g_printerr("FAIL: confirmed absent owner did not retire its token: %s\n",error?error->message:"no error");return 1; }
     g_assert_no_error(error);g_clear_object(&finished);
+    phosh_session_manager_inhibit_owned_async(sm,sb.unique,4,"Audio playback",NULL,done,NULL);wait_done();
+    g_assert_cmpuint(phosh_session_manager_inhibit_owned_finish(sm,finished,&error),==,83);g_assert_no_error(error);g_clear_object(&finished);
     g_dbus_connection_close_sync(client,NULL,NULL);
     phosh_session_manager_uninhibit_owned_async(sm,sb.unique,83,NULL,done,NULL);wait_done();
-    g_assert_false(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_nonnull(error);g_clear_error(&error);g_clear_object(&finished);
+    g_assert_true(phosh_session_manager_uninhibit_owned_finish(sm,finished,&error));g_assert_no_error(error);g_clear_object(&finished);
+    g_assert_cmpuint(g_hash_table_size(sm->owned_inhibitors),==,0);
     g_dbus_connection_unregister_object(a,ra);g_dbus_connection_unregister_object(b,rb);g_object_unref(sm->proxy);g_object_unref(sm);
     g_dbus_node_info_unref(node);g_dbus_connection_close_sync(a,NULL,NULL);g_dbus_connection_close_sync(b,NULL,NULL);g_dbus_connection_close_sync(client,NULL,NULL);g_object_unref(a);g_object_unref(b);g_object_unref(client);g_test_dbus_down(bus);g_object_unref(bus);
     puts("Private GIO bus: ownership, replacement, retry, cancellation and retirement cases pass");return 0;

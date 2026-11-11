@@ -67,4 +67,16 @@ New package pkgs/phosh-playback-suspend owns gvc.patch, session.patch, suspend.p
 - [x] Run all new callback suites plus affected existing reconnect/proximity/lockscreen/resume checks. Expected: all focused suites pass; report unrelated canonical-suite limitations rather than inventing a repository-wide pytest runner.
 - [x] Build only the exact Phosh package natively on Ideal/Pyrocene with explicit builders and max-jobs0; no full-system realization or phone action. Capture derivation/source/log identities.
 - [x] Commit as feat(phosh): inhibit automatic suspend during audio playback.
-- [ ] Obtain one fresh whole-branch review of source+tests+native result; handle substantive findings with RED→GREEN tests. No publish, integration or phone rollout without its separate concrete reviewed action.
+- [x] Obtain one fresh whole-branch review of source+tests+native result; handle substantive findings with RED→GREEN tests. No publish, integration or phone rollout without its separate concrete reviewed action.
+
+
+### Final review correction
+
+One Important finding: cookie-only retries cannot resolve a state-changing reply
+lost to a transport timeout. Retire a private per-lease caller, using GNOME's
+sender-disappearance cleanup, and preserve the ordinary shared connection.
+
+- [x] Reproduce uncertain acquire and release against the prior implementation.
+- [x] Cover caller retirement, pause/disposal and an independently held hotspot.
+- [x] Verify the final focused suites and native ARM package after the correction.
+- [x] Record the one root fix pass and commit it; no second review loop or rollout.

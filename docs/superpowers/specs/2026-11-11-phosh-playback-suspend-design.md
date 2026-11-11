@@ -113,3 +113,15 @@ Active/held calls, recording/microphone-only use, user activity resets, incoming
 call/SMS under automatic policy and repeated cycles remain separate gates. Generic
 capture protection can be a later source slice; this change must not imply those
 paths are qualified. The existing maintenance blocker remains held meanwhile.
+
+## Implementation clarification after source review
+
+The approved design's original cookie-only release retry cannot resolve an unknown
+transaction outcome: a server may create an inhibitor or remove it before its
+reply times out. The implementation therefore assigns a private D-Bus caller to
+each lease and closes that caller before completing ambiguous cleanup. Pinned
+GNOME SessionManager 50.1 binds each inhibitor to the invocation sender and removes
+it when that sender disappears. The normal shared session connection stays open.
+Owner-specific destinations, independent reasons and the public legacy API remain.
+A failed local caller close retains ownership for retry. This is a source-level
+ownership correction within the approved scope; device behavior remains unqualified.

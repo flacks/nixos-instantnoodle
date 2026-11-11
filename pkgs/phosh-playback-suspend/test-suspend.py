@@ -38,19 +38,29 @@ static gboolean gvc_mixer_control_get_playback_ready(GvcMixerControl *c) { retur
 static gboolean gvc_mixer_control_get_playback_active(GvcMixerControl *c) { return c->active; }
 """
 main=r"""
-typedef struct { guint next,acquires,releases; gboolean fail_acquire,fail_release,hold_acquire; GDBusMethodInvocation *pending; GHashTable *held; } Service;
+typedef struct { guint next,acquires,releases; gboolean fail_acquire,hold_acquire,hold_release; GDBusMethodInvocation *pending; GHashTable *held; } Service;
 static const char xml[]="<node><interface name='org.gnome.SessionManager'><method name='Inhibit'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='u' direction='out'/></method><method name='Uninhibit'><arg type='u' direction='in'/></method></interface></node>";
+typedef struct { Service *service; guint cookie,watch; char *reason; } Lease;
+static void lease_free(gpointer data) {
+    Lease *lease=data;if(lease->watch)g_bus_unwatch_name(lease->watch);g_free(lease->reason);g_free(lease);
+}
+static void caller_vanished(GDBusConnection *c,const char *name,gpointer data) {
+    (void)c;(void)name;Lease *lease=data;Service *s=lease->service;
+    if(g_hash_table_remove(s->held,GUINT_TO_POINTER(lease->cookie)))s->releases++;
+}
 static void handle(GDBusConnection *c,const char *sender,const char *path,const char *iface,const char *method,GVariant *args,GDBusMethodInvocation *inv,gpointer data) {
-    (void)c;(void)sender;(void)path;(void)iface;Service *s=data;
+    (void)path;(void)iface;Service *s=data;
     if(!strcmp(method,"Inhibit")) {
         if(s->hold_acquire) { g_assert_null(s->pending);s->pending=g_object_ref(inv);return; }
         if(s->fail_acquire) { g_dbus_method_invocation_return_dbus_error(inv,"org.example.Retry","acquire retry");return; }
         const char *app,*reason;guint xid,flags;g_variant_get(args,"(&su&su)",&app,&xid,&reason,&flags);
         g_assert_cmpuint(flags,==,4);g_assert_cmpstr(app,==,PHOSH_APP_ID);g_assert_cmpuint(xid,==,0);
-        guint cookie=++s->next;g_hash_table_insert(s->held,GUINT_TO_POINTER(cookie),g_strdup(reason));s->acquires++;
+        guint cookie=++s->next;Lease *lease=g_new0(Lease,1);lease->service=s;lease->cookie=cookie;lease->reason=g_strdup(reason);
+        g_hash_table_insert(s->held,GUINT_TO_POINTER(cookie),lease);s->acquires++;
+        lease->watch=g_bus_watch_name_on_connection(c,sender,G_BUS_NAME_WATCHER_FLAGS_NONE,NULL,caller_vanished,lease,NULL);
         g_dbus_method_invocation_return_value(inv,g_variant_new("(u)",cookie));
     } else {
-        if(s->fail_release) { g_dbus_method_invocation_return_dbus_error(inv,"org.example.Retry","release retry");return; }
+        if(s->hold_release) { g_assert_null(s->pending);s->pending=g_object_ref(inv);return; }
         guint cookie;g_variant_get(args,"(u)",&cookie);g_assert_true(g_hash_table_remove(s->held,GUINT_TO_POINTER(cookie)));s->releases++;
         g_dbus_method_invocation_return_value(inv,g_variant_new("()"));
     }
@@ -91,9 +101,9 @@ int main(void) {
     g_log_set_always_fatal(G_LOG_LEVEL_ERROR);guint log_handler=g_log_set_handler(NULL,G_LOG_LEVEL_WARNING,warning_handler,NULL);
     GTestDBus *bus=g_test_dbus_new(G_TEST_DBUS_NONE);g_test_dbus_up(bus);
     GDBusConnection *server=connection(g_test_dbus_get_bus_address(bus)),*client=connection(g_test_dbus_get_bus_address(bus));
-    Service service={.next=100,.held=g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,g_free)};
+    Service service={.next=100,.held=g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,lease_free)};
     GDBusConnection *other=connection(g_test_dbus_get_bus_address(bus));
-    Service replacement={.next=200,.held=g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,g_free)};
+    Service replacement={.next=200,.held=g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,lease_free)};
     GError *error=NULL;GDBusNodeInfo *node=g_dbus_node_info_new_for_xml(xml,&error);g_assert_no_error(error);
     guint reg=g_dbus_connection_register_object(server,"/org/gnome/SessionManager",node->interfaces[0],&vtable,&service,NULL,&error);g_assert_no_error(error);
     guint other_reg=g_dbus_connection_register_object(other,"/org/gnome/SessionManager",node->interfaces[0],&vtable,&replacement,NULL,&error);g_assert_no_error(error);
@@ -114,7 +124,7 @@ int main(void) {
     mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
     inhibit_suspend(&manager,"wifi-hotspot","Wi-Fi hotspot active");wait_held(&service,2);
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
-    GList *reasons=g_hash_table_get_values(service.held);g_assert_cmpstr(reasons->data,==,"Wi-Fi hotspot active");g_list_free(reasons);
+    GList *reasons=g_hash_table_get_values(service.held);g_assert_cmpstr(((Lease *)reasons->data)->reason,==,"Wi-Fi hotspot active");g_list_free(reasons);
     uninhibit_suspend(&manager,"wifi-hotspot");wait_held(&service,0);wait_clean(token);
     /* A quick start/stop must retire an acquisition which is still in flight. */
     mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
@@ -126,17 +136,23 @@ int main(void) {
     while(token->acquiring) { spin(); }
     g_assert_nonnull(token->active);
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
-    /* A failed old release cannot masquerade as protection after resume. */
+    /* Resume acquires fresh protection while the old release is uncertain. */
     mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
-    service.fail_release=TRUE;expected_warning="Suspend inhibitor release remains unresolved";
-    mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_retry(token);g_assert_nonnull(token->retiring);g_assert_null(token->active);
-    expected_warning=NULL;mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,2);
+    service.hold_release=TRUE;
+    mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);
+    gint64 release_deadline=g_get_monotonic_time()+3000000;
+    while(!service.pending && g_get_monotonic_time()<release_deadline)spin();
+    g_assert_nonnull(service.pending);g_assert_nonnull(token->retiring);g_assert_null(token->active);
+    mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,2);
     while(token->acquiring) { spin(); }
     g_assert_nonnull(token->active);g_assert_cmpuint(token->active->cookie,!=,((SuspendLease *)token->retiring->data)->cookie);
-    service.fail_release=FALSE;retry_now(token);wait_held(&service,1);
+    service.hold_release=FALSE;
+    g_dbus_method_invocation_return_dbus_error(service.pending,"org.example.Retry","release outcome unknown");g_clear_object(&service.pending);
+    wait_held(&service,1);
     while(token->retiring) { spin(); }
+    g_assert_cmpuint(token->retry_id,==,0);
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
-    g_assert_cmpuint(warning_count,==,2);
+    g_assert_cmpuint(warning_count,==,1);
     /* A stale failed acquisition cannot poison an already-protected new owner. */
     service.hold_acquire=TRUE;mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);
     gint64 pending_deadline=g_get_monotonic_time()+3000000;
@@ -151,7 +167,7 @@ int main(void) {
     g_dbus_method_invocation_return_dbus_error(service.pending,"org.example.RetryLate","old acquisition failed");g_clear_object(&service.pending);service.hold_acquire=FALSE;
     while(token->acquiring) { spin(); }
     if(token->acquire_retry || token->retry_id) { g_printerr("FAIL: old-owner failure poisoned replacement protection\n");return 1; }
-    expected_warning=NULL;g_assert_cmpuint(warning_count,==,2);
+    expected_warning=NULL;g_assert_cmpuint(warning_count,==,1);
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&replacement,0);
     /* Disposal during acquisition must complete and release the returned cookie. */
     mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);suspend_inhibitor_ref(token);
@@ -162,7 +178,7 @@ int main(void) {
     g_dbus_connection_unregister_object(server,reg);g_dbus_node_info_unref(node);g_hash_table_destroy(service.held);
     g_object_unref(selected_session->proxy);g_object_unref(selected_session);g_dbus_connection_close_sync(server,NULL,NULL);g_dbus_connection_close_sync(client,NULL,NULL);g_object_unref(server);g_object_unref(client);g_test_dbus_down(bus);g_object_unref(bus);
     g_log_remove_handler(NULL,log_handler);
-    puts("Shared policy: lifecycle, independent reasons and real acquire/release retries pass");return 0;
+    puts("Shared policy: lifecycle, independent reasons, acquisition retry and caller retirement pass");return 0;
 }
 """
 flags=os.environ.get("GIO_TEST_CFLAGS")
