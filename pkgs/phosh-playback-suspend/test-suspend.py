@@ -32,8 +32,10 @@ static void *phosh_shell_get_default(void) { return NULL; }
 static PhoshSessionManager *phosh_shell_get_session_manager(void *s) { (void)s;return selected_session; }
 typedef struct { GHashTable *inhibitors; } PhoshSuspendManager;
 #define PHOSH_IS_SUSPEND_MANAGER(s) ((s)!=NULL)
-typedef struct { gboolean ready,active; } GvcMixerControl;
+typedef struct { gboolean ready,active,capture_ready,capture_active; } GvcMixerControl;
 #define GVC_IS_MIXER_CONTROL(s) ((s)!=NULL)
+static gboolean gvc_mixer_control_get_capture_ready(GvcMixerControl *c) { return c->capture_ready; }
+static gboolean gvc_mixer_control_get_capture_active(GvcMixerControl *c) { return c->capture_active; }
 static gboolean gvc_mixer_control_get_playback_ready(GvcMixerControl *c) { return c->ready; }
 static gboolean gvc_mixer_control_get_playback_active(GvcMixerControl *c) { return c->active; }
 """
@@ -126,6 +128,15 @@ int main(void) {
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
     GList *reasons=g_hash_table_get_values(service.held);g_assert_cmpstr(((Lease *)reasons->data)->reason,==,"Wi-Fi hotspot active");g_list_free(reasons);
     uninhibit_suspend(&manager,"wifi-hotspot");wait_held(&service,0);wait_clean(token);
+    mixer.capture_ready=TRUE;mixer.capture_active=TRUE;on_capture_changed(&manager,NULL,&mixer);wait_held(&service,1);
+    mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,2);
+    inhibit_suspend(&manager,"wifi-hotspot","Wi-Fi hotspot active");wait_held(&service,3);
+    mixer.capture_active=FALSE;on_capture_changed(&manager,NULL,&mixer);wait_held(&service,2);
+    SuspendInhibitor *capture_token=g_hash_table_lookup(manager.inhibitors,"audio-capture");wait_clean(capture_token);
+    mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);wait_clean(token);
+    uninhibit_suspend(&manager,"wifi-hotspot");wait_held(&service,0);
+    mixer.capture_ready=FALSE;on_capture_changed(&manager,NULL,&mixer);wait_held(&service,1);
+    mixer.capture_ready=TRUE;on_capture_changed(&manager,NULL,&mixer);wait_held(&service,0);wait_clean(capture_token);
     /* A quick start/stop must retire an acquisition which is still in flight. */
     mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
     /* Failed acquire is visibly unresolved; the real retry source can recover. */
@@ -136,23 +147,28 @@ int main(void) {
     while(token->acquiring) { spin(); }
     g_assert_nonnull(token->active);
     mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
+    for (guint direction=0;direction<2;direction++) {
+    gboolean *active=direction ? &mixer.capture_active : &mixer.active;
+    void (*policy)(PhoshSuspendManager *,GParamSpec *,GvcMixerControl *)=direction ? on_capture_changed : on_playback_changed;
+    SuspendInhibitor *current_token=direction ? capture_token : token;
     /* Resume acquires fresh protection while the old release is uncertain. */
-    mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,1);
+    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,1);
     service.hold_release=TRUE;
-    mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);
+    *active=FALSE;policy(&manager,NULL,&mixer);
     gint64 release_deadline=g_get_monotonic_time()+3000000;
     while(!service.pending && g_get_monotonic_time()<release_deadline)spin();
-    g_assert_nonnull(service.pending);g_assert_nonnull(token->retiring);g_assert_null(token->active);
-    mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);wait_held(&service,2);
-    while(token->acquiring) { spin(); }
-    g_assert_nonnull(token->active);g_assert_cmpuint(token->active->cookie,!=,((SuspendLease *)token->retiring->data)->cookie);
+    g_assert_nonnull(service.pending);g_assert_nonnull(current_token->retiring);g_assert_null(current_token->active);
+    *active=TRUE;policy(&manager,NULL,&mixer);wait_held(&service,2);
+    while(current_token->acquiring) { spin(); }
+    g_assert_nonnull(current_token->active);g_assert_cmpuint(current_token->active->cookie,!=,((SuspendLease *)current_token->retiring->data)->cookie);
     service.hold_release=FALSE;
     g_dbus_method_invocation_return_dbus_error(service.pending,"org.example.Retry","release outcome unknown");g_clear_object(&service.pending);
     wait_held(&service,1);
-    while(token->retiring) { spin(); }
-    g_assert_cmpuint(token->retry_id,==,0);
-    mixer.active=FALSE;on_playback_changed(&manager,NULL,&mixer);wait_clean(token);wait_held(&service,0);
+    while(current_token->retiring) { spin(); }
+    g_assert_cmpuint(current_token->retry_id,==,0);
+    *active=FALSE;policy(&manager,NULL,&mixer);wait_clean(current_token);wait_held(&service,0);
     g_assert_cmpuint(warning_count,==,1);
+    }
     /* A stale failed acquisition cannot poison an already-protected new owner. */
     service.hold_acquire=TRUE;mixer.active=TRUE;on_playback_changed(&manager,NULL,&mixer);
     gint64 pending_deadline=g_get_monotonic_time()+3000000;
@@ -186,6 +202,6 @@ libs=os.environ.get("GIO_TEST_LIBS")
 if flags is None:flags=subprocess.check_output(["pkg-config","--cflags","gio-2.0"],text=True)
 if libs is None:libs=subprocess.check_output(["pkg-config","--libs","gio-2.0"],text=True)
 with tempfile.TemporaryDirectory(prefix="phosh-playback-policy-") as tmp:
-    path=Path(tmp)/"policy.c";path.write_text(preamble+api+policy_stub+owned+"\n".join(function(n) for n in ["inhibit_suspend","uninhibit_suspend","on_playback_changed"])+main);exe=Path(tmp)/"policy"
+    path=Path(tmp)/"policy.c";path.write_text(preamble+api+policy_stub+owned+"\n".join(function(n) for n in ["inhibit_suspend","uninhibit_suspend","on_playback_changed","on_capture_changed"])+main);exe=Path(tmp)/"policy"
     subprocess.run([*shlex.split(os.environ.get("CC","cc")),"-std=c11","-Wall","-Wextra","-Werror",*shlex.split(flags),str(path),*shlex.split(libs),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=30)

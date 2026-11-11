@@ -410,3 +410,38 @@ Subject: [PATCH] gvc: track authoritative capture state and own asynchronous que
  gboolean            gvc_mixer_control_get_playback_active  (GvcMixerControl *control);
  GvcMixerControlState gvc_mixer_control_get_state            (GvcMixerControl *control);
  
+--- a/src/suspend-manager.c
++++ b/src/suspend-manager.c
+@@ -303,6 +303,20 @@
+ 
+ 
+ static void
++on_capture_changed (PhoshSuspendManager *self, GParamSpec *pspec, GvcMixerControl *mixer)
++{
++  g_return_if_fail (PHOSH_IS_SUSPEND_MANAGER (self));
++  g_return_if_fail (GVC_IS_MIXER_CONTROL (mixer));
++  (void) pspec;
++  if (!gvc_mixer_control_get_capture_ready (mixer) ||
++      gvc_mixer_control_get_capture_active (mixer))
++    inhibit_suspend (self, "audio-capture", "Audio capture");
++  else
++    uninhibit_suspend (self, "audio-capture");
++}
++
++
++static void
+ on_is_hotspot_master_changed (PhoshSuspendManager *self,
+                               GParamSpec          *pspec,
+                               PhoshWifiManager    *wifi_manager)
+@@ -365,6 +379,11 @@
+   g_signal_connect_object (self->mixer_control, "notify::playback-active",
+                             G_CALLBACK (on_playback_changed), self, G_CONNECT_SWAPPED);
+   on_playback_changed (self, NULL, self->mixer_control);
++  g_signal_connect_object (self->mixer_control, "notify::capture-ready",
++                            G_CALLBACK (on_capture_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (self->mixer_control, "notify::capture-active",
++                            G_CALLBACK (on_capture_changed), self, G_CONNECT_SWAPPED);
++  on_capture_changed (self, NULL, self->mixer_control);
+ 
+ 
+   phosh_dbus_login_manager_proxy_new_for_bus (

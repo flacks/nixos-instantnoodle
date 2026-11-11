@@ -22,6 +22,7 @@ typedef struct { GCancellable *cancel; GvcMixerControl *mixer_control; } PhoshSu
 #define LOGIN_BUS_NAME "org.freedesktop.login1"
 #define LOGIN_OBJECT_PATH "/org/freedesktop/login1"
 void on_playback_changed(PhoshSuspendManager *, GParamSpec *, GvcMixerControl *);
+void on_capture_changed(PhoshSuspendManager *, GParamSpec *, GvcMixerControl *);
 void on_logind_manager_proxy_new_for_bus_finish(GObject *,GAsyncResult *,gpointer);
 void phosh_dbus_login_manager_proxy_new_for_bus(GBusType,GDBusProxyFlags,const char *,const char *,GCancellable *,GAsyncReadyCallback,gpointer);
 """

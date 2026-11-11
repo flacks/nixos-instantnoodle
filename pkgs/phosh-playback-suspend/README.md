@@ -1,4 +1,4 @@
-# Shared Phosh playback suspend protection
+# Shared Phosh audio suspend protection
 
 This package patches Phosh's existing audio/session/suspend managers. Eligible
 uncorked host client streams inhibit GNOME suspend only; the display can still dim,
@@ -52,3 +52,16 @@ An application continuously producing uncorked silence can keep the phone awake;
 no audio samples, MPRIS metadata or application-name allowlists are used to guess
 whether it should be considered paused. A failed inhibitor request is logged as
 unresolved, never reported as acquired protection.
+
+Capture is observed independently through GVC source outputs. `capture-active`
+and `capture-ready` cover real-client, non-event, uncorked capture, including
+muted/zero-gain and output-monitor recording. Incomplete snapshots, pending
+queries and reconnects retain protection. Query operations are owned/cancelled
+by the mixer without retaining it; revision tombstones reject removed/replaced
+stream rows and are retired when no query can still deliver them.
+
+`capture.patch` is applied after the existing three patches. `test-capture.py`
+executes the actual callbacks with real GLib/libpulse headers and sanitizers.
+The capture lease uses the same checked ownership machinery as playback but
+remains a distinct reason. This source implementation does not qualify physical
+recording, reconnect recovery or enable automatic suspend on either phone.
