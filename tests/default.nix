@@ -50,6 +50,8 @@ let
     password = c.users.users.mobile.initialPassword;
     keys = c.users.users.mobile.openssh.authorizedKeys.keys;
     phoshRestartsOnSwitch = c.systemd.services.phosh.restartIfChanged;
+    declaredCellularIntent =
+      c.services.xserver.desktopManager.phosh.package.passthru.features.declaredCellularIntent or false;
     kernel = builtins.unsafeDiscardStringContext c.mobile.boot.stage-1.kernel.package.drvPath;
   };
 in
@@ -70,9 +72,10 @@ in
     assert contract.user == "mobile";
     assert contract.system == "aarch64-linux";
     assert !contract.dailyApps && !contract.android;
-    assert !contract.modemResumeTrial && !contract.bluetoothResumeTrial;
+    assert contract.modemResumeTrial && contract.bluetoothResumeTrial;
     assert contract.password == null && contract.keys == [ ];
     assert !contract.phoshRestartsOnSwitch;
+    assert contract.declaredCellularIntent;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
   phosh-playback-contract =
     let
@@ -89,12 +92,10 @@ in
         )
       );
     in
-    pkgs.runCommand "instantnoodle-phosh-playback-contract"
-      { nativeBuildInputs = [ pkgs.python3 ]; }
-      ''
-        python3 -B ${../pkgs/phosh-playback-suspend/test-build-contract.py} ${hooks}
-        touch "$out"
-      '';
+    pkgs.runCommand "instantnoodle-phosh-playback-contract" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+      python3 -B ${../pkgs/phosh-playback-suspend/test-build-contract.py} ${hooks}
+      touch "$out"
+    '';
   operator-session =
     let
       notification = alternativeUser.config.systemd.services.oneplus8-voice-unavailable.serviceConfig;

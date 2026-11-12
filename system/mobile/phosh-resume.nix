@@ -46,6 +46,8 @@ let
   });
 in
 {
+  imports = [ ./phosh-cellular-intent.nix ];
+
   options.mobile.phosh = {
     basePackage = lib.mkOption {
       type = lib.types.package;
@@ -125,7 +127,8 @@ in
           dim-timeout = lib.gvariant.mkUint32 config.mobile.phosh.lockscreenDimTimeout;
         };
       }
-    ] ++ lib.optionals (!wakeScreen) [
+    ]
+    ++ lib.optionals (!wakeScreen) [
       {
         settings."org/gnome/settings-daemon/plugins/power" = {
           wake-screen-on-resume = false;
