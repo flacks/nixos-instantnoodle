@@ -74,6 +74,10 @@ in
         pkgs.firefox
         pkgs.thunderbird
         pkgs.nautilus
+        pkgs.gnome-contacts
+        pkgs.geary
+        pkgs.gnome-calendar
+        pkgs.gnome-calculator
         chatty
         pkgs.gnome-system-monitor
         pkgs.gnome-text-editor
@@ -96,6 +100,11 @@ in
       # Riff stores its Spotify session through the desktop Secret Service.
       services.gnome.gnome-keyring.enable = true;
       security.pam.services.phosh.enableGnomeKeyring = true;
+
+      # Calls shares the desktop address book through Folks. Register the
+      # account and CardDAV backends so Nextcloud contacts can sync normally.
+      services.gnome.gnome-online-accounts.enable = true;
+      services.gnome.evolution-data-server.enable = true;
     })
   ];
 }
