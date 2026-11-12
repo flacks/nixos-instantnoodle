@@ -46,7 +46,10 @@ let
   });
 in
 {
-  imports = [ ./phosh-cellular-intent.nix ];
+  imports = [
+    ./automatic-suspend.nix
+    ./phosh-cellular-intent.nix
+  ];
 
   options.mobile.phosh = {
     basePackage = lib.mkOption {

@@ -127,3 +127,4 @@ in
 // import ./operational-units.nix { inherit pkgs base self; }
 // import ./operational-kernel-policy.nix { inherit pkgs inputs; }
 // import ./operational-switch-check.nix { inherit pkgs; }
+// import ./automatic-suspend.nix { inherit pkgs base; }

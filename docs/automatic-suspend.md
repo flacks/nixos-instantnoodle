@@ -11,6 +11,32 @@ the owner of the automatic-suspend switch and its battery and external-power
 delays. Existing per-user choices remain in dconf; the audio guard does not
 rewrite them or lock the controls.
 
+## Battery-only defaults
+
+After qualifying sleep/resume on the handset, opt into the existing GNOME policy:
+
+```nix
+mobile.phosh.automaticSuspend = {
+  enable = true;
+  batteryIdleTimeout = 300;
+};
+mobile.maintenance.inhibitSuspend = false;
+```
+
+This supplies unlocked defaults: suspend after five minutes on battery, and stay
+awake on external power. GNOME Settings → Power can change the delay or disable
+suspend, and those choices survive later configuration switches and reboots.
+Existing user settings take priority, including an explicit previous Off choice.
+Select the desired policy once in Settings when adopting it; the module does not
+reset user settings during activation. Other default delays can be configured
+with `batteryIdleTimeout`.
+
+The option defaults to off and refuses a simultaneous remote-maintenance sleep
+blocker. A build-server role may hold a separate inhibitor; explicitly disable
+that role's inhibitor when choosing phone use. Keep its ordinary service option
+available for returning to remote work. The policy uses GNOME's idle handling
+and the existing audio/call/hotspot leases; it adds no separate scheduler.
+
 ## Development and maintenance roles
 
 `mobile.maintenance.inhibitSuspend = true` deliberately holds a system sleep
@@ -48,3 +74,11 @@ Incoming modem call/SMS wake has separate device qualification. These limits
 should be accepted before enabling battery automatic suspend on a daily phone.
 
 No new battery measurement was taken in this qualification.
+
+The installed normal profile subsequently passed one five-minute battery-policy
+pilot on 2026-11-12. GNOME requested sleep 301.609 seconds after policy enablement;
+the trace recorded a 20.102-second machine interval. All 19 entry, owner,
+modem-readiness, restoration and cleanup checks passed, with the same Phosh
+process and modem generation. Original settings and the development blocker
+were restored, and all temporary test files were retired. This qualifies one
+normal-profile policy cycle; daily use and repeated cycles remain separate.
