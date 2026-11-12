@@ -1,0 +1,184 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] wifi: ath11k: add opt-in strict OnePlus 8 s2idle preparation
+
+Expose returned preparation failures and reject skipped preparation only for
+an explicitly opted-in OnePlus 8 QCA6390 on RC0 during s2idle. Restore the
+monitor timer locally on regular preparation failure, since PM will not call
+resume for that failed callback. Keep ordinary best-effort policy unchanged.
+
+This is preparation for a future host power-down experiment, not evidence of
+endpoint quiescence. No production device tree enables the property.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -1153,6 +1153,20 @@
+ 	return 1;
+ }
+ 
++static int ath11k_core_prepare_suspend(struct ath11k_base *ab)
++{
++	int ret = ath11k_core_continue_suspend_resume(ab);
++
++	if (!ath11k_strict_s2idle(ab) || ret < 0)
++		return ret;
++	if (!ret)
++		return -EBUSY;
++	if (ab->actual_pm_policy != ATH11K_PM_DEFAULT)
++		return -EOPNOTSUPP;
++
++	return ret;
++}
++
+ static int ath11k_core_suspend_wow(struct ath11k_base *ab)
+ {
+ 	int ret;
+@@ -1209,7 +1223,7 @@
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to stop dp rx (and timer) pktlog during suspend: %d\n",
+ 			    ret);
+-		return ret;
++		goto err_restore_timer;
+ 	}
+ 
+ 	/* So far only single_pdev_only devices can reach here,
+@@ -1218,14 +1232,14 @@
+ 	ret = ath11k_mac_wait_tx_complete(ab->pdevs[0].ar);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to wait tx complete: %d\n", ret);
+-		return ret;
++		goto err_restore_timer;
+ 	}
+ 
+ 	ret = ath11k_dp_rx_pktlog_stop(ab, false);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to stop dp rx pktlog during suspend: %d\n",
+ 			    ret);
+-		return ret;
++		goto err_restore_timer;
+ 	}
+ 
+ 	ath11k_ce_stop_shadow_timers(ab);
+@@ -1245,13 +1259,27 @@
+ 	complete(&ab->restart_completed);
+ 
+ 	return 0;
++
++err_restore_timer:
++	/* PM does not resume a device whose regular suspend callback failed.
++	 * The first pktlog stop already deleted this timer, even on error.
++	 */
++	if (ath11k_strict_s2idle(ab)) {
++		int restore_ret = ath11k_dp_rx_pktlog_start(ab);
++
++		if (restore_ret)
++			ath11k_warn(ab, "failed to restore rx pktlog after suspend error: %d\n",
++				    restore_ret);
++	}
++
++	return ret;
+ }
+ 
+ int ath11k_core_suspend(struct ath11k_base *ab)
+ {
+ 	int ret;
+ 
+-	ret = ath11k_core_continue_suspend_resume(ab);
++	ret = ath11k_core_prepare_suspend(ab);
+ 	if (ret <= 0)
+ 		return ret;
+ 
+@@ -1266,7 +1294,7 @@
+ {
+ 	int ret;
+ 
+-	ret = ath11k_core_continue_suspend_resume(ab);
++	ret = ath11k_core_prepare_suspend(ab);
+ 	if (ret <= 0)
+ 		return ret;
+ 
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1090,11 +1090,18 @@
+ 
+ 	enum ath11k_pm_policy pm_policy;
+ 	enum ath11k_pm_policy actual_pm_policy;
++	bool strict_s2idle;
+ 	struct notifier_block pm_nb;
+ 
+ 	/* must be last */
+ 	u8 drv_priv[] __aligned(sizeof(void *));
+ };
++
++static inline bool ath11k_strict_s2idle(struct ath11k_base *ab)
++{
++	return ab->strict_s2idle &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
++}
+ 
+ struct ath11k_fw_stats_pdev {
+ 	struct list_head list;
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -946,6 +946,22 @@
+ 	return irq_set_affinity_and_hint(ab_pci->pdev->irq, m);
+ }
+ 
++/* Experimental preparation policy for the OnePlus 8 Wi-Fi root only. */
++static bool ath11k_pci_strict_s2idle_match(struct pci_dev *pdev)
++{
++	struct pci_dev *root = pci_upstream_bridge(pdev);
++
++	return of_machine_is_compatible("oneplus,instantnoodle") &&
++	       pdev->vendor == PCI_VENDOR_ID_QCOM &&
++	       pdev->device == QCA6390_DEVICE_ID &&
++	       pci_domain_nr(pdev->bus) == 0 &&
++	       pdev->bus->number == 1 && !pdev->devfn &&
++	       root && !root->devfn && root->bus->number == 0 &&
++	       pci_is_root_bus(root->bus) &&
++	       of_property_read_bool(pdev->dev.of_node,
++				     "oneplus,strict-s2idle-suspend");
++}
++
+ static int ath11k_pci_probe(struct pci_dev *pdev,
+ 			    const struct pci_device_id *pci_dev)
+ {
+@@ -963,6 +979,7 @@
+ 	}
+ 
+ 	ab->dev = &pdev->dev;
++	ab->strict_s2idle = ath11k_pci_strict_s2idle_match(pdev);
+ 	pci_set_drvdata(pdev, ab);
+ 	ab_pci = ath11k_pci_priv(ab);
+ 	ab_pci->dev_id = pci_dev->device;
+@@ -1232,14 +1249,14 @@
+ 
+ 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
+ 		ath11k_dbg(ab, ATH11K_DBG_BOOT, "boot skipping pci suspend as qmi is not initialised\n");
+-		return 0;
++		return ath11k_strict_s2idle(ab) ? -EBUSY : 0;
+ 	}
+ 
+ 	ret = ath11k_core_suspend(ab);
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
+ 
+-	return 0;
++	return ath11k_strict_s2idle(ab) ? ret : 0;
+ }
+ 
+ static __maybe_unused int ath11k_pci_pm_resume(struct device *dev)
+@@ -1268,10 +1285,9 @@
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to late suspend core: %d\n", ret);
+ 
+-	/* Similar to ath11k_pci_pm_suspend(), we return success here
+-	 * even error happens, to allow system suspend/hibernation survive.
++	/* Preserve best-effort suspend outside the opt-in s2idle policy.
+ 	 */
+-	return 0;
++	return ath11k_strict_s2idle(ab) ? ret : 0;
+ }
+ 
+ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)

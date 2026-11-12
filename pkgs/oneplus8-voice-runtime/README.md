@@ -39,6 +39,23 @@ invalidation. It does not repeatedly restart over a processor reset or
 retained DMA. Its failure handler posts a desktop notification that call
 audio is unavailable.
 
+The default-off operational recovery path accepts an `operational_modem: true`
+manifest only with a matching generation-aware mailbox module and kernel.
+It reads the shared versioned kernel status and the mailbox's atomic publication
+receipt. Qualification binds the actual Mission-ready modem generation and
+acknowledged mailbox sequence in addition to the normal boot, kernel, module and
+AudioPD identities. It neither commands a modem reset nor enables Cellular.
+
+First preparation enables retained mailbox recovery before loading it. A later
+generation reuses the pinned topology/mailbox helpers; it never deletes the old
+journal or inserts them again. Refresh requires a kernel retirement receipt,
+the old runtime's exclusive lock, a completed child-join and balanced calibration
+release receipt, and absence of the old calibration module. Uncertain attempts,
+changed AudioPD, stale acknowledgments and unbalanced sessions remain unavailable.
+The runtime checks the generation throughout its lifetime. These source and
+native-build checks do not qualify same-boot recovery on either phone; the
+coordinator/service wiring and physical acceptance remain separate work.
+
 Shutdown closes q6voiced before withdrawing transport. Calibration can
 unload only after balanced preparation/release without retained memory or
 reset. Unacknowledged resources remain pinned for recovery. These lifetime

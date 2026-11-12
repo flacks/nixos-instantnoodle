@@ -25,7 +25,7 @@ kernel.overrideAttrs (old: {
     grep -qx 'CONFIG_VIDEO_QCOM_CAMSS=m' "$buildRoot/.config"
   '';
   buildFlags = [ "modules_prepare" ];
-  postBuild = (old.postBuild or "") + ''
+  postBuild = ''
     cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
     cp -r "$NIX_BUILD_TOP/$sourceRoot/drivers/media/platform/qcom/camss" "$buildRoot/camss"
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \

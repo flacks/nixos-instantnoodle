@@ -1,0 +1,143 @@
+# Embedded SDX55 boot and recovery primitives
+
+The existing boot/debug-recovery entry retains its normal behavior. The new
+generation adapter is source infrastructure for the optional retained owner;
+no service starts it automatically.
+
+`kernel_control.py` decodes version-1 status into immutable runtime/unavailable
+states. Captured output from the actual C encoder is included in the boundary
+tests. It retains one event descriptor, uses priority/error polling and seek/read,
+and exposes only typed generation-named start/recover commands. Each command is
+one unbuffered write. Errors and short replies require kernel reconciliation,
+with no retry hidden in the adapter. The coordinator must journal admission and
+run blocking actions in its bounded child.
+
+`firmware.py` reuses the ordinary signed-image manifest loader. A joined worker
+validates the exact board, booted kernel, original PCI/controller and consumed
+current startup. It pins the fresh FIREHOSE port directory, checks the opened
+character descriptor's device number, then rechecks port and generation before
+exec. It passes that exact descriptor and the ownership lock to the existing
+loader through `--transport-fd`; device names are never reopened by the loader.
+The caller needs a loader with the inherited-transport capability.
+
+The parent bounds and joins one worker through the existing command supervisor.
+A debug/error result, timeout or unjoined child never causes an implicit reset
+or retry. Existing current-generation Mission skips another image transfer.
+Success requires actual current kernel Mission and its EFS/IP children. The
+returned receipt describes that observation; runtime module acknowledgments,
+mailbox/voice qualification and DATA/SMS/IMS/location Serving are separate.
+
+These primitives never enable the radio or change APNs. The future coordinator
+must respect live and durable user intent before admission, preserve deliberate
+Off, and complete only already-admitted safe cleanup after cancellation. It must
+also bind provider acknowledgments and service invocations to this boot, kernel
+and modem generation. No phone reboot fallback is provided.
+
+Run `python3 -B -m unittest discover -p 'test_*.py'` in this directory. The native
+package also checks its installed isolated entry with invalid arguments, before
+any device or runtime-state access.
+
+`provider.py` observes runtime-module readiness separately. The coordinator must
+journal an admission before starting one new service invocation, then persist
+the pinned invocation/process/start-time owner. Admission requires the old
+provider and its cgroup to be quiesced. Acknowledgment reuses the existing
+immutable-module/complete-ELF-range parser on that exact invocation's journal,
+with matching boot, kernel, controller and current Mission generation before
+and after observation. A successful finite exit is valid after fresh startup
+and complete ACKs; failed exits, stale processes, partial reads and leftover
+cgroup processes cannot produce a receipt. This module issues no reset, radio,
+service-start or service-restart commands. Its receipt does not establish
+DATA, IMS, voice or location readiness, and ordinary boot policy is unchanged.
+
+`recovery.py` supplies the coordinator's kernel-action transaction layer. It
+persists an immutable, generation-specific ticket atomically before spawning
+the isolated writer. The child inherits the exact ownership lock and rechecks
+the ticket, current board/kernel/controller, hardware admission, deadline and
+Cellular intent before one versioned control write. Kernel counters distinguish
+unconsumed refusals from consumed reset/startup; a lost reply is reconciled
+without directly replaying it. Retirement completion requires the full kernel
+DMA/join/handoff receipt. It does not establish firmware or service readiness.
+
+The private journal cannot discard an unresolved action. Cancellation is not
+a join receipt, and a surviving writer retains the ownership lock after its
+parent closes it. This is a default-off source primitive; the complete service,
+APN/intent and capability coordinator is not yet wired into either phone.
+
+`services.py` extends that same private journal with one generation-bound
+systemd operation. Its explicit unit set excludes AudioPD and NetworkManager.
+Only complete old-retirement receipts admit stopping old clients; starting
+clients requires consumed current Mission, a stopped prior invocation and no
+pending unit job. The manager call uses fail mode and is made once after durable
+admission. Lost replies remain recorded. A lost stop reply cannot certify join
+just because the process happened to exit; an unjoined method process never
+produces a receipt. Absolute deadlines guard dispatch and unresolved waits;
+owner and generation checks apply at both effect and completion boundaries.
+
+Join proof uses cgroup v2's descendant-aware `populated` field, including for
+the runtime provider. Empty top-level `cgroup.procs` alone is insufficient.
+Fresh service receipts bind invocation, process/start identity and modem
+generation, but do not establish business readiness. An already consumed
+firmware startup may finish its EFS/runtime/intent-aware low-power handoff while
+Cellular is Off; new ModemManager/IMS/voice startup remains suppressed. This
+internal layer has no automatic activation. IMS/GNSS lease reconciliation,
+capability checks and full Nix/coordinator integration remain.
+
+The internal `--operational-service-gate UNIT` entry is a read-only systemd
+ExecCondition for the future opt-in graph. It requires a pending durable start
+for that unit, its exact submitted job, a fresh matching InvocationID and the
+actual condition process PID, current Mission and Cellular policy. It briefly
+waits for the coordinator's durable manager reply; it never writes the journal
+or adopts an unknown job. An expired, completed or replaced admission cannot
+start a unit. No existing Nix unit uses this gate yet.
+
+After hardware retirement and the complete old-service join, the coordinator
+can call `retire_ims_marker`. It also requires no pending execution grant and
+no ModemManager bus owner. Only 81voltd's known empty root-private marker is
+accepted: the helper preserves its inode under a generation-specific archive,
+then removes the obsolete active name. It never replaces existing evidence.
+The same operation safely resumes after interruption between link and unlink.
+Directory identity, file identity and full retirement proof are rechecked
+before unlink and receipt publication. Unknown marker contents remain intact.
+This routine does not alter voice qualification or GNSS permission journals;
+GNSS still needs its existing restore-only helper after fresh firmware.
+
+Version-2 service tickets also pin the old cgroup path. A stopped unit may lose
+its metadata through systemd garbage collection: the exact empty, inactive
+metadata state is accepted only after the known stop job and the pinned old
+subtree are joined. A cleared current cgroup never hides old descendants, and
+a different invocation or partially cleared process identity is refused.
+
+Completion observation grants no new effect. A current owned start that
+actually ran within its deadline can be reconciled after a wait timeout or
+Cellular Off; that receipt still does not enable the line or establish Serving.
+A known finished start job with fully joined processes is journaled as rejected
+and raises `ServiceRejected`, so a future coordinator can apply its bounded
+service-only policy. Unknown replies, unjoined children and pending jobs retain
+ownership; an actual start after its admission deadline never qualifies.
+
+Readiness uses `busctl`'s distinct wire contracts: method replies contain a
+body array, while property replies contain the value directly. Property arrays
+must retain their nesting and cardinality. The client-local IMS status reader
+binds subscription 0 and performs registration and service queries on that same
+QRTR client before releasing it. Unbound queries return `InvalidOperation` on
+this firmware even when IMS is registered. Missing, duplicate or failed status
+reads do not establish readiness or trigger a reset of healthy hardware.
+
+The opt-in coordinator and generation service graph are now integrated, with
+startup observed on Chimera. Same-boot operational recovery and full hardware
+acceptance remain unqualified. A coordinator reopened in `waiting` or `ready`
+uses its durable journal and existing owners; it does not replay startup.
+
+Generation-specific ModemManager units use `Type=exec` without `BusName`.
+systemd reserves a declared bus name for the lifetime of a loaded unit, so a
+stopped generation would otherwise prevent loading a never-started generation
+during cleanup. The coordinator waits for the fresh process to acquire the
+unique ModemManager bus owner, verifies its PID against both current main and
+exec PIDs, and rechecks the name and invocation before the startup receipt.
+Missing bus ownership remains pending under the existing deadline. This does
+not weaken service-stop job, cgroup or retired-generation proofs. The normal
+non-operational service retains its existing D-Bus activation behavior.
+
+The `operational-unit-loading` flake check loads two rendered generation units
+using the real systemd verifier on x86. Executable paths are replaced for that
+load-only check; ARM commands are neither built nor executed by it.

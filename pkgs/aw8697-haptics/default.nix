@@ -16,7 +16,7 @@ kernel.overrideAttrs (old: {
     grep -qx '# CONFIG_MODVERSIONS is not set' "$buildRoot/.config"
   '';
   buildFlags = [ "modules_prepare" ];
-  postBuild = (old.postBuild or "") + ''
+  postBuild = ''
     cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
     mkdir "$buildRoot/aw8697"
     cp ${./driver.c} "$buildRoot/aw8697/driver.c"

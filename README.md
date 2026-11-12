@@ -123,6 +123,19 @@ The builder enables voice *before* constructing captured kernel wrappers; avoid
 recreating that ordering by extending only the final kernel configuration.
 `lib.withOperator` exposes the same individual constructors for retained diagnostics.
 
+The full `mkPhone` profile selects the generation-owned operational modem
+coordinator. `lib.mkOnePlus8OperationalModem` adds the same owner-overridable
+choice to an existing full phone configuration. The generic `mkBase` and
+explicit legacy diagnostics keep their existing defaults. Set
+`hardware.embeddedSdx55.operationalRecovery.enable = false` to opt out.
+
+The enabled module selects the qualified PMIC backend itself; do not append
+manual `mhi_pci_generic.operational_*` arguments. Conflicting or repeated mode
+arguments fail evaluation. Cellular Off remains authoritative, and the
+coordinator does not reboot the phone. Kernel baselines, firmware, native voice,
+IMS and GNSS capability must satisfy the module's qualification assertions.
+
+
 ## Verify and build
 
 ```sh

@@ -3,6 +3,7 @@
 
 import importlib.util
 import itertools
+import json
 import re
 import subprocess
 import sys
@@ -36,6 +37,62 @@ class Child:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_teardown_receipt_follows_child_join_and_calibration_release(self):
+        events = []
+        children = [Child(name, events) for name in ("pdr", "apr", "pcm")]
+        state = dict(boot="boot", phase="stopped", modem=dict(version=1, generation=1, mailbox_sequence=1))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            params = root / "calibration/parameters"
+            params.mkdir(parents=True)
+            for key, value in dict(prepared=2, released=2, retained="N", invalidated="N").items():
+                (params / key).write_text(str(value))
+            balanced = runtime.balanced
+            def release(argv):
+                self.assertEqual(argv, ["rmmod", "oneplus8_voice_calibration"])
+                events.append("release")
+                for path in params.iterdir():
+                    path.unlink()
+                params.rmdir()
+                params.parent.rmdir()
+            with patch.object(runtime, "RUN", root), patch.object(runtime, "CALIBRATION", params), \
+                 patch.object(runtime, "balanced", lambda: balanced(params)), \
+                 patch.object(runtime, "command", release):
+                runtime.finish_runtime(state, children, True, {}, 0)
+            receipt = json.loads((root / "state.json").read_text())
+            self.assertEqual(events, ["pcm", "apr", "pdr", "release"])
+            self.assertTrue(receipt["children_joined"])
+            self.assertTrue(receipt["calibration_balanced"])
+            self.assertEqual(receipt["modem"], state["modem"])
+            self.assertGreater(receipt["finished"], 0)
+
+    def test_unjoined_helper_cannot_publish_teardown_receipt(self):
+        class Stuck(Child):
+            def wait(self, timeout):
+                raise subprocess.TimeoutExpired("pcm", timeout)
+            def kill(self):
+                pass
+        state = dict(phase="stopped")
+        with tempfile.TemporaryDirectory() as directory, patch.object(runtime, "RUN", Path(directory)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runtime.finish_runtime(state, [Stuck("pcm", [])], False, {}, 0)
+            self.assertNotIn("children_joined", state)
+            self.assertFalse((Path(directory) / "state.json").exists())
+
+    def test_unbalanced_calibration_remains_loaded_and_unqualified(self):
+        state = dict(phase="stopped")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            params = root / "calibration/parameters"
+            params.mkdir(parents=True)
+            with patch.object(runtime, "RUN", root), patch.object(runtime, "CALIBRATION", params), \
+                 patch.object(runtime, "balanced", return_value=False), \
+                 patch.object(runtime, "command", side_effect=AssertionError("must retain calibration")):
+                runtime.finish_runtime(state, [], True, {}, 0)
+            self.assertEqual(state["phase"], "failed")
+            self.assertFalse(state["calibration_balanced"])
+            self.assertTrue(params.exists())
+
     def run_modem_startup(self, responses, expected_error=None, message=""):
         """Run the real startup path up to its first AudioPD inspection."""
 

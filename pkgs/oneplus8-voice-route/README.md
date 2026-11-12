@@ -1,7 +1,7 @@
 # Call-bound audio executor
 
 This root service provides a private hardware execution boundary for CallAudio.
-It is opt-in and not yet connected to the installed CallAudio daemon or Calls UI.
+The OnePlus 8 configuration connects CallAudio when the route executor is enabled.
 It never dials, answers, changes a subscription, or chooses a route on its own.
 The paired transfer process ends with its controller or real modem call; it is
 not limited to the old diagnostic duration. No samples or destinations are saved.
@@ -34,6 +34,18 @@ closes the connection after cleanup; it cannot implicitly create another call.
 Controller loss, call termination or runtime replacement drains the pair. Failed
 close proof quarantines the service instead of enabling the phone microphone
 under possibly live headset PCM. An uncertain dirty state prevents restart.
+In generation-managed mode, the route service receives its matching runtime
+instance from its systemd template and validates that instance against the
+qualified modem generation. The runtime's ready record must contain the same
+mailbox publication. A replacement invocation invalidates an existing call lease.
+
+Dirty records include the qualified modem identity. After a modem-generation
+failure, replacement startup holds the exclusive route lock and requires a
+newer same-boot qualified publication, verified kernel DMA retirement covering
+the previous generation, closed PCM and the current runtime owner. It retains
+the old evidence and does not replay its mixer controls or claim its interrupted
+cleanup succeeded. Same-generation crashes and unknown retirement remain
+quarantined. Actual fault/recovery calls still require hardware qualification.
 After successful asynchronous cleanup, a still-connected owner receives
 `{"event":"drained","serial":<last completed request>}`. A normal `release`
 reply already proves cleanup and needs no extra event. Failed cleanup never
@@ -50,5 +62,5 @@ qualification work; service supervision is not proof of remote DSP teardown.
 Tests exercise actual session and socket dispatch, call/runtime replacement,
 replayed commands, invalid peers, controller disconnect, failed pair-close and
 restoration ownership. Hardware operations use fakes for failures; no test here
-claims a real Bluetooth call or physical microphone silence. The opt-in service
-still needs CallAudio integration, native source readiness and user selection.
+claims a real Bluetooth call or physical microphone silence. Generation-managed
+fault recovery and SIGKILL handling still need their own physical acceptance.

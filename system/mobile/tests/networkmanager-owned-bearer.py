@@ -73,6 +73,7 @@ static struct { void (*deactivate_cleanup)(NMModem *, NMDevice *, gboolean); }
 #define _LOGW(...) ((void) 0)
 #define g_slice_new0(t) ((t *) calloc(1, sizeof(t)))
 #define g_clear_object(p) (*(p) = NULL)
+#define g_signal_handlers_disconnect_by_data(object, data) ((void) 0)
 #define nm_clear_g_free(p) do { free(*(p)); *(p) = NULL; } while (0)
 #define g_strdup(s) strdup(s)
 static void *g_object_ref(void *p) { return p; }
@@ -179,6 +180,7 @@ with tempfile.TemporaryDirectory(prefix="nm-owned-bearer-") as directory:
     program.write_text(
         prefix
         + source[context_start:context_end]
+        + ("\nstatic void\n" + function("clear_bearer") if "\nclear_bearer(" in source else "")
         + "\nstatic void\n"
         + function("disconnect")
         + "\nstatic void\n"

@@ -8,6 +8,7 @@ import os
 import pwd
 import signal
 import socket
+import sys
 from pathlib import Path
 
 from hardware import Hardware, read_root_json
@@ -15,6 +16,9 @@ from server import serve_connection
 
 
 def module(name, path):
+    # The paired package's sibling imports must resolve from its own directory,
+    # just as they do when that package runs its normal script entry point.
+    sys.path.insert(0, str(Path(path).parent))
     spec = importlib.util.spec_from_file_location(name, path)
     value = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
@@ -56,45 +60,50 @@ def main():
         return 0
     directory.mkdir(mode=0o711, exist_ok=True)
     directory.chmod(0o711)
-    lock = (directory / "lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if Path(args.state).exists() and not read_root_json(args.state).get("clean"):
-        raise RuntimeError("Previous route ownership requires cleanup qualification")
-    stopped = False
+    with (directory / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if Path(args.state).exists():
+            previous = read_root_json(args.state)
+            if previous.get("clean") is not True:
+                # The exclusive route lock is held. Qualify the new owner and the
+                # old generation's retirement without replaying old mixer controls
+                # or declaring that the interrupted cleanup completed.
+                Hardware(runtime, bridge, args).require_retired(previous)
+        stopped = False
 
-    def stop(signum, frame):
-        nonlocal stopped
-        stopped = True
-        raise InterruptedError("Route executor stopping")
+        def stop(signum, frame):
+            nonlocal stopped
+            stopped = True
+            raise InterruptedError("Route executor stopping")
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    endpoint = directory / "control"
-    endpoint.unlink(missing_ok=True)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
-            server.bind(str(endpoint))
-            set_endpoint_owner(endpoint, args.uid)
-            server.listen(1)
-            server.settimeout(1)
-            runtime.notify(
-                "READY=1\nSTATUS=Call route executor awaiting its audio owner"
-            )
-            while not stopped:
-                try:
-                    connection, _ = server.accept()
-                except TimeoutError:
-                    continue
-                with connection:
-                    try:
-                        hardware = Hardware(runtime, bridge, args)
-                    except (OSError, RuntimeError, ValueError, KeyError):
-                        continue
-                    serve_connection(connection, hardware, args.uid)
-    except InterruptedError:
-        pass
-    finally:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        endpoint = directory / "control"
         endpoint.unlink(missing_ok=True)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+                server.bind(str(endpoint))
+                set_endpoint_owner(endpoint, args.uid)
+                server.listen(1)
+                server.settimeout(1)
+                runtime.notify(
+                    "READY=1\nSTATUS=Call route executor awaiting its audio owner"
+                )
+                while not stopped:
+                    try:
+                        connection, _ = server.accept()
+                    except TimeoutError:
+                        continue
+                    with connection:
+                        try:
+                            hardware = Hardware(runtime, bridge, args)
+                        except (OSError, RuntimeError, ValueError, KeyError):
+                            continue
+                        serve_connection(connection, hardware, args.uid)
+        except InterruptedError:
+            pass
+        finally:
+            endpoint.unlink(missing_ok=True)
     return 0
 
 

@@ -192,21 +192,47 @@ let
             config,
             lib,
             pkgs,
+            options,
             ...
           }:
+          let
+            operational = config.hardware.embeddedSdx55.operationalRecovery.enable;
+            voiceKernel = import ../pkgs/oneplus8-voice-kernel {
+              inherit lib;
+              kernel = configured.config.mobile.boot.stage-1.kernel.package;
+            };
+            retainedKernel =
+              import
+                "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/diagnostics/retained-controller"
+                {
+                  # Power-management additions normally run in the option's
+                  # apply hook after this constructor. Apply that same
+                  # deduplicating hook before checking the qualified baseline.
+                  kernel = options.mobile.boot.stage-1.kernel.package.apply voiceKernel;
+                  inherit lib;
+                  inherit (pkgs) python3 buildPackages;
+                };
+          in
           {
             mobile.boot.stage-1.kernel.package = lib.mkOverride 10 (
               # Keep the kernel's override API for boot.kernelPackages.
               # callPackage would replace it with this wrapper's arguments.
-              import ../pkgs/oneplus8-voice-kernel {
-                inherit lib;
-                kernel = configured.config.mobile.boot.stage-1.kernel.package;
-              }
+              if operational then
+                import
+                  "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/recovery/retained-modem"
+                  {
+                    kernel = retainedKernel;
+                    inherit lib;
+                    inherit (pkgs) python3 buildPackages;
+                  }
+              else
+                voiceKernel
             );
             # Buildable preparation only. Boot activation follows the
             # mailbox, firmware and transport lifecycle qualification.
             system.build.oneplus8VoiceModules = pkgs.callPackage ../pkgs/oneplus8-voice-calibration {
               kernel = config.mobile.boot.stage-1.kernel.package;
+              operationalModem = operational;
             };
           }
         )
@@ -231,6 +257,33 @@ let
     base:
     base.extendModules {
       modules = [ { mobile.oneplus8.voicePCM.routeExecutor.enable = true; } ];
+    };
+
+  mkOnePlus8OperationalModem =
+    base:
+    base.extendModules {
+      modules = [
+        ({ lib, ... }: {
+          hardware.embeddedSdx55.operationalRecovery.enable = lib.mkDefault true;
+        })
+      ];
+    };
+  # Apply only after the complete normal modem/voice kernel is selected.
+  # Host policy opts in after that handset's normal-binding sleep qualification.
+  mkOnePlus8WifiSuspend =
+    base:
+    base.extendModules {
+      modules = [
+        ({ lib, pkgs, ... }: {
+          mobile.boot.stage-1.kernel.package = lib.mkOverride 5 (
+            import ../pkgs/oneplus8-wifi-suspend {
+              kernel = base.config.mobile.boot.stage-1.kernel.package;
+              inherit lib;
+              inherit (pkgs) python3 buildPackages;
+            }
+          );
+        })
+      ];
     };
   mkOnePlus8CameraExposure =
     base:
@@ -297,6 +350,8 @@ in
     mkOnePlus8VoiceTrial
     mkOnePlus8NativeVoice
     mkOnePlus8CallRoutes
+    mkOnePlus8OperationalModem
+    mkOnePlus8WifiSuspend
     mkOnePlus8CameraExposure
     mkOnePlus8FingerprintRuntime
     mkOnePlus8FingerprintBackend

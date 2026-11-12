@@ -1,0 +1,97 @@
+{
+  "producer": {
+    "commit": "1e819635b3af0b1a2a51bbb9d51676b05a48042c",
+    "driver_sha256": "8471b2982c05c624bc9d44eeaffb7ab968b57bbc64c62102cee51d96a0c1c59c",
+    "kind": "Actual complete compiled mailbox-driver publication getter with explicit host APR/DMA peers;not a phone snapshot"
+  },
+  "cases": {
+    "1-1-0-False-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 1,
+      "generation": 1,
+      "sequence": 1,
+      "result": 0,
+      "submitted": true,
+      "invalidated": false,
+      "permanent_fault": false
+    },
+    "2-2-0-False-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 2,
+      "generation": 2,
+      "sequence": 2,
+      "result": 0,
+      "submitted": true,
+      "invalidated": false,
+      "permanent_fault": false
+    },
+    "1-1-0-True-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 1,
+      "generation": 1,
+      "sequence": 1,
+      "result": 0,
+      "submitted": true,
+      "invalidated": true,
+      "permanent_fault": false
+    },
+    "2-2-0-True-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 2,
+      "generation": 0,
+      "sequence": 2,
+      "result": 0,
+      "submitted": true,
+      "invalidated": true,
+      "permanent_fault": false
+    },
+    "3-3-0-False-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 3,
+      "generation": 3,
+      "sequence": 3,
+      "result": 0,
+      "submitted": true,
+      "invalidated": false,
+      "permanent_fault": false
+    },
+    "2-2--110-True-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 2,
+      "generation": 0,
+      "sequence": 2,
+      "result": -110,
+      "submitted": true,
+      "invalidated": true,
+      "permanent_fault": false
+    },
+    "2-2--108-True-True": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 2,
+      "generation": 0,
+      "sequence": 2,
+      "result": -108,
+      "submitted": true,
+      "invalidated": true,
+      "permanent_fault": true
+    },
+    "5-5-0-False-False": {
+      "version": 1,
+      "generation_bound": true,
+      "attempt_generation": 5,
+      "generation": 5,
+      "sequence": 5,
+      "result": 0,
+      "submitted": true,
+      "invalidated": false,
+      "permanent_fault": false
+    }
+  }
+}

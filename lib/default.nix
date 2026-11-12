@@ -50,13 +50,15 @@ constructors
         ++ modules;
       };
     in
-    c.mkOnePlus8CallRoutes (
-      c.mkOnePlus8NativeVoice (
-        c.mkOnePlus8VoiceTrial {
-          base = c.mkEncryptedOnePlus8 base;
-          inherit autofocus shading;
-          hostPCM = true;
-        }
+    c.mkOnePlus8OperationalModem (
+      c.mkOnePlus8CallRoutes (
+        c.mkOnePlus8NativeVoice (
+          c.mkOnePlus8VoiceTrial {
+            base = c.mkEncryptedOnePlus8 base;
+            inherit autofocus shading;
+            hostPCM = true;
+          }
+        )
       )
     );
 }

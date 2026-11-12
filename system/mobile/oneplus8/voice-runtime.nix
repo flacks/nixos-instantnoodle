@@ -18,7 +18,8 @@ let
       }
       ''
         python3 -B ${../../../pkgs/oneplus8-voice-runtime/manifest.py} \
-          ${kernel} ${config.system.build.oneplus8VoiceModules} ${kernel.modDirVersion} > "$out"
+          ${kernel} ${config.system.build.oneplus8VoiceModules} ${kernel.modDirVersion} \
+          ${lib.optionalString config.hardware.embeddedSdx55.operationalRecovery.enable "--operational-modem"} > "$out"
       '';
 in
 {

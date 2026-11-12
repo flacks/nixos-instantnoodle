@@ -15,7 +15,7 @@ kernel.overrideAttrs (old: {
     grep -qx '# CONFIG_TRIM_UNUSED_KSYMS is not set' "$buildRoot/.config"
   '';
   buildFlags = [ "modules_prepare" ];
-  postBuild = (old.postBuild or "") + ''
+  postBuild = ''
     cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
     mkdir "$buildRoot/rear-probe"
     cp ${./rear-probe.c} "$buildRoot/rear-probe/oneplus8-imx586-probe.c"

@@ -1,0 +1,243 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] PCI: dwc: Add an explicit integrated-MSI quiesce boundary
+
+Mask and drain owned parent IRQs before closing interrupt-path DBI access.
+Retain late mask changes in the existing cache and replay them before reopening
+delivery. This primitive requires serialized ownership and accessible hardware;
+it is not a controller power-down policy and has no caller in this slice.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -62,10 +62,18 @@
+ 	.init_dev_msi_info	= dw_pcie_init_dev_msi_info,
+ };
+ 
++static u32 dw_pcie_msi_status(struct dw_pcie_rp *pp, u32 reg)
++{
++	guard(raw_spinlock_irqsave)(&pp->lock);
++	if (pp->msi_quiesced)
++		return 0;
++
++	return dw_pcie_readl_dbi(to_dw_pcie_from_pp(pp), reg);
++}
++
+ /* MSI int handler */
+ void dw_handle_msi_irq(struct dw_pcie_rp *pp)
+ {
+-	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	unsigned int i, num_ctrls;
+ 
+ 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
+@@ -75,7 +83,7 @@
+ 		unsigned int irq_off = i * MAX_MSI_IRQS_PER_CTRL;
+ 		unsigned long status, pos;
+ 
+-		status = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS + reg_off);
++		status = dw_pcie_msi_status(pp, PCIE_MSI_INTR0_STATUS + reg_off);
+ 		if (!status)
+ 			continue;
+ 
+@@ -118,13 +126,14 @@
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	unsigned int res, bit, ctrl;
+ 
+-	guard(raw_spinlock)(&pp->lock);
++	guard(raw_spinlock_irqsave)(&pp->lock);
+ 	ctrl = d->hwirq / MAX_MSI_IRQS_PER_CTRL;
+ 	res = ctrl * MSI_REG_CTRL_BLOCK_SIZE;
+ 	bit = d->hwirq % MAX_MSI_IRQS_PER_CTRL;
+ 
+ 	pp->irq_mask[ctrl] |= BIT(bit);
+-	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK + res, pp->irq_mask[ctrl]);
++	if (!pp->msi_quiesced)
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK + res, pp->irq_mask[ctrl]);
+ }
+ 
+ static void dw_pci_bottom_unmask(struct irq_data *d)
+@@ -133,13 +142,14 @@
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	unsigned int res, bit, ctrl;
+ 
+-	guard(raw_spinlock)(&pp->lock);
++	guard(raw_spinlock_irqsave)(&pp->lock);
+ 	ctrl = d->hwirq / MAX_MSI_IRQS_PER_CTRL;
+ 	res = ctrl * MSI_REG_CTRL_BLOCK_SIZE;
+ 	bit = d->hwirq % MAX_MSI_IRQS_PER_CTRL;
+ 
+ 	pp->irq_mask[ctrl] &= ~BIT(bit);
+-	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK + res, pp->irq_mask[ctrl]);
++	if (!pp->msi_quiesced)
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK + res, pp->irq_mask[ctrl]);
+ }
+ 
+ static void dw_pci_bottom_ack(struct irq_data *d)
+@@ -147,6 +157,10 @@
+ 	struct dw_pcie_rp *pp  = irq_data_get_irq_chip_data(d);
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	unsigned int res, bit, ctrl;
++
++	guard(raw_spinlock_irqsave)(&pp->lock);
++	if (pp->msi_quiesced)
++		return;
+ 
+ 	ctrl = d->hwirq / MAX_MSI_IRQS_PER_CTRL;
+ 	res = ctrl * MSI_REG_CTRL_BLOCK_SIZE;
+@@ -237,6 +251,120 @@
+ 	irq_domain_remove(pp->irq_domain);
+ }
+ EXPORT_SYMBOL_GPL(dw_pcie_free_msi);
++
++/**
++ * dw_pcie_msi_quiesce - drain integrated MSI consumers before DBI power-down
++ * @pp: initialized root port with accessible registers
++ *
++ * The caller must be in preemptible context and serialize the pair against
++ * other callers, MSI teardown, parent-handler changes and controller removal.
++ * This does not quiesce endpoint DMA or other config/DBI consumers. It only
++ * supports the standard DWC bottom chip and exclusively owned chained IRQs.
++ */
++int dw_pcie_msi_quiesce(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	u32 ctrl, prev, num_ctrls;
++
++	might_sleep();
++	if (READ_ONCE(pp->msi_quiesced))
++		return -EBUSY;
++	if (!pp->use_imsi_rx || !pp->irq_domain ||
++	    pp->msi_irq_chip != &dw_pci_msi_bottom_irq_chip ||
++	    pp->num_vectors < MAX_MSI_IRQS_PER_CTRL ||
++	    pp->num_vectors > MAX_MSI_IRQS ||
++	    pp->num_vectors % MAX_MSI_IRQS_PER_CTRL)
++		return -EOPNOTSUPP;
++	if (pp->msi_irq[0] <= 0)
++		return -EINVAL;
++
++	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
++	/* Validate every parent before changing flags, depth, masks or DBI. */
++	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
++		struct irq_desc *desc;
++		struct irq_data *data;
++		struct irq_chip *chip;
++		bool active;
++		int irq = pp->msi_irq[ctrl];
++
++		if (irq < 0)
++			return -EINVAL;
++		if (!irq)
++			continue;
++		for (prev = 0; prev < ctrl; prev++)
++			if (pp->msi_irq[prev] == irq)
++				return -EINVAL;
++		desc = irq_to_desc(irq);
++		if (!desc)
++			return -EINVAL;
++		if (desc->handle_irq != dw_chained_msi_isr ||
++		    irq_desc_get_handler_data(desc) != pp)
++			return -EOPNOTSUPP;
++		chip = irq_desc_get_chip(desc);
++		/* Level chained exits unmask unconditionally, even after disable. */
++		if (!chip->irq_eoi || (!chip->irq_mask && !chip->irq_disable))
++			return -EOPNOTSUPP;
++		data = irq_desc_get_irq_data(desc);
++		if (irqd_irq_disabled(data) || irqd_is_wakeup_set(data))
++			return -EBUSY;
++		if (irq_get_irqchip_state(irq, IRQCHIP_STATE_ACTIVE, &active))
++			return -EOPNOTSUPP;
++	}
++
++	/*
++	 * Chained parents are skipped by generic device IRQ suspend. Force
++	 * real masking (not lazy disable), then drain hardware-active handlers.
++	 * Keep UNLAZY on these owned parents; do not erase a preexisting flag.
++	 */
++	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
++		if (pp->msi_irq[ctrl] > 0) {
++			irq_set_status_flags(pp->msi_irq[ctrl], IRQ_DISABLE_UNLAZY);
++			disable_irq(pp->msi_irq[ctrl]);
++		}
++	}
++
++	{
++		guard(raw_spinlock_irqsave)(&pp->lock);
++		for (ctrl = 0; ctrl < num_ctrls; ctrl++)
++			dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK +
++					    ctrl * MSI_REG_CTRL_BLOCK_SIZE, ~0);
++		/* Preserve the mask cache and pending status for an abort. */
++		pp->msi_quiesced = true;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_msi_quiesce);
++
++/**
++ * dw_pcie_msi_restore - replay current masks, then reopen parent delivery
++ * @pp: quiesced root port with accessible, initialized MSI registers
++ *
++ * The caller must already have restored MSI target/enable configuration, or
++ * kept the registers accessible during an abort, with the same serialization
++ * as quiesce. Never call this after failed controller initialization.
++ */
++int dw_pcie_msi_restore(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	u32 ctrl, num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
++
++	might_sleep();
++	{
++		guard(raw_spinlock_irqsave)(&pp->lock);
++		if (!pp->msi_quiesced)
++			return -EINVAL;
++		for (ctrl = 0; ctrl < num_ctrls; ctrl++)
++			dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK +
++					    ctrl * MSI_REG_CTRL_BLOCK_SIZE,
++					    pp->irq_mask[ctrl]);
++		pp->msi_quiesced = false;
++	}
++	for (ctrl = 0; ctrl < num_ctrls; ctrl++)
++		if (pp->msi_irq[ctrl] > 0)
++			enable_irq(pp->msi_irq[ctrl]);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_msi_restore);
+ 
+ void dw_pcie_msi_init(struct dw_pcie_rp *pp)
+ {
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -440,6 +440,7 @@
+ 	struct irq_chip		*msi_irq_chip;
+ 	u32			num_vectors;
+ 	u32			irq_mask[MAX_MSI_CTRLS];
++	bool			msi_quiesced;
+ 	struct pci_host_bridge  *bridge;
+ 	raw_spinlock_t		lock;
+ 	DECLARE_BITMAP(msi_irq_in_use, MAX_MSI_IRQS);
+@@ -839,6 +840,8 @@
+ int dw_pcie_resume_noirq(struct dw_pcie *pci);
+ void dw_handle_msi_irq(struct dw_pcie_rp *pp);
+ void dw_pcie_msi_init(struct dw_pcie_rp *pp);
++int dw_pcie_msi_quiesce(struct dw_pcie_rp *pp);
++int dw_pcie_msi_restore(struct dw_pcie_rp *pp);
+ int dw_pcie_msi_host_init(struct dw_pcie_rp *pp);
+ void dw_pcie_free_msi(struct dw_pcie_rp *pp);
+ int dw_pcie_setup_rc(struct dw_pcie_rp *pp);
+@@ -866,6 +869,16 @@
+ static inline int dw_pcie_msi_host_init(struct dw_pcie_rp *pp)
+ {
+ 	return -ENODEV;
++}
++
++static inline int dw_pcie_msi_quiesce(struct dw_pcie_rp *pp)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dw_pcie_msi_restore(struct dw_pcie_rp *pp)
++{
++	return -EOPNOTSUPP;
+ }
+ 
+ static inline void dw_pcie_free_msi(struct dw_pcie_rp *pp)

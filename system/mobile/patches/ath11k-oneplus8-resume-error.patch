@@ -1,0 +1,115 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] wifi: ath11k: contain strict OnePlus 8 early-resume errors
+
+Before an opted-in OnePlus 8 s2idle early resume reaches HIF MMIO, check
+fresh PCI identity and command readiness alongside the cached D0 state.
+Latch any readiness or core early-resume error and reject later system PM
+callbacks until the driver object is replaced, including target changes.
+
+This unused policy is a prerequisite for host shutdown work. It does not
+quiesce workers or protect the earlier PCI bus resume/config restore.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -1242,10 +1242,35 @@
+ 	ath11k_pci_power_down(ab, false);
+ }
+ 
++static int ath11k_pci_resume_ready(struct pci_dev *pdev)
++{
++	u32 id;
++	u16 command;
++
++	if (pdev->current_state != PCI_D0)
++		return -EIO;
++	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id))
++		return -EIO;
++	if (id != ((u32)pdev->device << 16 | pdev->vendor))
++		return -ENODEV;
++	if (pci_read_config_word(pdev, PCI_COMMAND, &command))
++		return -EIO;
++	if (command == 0xffff ||
++	    (command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) !=
++	    (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER))
++		return -EIO;
++
++	return 0;
++}
++
+ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
++	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 	int ret;
++
++	if (ab_pci->resume_error)
++		return ab_pci->resume_error;
+ 
+ 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
+ 		ath11k_dbg(ab, ATH11K_DBG_BOOT, "boot skipping pci suspend as qmi is not initialised\n");
+@@ -1262,7 +1287,11 @@
+ static __maybe_unused int ath11k_pci_pm_resume(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
++	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 	int ret;
++
++	if (ab_pci->resume_error)
++		return ab_pci->resume_error;
+ 
+ 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
+ 		ath11k_dbg(ab, ATH11K_DBG_BOOT, "boot skipping pci resume as qmi is not initialised\n");
+@@ -1279,7 +1308,11 @@
+ static __maybe_unused int ath11k_pci_pm_suspend_late(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
++	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 	int ret;
++
++	if (ab_pci->resume_error)
++		return ab_pci->resume_error;
+ 
+ 	ret = ath11k_core_suspend_late(ab);
+ 	if (ret)
+@@ -1293,11 +1326,27 @@
+ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
++	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 	int ret;
+ 
++	if (ab_pci->resume_error)
++		return ab_pci->resume_error;
++
++	if (ath11k_strict_s2idle(ab)) {
++		ret = ath11k_pci_resume_ready(ab_pci->pdev);
++		if (ret) {
++			ab_pci->resume_error = ret;
++			ath11k_warn(ab, "PCI not ready for strict early resume: %d\n", ret);
++			return ret;
++		}
++	}
++
+ 	ret = ath11k_core_resume_early(ab);
+-	if (ret)
++	if (ret) {
++		if (ath11k_strict_s2idle(ab))
++			ab_pci->resume_error = ret;
+ 		ath11k_warn(ab, "failed to early resume core: %d\n", ret);
++	}
+ 
+ 	return ret;
+ }
+--- a/drivers/net/wireless/ath/ath11k/pci.h
++++ b/drivers/net/wireless/ath/ath11k/pci.h
+@@ -74,6 +74,8 @@
+ 	unsigned long flags;
+ 	u16 link_ctl;
+ 	u64 dma_mask;
++	/* A strict early-resume failure blocks PM retries until reprobe. */
++	int resume_error;
+ };
+ 
+ static inline struct ath11k_pci *ath11k_pci_priv(struct ath11k_base *ab)

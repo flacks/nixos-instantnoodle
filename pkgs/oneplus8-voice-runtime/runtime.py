@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import generation
+
 TRANSPORT = Path("@transport@")
 Q6VOICED = "@q6voiced@/bin/q6voiced"
 RUN = Path("/run/oneplus8-voice-runtime")
@@ -117,6 +119,11 @@ def require_audio_owner(config, command=command):
     return identity
 
 
+def require_voice_owner(config, root=Path("/")):
+    generation.require_owner(config, root)
+    return require_audio_owner(config)
+
+
 def read_configuration(path):
     with path.open() as source:
         mode = os.fstat(source.fileno())
@@ -141,6 +148,9 @@ def read_configuration(path):
         ]
     ):
         raise RuntimeError("Invalid module identity")
+    generation.enabled(config)
+    if "modem" in config:
+        generation.validate_identity(config["modem"])
     return config
 
 
@@ -159,6 +169,7 @@ def validate_boot(config):
             raise RuntimeError("Qualified voice module changed: " + name)
     if digest(config["provider"]) != config["provider_sha256"]:
         raise RuntimeError("Calibration provider changed")
+    generation.require_owner(config)
 
 
 def balanced(params=CALIBRATION):
@@ -215,6 +226,24 @@ def stop_children(children):
                 child.wait(timeout=5)
 
 
+def finish_runtime(state, children, loaded, baseline, card):
+    # A retirement receipt exists only after joins and acknowledged DSP release.
+    stop_children(children)
+    state["children_joined"] = True
+    if loaded:
+        state["calibration_balanced"] = balanced()
+        if state["calibration_balanced"]:
+            command(["rmmod", "oneplus8_voice_calibration"])
+        else:
+            state["phase"] = "failed"
+    # Restore selectors only after PCM close and acknowledged DSP release.
+    if not CALIBRATION.exists():
+        for name, value in reversed(baseline.items()):
+            mixer(card, name, value)
+    state["finished"] = time.time()
+    save(state)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qualification", type=Path, required=True)
@@ -259,7 +288,7 @@ def main():
     if len(pcms) != 1:
         raise RuntimeError("Expected one duplex voice PCM")
     card, device = map(int, pcms[0])
-    audio = require_audio_owner(config)
+    audio = require_voice_owner(config)
     conn = probe.QRTR()
     try:
         reply = conn.query((5, 3), 0x20, probe.tlv(1, b"\1") + probe.tlv(2, probe.PATH))
@@ -269,11 +298,13 @@ def main():
     finally:
         conn.close()
     # The UP query does not prove that the prepared process is still alive.
-    require_audio_owner(config)
+    require_voice_owner(config)
     children, baseline = [], {}
     loaded = False
     stopping = False
     state = {"boot": config["boot"], "phase": "starting", "started": time.time()}
+    if generation.enabled(config):
+        state["modem"] = config["modem"]
 
     def stop(signum, frame):
         nonlocal stopping
@@ -337,7 +368,7 @@ def main():
             if time.monotonic() >= deadline:
                 raise RuntimeError("Modem audio handshake did not arrive")
             time.sleep(0.1)
-        require_audio_owner(config)
+        require_voice_owner(config)
         children.append(
             subprocess.Popen(
                 [
@@ -355,7 +386,7 @@ def main():
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("Voice helper exited; audio unavailable")
             lifetime.check_mailbox()
-            require_audio_owner(config)
+            require_voice_owner(config)
             time.sleep(1)
         state["phase"] = "stopped"
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -368,19 +399,7 @@ def main():
         )
         notify("STATUS=Call audio unavailable; inspect the voice runtime service")
     finally:
-        stop_children(children)
-        if loaded:
-            state["calibration_balanced"] = balanced()
-            if state["calibration_balanced"]:
-                command(["rmmod", "oneplus8_voice_calibration"])
-            else:
-                state["phase"] = "failed"
-        # Restore selectors only after PCM close and acknowledged DSP release.
-        if not CALIBRATION.exists():
-            for name, value in reversed(baseline.items()):
-                mixer(card, name, value)
-        state["finished"] = time.time()
-        save(state)
+        finish_runtime(state, children, loaded, baseline, card)
     return 0 if state["phase"] == "stopped" else 1
 
 

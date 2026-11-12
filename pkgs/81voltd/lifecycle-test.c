@@ -11,20 +11,39 @@ static QVDConnection *reconnect_connection;
 
 static gboolean reconnect(gpointer data)
 {
-	qvd_connection_disconnect(reconnect_connection);
+	if (!g_getenv("QVD_TEST_REUSE"))
+		qvd_connection_disconnect(reconnect_connection);
+	else
+		qvd_connection_set_handles(reconnect_connection, 3, 27, 1);
 	qvd_connection_connect(reconnect_connection);
 	return G_SOURCE_CONTINUE;
+}
+
+static void address_changed(QVDModem *modem, QVDConnection *conn,
+                            MMBearerIpFamily family, const gchar *address,
+                            gpointer data)
+{
+	guint32 sub, connection;
+	guint8 local;
+
+	qvd_connection_get_handles(conn, &sub, &connection, &local);
+	if (address != NULL)
+		printf("ADDRESS %u %u %u %s\n", sub, connection, local, address);
 }
 
 QVDServer *test_server_new(QVDModem *modem, GError **error)
 {
 	QVDConnection *conn;
 
+	if (g_getenv("QVD_TEST_REUSE"))
+		g_signal_connect(modem, "qvd-connection-address-changed",
+		                 G_CALLBACK(address_changed), NULL);
+
 	/* The callback runs in the main loop after this function returns. */
 	conn = qvd_modem_get_connection(modem, "ims", MM_BEARER_IP_FAMILY_IPV6,
 					0xffff, NULL, NULL, NULL);
 	qvd_connection_connect(conn);
-	if (g_getenv("QVD_TEST_RECONNECT")) {
+	if (g_getenv("QVD_TEST_RECONNECT") || g_getenv("QVD_TEST_REUSE")) {
 		reconnect_connection = g_object_ref(conn);
 		g_unix_signal_add(SIGUSR1, reconnect, NULL);
 	}

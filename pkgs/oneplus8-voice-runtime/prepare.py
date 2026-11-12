@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import runtime
+import generation
 
 HELPERS = (
     "oneplus8_voice_oem_topology",
@@ -21,6 +22,90 @@ HELPERS = (
 def module_matches(root, name, expected):
     note = root / "sys/module" / name / "notes/.note.gnu.build-id"
     return note.exists() and runtime.digest(note) == expected
+
+
+def _create_json(path, value):
+    with path.open("x") as target:
+        os.fchmod(target.fileno(), 0o600)
+        json.dump(value, target, indent=2)
+        target.flush()
+        os.fsync(target.fileno())
+
+
+def _replace_json(path, value):
+    temporary = path.with_suffix(".new")
+    _create_json(temporary, value)
+    temporary.replace(path)
+
+
+def _generation_journal(qualified, phase):
+    return {key: qualified[key] for key in ("boot", "kernel", "audio_pd", "modem")} | {
+        "version": 2, "phase": phase,
+    }
+
+
+def _complete_generation(qualified, qualification, journal, root, command):
+    _replace_json(qualification, qualified)
+    runtime.require_audio_owner(qualified, command)
+    generation.require_owner(qualified, root)
+    _replace_json(journal, _generation_journal(qualified, "ready"))
+
+
+def _prepare_generation(qualified, qualification, root, command):
+    target = generation.current_status(root).context_generation
+    journal = root / "run/oneplus8-voice-boot.json"
+    if journal.exists():
+        state = json.loads(journal.read_text())
+        if (type(state) is not dict or type(state.get("version")) is not int
+                or state.get("version") != 2 or state.get("phase") != "ready"):
+            raise RuntimeError("Voice preparation already attempted; inspect before retrying")
+        generation.validate_identity(state.get("modem"))
+        previous = runtime.read_configuration(qualification)
+        old = generation.validate_identity(previous.get("modem"))
+        if (previous != dict(qualified, modem=old)
+                or state != _generation_journal(previous, "ready")):
+            raise RuntimeError("Voice qualification changed")
+        if not all(module_matches(root, name, digest)
+                   for name, digest in qualified["modules"].items()):
+            raise RuntimeError("Qualified voice helper changed")
+        current = generation.observe(root)
+        qualified = dict(qualified, modem=current)
+        if current == old:
+            generation.require_owner(qualified, root)
+            return
+        if current["generation"] <= old["generation"] or current["mailbox_sequence"] <= old["mailbox_sequence"]:
+            raise RuntimeError("Voice modem generation or publication did not advance")
+        # The runtime owns this same lock until its children have joined and
+        # acknowledged calibration release has completed. Never stop or unload
+        # anything here, and never erase an earlier uncertain journal.
+        with generation.retired_runtime(previous, root):
+            runtime.require_audio_owner(qualified, command)
+            generation.require_owner(qualified, root)
+            _replace_json(journal, _generation_journal(qualified, "preparing"))
+            _complete_generation(qualified, qualification, journal, root, command)
+        return
+    if qualification.exists() or any((root / "sys/module" / n).exists() for n in HELPERS):
+        raise RuntimeError("Voice helpers already have another owner")
+    _create_json(journal, dict(version=2, boot=qualified["boot"],
+                             kernel=qualified["kernel"], audio_pd=qualified["audio_pd"],
+                             generation=target, phase="preparing"))
+    for name in HELPERS:
+        runtime.require_audio_owner(qualified, command)
+        if generation.current_status(root).context_generation != target:
+            raise RuntimeError("Modem generation changed during voice preparation")
+        args = ["insmod", qualified["module_files"][name], "arm=1"]
+        if name == "oneplus8_voice_mailbox":
+            args += ["hold_seconds=1", "recover=1"]
+        command(args)
+        if not module_matches(root, name, qualified["modules"][name]):
+            raise RuntimeError("Loaded helper differs from the boot manifest")
+    current = generation.observe(root)
+    if current["generation"] != target:
+        raise RuntimeError("Modem generation changed during voice preparation")
+    qualified = dict(qualified, modem=current)
+    runtime.require_audio_owner(qualified, command)
+    generation.require_owner(qualified, root)
+    _complete_generation(qualified, qualification, journal, root, command)
 
 
 def prepare(config, qualification, root=Path("/"), command=runtime.command):
@@ -41,6 +126,8 @@ def prepare(config, qualification, root=Path("/"), command=runtime.command):
         raise RuntimeError("Voice kernel modules are missing or have changed")
     audio = runtime.audio_identity(command)
     qualified = {**config, "boot": boot, "audio_pd": audio}
+    if generation.enabled(config):
+        return _prepare_generation(qualified, qualification, root, command)
     journal = root / "run/oneplus8-voice-boot.json"
     params = root / "sys/module/oneplus8_voice_mailbox/parameters"
     if journal.exists():

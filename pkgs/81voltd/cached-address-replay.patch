@@ -1,0 +1,109 @@
+From: Jean Lucas <jean@4ray.co>
+Date: Wed, 4 Nov 2026 03:30:00 -0500
+Subject: [PATCH] connection: report the current address when reusing a bearer
+
+A successful Connect on an already connected bearer need not emit another
+IP configuration change. Preserve an address report pending for the new IMS
+request and publish the cached configuration after Connect succeeds if the
+request has not already received it. Clear that intent on disconnect and
+shutdown, and keep existing owner, registration and retry admission intact.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -22,6 +22,7 @@
+ 	MMModem *modem;
+ 	gchar *owner;
+ 	gboolean connect_pending;
++	gboolean address_pending;
+ 	guint retry_source, retry_delay;
+ 	MMBearerIpFamily ip_type;
+ 	gchar *addr;
+@@ -120,6 +121,20 @@
+ 		*local_id = conn->local_id;
+ }
+ 
++static void notify_address(QVDConnection *conn, MMBearerIpFamily ip_type,
++                           gchar *addr)
++{
++	if (g_strcmp0(addr, conn->addr) || (addr != NULL && conn->address_pending)) {
++		if (addr != NULL)
++			conn->address_pending = FALSE;
++		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, ip_type, addr);
++		g_free(conn->addr);
++		conn->addr = addr;
++	} else {
++		g_free(addr);
++	}
++}
++
+ static void try_notify_address(QVDConnection *conn,
+ 			       GVariant *changed,
+ 			       MMBearerIpFamily ip_type,
+@@ -133,14 +148,26 @@
+ 		return;
+ 
+ 	g_variant_lookup(ip_conf, "address", "s", &addr);
++	notify_address(conn, ip_type, addr);
++}
+ 
+-	if (g_strcmp0(addr, conn->addr)) {
+-		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, ip_type, addr);
+-		g_free(conn->addr);
+-		conn->addr = addr;
+-	} else {
+-		g_free(addr);
+-	}
++static void notify_current_address(QVDConnection *conn)
++{
++	g_autoptr(MMBearerIpConfig) config = NULL;
++	const gchar *addr;
++
++	if (!conn->requested || conn->stopping || !conn->address_pending ||
++	    !mm_bearer_get_connected(conn->bearer))
++		return;
++
++	config = conn->ip_type == MM_BEARER_IP_FAMILY_IPV4
++		? mm_bearer_get_ipv4_config(conn->bearer)
++		: mm_bearer_get_ipv6_config(conn->bearer);
++	if (config == NULL)
++		return;
++	addr = mm_bearer_ip_config_get_address(config);
++	if (addr != NULL)
++		notify_address(conn, conn->ip_type, g_strdup(addr));
+ }
+ 
+ void qvd_connection_set_handles(QVDConnection *conn,
+@@ -192,6 +219,7 @@
+ 		g_clear_error(&err);
+ 	} else {
+ 		conn->retry_delay = 0;
++		notify_current_address(conn);
+ 	}
+ 
+ 	conn->operations--;
+@@ -252,6 +280,7 @@
+ 		return;
+ 	conn->requested = TRUE;
+ 	conn->connect_pending = TRUE;
++	conn->address_pending = TRUE;
+ 	try_connect(conn);
+ }
+ 
+@@ -279,6 +308,7 @@
+ 		return;
+ 	conn->requested = FALSE;
+ 	conn->connect_pending = FALSE;
++	conn->address_pending = FALSE;
+ 	g_clear_handle_id(&conn->retry_source, g_source_remove);
+ 
+ 	if (conn->bearer != NULL) {
+@@ -325,6 +355,7 @@
+ 	conn->stopping = TRUE;
+ 	conn->requested = FALSE;
+ 	conn->connect_pending = FALSE;
++	conn->address_pending = FALSE;
+ 	g_clear_handle_id(&conn->retry_source, g_source_remove);
+ }
+ 

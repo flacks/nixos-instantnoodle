@@ -18,7 +18,7 @@ kernel.overrideAttrs (old: {
   # Reuse actual exports from the exact-kernel QTEE diagnostic build. Preparing
   # headers and building this external module avoids recompiling vmlinux.
   buildFlags = [ "modules_prepare" ];
-  postBuild = (old.postBuild or "") + ''
+  postBuild = ''
     cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
     mkdir "$buildRoot/lookup"
     cp ${./lookup.c} "$buildRoot/lookup/lookup.c"

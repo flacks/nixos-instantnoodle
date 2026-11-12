@@ -1,0 +1,2 @@
+# Unified patches include context lines prefixed with a space before C tabs.
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

@@ -34,7 +34,7 @@ kernel.overrideAttrs (old: {
     grep -qx 'CONFIG_V4L2_CCI_I2C=m' "$buildRoot/.config"
   '';
   buildFlags = [ "modules_prepare" ];
-  postBuild = (old.postBuild or "") + ''
+  postBuild = ''
     cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
     mkdir "$buildRoot/camera"
     cp "$NIX_BUILD_TOP/$sourceRoot/drivers/media/i2c/imx471.c" "$buildRoot/camera/"

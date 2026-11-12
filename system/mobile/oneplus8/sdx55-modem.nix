@@ -8,6 +8,7 @@
 }:
 
 let
+  operational = config.hardware.embeddedSdx55.operationalRecovery.enable;
   runtime = pkgs.callPackage ../../../pkgs/sdx55-runtime { inherit runtimeFirmware; };
   promptRecovery =
     config.hardware.embeddedSdx55.bootTransfer.recoverDebugMode
@@ -53,6 +54,16 @@ let
       ${pkgs.python3}/bin/python ${../tests/modemmanager-udev-stale-events.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/modemmanager-wds-reports.py} "$NIX_BUILD_TOP/$sourceRoot"
     '';
+    # Both systemd and direct D-Bus activation must enter the same owner.
+    # The manager itself is started only through a current generation's gate.
+    postInstall =
+      (old.postInstall or "")
+      + lib.optionalString operational ''
+        substituteInPlace "$out/share/dbus-1/system-services/org.freedesktop.ModemManager1.service" \
+          --replace-fail 'SystemdService=dbus-org.freedesktop.ModemManager1.service' \
+            'SystemdService=embedded-sdx55-operational.service' \
+          --replace-fail "Exec=$out/sbin/ModemManager" 'Exec=${pkgs.coreutils}/bin/false'
+      '';
   });
   modemmanager =
     if config.mobile.oneplus8.gnss.enable then
@@ -63,11 +74,13 @@ let
     patches = (old.patches or [ ]) ++ [
       ./patches/networkmanager-qcom-selected-initial-eps.patch
       ./patches/networkmanager-owned-bearer-disconnect.patch
+      ./patches/networkmanager-owned-bearer-liveness.patch
     ];
     postInstallCheck = (old.postInstallCheck or "") + ''
       PKG_CONFIG_PATH="$dev/lib/pkgconfig:$PKG_CONFIG_PATH" \
         ${pkgs.python3}/bin/python ${../tests/networkmanager-initial-eps.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/networkmanager-owned-bearer.py} "$NIX_BUILD_TOP/$sourceRoot"
+      ${pkgs.python3}/bin/python ${../tests/networkmanager-bearer-liveness.py} "$NIX_BUILD_TOP/$sourceRoot"
     '';
   });
 in
@@ -75,18 +88,19 @@ in
   imports = [
     ../../machine/shared/embedded-sdx55-loader.nix
     ./gnss.nix
+    ./operational-modem.nix
   ];
   hardware.embeddedSdx55.bootTransfer = {
     enable = true;
     # October 7: a real mode-2 HELLO recovered through the stock board reset,
     # fresh firmware transfer and all runtime ACKs. Never use PCI bus reset.
-    recoverDebugMode = lib.mkDefault true;
+    recoverDebugMode = if operational then lib.mkForce false else lib.mkDefault true;
     recoveryMethod = lib.mkDefault "rc2-power-cycle";
   };
 
   # Keep the boot owner's required kernel features shared across both phones.
   # The reset owner rejects active voice owners and any prior system suspend.
-  mobile.development = lib.mkIf promptRecovery {
+  mobile.development = lib.mkIf (promptRecovery || operational) {
     pcieControllerRebind = lib.mkDefault true;
     sdx55ResetSequence = lib.mkDefault true;
     sdx55D3hotShutdown = lib.mkDefault true;
@@ -190,8 +204,8 @@ in
       pkgs.coreutils
     ];
     script = ''
-      systemctl is-active --quiet embedded-sdx55-runtime.service
-      systemctl is-active --quiet embedded-sdx55-efs-service.service
+      systemctl is-active --quiet "''${EMBEDDED_SDX55_RUNTIME:-embedded-sdx55-runtime.service}"
+      systemctl is-active --quiet "''${EMBEDDED_SDX55_EFS:-embedded-sdx55-efs-service.service}"
       # Firmware ACKs precede DMS client readiness on recovered modems. Retry
       # only the observed allocation error, never an operating-mode write.
       read_operating_mode() {
@@ -286,7 +300,9 @@ in
     GOTO="mm_chimera_sdx55_end"
 
     LABEL="mm_chimera_sdx55"
-    ACTION=="add", SUBSYSTEM=="misc", KERNEL=="mhi_efs", SYMLINK+="embedded-sdx55-efs", TAG+="systemd", ENV{SYSTEMD_WANTS}+="embedded-sdx55-efs-service.service"
+    ACTION=="add", SUBSYSTEM=="misc", KERNEL=="mhi_efs", SYMLINK+="embedded-sdx55-efs", TAG+="systemd"${
+      lib.optionalString (!operational) ", ENV{SYSTEMD_WANTS}+=\"embedded-sdx55-efs-service.service\""
+    }
     SUBSYSTEM=="net", KERNEL=="mhi_hwip0", DRIVERS=="mhi_net", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc"
     SUBSYSTEM=="net", KERNEL=="mhi_swip0", DRIVERS=="mhi_net", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_PORT_IGNORE}="1"
     SUBSYSTEM=="wwan", KERNEL=="wwan0*", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_PORT_IGNORE}="1"

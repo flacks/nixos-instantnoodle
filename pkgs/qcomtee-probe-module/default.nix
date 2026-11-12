@@ -25,7 +25,8 @@ kernel.overrideAttrs (old: {
   # Single-module modpost consumes vmlinux.o and produces real Module.symvers;
   # no missing-export warnings or ABI checks are suppressed.
   buildFlags = [ "vmlinux" ];
-  postBuild = (old.postBuild or "") + ''
+  # Parent kernel hooks can require unrelated modules; run only our build checks.
+  postBuild = ''
     test -s vmlinux.o
     test -s vmlinux.symvers
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \

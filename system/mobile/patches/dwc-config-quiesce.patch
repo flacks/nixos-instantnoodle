@@ -1,0 +1,272 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] PCI: dwc: gate complete native configuration transactions
+
+Drain standard root and child configuration operations under a per-root
+lock before an owner removes controller resources. Cover map, MMIO and
+shared I/O restoration; reject unsupported bus operations before closure.
+The unused API is a prerequisite, not a complete power-down protocol.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -702,6 +702,7 @@
+ 	int ret;
+ 
+ 	raw_spin_lock_init(&pp->lock);
++	raw_spin_lock_init(&pp->cfg_lock);
+ 
+ 	bridge = devm_pci_alloc_host_bridge(dev, 0);
+ 	if (!bridge)
+@@ -895,11 +896,19 @@
+ 	struct dw_pcie_rp *pp = bus->sysdata;
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct dw_pcie_ob_atu_cfg atu = { 0 };
++	unsigned long flags;
+ 	int ret;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (pp->cfg_quiesced) {
++		*val = ~0U;
++		ret = PCIBIOS_DEVICE_NOT_FOUND;
++		goto out;
++	}
+ 
+ 	ret = pci_generic_config_read(bus, devfn, where, size, val);
+ 	if (ret != PCIBIOS_SUCCESSFUL)
+-		return ret;
++		goto out;
+ 
+ 	if (pp->cfg0_io_shared) {
+ 		atu.type = PCIE_ATU_TYPE_IO;
+@@ -909,10 +918,12 @@
+ 
+ 		ret = dw_pcie_prog_outbound_atu(pci, &atu);
+ 		if (ret)
+-			return PCIBIOS_SET_FAILED;
+-	}
+-
+-	return PCIBIOS_SUCCESSFUL;
++			ret = PCIBIOS_SET_FAILED;
++	}
++
++out:
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++	return ret;
+ }
+ 
+ static int dw_pcie_wr_other_conf(struct pci_bus *bus, unsigned int devfn,
+@@ -921,11 +932,18 @@
+ 	struct dw_pcie_rp *pp = bus->sysdata;
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct dw_pcie_ob_atu_cfg atu = { 0 };
++	unsigned long flags;
+ 	int ret;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (pp->cfg_quiesced) {
++		ret = PCIBIOS_DEVICE_NOT_FOUND;
++		goto out;
++	}
+ 
+ 	ret = pci_generic_config_write(bus, devfn, where, size, val);
+ 	if (ret != PCIBIOS_SUCCESSFUL)
+-		return ret;
++		goto out;
+ 
+ 	if (pp->cfg0_io_shared) {
+ 		atu.type = PCIE_ATU_TYPE_IO;
+@@ -935,10 +953,12 @@
+ 
+ 		ret = dw_pcie_prog_outbound_atu(pci, &atu);
+ 		if (ret)
+-			return PCIBIOS_SET_FAILED;
+-	}
+-
+-	return PCIBIOS_SUCCESSFUL;
++			ret = PCIBIOS_SET_FAILED;
++	}
++
++out:
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++	return ret;
+ }
+ 
+ static struct pci_ops dw_child_pcie_ops = {
+@@ -975,10 +995,46 @@
+ 	return pci->dbi_base + where;
+ }
+ 
++static int dw_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
++			       int where, int size, u32 *val)
++{
++	struct dw_pcie_rp *pp = bus->sysdata;
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (pp->cfg_quiesced) {
++		*val = ~0U;
++		ret = PCIBIOS_DEVICE_NOT_FOUND;
++	} else {
++		ret = pci_generic_config_read(bus, devfn, where, size, val);
++	}
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++
++	return ret;
++}
++
++static int dw_pcie_wr_own_conf(struct pci_bus *bus, unsigned int devfn,
++			       int where, int size, u32 val)
++{
++	struct dw_pcie_rp *pp = bus->sysdata;
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (pp->cfg_quiesced)
++		ret = PCIBIOS_DEVICE_NOT_FOUND;
++	else
++		ret = pci_generic_config_write(bus, devfn, where, size, val);
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++
++	return ret;
++}
++
+ static struct pci_ops dw_pcie_ops = {
+ 	.map_bus = dw_pcie_own_conf_map_bus,
+-	.read = pci_generic_config_read,
+-	.write = pci_generic_config_write,
++	.read = dw_pcie_rd_own_conf,
++	.write = dw_pcie_wr_own_conf,
+ };
+ 
+ static struct pci_ops dw_pcie_ecam_ops = {
+@@ -986,6 +1042,90 @@
+ 	.read = pci_generic_config_read,
+ 	.write = pci_generic_config_write,
+ };
++
++/* The owner excludes topology and bus-ops changes for the whole interval. */
++static bool dw_pcie_config_bus_valid(struct pci_bus *bus, struct dw_pcie_rp *pp)
++{
++	struct pci_bus *child;
++
++	if (!bus || bus->sysdata != pp ||
++	    bus->ops != (pci_is_root_bus(bus) ? &dw_pcie_ops : &dw_child_pcie_ops))
++		return false;
++
++	/* Include VF buses, which need not have a bridge's subordinate edge. */
++	list_for_each_entry(child, &bus->children, node)
++		if (!dw_pcie_config_bus_valid(child, pp))
++			return false;
++
++	return true;
++}
++
++/**
++ * dw_pcie_config_quiesce - drain and block standard PCI config transactions
++ * @pp: initialized native DWC root port
++ *
++ * The caller must be sleepable and serialize this pair with topology changes,
++ * bus-ops replacement and teardown, including PCI rescan/remove. The gate
++ * covers standard read/write callbacks, including mapping and shared I/O iATU
++ * restoration, independently of CONFIG_PCI_LOCKLESS_CONFIG. Raw map_bus users,
++ * direct DBI/PARF accesses and endpoint BAR users remain the owner's concern.
++ * This gate alone does not authorize controller power removal.
++ */
++int dw_pcie_config_quiesce(struct dw_pcie_rp *pp)
++{
++	struct pci_host_bridge *bridge = pp->bridge;
++	unsigned long flags;
++	bool valid;
++	int ret = 0;
++
++	might_sleep();
++
++	if (pp->native_ecam || pp->ecam_enabled || !bridge ||
++	    bridge->sysdata != pp || bridge->ops != &dw_pcie_ops ||
++	    bridge->child_ops != &dw_child_pcie_ops || !bridge->bus ||
++	    !pci_is_root_bus(bridge->bus))
++		return -EOPNOTSUPP;
++
++	down_read(&pci_bus_sem);
++	valid = dw_pcie_config_bus_valid(bridge->bus, pp);
++	up_read(&pci_bus_sem);
++	if (!valid)
++		return -EOPNOTSUPP;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (pp->cfg_quiesced)
++		ret = -EBUSY;
++	else
++		pp->cfg_quiesced = true;
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_config_quiesce);
++
++/**
++ * dw_pcie_config_restore - reopen standard PCI config transactions
++ * @pp: native DWC root port successfully quiesced by this owner
++ *
++ * The owner must first restore accessible registers and translation windows,
++ * or abort without having removed them. Leave the gate closed on hardware
++ * recovery failure. This function performs no hardware initialization.
++ */
++int dw_pcie_config_restore(struct dw_pcie_rp *pp)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	raw_spin_lock_irqsave(&pp->cfg_lock, flags);
++	if (!pp->cfg_quiesced)
++		ret = -EINVAL;
++	else
++		pp->cfg_quiesced = false;
++	raw_spin_unlock_irqrestore(&pp->cfg_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_config_restore);
+ 
+ static int dw_pcie_iatu_setup(struct dw_pcie_rp *pp)
+ {
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -443,6 +443,8 @@
+ 	bool			msi_quiesced;
+ 	struct pci_host_bridge  *bridge;
+ 	raw_spinlock_t		lock;
++	raw_spinlock_t		cfg_lock;
++	bool			cfg_quiesced;
+ 	DECLARE_BITMAP(msi_irq_in_use, MAX_MSI_IRQS);
+ 	bool			use_atu_msg;
+ 	int			msg_atu_index;
+@@ -842,6 +844,8 @@
+ void dw_pcie_msi_init(struct dw_pcie_rp *pp);
+ int dw_pcie_msi_quiesce(struct dw_pcie_rp *pp);
+ int dw_pcie_msi_restore(struct dw_pcie_rp *pp);
++int dw_pcie_config_quiesce(struct dw_pcie_rp *pp);
++int dw_pcie_config_restore(struct dw_pcie_rp *pp);
+ int dw_pcie_msi_host_init(struct dw_pcie_rp *pp);
+ void dw_pcie_free_msi(struct dw_pcie_rp *pp);
+ int dw_pcie_setup_rc(struct dw_pcie_rp *pp);
+@@ -877,6 +881,16 @@
+ }
+ 
+ static inline int dw_pcie_msi_restore(struct dw_pcie_rp *pp)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dw_pcie_config_quiesce(struct dw_pcie_rp *pp)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dw_pcie_config_restore(struct dw_pcie_rp *pp)
+ {
+ 	return -EOPNOTSUPP;
+ }

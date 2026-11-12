@@ -53,7 +53,8 @@ async def scenario(address, kind, state):
             "Connected": Variant("b", path == OWNED and bearer_connected),
             "Properties": Variant("a{sv}", {"apn": Variant("s", bearers[path])}),
             "Ip4Config": Variant("a{sv}", {}),
-            "Ip6Config": Variant("a{sv}", {}),
+            "Ip6Config": Variant("a{sv}", {"method": Variant("u", 2), "address": Variant("s", "2001:db8::2")}
+                if kind == "cached_address_reuse" and path == OWNED and bearer_connected else {}),
         }
 
     async def properties_changed():
@@ -97,7 +98,23 @@ async def scenario(address, kind, state):
             return
         if kind == "connect_in_flight":
             await asyncio.sleep(0.25)
+        first_connect = not bearer_connected
         bearer_connected = True
+        if kind == "cached_address_reuse" and first_connect:
+            await owner.send(
+                Message(
+                    path=OWNED,
+                    interface="org.freedesktop.DBus.Properties",
+                    member="PropertiesChanged",
+                    message_type=MessageType.SIGNAL,
+                    signature="sa{sv}as",
+                    body=[MM + ".Bearer", {
+                        "Connected": Variant("b", True),
+                        "Ip6Config": Variant("a{sv}", {"method": Variant("u", 2), "address": Variant("s", "2001:db8::2")}),
+                    }, []],
+                )
+            )
+        # Reusing an already connected bearer succeeds without a new IP change.
         if kind == "reconnect_after_disconnect":
             await owner.send(
                 Message(
@@ -219,6 +236,8 @@ async def scenario(address, kind, state):
     )
     if kind == "reconnect_after_disconnect":
         env["QVD_TEST_RECONNECT"] = "1"
+    if kind == "cached_address_reuse":
+        env["QVD_TEST_REUSE"] = "1"
     process = await asyncio.create_subprocess_exec(
         sys.argv[1],
         env=env,
@@ -286,6 +305,18 @@ async def scenario(address, kind, state):
                 await properties_changed()
             await asyncio.sleep(2.2)
             assert sum(r[0] == "connect" for r in requests) == 1, requests
+        if kind == "cached_address_reuse":
+            await asyncio.wait_for(succeeded.wait(), 5)
+            assert await asyncio.wait_for(process.stdout.readline(), 2) == b"ADDRESS 0 0 0 2001:db8::2\n"
+            succeeded.clear()
+            process.send_signal(signal.SIGUSR1)
+            await asyncio.wait_for(succeeded.wait(), 5)
+            try:
+                replay = await asyncio.wait_for(process.stdout.readline(), 1)
+            except asyncio.TimeoutError:
+                raise AssertionError("Reused connected IMS bearer did not republish its unchanged address") from None
+            assert replay == b"ADDRESS 3 27 1 2001:db8::2\n", replay
+            assert sum(r[0] == "connect" for r in requests) == 2, requests
         if kind == "reconnect_after_disconnect":
             await asyncio.wait_for(succeeded.wait(), 5)
             succeeded.clear()
@@ -360,6 +391,7 @@ async def scenario(address, kind, state):
 
 async def run(address, root):
     cases = (
+        "cached_address_reuse",
         "normal",
         "create_in_flight",
         "connect_in_flight",
