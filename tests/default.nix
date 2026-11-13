@@ -128,3 +128,4 @@ in
 // import ./operational-kernel-policy.nix { inherit pkgs inputs; }
 // import ./operational-switch-check.nix { inherit pkgs; }
 // import ./automatic-suspend.nix { inherit pkgs base; }
+// import ./wake-timers.nix { inherit pkgs base; }

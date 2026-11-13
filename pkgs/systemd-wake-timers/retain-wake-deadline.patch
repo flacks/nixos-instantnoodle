@@ -1,0 +1,54 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] timer: retain one-shot wake deadlines across suspend
+
+Backport upstream systemd commit 5f2d15abf492f08feb7e72d5594503966d8481e5.
+Upstream-author: Frantisek Sumsal <frantisek@sumsal.cz>
+Upstream: https://github.com/systemd/systemd/pull/42952
+
+An OnActiveSec wake timer can recalculate its already-used deadline with
+an additional CLOCK_BOOTTIME offset after its service exits. Keep the
+upstream scheduling fix; no charging limits or timer durations change.
+
+The code diff is identical to the upstream commit. This local backport
+and its Nix packaging are maintained by Jean Lucas.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/src/core/timer.c b/src/core/timer.c
+index 510d8e199577..5716c4f81d56 100644
+--- a/src/core/timer.c
++++ b/src/core/timer.c
+@@ -498,16 +498,23 @@ static void timer_enter_waiting(Timer *t, bool time_change) {
+                                 assert_not_reached();
+                         }
+ 
+-                        if (!time_change)
+-                                v->next_elapse = usec_add(usec_shift_clock(base, CLOCK_MONOTONIC, TIMER_MONOTONIC_CLOCK(t)), v->value);
+-
+-                        if (dual_timestamp_is_set(&t->last_trigger) &&
+-                            !time_change &&
+-                            v->next_elapse < triple_timestamp_by_clock(&ts, TIMER_MONOTONIC_CLOCK(t)) &&
+-                            IN_SET(v->base, TIMER_ACTIVE, TIMER_BOOT, TIMER_STARTUP)) {
+-                                /* This is a one time trigger, disable it now */
+-                                v->disabled = true;
+-                                continue;
++                        if (!time_change) {
++                                bool is_oneshot = IN_SET(v->base, TIMER_ACTIVE, TIMER_BOOT, TIMER_STARTUP);
++
++                                /* Skip recalculating the next elapse timestamp for one-shot timers for which
++                                 * we've already calculated the value in this activation cycle. */
++                                if (!(v->next_elapse > 0 &&
++                                      t->last_trigger.monotonic > base &&
++                                      is_oneshot))
++                                        v->next_elapse = usec_add(usec_shift_clock(base, CLOCK_MONOTONIC, TIMER_MONOTONIC_CLOCK(t)), v->value);
++
++                                if (dual_timestamp_is_set(&t->last_trigger) &&
++                                    v->next_elapse < triple_timestamp_by_clock(&ts, TIMER_MONOTONIC_CLOCK(t)) &&
++                                    is_oneshot) {
++                                        /* This is a one time trigger, disable it now. */
++                                        v->disabled = true;
++                                        continue;
++                                }
+                         }
+ 
+                         if (!found_monotonic)
