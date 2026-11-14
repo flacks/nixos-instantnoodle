@@ -34,7 +34,10 @@ def read_small(path, maximum):
 
 
 class Sysfs:
-    def __init__(self, root=Path('/sys'), *, writer=os.write):
+    def __init__(self, root=Path('/sys'), *, writer=os.write, higher_input_current=1800000):
+        if higher_input_current not in (1800000, 3000000):
+            raise ValueError('unsupported input-current profile')
+        self.higher_input_current = higher_input_current
         self.root = Path(root).resolve()
         self.writer = writer
         self.supply = self.root / SUPPLY
@@ -65,7 +68,7 @@ class Sysfs:
         node = root / NODE
         for name, expected in [('input-current-limit-microamp', 900000),
                                ('qcom,active-charge-current-microamp', 1000000),
-                               ('qcom,higher-input-current-microamp', 1800000),
+                               ('qcom,higher-input-current-microamp', self.higher_input_current),
                                ('qcom,higher-charge-current-microamp', 2000000)]:
             if read_small(node / name, 4) != struct.pack('>I', expected):
                 raise ValueError(f'paired charging property mismatch: {name}')
@@ -116,7 +119,7 @@ class Sysfs:
 def apply_mode(sysfs, expected_note, mode):
     if mode not in LIMITS:
         raise RequestError('unsupported charging mode')
-    limit = LIMITS[mode]
+    limit = 900000 if mode == 'standard' else sysfs.higher_input_current
     if not expected_note or len(expected_note) > 256:
         raise RequestError('missing or oversized expected module note')
     if not sysfs.present():
@@ -152,12 +155,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=LIMITS)
     parser.add_argument('--note', type=Path, required=True)
+    parser.add_argument('--higher-input-current', type=int, choices=(1800000, 3000000), default=1800000)
     args = parser.parse_args(argv)
     if (os.geteuid() != 0 or not Path(__file__).resolve().is_relative_to('/nix/store')
             or not args.note.resolve().is_relative_to('/nix/store')):
         parser.error('immutable root helper and immutable expected module note required')
     try:
-        result = apply_mode(Sysfs(), read_small(args.note, 256), args.mode)
+        result = apply_mode(Sysfs(higher_input_current=args.higher_input_current), read_small(args.note, 256), args.mode)
     except (OSError, ValueError, RequestError) as error:
         result = error.result if isinstance(error, RequestError) else {'state': 'failed', 'error': str(error)}
         print(json.dumps(result, sort_keys=True, allow_nan=False), flush=True)

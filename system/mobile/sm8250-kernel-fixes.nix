@@ -15,6 +15,7 @@ let
       import ./oneplus8/charging-kernel.nix {
         inherit kernel lib;
         higherCurrent = config.mobile.hardware.charging.oneplus8HigherCurrent or false;
+        higherInputCurrent = config.mobile.hardware.charging.oneplus8InputCurrentCeiling or 1800000;
         bootInputCurrent = config.mobile.hardware.charging.oneplus8BootInputCurrent or 900000;
       }
     else

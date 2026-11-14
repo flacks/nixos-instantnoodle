@@ -1,11 +1,16 @@
 {
   buildPackages,
   kernel ? null,
+  higherInputCurrent ? 1800000,
   makeWrapper,
   moduleNote ? null,
   python3,
   runCommand,
 }:
+assert builtins.elem higherInputCurrent [
+  1800000
+  3000000
+];
 let
   expectedNote =
     if moduleNote != null then
@@ -52,5 +57,5 @@ runCommand "oneplus8-charging-policy"
       exit 1
     fi
     makeWrapper ${python3}/bin/python3 "$out/bin/oneplus8-charging-policy" \
-      --add-flags "$out/libexec/oneplus8-charging-policy/policy.py --note $out/share/oneplus8-charging-policy/module-note"
+      --add-flags "$out/libexec/oneplus8-charging-policy/policy.py --higher-input-current ${toString higherInputCurrent} --note $out/share/oneplus8-charging-policy/module-note"
   ''

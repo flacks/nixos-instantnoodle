@@ -22,6 +22,7 @@ let
       }
     )).config;
   standard = (configure { mobile.oneplus8.charging.mode = "standard"; }).config;
+  threeAmp = (configure { mobile.oneplus8.charging.maximumInputCurrent = 3000000; }).config;
   unrelated = (configure { networking.domain = "charging-test.invalid"; }).config;
   chimera = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "chimera"; })).config;
   crystal = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "crystal"; })).config;
@@ -99,6 +100,29 @@ let
     higherCurrent = true;
     bootInputCurrent = 1800000;
   };
+  lateThree = earlyVoice.extendModules {
+    modules = [ { mobile.oneplus8.charging.maximumInputCurrent = 3000000; } ];
+  };
+  backToNormal = lateThree.extendModules {
+    modules = [
+      ({ lib, ... }: { mobile.oneplus8.charging.maximumInputCurrent = lib.mkForce 1800000; })
+    ];
+  };
+  threeKernel = lateThree.config.mobile.boot.stage-1.kernel.package;
+  repeatedThreeKernel = import ../system/mobile/oneplus8/charging-kernel.nix {
+    kernel = threeKernel;
+    lib = pkgs.lib;
+    higherCurrent = true;
+    higherInputCurrent = 3000000;
+    bootInputCurrent = 1800000;
+  };
+  input3APatchCount =
+    kernel:
+    builtins.length (
+      builtins.filter (
+        p: baseNameOf (toString p) == "0112-arm64-dts-qcom-instantnoodle-3a-input-profile.patch"
+      ) kernel.patches
+    );
   bootPatchCount =
     evaluation:
     builtins.length (
@@ -115,6 +139,35 @@ let
     );
 in
 {
+  charging-input-profile-contract =
+    if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxInput3A or false) then
+      assert failed threeAmp != [ ];
+      pkgs.writeText "oneplus8-charging-input-profile.json" "The unqualified 3 A profile is refused on older Mobile sources."
+    else
+      assert higher.mobile.oneplus8.charging.maximumInputCurrent == 1800000;
+      assert higher.mobile.hardware.charging.oneplus8InputCurrentCeiling == 1800000;
+      assert input3APatchCount higher.mobile.boot.stage-1.kernel.package == 0;
+      assert threeAmp.mobile.hardware.charging.oneplus8InputCurrentCeiling == 3000000;
+      assert threeAmp.mobile.hardware.charging.oneplus8BootInputCurrent == 1800000;
+      assert input3APatchCount threeAmp.mobile.boot.stage-1.kernel.package == 1;
+      assert failed threeAmp == [ ];
+      assert threeKernel.qcomSmbxInputCurrentCeiling == 3000000;
+      assert input3APatchCount threeKernel == 1;
+      assert repeatedThreeKernel.drvPath == threeKernel.drvPath;
+      assert
+        backToNormal.config.mobile.boot.stage-1.kernel.package.qcomSmbxInputCurrentCeiling == 1800000;
+      assert input3APatchCount backToNormal.config.mobile.boot.stage-1.kernel.package == 0;
+      assert lateThree.config.boot.kernelParams == earlyVoice.config.boot.kernelParams;
+      pkgs.writeText "oneplus8-charging-input-profile.json" (
+        builtins.toJSON {
+          defaultInputCeiling = higher.mobile.oneplus8.charging.maximumInputCurrent;
+          explicitInputCeiling = threeAmp.mobile.oneplus8.charging.maximumInputCurrent;
+          bootIntentUnchanged = true;
+          voiceTransformIdempotent = true;
+          defaultProfileRestored = true;
+        }
+      );
+
   charging-boot-contract =
     if !bootSupported then
       assert failed (configure { mobile.oneplus8.charging.applyDuringBoot = true; }).config != [ ];

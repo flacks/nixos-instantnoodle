@@ -10,13 +10,22 @@ let
   cfg = config.mobile.oneplus8.charging;
   safety = config.mobile.oneplus8.batterySafety;
   supported = lib.hasAttrByPath [ "mobile" "hardware" "charging" "oneplus8HigherCurrent" ] options;
+  inputSupported = lib.hasAttrByPath [
+    "mobile"
+    "hardware"
+    "charging"
+    "oneplus8InputCurrentCeiling"
+  ] options;
   bootSupported =
     lib.hasAttrByPath [ "mobile" "hardware" "charging" "oneplus8BootInputCurrent" ] options
     && lib.hasAttrByPath [ "mobile" "boot" "stage-1" "battery" "externalPower" ] options;
   earlyHigher = cfg.enable && cfg.applyDuringBoot && cfg.mode == "higher";
   kernel = config.mobile.boot.stage-1.kernel.package;
   features = kernel.features or { };
-  helper = pkgs.callPackage ../../../pkgs/oneplus8-charging-policy { inherit kernel; };
+  helper = pkgs.callPackage ../../../pkgs/oneplus8-charging-policy {
+    inherit kernel;
+    higherInputCurrent = cfg.maximumInputCurrent;
+  };
   executable = "${helper}/bin/oneplus8-charging-policy";
   attribute = "/sys/class/power_supply/pm8150b-charger/input_current_limit";
   device = "${utils.escapeSystemdPath "/sys/class/power_supply/pm8150b-charger"}.device";
@@ -34,11 +43,24 @@ in
       ];
       default = "higher";
       description = ''
-        Requested input ceiling: standard is 900 mA and higher is 1.8 A at
+        Requested input ceiling: standard is 900 mA and higher uses maximumInputCurrent at
         fixed 5 V. The driver may use a lower rate for the source, temperature
         or charge threshold. applyDuringBoot also selects early intent. This mode
         persists declaratively; it does not change charge thresholds or the
         user's desktop power profile
+      '';
+    };
+    maximumInputCurrent = lib.mkOption {
+      type = lib.types.enum [
+        1800000
+        3000000
+      ];
+      default = 1800000;
+      description = ''
+        Runtime higher-mode input ceiling in microamps at fixed 5 V. The
+        explicit 3 A profile needs matching kernel/device-tree support and
+        separate hardware qualification. Battery current remains at most 2 A;
+        early-boot intent remains 1.8 A. Actual draw can be lower.
       '';
     };
     applyDuringBoot = lib.mkOption {
@@ -57,6 +79,12 @@ in
     lib.mkMerge [
       {
         assertions = [
+          {
+            assertion =
+              (kernel.qcomSmbxInputCurrentCeiling or 1800000) == cfg.maximumInputCurrent
+              && (cfg.maximumInputCurrent == 1800000 || (inputSupported && (features.qcomSmbxInput3A or false)));
+            message = "OnePlus 8 charging input profile requires matching guarded driver and device-tree support.";
+          }
           {
             assertion =
               !earlyHigher
@@ -94,6 +122,9 @@ in
           enable = earlyHigher;
           charger = "pm8150b-charger";
         };
+      })
+      (lib.optionalAttrs inputSupported {
+        mobile.hardware.charging.oneplus8InputCurrentCeiling = cfg.maximumInputCurrent;
       })
       (lib.optionalAttrs supported {
         mobile.hardware.charging.oneplus8HigherCurrent = true;

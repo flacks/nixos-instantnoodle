@@ -106,6 +106,39 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.apply('standard')['requested_ua'], 900000)
         self.assertEqual(self.kernel.requests, [900000])
 
+    def test_explicit_three_amp_profile_requests_the_selected_ceiling(self):
+        self.kernel.put(self.kernel.node / 'qcom,higher-input-current-microamp', struct.pack('>I', 3000000))
+        selected = Sysfs(self.root, writer=self.kernel.write, higher_input_current=3000000)
+        result = apply_mode(selected, NOTE, 'higher')
+        self.assertEqual(self.kernel.requests, [3000000])
+        self.assertEqual(result, {'state': 'requested', 'requested_ua': 3000000, 'effective_ua': 900000})
+        self.assertEqual(apply_mode(selected, NOTE, 'standard')['requested_ua'], 900000)
+        self.assertEqual(self.kernel.requests, [3000000, 900000])
+
+    def test_three_amp_profile_requires_exact_hardware_ceiling(self):
+        selected = Sysfs(self.root, writer=self.kernel.write, higher_input_current=3000000)
+        with self.assertRaises(RequestError):
+            apply_mode(selected, NOTE, 'higher')
+        self.assertEqual(self.kernel.requests, [])
+
+    def test_three_amp_failed_readback_compensates_to_standard(self):
+        self.kernel.put(self.kernel.node / 'qcom,higher-input-current-microamp', struct.pack('>I', 3000000))
+        selected = Sysfs(self.root, writer=self.kernel.write, higher_input_current=3000000)
+        def invalid_once(kernel):
+            kernel.after_write = None
+            kernel.effective = 900000
+            (kernel.supply / 'input_current_limit').write_bytes(b'3000001\n')
+        self.kernel.after_write = invalid_once
+        with self.assertRaises(RequestError) as error:
+            apply_mode(selected, NOTE, 'higher')
+        self.assertEqual(self.kernel.requests, [3000000, 900000])
+        self.assertEqual(error.exception.result['compensation'], {'state': 'requested', 'effective_ua': 900000})
+
+    def test_unsupported_input_profile_is_rejected_before_any_write(self):
+        with self.assertRaises(ValueError):
+            Sysfs(self.root, writer=self.kernel.write, higher_input_current=2500000)
+        self.assertEqual(self.kernel.requests, [])
+
     def test_other_source_limits_are_not_treated_as_failures(self):
         for value in [0, 100000, 150000, 500000]:
             with self.subTest(value=value):
