@@ -15,7 +15,12 @@ let
         extra
       ];
     };
-  higher = (configure { }).config;
+  higher =
+    (configure (
+      { lib, ... }: {
+        mobile.oneplus8.charging.applyDuringBoot = lib.mkDefault bootSupported;
+      }
+    )).config;
   standard = (configure { mobile.oneplus8.charging.mode = "standard"; }).config;
   unrelated = (configure { networking.domain = "charging-test.invalid"; }).config;
   chimera = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "chimera"; })).config;
@@ -41,6 +46,7 @@ let
     builtins.filter (a: !a.assertion && pkgs.lib.hasPrefix "OnePlus 8 charging" a.message) c.assertions;
   protectedMode = {
     mobile.oneplus8.charging.enable = true;
+    mobile.oneplus8.charging.applyDuringBoot = bootSupported;
     mobile.oneplus8.batterySafety = {
       watchdogAFP = true;
       holdBalance = true;
@@ -77,6 +83,29 @@ let
     };
   lateVoice = (voice [ ]).extendModules { modules = [ protectedMode ]; };
   earlyVoice = voice [ protectedMode ];
+  bootSupported =
+    base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxBootInputRequest or false;
+  stage2Only = (configure { mobile.oneplus8.charging.applyDuringBoot = false; }).config;
+  lateStandard = earlyVoice.extendModules {
+    modules = [ ({ lib, ... }: { mobile.oneplus8.charging.mode = lib.mkForce "standard"; }) ];
+  };
+  lateDisabled = earlyVoice.extendModules {
+    modules = [ ({ lib, ... }: { mobile.oneplus8.charging.enable = lib.mkForce false; }) ];
+  };
+  higherKernel = lateVoice.config.mobile.boot.stage-1.kernel.package;
+  repeatedKernel = import ../system/mobile/oneplus8/charging-kernel.nix {
+    kernel = higherKernel;
+    lib = pkgs.lib;
+    higherCurrent = true;
+    bootInputCurrent = 1800000;
+  };
+  bootPatchCount =
+    evaluation:
+    builtins.length (
+      builtins.filter (
+        p: baseNameOf (toString p) == "0109-arm64-dts-qcom-instantnoodle-boot-higher-request.patch"
+      ) evaluation.config.mobile.boot.stage-1.kernel.package.patches
+    );
   patchCount =
     configuration:
     builtins.length (
@@ -86,6 +115,45 @@ let
     );
 in
 {
+  charging-boot-contract =
+    if !bootSupported then
+      assert failed (configure { mobile.oneplus8.charging.applyDuringBoot = true; }).config != [ ];
+      assert
+        !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false)
+        || failed stage2Only == [ ];
+      pkgs.writeText "oneplus8-charging-boot-contract.json" "Early charging is explicitly refused on older Mobile NixOS sources."
+    else
+      assert higher.mobile.oneplus8.charging.applyDuringBoot;
+      assert higher.mobile.hardware.charging.oneplus8BootInputCurrent == 1800000;
+      assert higher.mobile.boot.stage-1.battery.externalPower.enable;
+      assert higher.mobile.boot.stage-1.battery.externalPower.charger == "pm8150b-charger";
+      assert standard.mobile.hardware.charging.oneplus8BootInputCurrent == 900000;
+      assert !standard.mobile.boot.stage-1.battery.externalPower.enable;
+      assert stage2Only.mobile.hardware.charging.oneplus8BootInputCurrent == 900000;
+      assert !stage2Only.mobile.boot.stage-1.battery.externalPower.enable;
+      assert !base.config.mobile.boot.stage-1.battery.externalPower.enable;
+      assert bootPatchCount earlyVoice == 1;
+      assert bootPatchCount lateVoice == 1;
+      assert bootPatchCount lateStandard == 0;
+      assert bootPatchCount lateDisabled == 0;
+      assert patchCount lateDisabled == 0;
+      assert repeatedKernel.drvPath == higherKernel.drvPath;
+      assert lateStandard.config.mobile.boot.stage-1.kernel.package.qcomSmbxBootInputCurrent == 900000;
+      assert lateStandard.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrentDtb;
+      assert lateVoice.config.boot.kernelParams == stage2Only.boot.kernelParams;
+      assert
+        builtins.removeAttrs higherKernel.features [ "qcomSmbxHigherCurrentDtb" ]
+        == builtins.removeAttrs lateStandard.config.mobile.boot.stage-1.kernel.package.features [
+          "qcomSmbxHigherCurrentDtb"
+        ];
+      pkgs.writeText "oneplus8-charging-boot-contract.json" (
+        builtins.toJSON {
+          earlyHigher = true;
+          lateHigher = true;
+          lateStandard = true;
+          ordinaryAndStage2OnlyRemain900mA = true;
+        }
+      );
   charging-boolean-parameters =
     let
       names = map (n: "qcom_smbx.${n}") [

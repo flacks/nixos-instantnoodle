@@ -8,8 +8,15 @@
 let
   chargingKernel =
     kernel:
-    if config.mobile.hardware.charging.oneplus8HigherCurrent or false then
-      import ./oneplus8/charging-kernel.nix { inherit kernel lib; }
+    if
+      (config.mobile.hardware.charging.oneplus8HigherCurrent or false)
+      || (kernel.features.qcomSmbxBootInputRequest or false)
+    then
+      import ./oneplus8/charging-kernel.nix {
+        inherit kernel lib;
+        higherCurrent = config.mobile.hardware.charging.oneplus8HigherCurrent or false;
+        bootInputCurrent = config.mobile.hardware.charging.oneplus8BootInputCurrent or 900000;
+      }
     else
       kernel;
   geniIrqGuard =
@@ -297,67 +304,79 @@ in
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${./tests/sm8250-mi2s-clock-shutdown.py} sound/soc/qcom/sm8250.c
             ''
-            + lib.optionalString
-              (
-                config.mobile.development.gmuSupplierSync
-                && !(lib.hasInfix "gmu-supplier-sync.py" (old.postPatch or ""))
-              )
-              ''
-                printf '%s\n' 'CFLAGS_adreno/a6xx_gmu.o += -Werror' \
-                  'CFLAGS_adreno/a6xx_gpu.o += -Werror' \
-                  'CFLAGS_adreno/adreno_device.o += -Werror' >> drivers/gpu/drm/msm/Makefile
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${gmuSupplierTests}/gmu-supplier-sync.py .
-              ''
-            + lib.optionalString
-              (
-                config.mobile.development.cpuMemoryActiveOnly
-                && !(lib.hasInfix "cpu-memory-votes.py" (old.postPatch or ""))
-              )
-              ''
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${cpuMemoryTests}/cpu-memory-votes.py .
-              ''
-            + lib.optionalString
-              (config.mobile.development.camccRuntimeIdle && !(lib.hasInfix "camcc-runtime.py" (old.postPatch or "")))
-              ''
-                printf '%s\n' 'CFLAGS_camcc-sm8250.o += -Werror' >> drivers/clk/qcom/Makefile
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${camccTests}/camcc-runtime.py .
-              ''
-            + lib.optionalString
-              (
-                config.mobile.development.dsiPhySleepClockRelease
-                && !(lib.hasInfix "dsi-phy-sleep.py" (old.postPatch or ""))
-              )
-              ''
-                printf '%s\n' 'CFLAGS_dsi/phy/dsi_phy.o += -Werror' >> drivers/gpu/drm/msm/Makefile
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${dsiPhySleepTests}/dsi-phy-sleep.py .
-              ''
-            + lib.optionalString
-              (config.mobile.development.lpassIdleVotes && !(lib.hasInfix "lpass-idle-clocks.py" (old.postPatch or "")))
-              ''
-                printf '%s\n' 'CFLAGS_lpass-rx-macro.o += -Werror' \
-                  'CFLAGS_lpass-tx-macro.o += -Werror' 'CFLAGS_lpass-va-macro.o += -Werror' \
-                  >> sound/soc/codecs/Makefile
-                printf '%s\n' 'CFLAGS_pinctrl-lpass-lpi.o += -Werror' \
-                  'CFLAGS_pinctrl-sm8250-lpass-lpi.o += -Werror' >> drivers/pinctrl/qcom/Makefile
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${lpassClockTests}/lpass-idle-clocks.py .
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${lpassClockTests}/lpass-pinctrl-clocks.py .
-              ''
-            + lib.optionalString
-              (
-                (config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes)
-                && !(lib.hasInfix "q6afe-clock-votes.py" (old.postPatch or ""))
-              )
-              ''
-                printf '%s\n' 'CFLAGS_q6afe.o += -Werror' >> sound/soc/qcom/qdsp6/Makefile
-                CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                  ${q6afeVoteTests}/q6afe-clock-votes.py .
-              ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.gmuSupplierSync
+                  && !(lib.hasInfix "gmu-supplier-sync.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_adreno/a6xx_gmu.o += -Werror' \
+                    'CFLAGS_adreno/a6xx_gpu.o += -Werror' \
+                    'CFLAGS_adreno/adreno_device.o += -Werror' >> drivers/gpu/drm/msm/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${gmuSupplierTests}/gmu-supplier-sync.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.cpuMemoryActiveOnly
+                  && !(lib.hasInfix "cpu-memory-votes.py" (old.postPatch or ""))
+                )
+                ''
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${cpuMemoryTests}/cpu-memory-votes.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.camccRuntimeIdle
+                  && !(lib.hasInfix "camcc-runtime.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_camcc-sm8250.o += -Werror' >> drivers/clk/qcom/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${camccTests}/camcc-runtime.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.dsiPhySleepClockRelease
+                  && !(lib.hasInfix "dsi-phy-sleep.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_dsi/phy/dsi_phy.o += -Werror' >> drivers/gpu/drm/msm/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${dsiPhySleepTests}/dsi-phy-sleep.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  config.mobile.development.lpassIdleVotes
+                  && !(lib.hasInfix "lpass-idle-clocks.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_lpass-rx-macro.o += -Werror' \
+                    'CFLAGS_lpass-tx-macro.o += -Werror' 'CFLAGS_lpass-va-macro.o += -Werror' \
+                    >> sound/soc/codecs/Makefile
+                  printf '%s\n' 'CFLAGS_pinctrl-lpass-lpi.o += -Werror' \
+                    'CFLAGS_pinctrl-sm8250-lpass-lpi.o += -Werror' >> drivers/pinctrl/qcom/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${lpassClockTests}/lpass-idle-clocks.py .
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${lpassClockTests}/lpass-pinctrl-clocks.py .
+                ''
+            +
+              lib.optionalString
+                (
+                  (config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes)
+                  && !(lib.hasInfix "q6afe-clock-votes.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_q6afe.o += -Werror' >> sound/soc/qcom/qdsp6/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${q6afeVoteTests}/q6afe-clock-votes.py .
+                ''
             + lib.optionalString (!(lib.hasInfix "CFLAGS_ufshcd.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_ufshcd.o += -Werror' >> drivers/ufs/core/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
@@ -392,11 +411,17 @@ in
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
                 ${mhiRecoveryTests}/mhi-state-read.py .
             ''
-            + lib.optionalString (!config.mobile.development.sdx55FastLinkOn && !(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))) ''
-              printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile
-              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                ${qrtrResumeTests}/qrtr-mhi-resume.py .
-            ''
+            +
+              lib.optionalString
+                (
+                  !config.mobile.development.sdx55FastLinkOn
+                  && !(lib.hasInfix "qrtr-mhi-resume.py" (old.postPatch or ""))
+                )
+                ''
+                  printf '%s\n' 'CFLAGS_mhi.o += -Werror' >> net/qrtr/Makefile
+                  CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                    ${qrtrResumeTests}/qrtr-mhi-resume.py .
+                ''
             + lib.optionalString (!(lib.hasInfix "gic-mbi-wake.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_irq-gic-v3-mbi.o += -Werror' >> drivers/irqchip/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \

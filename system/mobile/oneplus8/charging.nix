@@ -10,6 +10,10 @@ let
   cfg = config.mobile.oneplus8.charging;
   safety = config.mobile.oneplus8.batterySafety;
   supported = lib.hasAttrByPath [ "mobile" "hardware" "charging" "oneplus8HigherCurrent" ] options;
+  bootSupported =
+    lib.hasAttrByPath [ "mobile" "hardware" "charging" "oneplus8BootInputCurrent" ] options
+    && lib.hasAttrByPath [ "mobile" "boot" "stage-1" "battery" "externalPower" ] options;
+  earlyHigher = cfg.enable && cfg.applyDuringBoot && cfg.mode == "higher";
   kernel = config.mobile.boot.stage-1.kernel.package;
   features = kernel.features or { };
   helper = pkgs.callPackage ../../../pkgs/oneplus8-charging-policy { inherit kernel; };
@@ -20,7 +24,7 @@ in
 {
   options.mobile.oneplus8.charging = {
     enable = lib.mkEnableOption ''
-      the shared guarded OnePlus 8 stage-2 charging-ceiling policy. The
+      the shared guarded OnePlus 8 charging-ceiling policy. The
       selected kernel must support the paired higher-current hardware opt-in
     '';
     mode = lib.mkOption {
@@ -32,9 +36,19 @@ in
       description = ''
         Requested input ceiling: standard is 900 mA and higher is 1.8 A at
         fixed 5 V. The driver may use a lower rate for the source, temperature
-        or charge threshold. Early boot always starts at 900 mA. This mode
+        or charge threshold. applyDuringBoot also selects early intent. This mode
         persists declaratively; it does not change charge thresholds or the
         user's desktop power profile
+      '';
+    };
+    applyDuringBoot = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Apply higher-mode intent in the kernel before root unlock, and allow
+        power-aware boot admission after measured input and battery conditions
+        remain sufficient. False retains the 900 mA stage-1 request and the
+        ordinary capacity gate, applying higher mode only in stage 2.
       '';
     };
   };
@@ -43,6 +57,16 @@ in
     lib.mkMerge [
       {
         assertions = [
+          {
+            assertion =
+              !earlyHigher
+              || (
+                bootSupported
+                && (features.qcomSmbxBootInputRequest or false)
+                && (kernel.qcomSmbxBootInputCurrent or 900000) == 1800000
+              );
+            message = "OnePlus 8 charging during boot requires matching Mobile NixOS boot-input support; select applyDuringBoot = false for stage-2-only policy.";
+          }
           {
             assertion =
               supported
@@ -64,6 +88,13 @@ in
           }
         ];
       }
+      (lib.optionalAttrs bootSupported {
+        mobile.hardware.charging.oneplus8BootInputCurrent = if earlyHigher then 1800000 else 900000;
+        mobile.boot.stage-1.battery.externalPower = {
+          enable = earlyHigher;
+          charger = "pm8150b-charger";
+        };
+      })
       (lib.optionalAttrs supported {
         mobile.hardware.charging.oneplus8HigherCurrent = true;
         services.udev.extraRules = ''

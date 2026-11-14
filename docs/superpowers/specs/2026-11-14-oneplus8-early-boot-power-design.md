@@ -2,7 +2,9 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-Status: proposed extension, pending owner design/source approval. No deployment authority.
+Status: owner approved design and source implementation on 2026-11-14, against
+original SHA `3cb7aa8fa7c68a2bd9debcfb82250f6ffcfc003212b348068b74a8a49acd0164`.
+No deployment authority.
 
 ## Intent
 

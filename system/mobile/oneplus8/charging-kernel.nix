@@ -1,22 +1,57 @@
-{ kernel, lib }:
+{
+  kernel,
+  lib,
+  higherCurrent ? true,
+  bootInputCurrent ? 900000,
+}:
 
-# A constructor can retain the kernel from before a later configuration
-# extension. Transform that final package without dropping its voice/recovery
-# wrappers or rebuilding it through the original factory's override function.
+# A voice constructor can capture an earlier kernel. Transform only the owned
+# charging DTS deltas on that final package, preserving its other wrappers.
 assert kernel.system == "aarch64-linux";
-if kernel.features.qcomSmbxHigherCurrentDtb or false then
+assert builtins.elem bootInputCurrent [
+  900000
+  1800000
+];
+assert bootInputCurrent == 900000 || higherCurrent;
+let
+  bootSupported = kernel.features.qcomSmbxBootInputRequest or false;
+  pairedPatch = kernel.qcomSmbxHigherCurrentDtbPatch or null;
+  bootPatch = kernel.qcomSmbxBootInputDtbPatch or null;
+  oldPaired = kernel.features.qcomSmbxHigherCurrentDtb or false;
+  oldBoot = kernel.qcomSmbxBootInputCurrent or 900000;
+  changed = oldPaired != higherCurrent || oldBoot != bootInputCurrent;
+  owned = builtins.filter (p: p != null) [
+    pairedPatch
+    bootPatch
+  ];
+  patches = lib.unique (
+    builtins.filter (p: !(builtins.elem p owned)) kernel.patches
+    ++ lib.optional higherCurrent pairedPatch
+    ++ lib.optional (bootInputCurrent == 1800000) bootPatch
+  );
+in
+assert lib.assertMsg (
+  !higherCurrent || (kernel.features.qcomSmbxHigherCurrent or false)
+) "Higher-current charging requires the matching charger driver.";
+assert lib.assertMsg (
+  !changed || pairedPatch != null
+) "Extended charging kernels require the matching Mobile NixOS DTS patch metadata.";
+assert lib.assertMsg (
+  bootInputCurrent == 900000 || (bootSupported && bootPatch != null)
+) "Higher boot input requires the matching driver and startup DTS patch metadata.";
+if !changed then
   kernel
 else
-  assert lib.assertMsg (kernel.features.qcomSmbxHigherCurrent or false
-  ) "Higher-current charging requires the matching charger driver.";
-  assert lib.assertMsg (
-    kernel ? qcomSmbxHigherCurrentDtbPatch
-  ) "Extended charging kernels require the matching Mobile NixOS DTS patch metadata.";
   kernel.overrideAttrs (old: {
-    patches = lib.unique ((old.patches or [ ]) ++ [ kernel.qcomSmbxHigherCurrentDtbPatch ]);
-    passthru = (old.passthru or { }) // {
-      features = (old.passthru.features or { }) // {
-        qcomSmbxHigherCurrentDtb = true;
+    inherit patches;
+    passthru =
+      (old.passthru or { })
+      // {
+        features = (old.passthru.features or { }) // {
+          qcomSmbxHigherCurrentDtb = higherCurrent;
+        };
+      }
+      // lib.optionalAttrs bootSupported {
+        qcomSmbxBootInputCurrent = bootInputCurrent;
       };
-    };
   })

@@ -2,18 +2,19 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-This shared opt-in policy requests a retained input-current ceiling after
-stage 2 starts. The charger driver owns source negotiation, temperature checks,
+This shared opt-in policy requests a retained input-current ceiling from early
+boot through stage 2. The charger driver owns source negotiation, temperature checks,
 charge thresholds, watchdog protection and sleep recovery. The feature is off
 in generic configurations. Automatic normal-policy phone qualification remains
 separate from the completed manual higher-current trials.
 
 ## Configuration
 
-Use a Mobile NixOS revision containing the OnePlus 8 higher-current hardware
-option. The existing older lock keeps generic configurations usable and rejects
-an enabled policy with a clear unsupported-source assertion. Locally prepared
-source commits are not remotely available until published.
+Use a Mobile NixOS revision containing the OnePlus 8 guarded boot-input request
+and higher-current hardware options. Older sources remain usable for generic
+configurations. A source with higher-current support but without the boot request
+can use `applyDuringBoot = false`; early opt-in is explicitly refused. Locally
+prepared source commits are not remotely available until published.
 
 ```nix
 mobile.oneplus8 = {
@@ -25,6 +26,7 @@ mobile.oneplus8 = {
   charging = {
     enable = true;
     mode = "higher"; # Or "standard".
+    applyDuringBoot = true; # Default; false applies higher mode only in stage 2.
   };
 };
 ```
@@ -35,8 +37,22 @@ current can be lower because of source capability, temperature, phone load or
 threshold holding. An accepted request is reported separately from its effective
 readback. This does not enable higher-voltage PD or Warp charging.
 
-Early boot and pre-unlock charging keep their initial 900 mA request. Coldplug
-or a new charger-driver registration starts the stage-2 oneshot. First enabling
+In higher mode, early boot selects 1.8 A intent after validating all charging
+protections, while input is still inhibited. The existing source and thermal
+checks decide when it is safe to use that rate. Standard mode and stage-2-only
+configurations retain 900 mA early intent. No additional kernel argument is used.
+
+The ordinary 5% battery boot path remains available. Higher early mode can also
+boot below 5% when the exact charger reports healthy active charging, measured
+input is 4.5–5.5 V, both programmed and effective AICL limits are at least 1.8 A,
+and a present battery is at least 3.6 V, within its 5–45 C alert range and gaining
+charge. At least three fresh captures must span ten seconds; unknown readings,
+disconnection, voltage sag or stale data reset this interval. A charger's printed
+rating or advertised current is insufficient. Unknown percentage alone may use
+the complete external-power proof; unknown voltage or power cannot.
+
+Coldplug or a new charger-driver registration starts the stage-2 oneshot. Its
+repeated higher request preserves the existing qualification interval. First enabling
 the feature on an already-running system takes effect at the next registration
 or boot; starting its service manually is an explicit current request. An active
 policy's mode change updates its request, and stopping/disabling it requests the
