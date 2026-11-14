@@ -10,12 +10,19 @@ not an electrical rating or a hardware-qualification result.
 ## Current implementation
 
 The reviewed Mobile change `019a220e` adds a 1.5 A fixed-5 V input step with
-the existing 1 A battery allowance. The maximum remains 1.8 A input / 2 A
-battery. Explicit source budgets, temperature entry/retention, both cutoffs,
+the existing 1 A battery allowance. The default maximum remains 1.8 A input
+/ 2 A battery. Explicit source budgets, temperature entry/retention, both cutoffs,
 selector readbacks, old-current drain, watchdog and sleep guards still apply.
 This source has passed actual-C tests, independent review and a native
 production-derived aarch64 module build. Physical 1.5 A qualification and
 deployment remain separate.
+
+Mobile commit `a2c9f538` and configuration commit `436b6a94` additionally
+implement an explicit 3 A input profile at fixed 5 V. It passed source review,
+actual-C tests, the userspace/Nix contracts, and native module/DTB compilation.
+Physical qualification remains outstanding. The 3 A option does not raise
+the 2 A battery allowance or the 1.8 A
+early-boot intent, and it does not change the normal 1.8 A default.
 
 The lower rate at a charge threshold is independent of source rounding.
 An inactive charging cycle intentionally uses the lower holding policy.
@@ -27,8 +34,29 @@ intermediate step does not relax that requirement.
 | Default/legacy USB | Existing BC1.2 and gadget-current policy | Keep its existing budgets; do not promote based on connector shape. |
 | Explicit 5 V / 1.5 A Type-C or PD | Complete source contract plus new serialized rate-owner tests | Source implementation ready; qualify hardware separately. |
 | Explicit 5 V source with >=1.8 A | Existing guarded 1.8 A input / 2 A battery implementation and accepted trials | Preserve the accepted envelope; source capability is a ceiling, not measured draw. |
+| Explicit 5 V / 3 A Type-C or PD | Stock board specifies 3 A USB input and its single-cell PD branch requests 5 V / 3 A; an optional matching Linux profile is implemented | 15 W connector ceiling to qualify. Still at most 2 A battery current; no physical 3 A acceptance yet. |
 | Higher-voltage PD, including 9 V | Generic PMIC capability and generic selection code exist; board-specific stock policy has additional restrictions | Unqualified. Do not advertise or request it merely because the adapter or generic PMIC lists 9 V. |
 | Warp Charge 30T | OnePlus specifies 5 V / 6 A; stock MCU/charger code exists | Separate negotiated path, currently disabled in Linux. Do not treat it as a 9 V PD mode. |
+
+## Practical target with ordinary USB-C accessories
+
+The evidence supports prioritizing a 5 V / 3 A (15 W) connector ceiling with
+ordinary USB-C accessories. A 65 W adapter can serve that mode if it offers
+5 V / 3 A; its 65 W nameplate does not cause the phone to accept 65 W. A
+laptop port needs an explicit sufficient current advertisement or PD contract;
+its USB data-speed generation alone is not a power budget.
+
+Connector power is different from battery charging power. With the present
+2 A battery limit, a cell at 4 V receives at most approximately 8 W. Conversion
+losses and the running phone consume additional input power. The stock board
+also lists a 3 A battery FCC limit, but raising our battery limit would need
+its own source, thermal and charging qualification; the optional 3 A input
+profile does not do that.
+
+There is no board-specific evidence here that justifies promising about 30 W
+from standard higher-voltage PD. That remains an unresolved hardware/policy
+question, not an enabled mode. Warp implementation is deferred in favor of
+ordinary USB-C charging; its source research remains recorded below.
 
 ## Ordinary PD trace
 
