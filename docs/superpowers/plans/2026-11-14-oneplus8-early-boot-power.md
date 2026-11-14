@@ -1,6 +1,6 @@
 # OnePlus 8 Early Boot Power Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Apply the configured guarded charging intent before root unlock and admit automatic boot below 5% when measured external power and battery conditions qualify.
 
@@ -35,11 +35,11 @@
 
 **Interfaces:** option `mobile.hardware.charging.oneplus8BootInputCurrent` enum900000/1800000 default900000; new driver property `qcom,boot-input-current-microamp` supports only explicit1800000 (absence uses board default); pure configuration helper `smb_apply_boot_input_request(struct smb_chip *) -> int`, invoked after paired-property validation while input remains inhibited; capability `features.qcomSmbxBootInputRequest`; owned patch metadata `qcomSmbxBootInputDtbPatch` and selected value `qcomSmbxBootInputCurrent` outside boolean features.
 
-- [ ] Add an actual reconstructed-C regression for the missing helper. Observe RED for missing source support.
-- [ ] Add the optional request validator: require correct SMB5/source/paired limits/skin provider and all three protections; set only request intent. Include property presence in the existing early fail-closed inhibit condition. Observe valid/absent/malformed/read-error/missing-guard RED→GREEN, with request unchanged on refusal and no register writer in the parser.
-- [ ] Exercise startup intent through existing real admission functions for weak/warm/missing sources and repeat same-mode requests. Run inherited driver fixtures; update verifier CLI only as needed without weakening the ordinary DTS check.
-- [ ] Add hardware option and conditional DTS selection. Assert1800000 requires higher capability. Run ordinary and optional binding/DTB checks and strict checkpatch on the new patches; no new command parameter.
-- [ ] Commit this coherent Mobile layer with source proof. Expected: parser/admission fixtures pass; missing/standard selection omits0109; higher includes it once.
+- [x] Add an actual reconstructed-C regression for the missing helper. Observe RED for missing source support.
+- [x] Add the optional request validator: require correct SMB5/source/paired limits/skin provider and all three protections; set only request intent. Include property presence in the existing early fail-closed inhibit condition. Observe valid/absent/malformed/read-error/missing-guard RED→GREEN, with request unchanged on refusal and no register writer in the parser.
+- [x] Exercise startup intent through existing real admission functions for weak/warm/missing sources and repeat same-mode requests. Run inherited driver fixtures; update verifier CLI only as needed without weakening the ordinary DTS check.
+- [x] Add hardware option and conditional DTS selection. Assert1800000 requires higher capability. Run ordinary and optional binding/DTB checks and strict checkpatch on the new patches; no new command parameter.
+- [x] Commit this coherent Mobile layer with source proof. Expected: parser/admission fixtures pass; missing/standard selection omits0109; higher includes it once.
 
 ## Task2: MRuby power samples and boot admission
 
@@ -47,11 +47,11 @@
 
 **Interfaces:** `bootBattery.externalPower` default-off configuration: charger identity, input/voltage thresholds and fixed default timing above. Preserve `Reader.new(battery, inputs, root)` compatibility; add optional external configuration and clock arguments. Enabled reads add `external_power` evidence with eligibility, capture duration and monotonic sample time. `Policy#step(sample, now)` keeps :boot/:wait/:poweroff and exposes admission reason for status/UI.
 
-- [ ] Add strong-power below5% cases that fail under the present hard-capacity policy; observe RED.
-- [ ] Implement coherent charger-before/battery/charger-after reads using actual AICL `current_max`, not a source advertisement. Parse signed gauge current; require valid present system battery, temperature, voltage and charger health/status. Keep old three-field read shape when disabled. Observe fixture GREEN.
-- [ ] Implement independent external readiness state: three unique, fresh samples over10s, reset on any failed/unknown power condition or gap>10s. Preserve initial battery-only boot and the existing held-capacity path. Add all exact boundaries and rejection cases, including unknown percentage with complete valid power evidence.
-- [ ] Add the reason to `/run/boot/battery-gate.json` and waiting labels. Verify source-appropriate text and unchanged deferred mounts/unlock/recovery behavior.
-- [ ] Run host Ruby fixtures and actual MRuby loader/task/runtime check in `tests/boot-battery.nix`; expected all scenarios pass without skips. Commit Mobile admission layer.
+- [x] Add strong-power below5% cases that fail under the present hard-capacity policy; observe RED.
+- [x] Implement coherent charger-before/battery/charger-after reads using actual AICL `current_max`, not a source advertisement. Parse signed gauge current; require valid present system battery, temperature, voltage and charger health/status. Keep old three-field read shape when disabled. Observe fixture GREEN.
+- [x] Implement independent external readiness state: three unique, fresh samples over10s, reset on any failed/unknown power condition or gap>10s. Preserve initial battery-only boot and the existing held-capacity path. Add all exact boundaries and rejection cases, including unknown percentage with complete valid power evidence.
+- [x] Add the reason to `/run/boot/battery-gate.json` and waiting labels. Verify source-appropriate text and unchanged deferred mounts/unlock/recovery behavior.
+- [x] Run host Ruby fixtures and actual MRuby loader/task/runtime check in `tests/boot-battery.nix`; expected all scenarios pass without skips. Commit Mobile admission layer.
 
 ## Task3: Shared mode propagation and captured-kernel contracts
 
@@ -59,10 +59,10 @@
 
 **Interfaces:** `mobile.oneplus8.charging.applyDuringBoot` defaulttrue when opted in; hardware selection1800000 only for enabled higher mode, otherwise900000. Higher early mode enables external gate for exact OnePlus charger. Existing stage2 helper/ABI unchanged. Unsupported older source refuses early opt-in clearly; an explicit stage2-only selection stays available where supported.
 
-- [ ] Write early/late higher, higher→standard, repeated-apply and unsupported-source contracts; observe RED.
-- [ ] Forward configured intent and external admission defaults. Extend existing apply adapter to add/remove only its owned0109 delta and preserve all wrappers/passthru. Keep0107 paired capability and generic defaults coherent.
-- [ ] Observe GREEN for both directions and exact patch counts. Ensure unrelated service text remains stable and neither phone gets an extra boot argument. Evaluate real production profiles from the frozen fleet baseline before any realization.
-- [ ] Run complete relevant public checks against new Mobile plus the previous-pin generic compatibility case. Update docs, commit exact source snapshots for review.
+- [x] Write early/late higher, higher→standard, repeated-apply and unsupported-source contracts; observe RED.
+- [x] Forward configured intent and external admission defaults. Extend existing apply adapter to add/remove only its owned0109 delta and preserve all wrappers/passthru. Keep0107 paired capability and generic defaults coherent.
+- [x] Observe GREEN for both directions and exact patch counts. Ensure unrelated service text remains stable and neither phone gets an extra boot argument. Evaluate real production profiles from the frozen fleet baseline before any realization.
+- [x] Run complete relevant public checks against new Mobile plus the previous-pin generic compatibility case. Update docs, commit exact source snapshots for review.
 
 ## Task4: Independent review, native build and local integration
 
