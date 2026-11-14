@@ -6,6 +6,12 @@
 }:
 
 let
+  chargingKernel =
+    kernel:
+    if config.mobile.hardware.charging.oneplus8HigherCurrent or false then
+      import ./oneplus8/charging-kernel.nix { inherit kernel lib; }
+    else
+      kernel;
   geniIrqGuard =
     config.mobile.development.geniSerialSuspendIrqGuard
     || config.mobile.development.geniSerialSystemSleep;
@@ -176,7 +182,7 @@ in
       if kernel == null then
         null
       else
-        kernel.overrideAttrs (old: {
+        (chargingKernel kernel).overrideAttrs (old: {
           passthru = (old.passthru or { }) // {
             features = (old.passthru.features or { }) // {
               embeddedMhiAsyncRecovery = true;

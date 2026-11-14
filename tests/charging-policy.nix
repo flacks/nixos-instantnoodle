@@ -39,8 +39,69 @@ let
   failed =
     c:
     builtins.filter (a: !a.assertion && pkgs.lib.hasPrefix "OnePlus 8 charging" a.message) c.assertions;
+  protectedMode = {
+    mobile.oneplus8.charging.enable = true;
+    mobile.oneplus8.batterySafety = {
+      watchdogAFP = true;
+      holdBalance = true;
+      sleepMonitor = true;
+    };
+  };
+  # Exercise the real voice adapter and the captured-kernel/apply ordering used
+  # by mkOnePlus8VoiceTrial, without unrelated camera calibration fixtures.
+  voice =
+    initial:
+    let
+      beforeVoice = base.eval.extendModules {
+        modules = initial ++ [
+          {
+            mobile.development.voiceAudio = true;
+            mobile.development.voiceHostPCM = true;
+          }
+        ];
+      };
+    in
+    beforeVoice.extendModules {
+      modules = [
+        ({ lib, options, ... }: {
+          mobile.boot.stage-1.kernel.package = lib.mkOverride 10 (
+            options.mobile.boot.stage-1.kernel.package.apply (
+              import ../pkgs/oneplus8-voice-kernel {
+                inherit lib;
+                kernel = beforeVoice.config.mobile.boot.stage-1.kernel.package;
+              }
+            )
+          );
+        })
+      ];
+    };
+  lateVoice = (voice [ ]).extendModules { modules = [ protectedMode ]; };
+  earlyVoice = voice [ protectedMode ];
+  patchCount =
+    configuration:
+    builtins.length (
+      builtins.filter (
+        p: baseNameOf (toString p) == "0107-arm64-dts-qcom-instantnoodle-higher-current-opt-in.patch"
+      ) configuration.config.mobile.boot.stage-1.kernel.package.patches
+    );
 in
 {
+  charging-voice-constructor-contract =
+    if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false) then
+      pkgs.writeText "oneplus8-charging-voice-constructor.json" "unsupported source; opt-in remains rejected"
+    else
+      assert pkgs.lib.assertMsg
+        lateVoice.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrentDtb
+        "Late charging opt-in must survive the captured voice kernel";
+      assert patchCount lateVoice == 1;
+      assert patchCount earlyVoice == 1;
+      assert failed lateVoice.config == [ ];
+      pkgs.writeText "oneplus8-charging-voice-constructor.json" (
+        builtins.toJSON {
+          lateOptInSurvivesVoice = true;
+          pairedPatchAppliedExactlyOnce = true;
+        }
+      );
   charging-policy-contract =
     if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false) then
       assert !base.config.mobile.oneplus8.charging.enable;
