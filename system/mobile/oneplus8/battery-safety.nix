@@ -55,9 +55,11 @@ in
 
     # AFP protects admitted input. Charge balance accounting is a separate
     # opt-in while limited-source holding and lifecycle behavior are qualified.
+    # Boolean module parameters accept a missing value as true. Keep the
+    # three protections while saving six bytes of the OEM command-line budget.
     boot.kernelParams =
-      lib.optional cfg.watchdogAFP "qcom_smbx.watchdog_afp=1"
-      ++ lib.optional cfg.holdBalance "qcom_smbx.hold_balance=1"
-      ++ lib.optional cfg.sleepMonitor "qcom_smbx.sleep_monitor=1";
+      lib.optional cfg.watchdogAFP "qcom_smbx.watchdog_afp"
+      ++ lib.optional cfg.holdBalance "qcom_smbx.hold_balance"
+      ++ lib.optional cfg.sleepMonitor "qcom_smbx.sleep_monitor";
   };
 }

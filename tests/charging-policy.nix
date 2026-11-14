@@ -86,6 +86,27 @@ let
     );
 in
 {
+  charging-boolean-parameters =
+    let
+      names = map (n: "qcom_smbx.${n}") [
+        "watchdog_afp"
+        "hold_balance"
+        "sleep_monitor"
+      ];
+      selected = builtins.filter (
+        p: builtins.any (n: p == n || pkgs.lib.hasPrefix (n + "=") p) names
+      ) higher.boot.kernelParams;
+    in
+    assert pkgs.lib.assertMsg (
+      selected == names
+    ) "Charger boolean guards must use compact true flags for the OEM command-line budget";
+    assert builtins.all (n: !(builtins.elem n base.config.boot.kernelParams)) names;
+    pkgs.writeText "oneplus8-charging-boolean-parameters.json" (
+      builtins.toJSON {
+        compactGuards = selected;
+        bytesSaved = 6;
+      }
+    );
   charging-voice-constructor-contract =
     if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false) then
       pkgs.writeText "oneplus8-charging-voice-constructor.json" "unsupported source; opt-in remains rejected"
