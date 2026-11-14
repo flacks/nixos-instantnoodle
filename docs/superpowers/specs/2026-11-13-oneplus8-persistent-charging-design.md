@@ -2,8 +2,10 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-Status: source design for owner review. No phone installation, reboot, current
-request or sleep is authorized by this document. The previous canaries are retired.
+Status: owner approved design and source implementation on 2026-11-13. No phone
+installation, reboot, current request or sleep is authorized by this document.
+The previous canaries are retired. The originally approved document has SHA
+`38ce3c207c2c6a0f6e6446c5031a8cad635a065f4f3bbdd8d9602749e1b522c0`.
 
 ## Intent and existing decisions
 

@@ -129,3 +129,5 @@ in
 // import ./operational-switch-check.nix { inherit pkgs; }
 // import ./automatic-suspend.nix { inherit pkgs base; }
 // import ./wake-timers.nix { inherit pkgs base; }
+// import ./charging-hardware.nix { inherit pkgs base; }
+// import ./charging-policy.nix { inherit pkgs base; }

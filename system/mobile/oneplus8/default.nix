@@ -16,6 +16,7 @@
     ./firmware.nix
     ./base.nix
     ./battery-safety.nix
+    ./charging.nix
     ../systemd-wake-timers.nix
     ./power-profiles.nix
     ./phosh-lean.nix

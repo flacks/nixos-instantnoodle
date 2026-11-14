@@ -1,0 +1,90 @@
+{ pkgs, base }:
+let
+  configure =
+    extra:
+    base.eval.extendModules {
+      modules = [
+        {
+          mobile.oneplus8.charging.enable = true;
+          mobile.oneplus8.batterySafety = {
+            watchdogAFP = true;
+            holdBalance = true;
+            sleepMonitor = true;
+          };
+        }
+        extra
+      ];
+    };
+  higher = (configure { }).config;
+  standard = (configure { mobile.oneplus8.charging.mode = "standard"; }).config;
+  unrelated = (configure { networking.domain = "charging-test.invalid"; }).config;
+  chimera = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "chimera"; })).config;
+  crystal = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "crystal"; })).config;
+  changedKernel =
+    (configure (
+      { lib, ... }: {
+        mobile.boot.stage-1.kernel.package = lib.mkForce (
+          higher.mobile.boot.stage-1.kernel.package.overrideAttrs (old: {
+            pname = old.pname + "-identity-fixture";
+          })
+        );
+      }
+    )).config;
+  unprotected =
+    (base.eval.extendModules {
+      modules = [ { mobile.oneplus8.charging.enable = true; } ];
+    }).config;
+  service = "oneplus8-charging-policy";
+  text = c: c.systemd.units."${service}.service".text;
+  failed =
+    c:
+    builtins.filter (a: !a.assertion && pkgs.lib.hasPrefix "OnePlus 8 charging" a.message) c.assertions;
+in
+{
+  charging-policy-contract =
+    if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false) then
+      assert !base.config.mobile.oneplus8.charging.enable;
+      assert !(base.config.systemd.services ? oneplus8-charging-policy);
+      assert failed higher != [ ];
+      assert !(higher.systemd.services ? oneplus8-charging-policy);
+      pkgs.writeText "oneplus8-charging-policy-contract.json" (
+        builtins.toJSON {
+          sourceSupportsHigherCurrent = false;
+          enabledPolicyRefused = true;
+          genericDisabled = true;
+        }
+      )
+    else
+      assert !base.config.mobile.oneplus8.charging.enable;
+      assert !(base.config.systemd.services ? oneplus8-charging-policy);
+      assert higher.mobile.oneplus8.charging.mode == "higher";
+      assert higher.mobile.hardware.charging.oneplus8HigherCurrent;
+      assert failed higher == [ ];
+      assert builtins.length (failed unprotected) >= 3;
+      assert text higher == text unrelated;
+      assert text chimera == text crystal;
+      assert text higher != text standard;
+      assert text higher != text changedKernel;
+      assert
+        higher.systemd.services.${service}.bindsTo
+        == [ "sys-class-power_supply-pm8150b\\x2dcharger.device" ];
+      assert higher.systemd.services.${service}.wantedBy == [ ];
+      assert higher.systemd.services.${service}.serviceConfig.Type == "oneshot";
+      assert higher.systemd.services.${service}.serviceConfig.RemainAfterExit;
+      assert higher.systemd.services.${service}.serviceConfig.Restart == "no";
+      assert !(higher.systemd.timers ? oneplus8-charging-policy);
+      assert builtins.elem "CapabilityBoundingSet=" (pkgs.lib.splitString "\n" (text higher));
+      pkgs.writeText "oneplus8-charging-policy-contract.json" (
+        builtins.toJSON {
+          sourceSupportsHigherCurrent = true;
+          genericDisabled = true;
+          unrelatedUnitUnchanged = true;
+          modeAndKernelChangesUpdateUnit = true;
+          serviceText = builtins.unsafeDiscardStringContext (text higher);
+          udevRules = builtins.unsafeDiscardStringContext higher.services.udev.extraRules;
+        }
+      );
+  charging-policy-tests = pkgs.callPackage ../pkgs/oneplus8-charging-policy {
+    moduleNote = pkgs.writeText "offline-note-fixture" "offline-only";
+  };
+}
