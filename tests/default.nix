@@ -131,3 +131,4 @@ in
 // import ./wake-timers.nix { inherit pkgs base; }
 // import ./charging-hardware.nix { inherit pkgs base; }
 // import ./charging-policy.nix { inherit pkgs base; }
+// import ./charging-taper.nix { inherit pkgs base inputs; }
