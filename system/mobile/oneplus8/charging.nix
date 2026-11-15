@@ -129,12 +129,14 @@ in
       (lib.optionalAttrs supported {
         mobile.hardware.charging.oneplus8HigherCurrent = true;
         services.udev.extraRules = ''
-          ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="pm8150b-charger", TAG+="systemd", ENV{SYSTEMD_ALIAS}="/sys/class/power_supply/pm8150b-charger", ENV{SYSTEMD_WANTS}+="oneplus8-charging-policy.service"
+          ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="pm8150b-charger", TAG+="systemd", ENV{SYSTEMD_ALIAS}="/sys/class/power_supply/pm8150b-charger", ENV{SYSTEMD_WANTS}+="oneplus8-charging-policy.service"
         '';
         systemd.services.oneplus8-charging-policy = {
           description = "Apply the guarded OnePlus 8 charging ceiling";
           # Coldplug covers an already-present charger at boot. The device owns
           # registration/removal; multi-user boot never waits for missing hardware.
+          # Keep its udev tag and dependencies on power-supply change events too,
+          # so source updates do not detach the registered PMIC from systemd.
           wantedBy = [ ];
           restartIfChanged = true;
           stopIfChanged = true;

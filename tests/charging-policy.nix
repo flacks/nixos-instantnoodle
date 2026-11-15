@@ -290,4 +290,25 @@ in
   charging-policy-tests = pkgs.callPackage ../pkgs/oneplus8-charging-policy {
     moduleNote = pkgs.writeText "offline-note-fixture" "offline-only";
   };
+  charging-policy-udev-events =
+    pkgs.runCommand "oneplus8-charging-udev-events"
+      {
+        nativeBuildInputs = [
+          (pkgs.python3.withPackages (ps: [ ps.pygobject3 ]))
+          pkgs.umockdev
+        ];
+        ruleSet = pkgs.writeText "oneplus8-charging.rules" higher.services.udev.extraRules;
+      }
+      ''
+        export GI_TYPELIB_PATH=${pkgs.lib.getLib pkgs.umockdev}/lib/girepository-1.0:${pkgs.glib.out}/lib/girepository-1.0
+        export SYSTEMD_DEVICE_VERIFY_SYSFS=0
+        mkdir rules
+        cp "$ruleSet" rules/99-charging.rules
+        export RULES_DIR="$PWD/rules"
+        export UDEVADM=${pkgs.systemd}/bin/udevadm
+        umockdev-wrapper python3 -B -W error::ResourceWarning ${../pkgs/oneplus8-charging-policy/test_udev_events.py} -q > "$out" 2>&1 || {
+          cat "$out"
+          exit 1
+        }
+      '';
 }
