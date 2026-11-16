@@ -1,0 +1,198 @@
+# OnePlus 8 Warp protocol groundwork
+
+Author: Jean Lucas <jean@4ray.co>
+
+Updated: 2026-11-16
+
+This is a source map for the already approved
+[adaptive-current/PD/Warp design](superpowers/specs/2026-11-14-oneplus8-adaptive-current-pd-warp-design.md).
+It does not enable Warp or qualify a new electrical mode. The accepted normal
+5 V charging path remains installed on both phones.
+
+## Exact reference sources
+
+| Reference | Pinned revision | Purpose |
+| --- | --- | --- |
+| OnePlusOSS SM8250 Android 10 kernel | `cad09e061ef6cf689a4a1e54d27562e0f042236a` | Original board GPIO mapping and `/dev/dash` transport. |
+| OnePlusOSS SM8250 Android 12.1 kernel | `8644bcf20ed7b1a7a66856fdef87ac72f8c2c4b3` | Confirms that `drivers/power/oplus` is a symlink to the separate vendor charging tree. |
+| OnePlusOSS SM8250 OP8 Android 13.1 modules/device trees | `01fb3921e0f57c338c95f9bcbe1a9938821c7e6d` | Open kernel protocol handler, MCU transport, gauge coordination and project 19821 board description. |
+
+The newer source is under `vendor/oplus/kernel/charger/` in the modules
+repository. Reading a guessed `drivers/power/oplus/oplus_vooc.c` URL from the
+base kernel repository returns 404; it does not mean the implementation is
+unpublished. Sixteen selected newer files were downloaded at the pinned
+revision and verified against their Git blob identities and SHA-256 hashes.
+The adjacent [source manifest](evidence/oneplus8-warp-source-manifest.json)
+records those identities without redistributing firmware or Android binaries.
+
+These releases are references. The archived ODM image reports Android 12;
+neither that image nor the Android 13.1 source proves the exact firmware
+currently installed in either phone's charging controller.
+
+## Hardware selection and GPIO ownership
+
+The newer project 19821 `kona-mtp.dtsi:1286–1360` selects
+`oplus,stm8s-fastcg` at I2C address `0x26`, firmware type `0x27` with a 6 A
+comment, multistep current replies, reset GPIO 10, clock GPIO 131 and data
+GPIO 129. It assigns mode switching to GPIO 82. The normal charger node
+separately assigns charger identification to GPIO 50 at line 1555.
+
+The older driver treats GPIOs 50 and 82 together as normal/fast switches.
+Our accepted Linux patch `0050` owns both as output-low GPIO hogs and leaves
+MCU reset alone. A future driver must replace that ownership deliberately;
+requesting already-hogged GPIOs or releasing the hogs at runtime is not a
+charging implementation. In particular, GPIO 50 and GPIO 82 must not be
+treated as interchangeable controls merely because both are low in normal
+mode.
+
+The stock hardware-selection helper also has fallbacks: if no MCU ID GPIO
+is described, it selects STM8S. A compatible string, a fallback return value
+and a firmware filename are not independent silicon identification. Record
+the selected board, actual available identity evidence and firmware
+assumptions separately before allowing controller operations.
+
+## Message transport and replies
+
+I2C in the old fast-charge driver is primarily the firmware-access interface.
+Ordinary charging messages use the GPIO clock/data pair. The open newer
+`oplus_vooc_fastchg_func()` reads seven bits, most significant bit first.
+`opchg_read_ap_data()` drives a roughly 1 ms clock-low / 19 ms clock-high
+cycle for each bit, as implemented by its active/sleep helpers. Those
+helpers' names are not a reliable indication of the electrical level.
+
+For the board's multistep/default four-bit reply mode,
+`opchg_reply_mcu_data()` sends three masked response bits, most significant
+bit first, followed by the gauge device-type bit. It also supports other
+phones' reply widths; those modes are not automatically in scope here.
+
+| Incoming byte | Newer source meaning | Porting consequence |
+| --- | --- | --- |
+| `0x52` | Fast-charge present | Start a bounded negotiated session only after ownership and admission checks. |
+| `0x54` | Fast-charge absent | Stop the session and verify normal-path handback. |
+| `0x58` | Host may read the gauge | Open a serialized, bounded host gauge-read window, then close it before replying. |
+| `0x5a` | Normal-temperature full | Leave the fast path; do not substitute this for the user's charge threshold. |
+| `0x53` | Low-temperature full | Context depends on feature/version; do not import unrelated BCC behavior blindly. |
+| `0x59` | Bad connection | Leave the fast path. |
+| `0x5c` | Temperature over limit | Leave the fast path. |
+| `0x5d` | Battery-to-board connector temperature fault | Leave the fast path. |
+| `0x5b` | Adapter firmware-update event | No updater is permitted in this port; reject the session through the normal-return path. |
+| `0x5e` | Adapter model follows | Interpret the following byte in model context, not as an ordinary event. |
+
+The newer default multistep table is
+`{1500, 2000, 3000, 4000, 5000, 6000}` mA for response codes 1–6.
+It differs from the older driver's current comments. These are candidate
+protocol meanings, not permission to request these currents. The gauge type,
+firmware family, feature flags and message context still matter.
+
+The newer code derives the gauge bit from its identified gauge: its
+`bq27541_hw_config()` distinguishes BQ27411 from BQ27541-family devices.
+Our board uses the Linux BQ27411 binding; do not hard-code a bit from the
+stock DTS node's generic BQ27541 name.
+
+No universal reply means "reject." For example, `0x2` can acknowledge one
+message and select a current level in another. The older writer also has
+unmasked shifts absent from the newer main reply routine. An unknown frame
+must trigger the defined stop/handback transition, not an invented generic
+response. Any wire encoder must reject unsupported values and widths before
+toggling a GPIO.
+
+## Gauge access is a required integration boundary
+
+During an admitted fast session, the stock code normally sets
+`allow_reading = false`. On `0x58` it permits host gauge reads, obtains fresh
+telemetry, disables the normal charger, closes gauge access, and sends the
+response. Its gauge driver returns cached readings outside those windows.
+
+The Linux source used by the accepted kernel has several independent gauge
+read entry points: periodic work, property reads that refresh after five
+seconds, external-power notifications, and direct voltage/current property
+reads. Disabling the periodic polling parameter alone cannot establish
+exclusive MCU access. A per-device transaction gate must cover all bus
+transactions and drain any admitted transaction before the ownership change.
+
+The existing PMIC audit also relies on fresh gauge readings. It must not
+mistake a cached value for a fresh protective measurement or attempt a gauge
+read after ownership has passed to the MCU. The controller, gauge and PMIC
+need an explicit common contract for freshness, failure and handback.
+
+## Firmware preservation
+
+Read-only extraction from an already archived, hash-verified ODM image found
+the following generic OS payloads. No controller memory was read or written.
+
+| ODM project directories | Size | SHA-256 of `oplus_vooc_fw.bin` |
+| --- | --- | --- |
+| 19811, 19821 and 19823 | 6,464 bytes each | `0b112a52b870148a43a87c4a8980a9fe1ab2e989c3e915eb72deac08ae97f06a` |
+| 19065 | 6,566 bytes | `2f6ee17c15d8f5807385654fcb7a2ba0c2efcc20bb11caa23866d1e36f13605b` |
+
+The files start with an OEM `FwUp` container header. They have not been
+classified as raw flash images or matched against installed MCU memory.
+Their equality across project directories is inventory evidence only.
+
+Two misleading stock interfaces must stay out of a firmware-preserving port:
+
+- The Android 10 component's version string comes from the uploaded firmware
+  blob, not an independent controller readback.
+- Newer `stm8s_get_fw_verion_from_ic()` invokes `stm8s_fw_update()` in
+  power-off-charging or charger-reboot modes. In its other branch it resets
+  the MCU into firmware access and writes a read-address pointer before
+  reading. It is not a harmless general-purpose version query.
+
+Do not copy probe-time update scheduling, `fw_check_then_recover`, the
+firmware upload device, `/proc/fastchg_fw_update`, MCU erase/program commands
+or adapter updater into the port. Available firmware files do not establish
+that an update is necessary. The initial driver must operate with preserved
+installed firmware or decline the session.
+
+## Normal charging and host failure
+
+Stock watchdog expiry marks fast charging inactive, makes host gauge reads
+possible, then schedules normal-route switching and controller sleep. The
+newer normal message paths refresh a 25-second watchdog; the older driver
+uses 15 seconds. Neither value is automatically a safe monitoring period
+for a new implementation.
+
+The port must preserve the existing PMIC protections and keep the external
+fast path contained until its state is known. PMIC charge-disable alone is
+insufficient evidence that an MCU-controlled battery path has stopped.
+After a fault, watchdog expiry, threshold hold, detach or owner loss, verify
+the relevant switch state and acceptable measured current before resuming
+ordinary PMIC charging. If return cannot be proved, keep the session in a
+contained fault state rather than declaring recovery.
+
+Unqualified Warp must not run through system suspend or early root unlock.
+The accepted 5 V charging policy remains responsible in those states until
+a separately qualified controller-monitoring and ownership contract exists.
+
+## Ordered implementation boundaries
+
+1. Add the per-gauge transaction gate and freshness contract, initially unused
+   by normal configurations. Verify property, poll, external-power and direct
+   read paths, in-flight drain, failure and return. A global polling toggle
+   or an I2C adapter lock held across MCU activity is insufficient.
+2. Add the board-specific controller and explicit PMIC ownership contract,
+   with a normal-only initial state, current GPIO ownership retained until a
+   deliberate opt-in, and no firmware updater. Test all admission failures
+   and normal handback before adding an electrical trial.
+3. Port the narrow four-bit multistep protocol, contextual adapter identity,
+   watchdog and stop behavior against the pinned reference. Keep unsupported
+   widths, unknown firmware families and unqualified current levels rejected.
+4. Prepare a bounded Chimera candidate and exact source/firmware assumptions,
+   with external-path stop evidence and a verified normal return. Hardware
+   approval must identify the permitted current, cable, adapter, timeout
+   and cleanup. Only accepted shared behavior then goes to Crystal.
+
+Focused checks must exercise the actual driver/gauge code, including races
+at property reads and gauge-window closure. Compile ARM only natively on
+Ideal/Pyrocene using the production ccache preflight. No source-only check
+qualifies a controller variant, battery-current level or physical cutoff.
+
+## Primary source links
+
+- [Android 10 fast-charge transport](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/cad09e061ef6cf689a4a1e54d27562e0f042236a/drivers/oneplus/power/supply/qcom/oneplus_fastchg.c)
+- [Android 12.1 charging-tree symlink](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/8644bcf20ed7b1a7a66856fdef87ac72f8c2c4b3/drivers/power/oplus)
+- [Project 19821 board description](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/qcom/proprietary/devicetree-4.19/19821/kona-mtp.dtsi)
+- [Open protocol handler](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_vooc.c)
+- [GPIO transport and hardware selection](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_vooc_fw.c)
+- [STM8S firmware-access implementation](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_stm8s.c)
+- [Stock gauge implementation](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.c)

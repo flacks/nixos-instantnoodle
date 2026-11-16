@@ -1,0 +1,121 @@
+{
+  "author": "Jean Lucas <jean@4ray.co>",
+  "collected": "2026-11-16",
+  "repository": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250",
+  "revision": "01fb3921e0f57c338c95f9bcbe1a9938821c7e6d",
+  "files": [
+    {
+      "path": "vendor/oplus/kernel/charger/charger_ic/oplus_battery_msm8250.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/charger_ic/oplus_battery_msm8250.c",
+      "bytes": 498349,
+      "git_blob": "0e0d90bcf3f4808d0256be518568cd500ea355df",
+      "sha256": "dd9139b83924762594ed633c9fe211af2570fb981c0353b4ad6a8f3d5c22e0ca"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.c",
+      "bytes": 200051,
+      "git_blob": "9ebcdafc81014689d22a2451142e8b62f3ef7686",
+      "sha256": "ba65c4f6489dbf8e3a43b92995e38d2c6f95e70fc6a5fcbb9f56276da0440f7e"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.h",
+      "bytes": 16031,
+      "git_blob": "3aaf141cd2ec531f6f83b6eb47f1623e4586f636",
+      "sha256": "2bd45b39203c1bdb847dac0b19d0cba4cfdbc6edfe224d71005307ad83f87bc8"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/oplus_charger.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_charger.c",
+      "bytes": 503320,
+      "git_blob": "2983166304bd74608bb24b4fd7585bd2437e0230",
+      "sha256": "f62fddf2e017a8a7e0e7afab0b92ef7937d04ab58963fe4058bea805c21c462f"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/oplus_charger.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_charger.h",
+      "bytes": 55002,
+      "git_blob": "7f32ca993c240520246d63769afd58dddb984fa4",
+      "sha256": "341dd27250b84059e0246cc35f60ce42f7eecc0d39805516a324e26478fa07c8"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/oplus_gauge.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_gauge.c",
+      "bytes": 23304,
+      "git_blob": "ee0d822862811f4b913ede1741869d8b4766cba4",
+      "sha256": "2e8be109d7155f87664dc6c6f3176c6048c4b1f233bf8eabadadf1c96b2bac3d"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/oplus_vooc.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_vooc.c",
+      "bytes": 99592,
+      "git_blob": "dbe58b03ba39d555dd41254c92db6c443cd195a5",
+      "sha256": "7cd367916ad37787dea2999dbfd13874c8c973962bbaeb9b6a5d509fe20b42c7"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/oplus_vooc.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/oplus_vooc.h",
+      "bytes": 16663,
+      "git_blob": "b067217c09ce48e3af108a31096e3df48d959261",
+      "sha256": "b055b0a84b9edeb6233fb2062bd389a34763def9109391f4f89d8769beb38c12"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_n76e.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_n76e.c",
+      "bytes": 21585,
+      "git_blob": "cc135769357c07a5236c8387f7c20a0ab19da3b5",
+      "sha256": "7e2e86cb6d2913c4b94f699690febf3c0185159917d74a0d382bd48312334a8e"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_op10.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_op10.c",
+      "bytes": 34151,
+      "git_blob": "673d056e2c32638b5d3323110c4a13423d1a7bb0",
+      "sha256": "087b50df769ae55215e79d29bb133f91436d673df41a4a36c2a73d7888412bf8"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_pic16f.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_pic16f.c",
+      "bytes": 17949,
+      "git_blob": "4aebe74d59d5b6231a716301fa7bd088a532f60f",
+      "sha256": "1637c9819a4bb5e28a16f85ba66aac283ebff20117fce13a320f6d3d421a106b"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_rk826.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_rk826.c",
+      "bytes": 55142,
+      "git_blob": "968e7e0b70c034c204eb7abbe7a1a3f95c38c0e9",
+      "sha256": "83bdd05810721d051bbc947d5715ac935f8d04c1b11d2203f9ea8ab341618f63"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_rt5125.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_rt5125.c",
+      "bytes": 44479,
+      "git_blob": "6e1b6c109d2530a933f1823ea4a597bf71816afe",
+      "sha256": "981296029dce5b1f405f28765f22c099ed676364c64ddcbc9e01977ca3e7a946"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_stm8s.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_stm8s.c",
+      "bytes": 34118,
+      "git_blob": "cf54df77b6ca19b8d8b74793dd88f10b5e823283",
+      "sha256": "3ed7d3384d1f1441acdd0e3e581180fbef7d63c9034ff8fd26925c4664e912ed"
+    },
+    {
+      "path": "vendor/oplus/kernel/charger/vooc_ic/oplus_vooc_fw.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/vooc_ic/oplus_vooc_fw.c",
+      "bytes": 82972,
+      "git_blob": "3bcf911f2596d51fed2c1fe816c34415a95a72f7",
+      "sha256": "f9fa740ce8ba5c51d7b7980c60544e59f88b4267adb84963870d87091d2ebf4d"
+    },
+    {
+      "path": "vendor/qcom/proprietary/devicetree-4.19/19821/kona-mtp.dtsi",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/qcom/proprietary/devicetree-4.19/19821/kona-mtp.dtsi",
+      "bytes": 45980,
+      "git_blob": "ec7f7b3197160333539138a57c84b440393d5590",
+      "sha256": "65e27d609082d8eae505bec9e84617a986e2741425173928b519b5c6a094f6b7"
+    }
+  ],
+  "scope": "Selected reference sources only. No phone operations or MCU firmware identity is established by this manifest."
+}
