@@ -65,7 +65,7 @@ async def serves_one_client(module):
             assert value == 'org.mobilelinux.waydroid-location'
 
         async def set_requested_accuracy_level(self, value):
-            assert value == 1
+            assert value == 8
 
         async def call_start(self):
             self.started = True

@@ -81,7 +81,9 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
     _, client = await connector(GEOCLUE, client_path, bus=bus)
     iface = client.get_interface('org.freedesktop.GeoClue2.Client')
     await iface.set_desktop_id('org.mobilelinux.waydroid-location')
-    await iface.set_requested_accuracy_level(1)
+    # 8 is EXACT: only the satellite source can satisfy it. Lower levels let
+    # GeoClue skip GPS when a coarse source is available.
+    await iface.set_requested_accuracy_level(8)
 
     queue = asyncio.Queue(maxsize=8)
 
