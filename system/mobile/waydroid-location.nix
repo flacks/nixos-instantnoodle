@@ -7,11 +7,12 @@
 let
   cfg = config.mobile.androidApps.location;
   hal = pkgs.callPackage ../../pkgs/waydroid-gnss-hal { };
+  python = pkgs.python3.withPackages (p: [ p.dbus-next ]);
   bridge = pkgs.writeShellApplication {
     name = "waydroid-location";
-    runtimeInputs = [ (pkgs.python3.withPackages (p: [ p.dbus-next ])) ];
+    runtimeInputs = [ python ];
     text = ''
-      exec ${pkgs.python3}/bin/python3 ${./waydroid-location.py} "$@"
+      exec ${python}/bin/python3 ${./waydroid-location.py} "$@"
     '';
   };
   overlay = "${pkgs.python3}/bin/python3 ${./waydroid-gnss-overlay.py}";

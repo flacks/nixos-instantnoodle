@@ -71,7 +71,10 @@ async def dbus_connect(name, path, bus=None):
 
 async def serve(path, timeout, connector=dbus_connect, stop=None):
     bus, manager = await connector(GEOCLUE, '/org/freedesktop/GeoClue2/Manager')
-    client_path = await manager.get_interface('org.freedesktop.GeoClue2.Manager').call_get_client()
+    # GetClient returns the caller's existing client, but blocks while a
+    # previous client from another process still holds GeoClue. CreateClient
+    # gives this bounded bridge its own object.
+    client_path = await manager.get_interface('org.freedesktop.GeoClue2.Manager').call_create_client()
     _, client = await connector(GEOCLUE, client_path, bus=bus)
     iface = client.get_interface('org.freedesktop.GeoClue2.Client')
     await iface.set_desktop_id('org.mobilelinux.waydroid-location')

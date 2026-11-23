@@ -50,7 +50,7 @@ def main():
 
 async def serves_one_client(module):
     class Manager:
-        async def call_get_client(self):
+        async def call_create_client(self):
             return '/client'
 
     class Client:
