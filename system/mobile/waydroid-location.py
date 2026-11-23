@@ -43,7 +43,9 @@ def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None
     # Field 7 is the used-satellite count and field 8 HDOP. Leaving the count
     # out shifts altitude into HDOP, which Android turns into a huge accuracy.
     # Android's GNSS HAL treats HDOP as 5 m per unit when no GST is present.
-    hdop = f'{accuracy / 5:.1f}' if accuracy and accuracy > 0 else ''
+    # Android treats an absent accuracy flag as an optimistic 1 m fix, so
+    # default to a conservative 50 m HDOP when the source has no accuracy.
+    hdop = f'{(accuracy if accuracy and accuracy > 0 else 50) / 5:.1f}'
     gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,00,{hdop},{altitude:.1f},M,0.0,M,,'
     rmc = f'GPRMC,{hhmmss},A,{lat},{ns},{lon},{ew},{speed * 1.943844:.2f},,{ddmmyy},,,A'
     return nmea_sentence(gga) + nmea_sentence(rmc)

@@ -36,9 +36,10 @@ def main():
     assert '3352.1280,S,07040.1580,W' in south_west, south_west
     assert '$GPRMC,030405,A,' in south_west, south_west
 
-    # Unknown accuracy leaves HDOP empty rather than inventing one.
+    # Unknown accuracy must not read as a perfect 1 m fix in Android, which
+    # treats an absent accuracy flag optimistically. Use a conservative HDOP.
     unknown = module.nmea_position(0, 0, 0, -1, '2023-01-02T03:04:05Z')
-    assert unknown.split('\r\n')[0].split(',')[8] == '', unknown
+    assert unknown.split('\r\n')[0].split(',')[8] == '10.0', unknown
 
     # GeoClue's Timestamp is a (seconds, microseconds) struct, not a string.
     geoclue = ('{"Latitude": 38.8835824, "Longitude": -77.1141244, "Altitude": 91.6,'
