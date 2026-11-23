@@ -6,8 +6,19 @@
 }:
 let
   cfg = config.mobile.androidApps.location;
+  phosh = config.services.xserver.desktopManager.phosh;
   hal = pkgs.callPackage ../../pkgs/waydroid-gnss-hal { };
   python = pkgs.python3.withPackages (p: [ p.dbus-next ]);
+  desktop = pkgs.makeDesktopItem {
+    name = "org.mobilelinux.waydroid-location";
+    desktopName = "Waydroid Location";
+    comment = "Share the desktop location with Android applications";
+    exec = "${bridge}/bin/waydroid-location --socket /run/waydroid-gnss/nmea.sock";
+    noDisplay = true;
+    extraConfig = {
+      "X-Geoclue-Reason" = "Android applications use location through Waydroid.";
+    };
+  };
   bridge = pkgs.writeShellApplication {
     name = "waydroid-location";
     runtimeInputs = [ python ];
@@ -48,9 +59,11 @@ in
       }
     ];
 
+    mobile.androidApps.extraPatches = [ ./waydroid-gnss.patch ];
     systemd.tmpfiles.rules = [
-      "d /run/waydroid-gnss 0755 root root -"
+      "d /run/waydroid-gnss 0755 ${phosh.user} ${phosh.user} -"
     ];
+    environment.systemPackages = [ desktop ];
     systemd.services.waydroid-gnss-prepare = {
       description = "Stage the Waydroid GNSS HAL";
       before = [ "waydroid-container.service" ];
@@ -75,6 +88,7 @@ in
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
         ExecStart = "${bridge}/bin/waydroid-location --socket /run/waydroid-gnss/nmea.sock --timeout ${toString cfg.timeout}";
+        User = phosh.user;
         Restart = "always";
         RestartSec = 2;
         TimeoutStopSec = 30;
@@ -83,17 +97,11 @@ in
       };
     };
 
-    # Bind only the socket directory into the container. The socket itself is
-    # readable by Android's gps group; apps use LocationManager permissions.
+    # The container mounts only the socket directory; the socket is readable
+    # by Android's gps group and apps use LocationManager permissions.
     systemd.services.waydroid-container = {
       requires = [ "waydroid-gnss-prepare.service" ];
       after = [ "waydroid-gnss-prepare.service" ];
-    };
-    systemd.services.waydroid-container.serviceConfig = {
-      SupplementaryGroups = [ "waydroid-gps" ];
-    };
-    users.groups.waydroid-gps = {
-      gid = 1021;
     };
     system.build.oneplus8WaydroidGnssHal = hal;
   };

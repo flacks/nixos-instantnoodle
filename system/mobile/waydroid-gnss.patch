@@ -1,0 +1,54 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] mount the host NMEA socket for the GNSS HAL
+
+Bind the socket directory into the container when the host created it.
+Existing installations retain config_nodes, so refresh only this entry
+before each LXC start and preserve all other mounts.
+
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -1,6 +1,7 @@
+ # Copyright 2021 Erfan Abdi
+ # SPDX-License-Identifier: GPL-3.0-or-later
+ import subprocess
++import tempfile
+ import os
+ import logging
+ import glob
+@@ -397,7 +398,36 @@
+     if lxc_status != "RUNNING":
+         raise OSError("container failed to start")
+ 
++def refresh_gnss_nodes(args):
++    # Existing installations retain config_nodes across package updates. Own
++    # only the GNSS entry and leave every other mount untouched.
++    gnss = "/run/waydroid-gnss"
++    path = Path(tools.config.defaults["lxc"]) / "waydroid/config_nodes"
++    lines = path.read_text().splitlines() if path.exists() else generate_nodes_lxc_config(args)
++    kept = []
++    for line in lines:
++        key, sep, value = line.partition("=")
++        fields = value.split()
++        if (sep and key.strip() == "lxc.mount.entry" and len(fields) >= 2
++                and (fields[0] == gnss or fields[1] in ("dev/waydroid-gnss", "/dev/waydroid-gnss"))):
++            continue
++        kept.append(line)
++    if os.path.isdir(gnss):
++        kept.append(f"lxc.mount.entry = {gnss} dev/waydroid-gnss none rbind,create=dir 0 0")
++    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
++        temporary = Path(stream.name)
++        try:
++            stream.write("\n".join(kept) + "\n")
++            stream.flush()
++            os.fchmod(stream.fileno(), 0o644)
++            os.fsync(stream.fileno())
++            os.replace(temporary, path)
++        finally:
++            temporary.unlink(missing_ok=True)
++
++
+ def start(args):
++    refresh_gnss_nodes(args)
+     command = ["lxc-start", "-P", tools.config.defaults["lxc"],
+                "-F", "-n", "waydroid", "--", "/init"]
+     tools.helpers.run.user(args, command, output="background")
