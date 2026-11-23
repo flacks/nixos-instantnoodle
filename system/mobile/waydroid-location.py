@@ -40,7 +40,7 @@ def nmea_position(latitude, longitude, altitude, speed, timestamp):
     lon, ew = nmea_coord(longitude, 'E', 'W', 3)
     status = 'A' if speed >= 0 else 'V'
     gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,1.0,{altitude:.1f},M,0.0,M,,'
-    rmc = f'GPRMC,{hhmmss},{status},{lat},{ns},{lon},{ew},{max(speed, 0) * 1.943844:.2f},,,{ddmmyy},,,A'
+    rmc = f'GPRMC,{hhmmss},{status},{lat},{ns},{lon},{ew},{max(speed, 0) * 1.943844:.2f},,{ddmmyy},,,A'
     return nmea_sentence(gga) + nmea_sentence(rmc)
 
 

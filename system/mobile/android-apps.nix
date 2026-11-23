@@ -13,6 +13,7 @@ in
   imports = [
     ./waydroid-screen-power.nix
     ./waydroid-mpris.nix
+    ./waydroid-location.nix
   ];
 
   options.mobile.androidApps = {
