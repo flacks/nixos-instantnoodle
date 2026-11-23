@@ -97,6 +97,13 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
     server.bind(path)
+    # Android's gps HAL runs as uid/gid 1021 and must read the socket; apps
+    # cannot reach it because only the containing directory is mounted.
+    os.chmod(path, 0o660)
+    try:
+        os.chown(path, -1, 1021)
+    except PermissionError:
+        pass
     server.listen(4)
     server.setblocking(False)
     clients = []

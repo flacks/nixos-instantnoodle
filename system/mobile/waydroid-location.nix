@@ -6,6 +6,7 @@
 }:
 let
   cfg = config.mobile.androidApps.location;
+  hal = pkgs.callPackage ../../pkgs/waydroid-gnss-hal { };
   bridge = pkgs.writeShellApplication {
     name = "waydroid-location";
     runtimeInputs = [ (pkgs.python3.withPackages (p: [ p.dbus-next ])) ];
@@ -13,6 +14,7 @@ let
       exec ${pkgs.python3}/bin/python3 ${./waydroid-location.py} "$@"
     '';
   };
+  overlay = "${pkgs.python3}/bin/python3 ${./waydroid-gnss-overlay.py}";
 in
 {
   options.mobile.androidApps.location = {
@@ -48,12 +50,24 @@ in
     systemd.tmpfiles.rules = [
       "d /run/waydroid-gnss 0755 root root -"
     ];
+    systemd.services.waydroid-gnss-prepare = {
+      description = "Stage the Waydroid GNSS HAL";
+      before = [ "waydroid-container.service" ];
+      partOf = [ "waydroid-container.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${overlay} --package ${hal}";
+        ExecStop = "${overlay} --disable";
+      };
+    };
     systemd.services.waydroid-location = {
       description = "Forward GeoClue positions to the Waydroid GNSS socket";
       wantedBy = [ "waydroid-container.service" ];
       after = [
         "waydroid-container.service"
         "geoclue.service"
+        "waydroid-gnss-prepare.service"
       ];
       bindsTo = [ "waydroid-container.service" ];
       partOf = [ "waydroid-container.service" ];
@@ -70,8 +84,16 @@ in
 
     # Bind only the socket directory into the container. The socket itself is
     # readable by Android's gps group; apps use LocationManager permissions.
+    systemd.services.waydroid-container = {
+      requires = [ "waydroid-gnss-prepare.service" ];
+      after = [ "waydroid-gnss-prepare.service" ];
+    };
+    systemd.services.waydroid-container.serviceConfig = {
+      SupplementaryGroups = [ "waydroid-gps" ];
+    };
     users.groups.waydroid-gps = {
       gid = 1021;
     };
+    system.build.oneplus8WaydroidGnssHal = hal;
   };
 }

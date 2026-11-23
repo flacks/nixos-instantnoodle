@@ -103,6 +103,7 @@ async def serves_one_client(module):
         task = asyncio.create_task(module.serve(path, 5, connector=connector, stop=stop))
         while not Path(path).exists():
             await asyncio.sleep(0.01)
+        assert Path(path).stat().st_mode & 0o777 == 0o660
         reader, writer = await asyncio.open_unix_connection(path)
         client.updated(None, 'not json')
         client.updated(None, json.dumps({

@@ -1,0 +1,12 @@
+{
+  "hardware_interfaces": {
+    "url": "https://android.googlesource.com/platform/hardware/interfaces",
+    "rev": "24dcf67f39daa276678eb8bbd2f8d42882a004cf",
+    "hash": "sha256-U3euTfQp120q9a0dfvDuSHJTCnYrFMv4mPb9vtaN7mo="
+  },
+  "frameworks_native": {
+    "url": "https://android.googlesource.com/platform/frameworks/native",
+    "rev": "cba78a3c6dbe296e9a0ad7eb8bc5ac75e314e9e2",
+    "hash": "sha256-+8WOaRQb3r2SQ3xIKyUC3DsGk2SH/2HrUA9GJ8o5nxY="
+  }
+}
