@@ -45,7 +45,14 @@ in
 
       # Let Phosh ask for each application's permission. Do not inherit the
       # module's browser exceptions or the diagnostic root-client allowlist.
-      appConfig = lib.mkForce { };
+      appConfig = lib.mkForce {
+        # The Waydroid bridge is a system component; Android apps still
+        # enforce their own location permissions.
+        "org.mobilelinux.waydroid-location" = {
+          isSystem = true;
+          isAllowed = true;
+        };
+      };
     };
 
     systemd.services.geoclue.serviceConfig = {
