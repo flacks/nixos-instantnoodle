@@ -1,12 +1,31 @@
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
+let
+  cfg = config.mobile.oneplus8.gnss;
+in
 {
   # Keep per-device rollout explicit; development qualification precedes
   # promotion to the stable phone.
-  options.mobile.oneplus8.gnss.enable =
-    lib.mkEnableOption "OnePlus 8 GNSS through ModemManager and Phosh";
+  options.mobile.oneplus8.gnss = {
+    enable = lib.mkEnableOption "OnePlus 8 GNSS through ModemManager and Phosh";
+    wifiPositioning = lib.mkEnableOption ''
+      Wi-Fi positioning in GeoClue, using beaconDB. Only observed network
+      identifiers are sent; no data is submitted back.
+    '';
+  };
 
-  config = lib.mkIf config.mobile.oneplus8.gnss.enable {
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.wifiPositioning || config.networking.networkmanager.enable;
+        message = "GeoClue Wi-Fi positioning needs NetworkManager to provide scans.";
+      }
+    ];
     services.geoclue2 = {
       enable = true;
       # Upstream skips per-app authorization for native clients. Ask Phosh;
@@ -19,9 +38,10 @@
       enableNmea = false;
       enable3G = false;
       enableCDMA = false;
-      enableWifi = false;
-      enableStatic = false;
+      enableWifi = cfg.wifiPositioning;
+      geoProviderUrl = "https://api.beacondb.net/v1/geolocate";
       submitData = false;
+      enableStatic = false;
 
       # Let Phosh ask for each application's permission. Do not inherit the
       # module's browser exceptions or the diagnostic root-client allowlist.
@@ -29,9 +49,10 @@
     };
 
     systemd.services.geoclue.serviceConfig = {
-      # GeoClue 2.7 also instantiates GeoIP when Wi-Fi positioning is disabled.
-      # The system bus remains reachable; GPS must work without that fallback.
-      PrivateNetwork = true;
+      # GeoClue 2.7 also instantiates GeoIP when Wi-Fi positioning is
+      # disabled. Keep that fallback isolated so satellite positioning does
+      # not depend on the network. Wi-Fi mode needs the network namespace.
+      PrivateNetwork = !cfg.wifiPositioning;
       LimitCORE = 0;
     };
 
