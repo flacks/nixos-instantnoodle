@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -34,14 +35,31 @@ def nmea_sentence(body):
     return f'${body}*{check:02X}\r\n'
 
 
-def nmea_position(latitude, longitude, altitude, speed, timestamp):
+def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None):
     hhmmss, ddmmyy = nmea_time(timestamp)
     lat, ns = nmea_coord(latitude, 'N', 'S', 2)
     lon, ew = nmea_coord(longitude, 'E', 'W', 3)
-    status = 'A' if speed >= 0 else 'V'
-    gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,1.0,{altitude:.1f},M,0.0,M,,'
-    rmc = f'GPRMC,{hhmmss},{status},{lat},{ns},{lon},{ew},{max(speed, 0) * 1.943844:.2f},,{ddmmyy},,,A'
+    speed = max(speed, 0)
+    # Field 7 is the used-satellite count and field 8 HDOP. Leaving the count
+    # out shifts altitude into HDOP, which Android turns into a huge accuracy.
+    # Android's GNSS HAL treats HDOP as 5 m per unit when no GST is present.
+    hdop = f'{accuracy / 5:.1f}' if accuracy and accuracy > 0 else ''
+    gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,00,{hdop},{altitude:.1f},M,0.0,M,,'
+    rmc = f'GPRMC,{hhmmss},A,{lat},{ns},{lon},{ew},{speed * 1.943844:.2f},,{ddmmyy},,,A'
     return nmea_sentence(gga) + nmea_sentence(rmc)
+
+
+def geoclue_timestamp(value):
+    """GeoClue's Timestamp is (seconds, microseconds) since the epoch."""
+    if isinstance(value, (list, tuple)):
+        if len(value) != 2 or any(type(v) is not int for v in value):
+            raise ValueError('invalid timestamp')
+        seconds, microseconds = value
+        if seconds < 0 or not 0 <= microseconds < 1000000:
+            raise ValueError('invalid timestamp')
+        moment = datetime.fromtimestamp(seconds, timezone.utc)
+        return moment.replace(microsecond=microseconds).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return str(value)
 
 
 def location_fields(payload):
@@ -51,13 +69,29 @@ def location_fields(payload):
         longitude = float(values['Longitude'])
         altitude = float(values.get('Altitude', 0))
         speed = float(values.get('Speed', -1))
-        timestamp = str(values['Timestamp'])
+        timestamp = geoclue_timestamp(values['Timestamp'])
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise ValueError('malformed location') from error
     if not math.isfinite(latitude) or not -90 <= latitude <= 90 or \
        not math.isfinite(longitude) or not -180 <= longitude <= 180:
         raise ValueError('location out of range')
     return latitude, longitude, altitude, speed, timestamp
+
+
+async def read_location(bus, path):
+    """Read one GeoClue Location object; signals carry only its path."""
+    obj = bus.get_proxy_object(GEOCLUE, path, await bus.introspect(GEOCLUE, path))
+    iface = obj.get_interface('org.freedesktop.GeoClue2.Location')
+    values = {
+        'Latitude': await iface.get_latitude(),
+        'Longitude': await iface.get_longitude(),
+        'Altitude': await iface.get_altitude(),
+        'Speed': await iface.get_speed(),
+        'Accuracy': await iface.get_accuracy(),
+        'Timestamp': await iface.get_timestamp(),
+    }
+    latitude, longitude, altitude, speed, timestamp = location_fields(json.dumps(values))
+    return nmea_position(latitude, longitude, altitude, speed, timestamp, values['Accuracy'])
 
 
 async def dbus_connect(name, path, bus=None):
@@ -86,16 +120,22 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
     await iface.set_requested_accuracy_level(8)
 
     queue = asyncio.Queue(maxsize=8)
+    pending = set()
 
-    def updated(_, payload):
+    async def consume(path):
         try:
-            line = nmea_position(*location_fields(payload))
-        except ValueError as error:
+            line = await read_location(bus, path)
+        except Exception as error:  # DBus errors and malformed locations
             print(f'rejecting GeoClue update: {error}', file=sys.stderr, flush=True)
             return
         if queue.full():
             queue.get_nowait()
         queue.put_nowait(line.encode())
+
+    def updated(_, path):
+        task = asyncio.create_task(consume(path))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
 
     iface.on_location_updated(updated)
     stop = stop or asyncio.Event()

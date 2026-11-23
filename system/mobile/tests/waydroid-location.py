@@ -23,19 +23,31 @@ def main():
     module = load()
 
     line = module.nmea_position(48.1173, 11.5166667, 545.4, 10.0,
-                               '2023-01-02T03:04:05Z')
-    assert line == (
-        '$GPGGA,030405,4807.0380,N,01131.0000,E,1,1.0,545.4,M,0.0,M,,*5F\r\n'
-        '$GPRMC,030405,A,4807.0380,N,01131.0000,E,19.44,,020123,,,A*54\r\n'), line
+                               '2023-01-02T03:04:05Z', 10.0)
+    gga, rmc = line.split('\r\n')[:2]
+    fields = gga[1:gga.index('*')].split(',')
+    assert fields[:10] == ['GPGGA', '030405', '4807.0380', 'N', '01131.0000', 'E',
+                          '1', '00', '2.0', '545.4'], fields
+    assert fields[10:12] == ['M', '0.0'], fields
+    assert rmc == '$GPRMC,030405,A,4807.0380,N,01131.0000,E,19.44,,020123,,,A*54', rmc
 
     south_west = module.nmea_position(-33.8688, -70.6693, 0, -1,
                                      '2023-01-02T03:04:05Z')
     assert '3352.1280,S,07040.1580,W' in south_west, south_west
-    assert '$GPRMC,030405,V,' in south_west, south_west
+    assert '$GPRMC,030405,A,' in south_west, south_west
 
-    for bad in ('{}', '{"Latitude": "nan", "Longitude": 0, "Timestamp": "2023-01-02T03:04:05Z"}',
-                '{"Latitude": 91, "Longitude": 0, "Timestamp": "2023-01-02T03:04:05Z"}',
-                '{"Latitude": 0, "Longitude": 0, "Timestamp": "yesterday"}'):
+    # Unknown accuracy leaves HDOP empty rather than inventing one.
+    unknown = module.nmea_position(0, 0, 0, -1, '2023-01-02T03:04:05Z')
+    assert unknown.split('\r\n')[0].split(',')[8] == '', unknown
+
+    # GeoClue's Timestamp is a (seconds, microseconds) struct, not a string.
+    geoclue = ('{"Latitude": 38.8835824, "Longitude": -77.1141244, "Altitude": 91.6,'
+               ' "Speed": -1, "Timestamp": [1795467900, 250000]}')
+    assert module.location_fields(geoclue)[4] == '2026-11-23T21:05:00Z'
+    for bad in ('{}', '{"Latitude": "nan", "Longitude": 0, "Timestamp": [0, 0]}',
+                '{"Latitude": 91, "Longitude": 0, "Timestamp": [0, 0]}',
+                '{"Latitude": 0, "Longitude": 0, "Timestamp": "yesterday"}',
+                '{"Latitude": 0, "Longitude": 0, "Timestamp": [0, 2000000]}'):
         try:
             module.nmea_position(*module.location_fields(bad))
         except ValueError:
@@ -73,6 +85,26 @@ async def serves_one_client(module):
         async def call_stop(self):
             self.stopped = True
 
+    class Location:
+        async def get_latitude(self):
+            return 48.1173
+
+        async def get_longitude(self):
+            return 11.5166667
+
+        async def get_altitude(self):
+            return 545.4
+
+        async def get_speed(self):
+            return 10.0
+
+        async def get_accuracy(self):
+            return 10.0
+
+        async def get_timestamp(self):
+            # 2023-01-02T03:04:05Z
+            return [1672628645, 0]
+
     class Object:
         def __init__(self, value):
             self.value = value
@@ -85,17 +117,27 @@ async def serves_one_client(module):
 
     async def connector(name, path, bus=None):
         assert name == 'org.freedesktop.GeoClue2'
-        assert not bus or path == '/client'
+        assert not bus or path in ('/client', '/location')
         new = bus or Bus()
         if new not in buses:
             buses.append(new)
-        return new, Object(Manager() if path == '/org/freedesktop/GeoClue2/Manager' else client)
+        value = Manager() if path == '/org/freedesktop/GeoClue2/Manager' else \
+            client if path == '/client' else Location()
+        return new, Object(value)
 
     class Bus:
         disconnected = False
 
         def disconnect(self):
             self.disconnected = True
+
+        async def introspect(self, name, path):
+            assert name == 'org.freedesktop.GeoClue2' and path == '/location'
+            return None
+
+        def get_proxy_object(self, name, path, introspection):
+            assert name == 'org.freedesktop.GeoClue2' and path == '/location'
+            return Object(Location())
 
     with tempfile.TemporaryDirectory() as directory:
         path = directory + '/nmea.sock'
@@ -105,13 +147,10 @@ async def serves_one_client(module):
             await asyncio.sleep(0.01)
         assert Path(path).stat().st_mode & 0o777 == 0o660
         reader, writer = await asyncio.open_unix_connection(path)
-        client.updated(None, 'not json')
-        client.updated(None, json.dumps({
-            'Latitude': 48.1173, 'Longitude': 11.5166667, 'Altitude': 545.4,
-            'Speed': 10.0, 'Timestamp': '2023-01-02T03:04:05Z'}))
-        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 1)
+        client.updated(None, '/location')
+        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
         assert line.startswith(b'$GPGGA,030405,4807.0380,N,01131.0000,E'), line
-        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 1)
+        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
         assert line.startswith(b'$GPRMC,030405,A,'), line
         assert not task.done()
         stop.set()
