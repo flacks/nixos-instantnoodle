@@ -27,8 +27,13 @@ for source in $(find "$GEN/src" -name '*.cpp' | sort); do
 done
 "${CXX[@]}" "${FLAGS[@]}" "${INC[@]}" -c "$ROOT/gnss-waydroid.cpp" -o build/gnss-waydroid.o
 OBJECTS+=(build/gnss-waydroid.o)
-"${CXX[@]}" -pie -nostdlib++ -Wl,-z,lazy -Wl,--gc-sections -Wl,--as-needed \
+"${CXX[@]}" -pie -nostdlib++ -Wl,-z,now -Wl,--gc-sections -Wl,--as-needed \
     -o build/android.hardware.gnss-service.waydroid "${OBJECTS[@]}" \
     -fuse-ld=lld -L"$ROOT/link-libraries" -l:android.hardware.gnss-V2-ndk.so \
     -lc++ -lbinder_ndk -llog -lbase
 llvm-strip build/android.hardware.gnss-service.waydroid
+
+# Android's BTI-enabled binaries must not take the lazy PLT path: PLT0 is not
+# a BTI landing pad. Fail the build if eager binding is ever dropped.
+llvm-readelf -d build/android.hardware.gnss-service.waydroid |
+    grep -q 'BIND_NOW'
