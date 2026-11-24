@@ -22,13 +22,16 @@ static void on_properties_changed(GDBusConnection *connection, const char *sende
                                   gpointer data) {
   (void)connection; (void)sender; (void)path; (void)interface; (void)signal;
   (void)data;
-  const char *changed = NULL;
-  GVariant *values = NULL;
-  g_variant_get(parameters, "(&sa{sv}as)", &changed, &values, NULL);
-  if (strcmp(changed, COMPASS_IFACE) != 0) {
+  /* Child values are owned, unlike the borrowed ones from a '&' format,
+   * which must never be unreffed. */
+  GVariant *changed = g_variant_get_child_value(parameters, 0);
+  GVariant *values = g_variant_get_child_value(parameters, 1);
+  if (strcmp(g_variant_get_string(changed, NULL), COMPASS_IFACE) != 0) {
     g_variant_unref(values);
+    g_variant_unref(changed);
     return;
   }
+  g_variant_unref(changed);
   GVariant *value = g_variant_lookup_value(values, "CompassHeading", G_VARIANT_TYPE_DOUBLE);
   g_variant_unref(values);
   if (!value) return;

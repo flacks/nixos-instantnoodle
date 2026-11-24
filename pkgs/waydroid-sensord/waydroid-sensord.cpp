@@ -170,10 +170,10 @@ struct Host {
                          const char *, const char *, GVariant *parameters,
                          gpointer data) {
     Host *host = static_cast<Host *>(data);
-    const char *changed = nullptr;
-    GVariant *values = nullptr;
-    g_variant_get(parameters, "(&sa{sv}as)", &changed, &values, nullptr);
-    if (g_strcmp0(changed, "net.hadess.SensorProxy.Compass") == 0) {
+    GVariant *changed = g_variant_get_child_value(parameters, 0);
+    GVariant *values = g_variant_get_child_value(parameters, 1);
+    if (g_strcmp0(g_variant_get_string(changed, nullptr),
+                  "net.hadess.SensorProxy.Compass") == 0) {
       GVariant *v = g_variant_lookup_value(values, "CompassHeading",
                                            G_VARIANT_TYPE_DOUBLE);
       if (v) {
@@ -182,6 +182,7 @@ struct Host {
       }
     }
     g_variant_unref(values);
+    g_variant_unref(changed);
   }
 
   static GVariant *property(GDBusConnection *bus, const char *path,
