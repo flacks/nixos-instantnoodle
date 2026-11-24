@@ -23,8 +23,12 @@ let
       export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
     fi
   '';
+  # Write the GeoClue submission switch; the caller passes true or false.
   submitConf = ''
-    printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' "$1"
+    write_submission() {
+      printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' "$1" \
+        > /run/geoclue-submission/90-wifi-submit.conf
+    }
   '';
   # The location schema ships in gsettings-desktop-schemas' gsettings-schemas
   # tree, which is not on the default data path of a non-desktop session.
@@ -81,8 +85,8 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        ${submitConf} ${if cfg.submissions.enable then "true" else "false"} \
-          > /run/geoclue-submission/90-wifi-submit.conf
+        ${submitConf}
+        write_submission ${if cfg.submissions.enable then "true" else "false"}
         chown ${phoshUser} /run/geoclue-submission/90-wifi-submit.conf
       '';
     };
@@ -107,11 +111,11 @@ in
         text = ''
           ${sessionEnv}
           export GSETTINGS_SCHEMA_DIR=${schemaPath}
+          ${submitConf}
 
           submission() {
             case "''${1:-}" in
-              on|off) ${submitConf} "$([ "$1" = on ] && echo true || echo false)" \
-                        > /run/geoclue-submission/90-wifi-submit.conf
+              on|off) write_submission "$([ "$1" = on ] && echo true || echo false)"
                       systemctl try-restart geoclue.service ;;
               *) echo "usage: $0 submission on|off" >&2; return 2 ;;
             esac
