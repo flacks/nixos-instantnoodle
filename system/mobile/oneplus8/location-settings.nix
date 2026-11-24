@@ -1,0 +1,149 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+# The Phosh location quick setting and Phosh's GeoClue agent share one
+# setting: org.gnome.system.location. Phosh refuses a client above the
+# enabled max-accuracy-level, and the Waydroid bridge is a GeoClue client.
+# GeoClue also rereads its Wi-Fi submission switches from conf.d on restart,
+# which is how the runtime submission toggle takes effect.
+
+let
+  cfg = config.mobile.oneplus8.locationSettings;
+  # Apply a dconf key in the live Phosh session when one is running.
+  sessionEnv = ''
+    uid=$(id -u)
+    if [ -S "/run/user/$uid/bus" ]; then
+      XDG_RUNTIME_DIR=/run/user/$uid
+      DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+      export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+    fi
+  '';
+  # The location schema ships in gsettings-desktop-schemas' gsettings-schemas
+  # tree, which is not on the default data path of a non-desktop session.
+  schemaPath =
+    "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
+in
+{
+  options.mobile.oneplus8.locationSettings = {
+    enable = lib.mkEnableOption "runtime location and Wi-Fi submission toggles";
+
+    submissions = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Start with Wi-Fi network submission to beaconDB enabled. The
+          submission toggle in the quick setting changes it until reboot.
+        '';
+      };
+      beaconDbUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://api.beacondb.net/v2/geosubmit";
+        description = "Ichnaea-compatible submission endpoint.";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # Runtime state lives in this tmpfs so the configured default wins again
+    # after a reboot, while the quick setting can change it immediately.
+    systemd.tmpfiles.rules = [
+      "d /run/geoclue-submission 0755 root root -"
+    ];
+
+    systemd.services.geoclue-submission-default = {
+      description = "Write the default Wi-Fi submission switch";
+      before = [ "geoclue.service" ];
+      partOf = [ "geoclue.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' \
+          ${if cfg.submissions.enable then "true" else "false"} \
+          > /run/geoclue-submission/90-wifi-submit.conf
+      '';
+    };
+
+    # conf.d entries load after /etc/geoclue/geoclue.conf, so this overrides
+    # both the static file and the module's submit-data setting.
+    environment.etc."geoclue/conf.d/90-wifi-submit.conf".source =
+      "/run/geoclue-submission/90-wifi-submit.conf";
+    systemd.services.geoclue = {
+      wants = [ "geoclue-submission-default.service" ];
+      after = [ "geoclue-submission-default.service" ];
+    };
+
+    # Inspect or change the switches from a shell:
+    #   waydroid-location-toggle status
+    #   waydroid-location-toggle submission on|off
+    #   waydroid-location-toggle location on|off
+    environment.systemPackages = [
+      (pkgs.writeShellApplication {
+        name = "waydroid-location-toggle";
+        runtimeInputs = [ pkgs.dconf pkgs.systemd pkgs.gnugrep ];
+        text = ''
+          ${sessionEnv}
+          export GSETTINGS_SCHEMA_DIR=${schemaPath}
+
+          submission() {
+            case "''${1:-}" in
+              on|off) printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' \
+                        "$([ "$1" = on ] && echo true || echo false)" \
+                        > /run/geoclue-submission/90-wifi-submit.conf
+                      systemctl try-restart geoclue.service ;;
+              *) echo "usage: $0 submission on|off" >&2; return 2 ;;
+            esac
+          }
+
+          location() {
+            case "''${1:-}" in
+              on|off) dconf write /org/gnome/system/location/enabled \
+                        "$([ "$1" = on ] && echo true || echo false)" ;;
+              *) echo "usage: $0 location on|off" >&2; return 2 ;;
+            esac
+          }
+
+          status() {
+            printf 'location=%s\n' "$(dconf read /org/gnome/system/location/enabled)"
+            printf 'max-accuracy-level=%s\n' "$(dconf read /org/gnome/system/location/max-accuracy-level)"
+            grep -E '^submit-data=' /run/geoclue-submission/90-wifi-submit.conf
+          }
+
+          case "''${1:-status}" in
+            status) status ;;
+            submission) shift; submission "$@" ;;
+            location) shift; location "$@" ;;
+            *) echo "usage: $0 [status|submission on|off|location on|off]" >&2; exit 2 ;;
+          esac
+        '';
+      })
+    ];
+
+    # The upstream quick setting only flips the GSettings key. Phosh's GeoClue
+    # agent enforces it for new clients, and the bridge stops writing NMEA
+    # while it is off, so Android loses its fix instead of keeping a stale one.
+    programs.dconf.profiles.user.databases = [
+      {
+        settings."sm/puri/phosh/plugins".quick-settings = [
+          "wifi-hotspot-quick-setting"
+          "mobile-data-quick-setting"
+          "power-profile-quick-setting"
+          "location-quick-setting"
+        ];
+      }
+    ];
+
+    assertions = [
+      {
+        assertion = config.services.geoclue2.enable;
+        message = "Runtime location toggles require GeoClue.";
+      }
+    ];
+  };
+}

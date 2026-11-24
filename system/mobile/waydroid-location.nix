@@ -21,7 +21,7 @@ let
   };
   bridge = pkgs.writeShellApplication {
     name = "waydroid-location";
-    runtimeInputs = [ python ];
+    runtimeInputs = [ python pkgs.dconf ];
     text = ''
       exec ${python}/bin/python3 ${./waydroid-location.py} "$@"
     '';

@@ -12,6 +12,7 @@
     "${inputs.mobile-nixos-oneplus8}/examples/common-configuration.nix"
     ./operator.nix
     ./rtc.nix
+    ./location-settings.nix
     ./bootloader.nix
     ./firmware.nix
     ./base.nix

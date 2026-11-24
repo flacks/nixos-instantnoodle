@@ -8,9 +8,11 @@ import math
 import os
 import signal
 import socket
+import subprocess
 import sys
 
 GEOCLUE = 'org.freedesktop.GeoClue2'
+LOCATION_ENABLED = ('dconf', 'read', '/org/gnome/system/location/enabled')
 
 
 def nmea_time(value):
@@ -96,6 +98,16 @@ async def read_location(bus, path):
     return nmea_position(latitude, longitude, altitude, speed, timestamp, values['Accuracy'])
 
 
+def location_enabled():
+    """Read Phosh's location switch; a missing dconf or key means enabled."""
+    try:
+        result = subprocess.run(LOCATION_ENABLED, capture_output=True, text=True,
+                                timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.stdout.strip() != 'false'
+
+
 async def dbus_connect(name, path, bus=None):
     from dbus_next.aio import MessageBus
     from dbus_next.constants import BusType
@@ -175,6 +187,11 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
                     clients.append(client_socket)
                 elif task is tasks[1]:
                     line = task.result()
+                    # The Phosh location switch is authoritative even for this
+                    # system client: hold updates back instead of serving a
+                    # stale fix while it is off.
+                    if not location_enabled():
+                        continue
                     for client_socket in clients[:]:
                         try:
                             client_socket.sendall(line)

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Behavioral tests for the host-to-Waydroid location bridge."""
 
-import importlib.util
 import asyncio
+import contextlib
+import importlib.util
 import json
 import socket
 import sys
@@ -56,6 +57,16 @@ def main():
         else:
             raise AssertionError(f'accepted malformed location {bad}')
 
+    # The switch reader treats only an explicit "false" as off, so a missing
+    # dconf or key keeps location working.
+    class Result:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    for output, expected in (('true\n', True), ('false\n', False), ('', True)):
+        module.subprocess.run = lambda *args, output=output, **kwargs: Result(output)
+        assert module.location_enabled() is expected, output
+
     asyncio.run(serves_one_client(module))
     print('PASS: NMEA formatting covers both hemispheres, movement state and malformed updates; '
           'the bridge serves a bounded socket between GeoClue start and stop')
@@ -87,11 +98,15 @@ async def serves_one_client(module):
             self.stopped = True
 
     class Location:
+        # Each GeoClue update has its own longitude so a dropped update is
+        # distinguishable from a delivered one.
+        longitudes = iter([11.5166667, 12.0])
+
         async def get_latitude(self):
             return 48.1173
 
         async def get_longitude(self):
-            return 11.5166667
+            return next(Location.longitudes)
 
         async def get_altitude(self):
             return 545.4
@@ -148,14 +163,27 @@ async def serves_one_client(module):
             await asyncio.sleep(0.01)
         assert Path(path).stat().st_mode & 0o777 == 0o660
         reader, writer = await asyncio.open_unix_connection(path)
-        client.updated(None, '/location')
-        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
-        assert line.startswith(b'$GPGGA,030405,4807.0380,N,01131.0000,E'), line
-        line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
-        assert line.startswith(b'$GPRMC,030405,A,'), line
-        assert not task.done()
-        stop.set()
-        await asyncio.wait_for(task, 1)
+        enabled = [False]
+        original = module.location_enabled
+        module.location_enabled = lambda: enabled[0]
+        try:
+            # The Phosh switch is off: a GeoClue update reaches the bridge but
+            # is not written to Android.
+            client.updated(None, '/location')
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.readuntil(b'\r\n'), 0.3)
+                raise AssertionError('location delivered while the switch is off')
+            enabled[0] = True
+            client.updated(None, '/location')
+            line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
+            assert line.startswith(b'$GPGGA,030405,4807.0380,N,01200.0000,E'), line
+            line = await asyncio.wait_for(reader.readuntil(b'\r\n'), 5)
+            assert line.startswith(b'$GPRMC,030405,A,'), line
+            assert not task.done()
+            stop.set()
+            await asyncio.wait_for(task, 1)
+        finally:
+            module.location_enabled = original
         writer.close()
         await writer.wait_closed()
     assert client.started and client.stopped, (client.started, client.stopped)
