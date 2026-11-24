@@ -157,11 +157,14 @@ async def serves_one_client(module):
 
     with tempfile.TemporaryDirectory() as directory:
         path = directory + '/nmea.sock'
+        # A predecessor killed before cleanup leaves its socket behind.
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(path)
+        stale.close()
         stop = asyncio.Event()
         task = asyncio.create_task(module.serve(path, 5, connector=connector, stop=stop))
-        while not Path(path).exists():
+        while not Path(path).exists() or Path(path).stat().st_mode & 0o777 != 0o660:
             await asyncio.sleep(0.01)
-        assert Path(path).stat().st_mode & 0o777 == 0o660
         reader, writer = await asyncio.open_unix_connection(path)
         enabled = [False]
         original = module.location_enabled
