@@ -140,9 +140,15 @@ stdenv.mkDerivation {
   '';
   dontFixup = true;
   allowedReferences = [ ];
-  passthru.supportedImages = builtins.fromJSON (
-    builtins.readFile ../waydroid-hwcomposer/supported-images.json
-  );
+  passthru.supportedImages =
+    let
+      original = builtins.fromJSON (builtins.readFile ../waydroid-hwcomposer/supported-images.json);
+    in
+    [
+      original
+      # The graphics refresh preserves the camera provider and its link libraries.
+      (original // { "vendor.img" = "6dbf79ef655804c3f5d6eebbcac13108fe3bb8c2448bae4c04528a63920ff533"; })
+    ];
   meta = {
     description = "Source-built Android external camera HAL for the OnePlus 8";
     license = lib.licenses.asl20;

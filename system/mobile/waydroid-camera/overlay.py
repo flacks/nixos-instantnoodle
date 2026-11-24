@@ -5,9 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
+
+
+IMAGE_NAMES = ("system.img", "vendor.img")
 
 
 def digest(path):
@@ -16,6 +20,18 @@ def digest(path):
 
 
 def reconcile(root, package=None, manifest=None):
+    pairs = []
+    if package is not None:
+        pairs = manifest if isinstance(manifest, list) else [manifest]
+        if not pairs or any(
+            not isinstance(pair, dict)
+            or set(pair) != set(IMAGE_NAMES)
+            or any(not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None
+                   for value in pair.values())
+            for pair in pairs
+        ):
+            raise ValueError('Expected qualified Android image pairs with pinned hashes')
+
     state_dir = root / '.mobile-camera'
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state_dir / 'lock').open('a') as lock:
@@ -38,11 +54,9 @@ def reconcile(root, package=None, manifest=None):
                 if existing[name] not in [expected, state.get('installed', {}).get(name)]:
                     raise RuntimeError('Preserve unmanaged camera overlay')
         images = {}
-        supported = package is not None
-        for name, expected in (manifest or {}).items():
+        for name in IMAGE_NAMES if pairs else ():
             image = root / 'images' / name
             if not image.is_file():
-                supported = False
                 continue
             info = image.stat()
             identity = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
@@ -52,7 +66,7 @@ def reconcile(root, package=None, manifest=None):
             if identity != [after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns]:
                 raise RuntimeError('Android image changed during camera verification')
             images[name] = {'identity': identity, 'observed': observed}
-            supported = supported and observed == expected
+        supported = {name: image['observed'] for name, image in images.items()} in pairs
         if supported:
             for name in wanted:
                 dest = root / 'overlay/vendor' / name
@@ -97,7 +111,7 @@ if __name__ == '__main__':
         reconcile(args.root)
         raise SystemExit(0)
     if not args.package or not args.images: parser.error('--package and --images are required')
-    manifest = json.loads(args.images.read_text())
-    if set(manifest) != {'system.img', 'vendor.img'} or not all(isinstance(v, str) and len(v) == 64 and all(c in '0123456789abcdef' for c in v) for v in manifest.values()):
-        parser.error('Expected two pinned Android image hashes')
-    reconcile(args.root, args.package, manifest)
+    try:
+        reconcile(args.root, args.package, json.loads(args.images.read_text()))
+    except ValueError as error:
+        parser.error(str(error))

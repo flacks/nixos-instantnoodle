@@ -44,6 +44,24 @@ class OverlayTests(unittest.TestCase):
         (self.root / 'images/vendor.img').unlink()
         self.reconcile()
 
+    def test_requires_a_complete_qualified_image_pair(self):
+        alternative = {
+            name: hashlib.sha256(("updated " + name).encode()).hexdigest()
+            for name in self.manifest
+        }
+        pairs = [self.manifest, alternative]
+        overlay = self.root / 'overlay/vendor' / NAMES[0]
+        module.reconcile(self.root, self.package, pairs)
+        self.assertTrue(overlay.is_file())
+
+        (self.root / 'images/vendor.img').write_bytes(b'updated vendor.img')
+        module.reconcile(self.root, self.package, pairs)
+        self.assertFalse(overlay.exists())
+
+        (self.root / 'images/system.img').write_bytes(b'updated system.img')
+        module.reconcile(self.root, self.package, pairs)
+        self.assertTrue(overlay.is_file())
+
     def test_unmanaged_and_shadowed_files_are_preserved(self):
         self.reconcile()
         dest = self.root / 'overlay/vendor' / NAMES[0]

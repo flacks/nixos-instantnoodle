@@ -60,8 +60,11 @@ in
     ];
 
     mobile.androidApps.extraPatches = [ ./waydroid-gnss.patch ];
+    users.groups.waydroid-gps = {
+      gid = 1021;
+    };
     systemd.tmpfiles.rules = [
-      "d /run/waydroid-gnss 0755 ${phosh.user} ${phosh.user} -"
+      "d /run/waydroid-gnss 0755 ${phosh.user} waydroid-gps -"
     ];
     environment.systemPackages = [ desktop ];
     systemd.services.waydroid-gnss-prepare = {
@@ -89,6 +92,7 @@ in
       serviceConfig = {
         ExecStart = "${bridge}/bin/waydroid-location --socket /run/waydroid-gnss/nmea.sock --timeout ${toString cfg.timeout}";
         User = phosh.user;
+        SupplementaryGroups = [ "waydroid-gps" ];
         Restart = "always";
         RestartSec = 2;
         TimeoutStopSec = 30;
