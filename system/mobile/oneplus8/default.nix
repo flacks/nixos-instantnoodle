@@ -13,6 +13,7 @@
     ./operator.nix
     ./rtc.nix
     ./location-settings.nix
+    ./android-sensors.nix
     ./bootloader.nix
     ./firmware.nix
     ./base.nix
