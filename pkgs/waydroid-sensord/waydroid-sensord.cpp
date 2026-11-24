@@ -251,8 +251,17 @@ class Service {
     out.handle = handle;
     out.name.data.str = name;
     out.name.len = strlen(name);
+    out.name.owns_buffer = TRUE;
     out.vendor.data.str = "OnePlus 8";
     out.vendor.len = strlen("OnePlus 8");
+    out.vendor.owns_buffer = TRUE;
+    /* Empty strings still need non-null data for the (len + 1)-byte write. */
+    out.typeAsString.data.str = "";
+    out.typeAsString.len = 0;
+    out.typeAsString.owns_buffer = TRUE;
+    out.requiredPermission.data.str = "";
+    out.requiredPermission.len = 0;
+    out.requiredPermission.owns_buffer = TRUE;
     out.version = 1;
     out.type = type;
     out.maxRange = type == SENSOR_TYPE_ACCELEROMETER ? 39.2f : 360.0f;
@@ -469,7 +478,12 @@ int main(int argc, char **argv) {
   g_unix_signal_add(SIGTERM, on_signal, app.loop);
   g_unix_signal_add(SIGINT, on_signal, app.loop);
   g_timeout_add(200, on_sample, &app);
-  gbinder_servicemanager_add_service(app.sm, kName, app.obj, nullptr, nullptr);
+  if (gbinder_servicemanager_add_service_sync(app.sm, kName, app.obj) !=
+      GBINDER_STATUS_OK) {
+    fprintf(stderr, "waydroid-sensord: could not register %s\n", kName);
+    return 1;
+  }
+  fprintf(stderr, "waydroid-sensord: registered %s on %s\n", kName, device);
   g_main_loop_run(app.loop);
   gbinder_local_object_unref(app.obj);
   gbinder_servicemanager_unref(app.sm);
