@@ -124,23 +124,15 @@ async def dbus_connect(name, path, bus=None):
 
 
 async def serve(path, timeout, connector=dbus_connect, stop=None):
-    bus, manager = await connector(GEOCLUE, '/org/freedesktop/GeoClue2/Manager')
-    # GetClient returns the caller's existing client, but blocks while a
-    # previous client from another process still holds GeoClue. CreateClient
-    # gives this bounded bridge its own object.
-    # GetClient reuses this UID's client and is the only manager call that
-    # does not block when an older client still holds GeoClue.
-    client_path = await asyncio.wait_for(
-        manager.get_interface('org.freedesktop.GeoClue2.Manager').call_get_client(), 10)
-    _, client = await connector(GEOCLUE, client_path, bus=bus)
-    iface = client.get_interface('org.freedesktop.GeoClue2.Client')
-    await iface.set_desktop_id('org.mobilelinux.waydroid-location')
-    # 8 is EXACT: only the satellite source can satisfy it. Lower levels let
-    # GeoClue skip GPS when a coarse source is available.
-    await iface.set_requested_accuracy_level(8)
-
     queue = asyncio.Queue(maxsize=8)
     pending = set()
+    stop = stop or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
+    bus, manager = await connector(GEOCLUE, '/org/freedesktop/GeoClue2/Manager')
+    iface = None
 
     async def consume(path):
         try:
@@ -157,11 +149,29 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
         pending.add(task)
         task.add_done_callback(pending.discard)
 
-    iface.on_location_updated(updated)
-    stop = stop or asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+    async def connect():
+        """Get this UID's GeoClue client and start it."""
+        nonlocal iface
+        # GetClient reuses this UID's client and is the only manager call that
+        # does not block when an older client still holds GeoClue.
+        client_path = await asyncio.wait_for(
+            manager.get_interface('org.freedesktop.GeoClue2.Manager').call_get_client(), 10)
+        _, client = await connector(GEOCLUE, client_path, bus=bus)
+        iface = client.get_interface('org.freedesktop.GeoClue2.Client')
+        await iface.set_desktop_id('org.mobilelinux.waydroid-location')
+        # 8 is EXACT: only the satellite source can satisfy it. Lower levels
+        # let GeoClue skip GPS when a coarse source is available.
+        await iface.set_requested_accuracy_level(8)
+        iface.on_location_updated(updated)
+        await iface.call_start()
+
+    async def release():
+        if iface is None:
+            return
+        try:
+            await iface.call_stop()
+        except Exception as error:  # The client may already be gone.
+            print(f'releasing GeoClue client: {error}', file=sys.stderr, flush=True)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
     # A killed predecessor may leave its socket behind; the HAL reconnects,
@@ -184,17 +194,23 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
     server.setblocking(False)
     clients = []
     try:
-        await iface.call_start()
+        await connect()
         deadline = loop.time() + timeout
-        while not stop.is_set() and loop.time() < deadline:
-            tasks = [asyncio.create_task(loop.sock_accept(server)), asyncio.create_task(queue.get()),
+        while not stop.is_set():
+            if loop.time() >= deadline:
+                # The client expires by design; reconnect rather than leave
+                # Android with a silent, stale fix.
+                print('renewing the GeoClue client', file=sys.stderr, flush=True)
+                await release()
+                await connect()
+                deadline = loop.time() + timeout
+            tasks = [asyncio.create_task(loop.sock_accept(server)),
+                     asyncio.create_task(queue.get()),
                      asyncio.create_task(stop.wait())]
-            done, pending = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()),
-                                             return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
+            done, waiting = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()),
+                                              return_when=asyncio.FIRST_COMPLETED)
+            for task in waiting:
                 task.cancel()
-            if not done:
-                break
             for task in done:
                 if task is tasks[0]:
                     client_socket, _ = task.result()
@@ -216,11 +232,9 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
         for client_socket in clients:
             client_socket.close()
         server.close()
-        try:
-            await iface.call_stop()
-        finally:
-            os.unlink(path)
-            bus.disconnect()
+        await release()
+        os.unlink(path)
+        bus.disconnect()
 
 
 def main():

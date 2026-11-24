@@ -74,6 +74,7 @@ def main():
         assert module.location_enabled() is expected, output
 
     asyncio.run(serves_one_client(module))
+    asyncio.run(renews_client(module))
     print('PASS: NMEA formatting covers both hemispheres, movement state and malformed updates; '
           'the bridge serves a bounded socket between GeoClue start and stop')
 
@@ -99,9 +100,11 @@ async def serves_one_client(module):
 
         async def call_start(self):
             self.started = True
+            self.starts = getattr(self, 'starts', 0) + 1
 
         async def call_stop(self):
             self.stopped = True
+            self.stops = getattr(self, 'stops', 0) + 1
 
     class Location:
         # Each GeoClue update has its own longitude so a dropped update is
@@ -201,6 +204,61 @@ async def serves_one_client(module):
         await writer.wait_closed()
     assert client.started and client.stopped, (client.started, client.stopped)
     assert buses and all(bus.disconnected for bus in buses), [bus.disconnected for bus in buses]
+
+
+async def renews_client(module):
+    """A client that outlives its timeout is replaced, not abandoned."""
+    class Manager:
+        async def call_get_client(self):
+            return '/client'
+
+    class Client:
+        starts = stops = 0
+
+        def on_location_updated(self, callback):
+            pass
+
+        async def set_desktop_id(self, value):
+            pass
+
+        async def set_requested_accuracy_level(self, value):
+            pass
+
+        async def call_start(self):
+            Client.starts += 1
+
+        async def call_stop(self):
+            Client.stops += 1
+
+    class Object:
+        def __init__(self, value):
+            self.value = value
+
+        def get_interface(self, name):
+            return self.value
+
+    class Bus:
+        def disconnect(self):
+            pass
+
+    async def connector(name, path, bus=None):
+        new = bus or Bus()
+        value = Manager() if path == '/org/freedesktop/GeoClue2/Manager' else Client()
+        return new, Object(value)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = directory + '/nmea.sock'
+        stop = asyncio.Event()
+        task = asyncio.create_task(module.serve(path, 1, connector=connector, stop=stop))
+        for _ in range(200):
+            if Client.starts >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert Client.starts >= 2, 'the bridge did not renew its client'
+        assert not task.done(), 'the bridge exited instead of renewing its client'
+        stop.set()
+        await asyncio.wait_for(task, 5)
+    assert Client.starts >= 2 and Client.stops >= 1, (Client.starts, Client.stops)
 
 
 if __name__ == '__main__':
