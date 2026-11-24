@@ -74,6 +74,16 @@ in
           return polkit.Result.YES;
         }
       });
+
+      // The sensor proxy refcounts claimants, so the desktop user, the
+      // GeoClue daemon (compass source) and the Waydroid bridge can hold the
+      // compass at once. Only the claim action is granted, not other sensors.
+      polkit.addRule(function(action, subject) {
+        if (action.id == "net.hadess.SensorProxy.claim-sensor" &&
+            (subject.user == "${phoshUser}" || subject.user == "geoclue")) {
+          return polkit.Result.YES;
+        }
+      });
     '';
 
     systemd.services.geoclue-submission-default = {
