@@ -29,8 +29,10 @@ in
       }
     ];
     # Waydroid starts waydroid-sensord itself, in the container's hwbinder
-    # context; its presence on PATH also stops the stub HAL from being
-    # enabled. environment.systemPackages puts it on root's PATH.
+    # context, and its presence on PATH is what stops the stub HAL from being
+    # enabled. The container service runs with a minimal PATH, so add it there
+    # explicitly rather than relying on the system profile.
     environment.systemPackages = [ daemon ];
+    systemd.services.waydroid-container.path = [ daemon ];
   };
 }
