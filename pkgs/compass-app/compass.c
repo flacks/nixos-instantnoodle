@@ -124,7 +124,8 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
      * the heading. */
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
-    cairo_rotate(cr, -heading * M_PI / 180.0);
+    /* The heading is where the phone points, so the needle points there. */
+    cairo_rotate(cr, heading * M_PI / 180.0);
     const double tip = radius * 0.62, waist = radius * 0.11;
     /* North half in warm red, south half in pale steel. */
     cairo_pattern_t *north = cairo_pattern_create_linear(0, -tip, 0, 0);
@@ -157,10 +158,14 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   }
 
   char text[64];
-  if (heading >= 0)
-    snprintf(text, sizeof text, "%.1f°", heading);
-  else
+  if (heading >= 0) {
+    /* Comparisons can be judged against this, independent of the drawing. */
+    static const char *const directions[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    snprintf(text, sizeof text, "%.1f°  %s", heading,
+             directions[(int) floor((heading + 22.5) / 45) % 8]);
+  } else {
     snprintf(text, sizeof text, "no compass");
+  }
   cairo_set_source_rgb(cr, 0.85, 0.86, 0.9);
   cairo_set_font_size(cr, radius / 5);
   cairo_text_extents_t ext;
