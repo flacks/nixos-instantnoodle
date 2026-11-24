@@ -38,7 +38,8 @@ def nmea_sentence(body):
     return f'${body}*{check:02X}\r\n'
 
 
-def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None):
+def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None,
+                  bearing=None):
     hhmmss, ddmmyy = nmea_time(timestamp)
     lat, ns = nmea_coord(latitude, 'N', 'S', 2)
     lon, ew = nmea_coord(longitude, 'E', 'W', 3)
@@ -49,8 +50,10 @@ def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None
     # Android treats an absent accuracy flag as an optimistic 1 m fix, so
     # default to a conservative 50 m HDOP when the source has no accuracy.
     hdop = f'{(accuracy if accuracy and accuracy > 0 else 50) / 5:.1f}'
+    # Course over ground is only meaningful when the source reports one.
+    course = f'{bearing % 360:.2f}' if bearing is not None and bearing >= 0 else ''
     gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,00,{hdop},{altitude:.1f},M,0.0,M,,'
-    rmc = f'GPRMC,{hhmmss},A,{lat},{ns},{lon},{ew},{speed * 1.943844:.2f},,{ddmmyy},,,A'
+    rmc = f'GPRMC,{hhmmss},A,{lat},{ns},{lon},{ew},{speed * 1.943844:.2f},{course},{ddmmyy},,,A'
     return nmea_sentence(gga) + nmea_sentence(rmc)
 
 
@@ -92,11 +95,13 @@ async def read_location(bus, path):
         'Longitude': await iface.get_longitude(),
         'Altitude': await iface.get_altitude(),
         'Speed': await iface.get_speed(),
+        'Heading': await iface.get_heading(),
         'Accuracy': await iface.get_accuracy(),
         'Timestamp': await iface.get_timestamp(),
     }
     latitude, longitude, altitude, speed, timestamp = location_fields(json.dumps(values))
-    return nmea_position(latitude, longitude, altitude, speed, timestamp, values['Accuracy'])
+    return nmea_position(latitude, longitude, altitude, speed, timestamp, values['Accuracy'],
+                         values['Heading'])
 
 
 def location_enabled():

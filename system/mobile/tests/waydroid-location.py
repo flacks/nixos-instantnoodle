@@ -42,6 +42,12 @@ def main():
     unknown = module.nmea_position(0, 0, 0, -1, '2023-01-02T03:04:05Z')
     assert unknown.split('\r\n')[0].split(',')[8] == '10.0', unknown
 
+    # Course over ground goes in RMC field 8; an unknown heading stays empty.
+    moving = module.nmea_position(0, 0, 0, 1.0, '2023-01-02T03:04:05Z', bearing=270.0)
+    assert moving.split('\r\n')[1].split(',')[8] == '270.00', moving
+    still = module.nmea_position(0, 0, 0, 1.0, '2023-01-02T03:04:05Z', bearing=-1.0)
+    assert still.split('\r\n')[1].split(',')[8] == '', still
+
     # GeoClue's Timestamp is a (seconds, microseconds) struct, not a string.
     geoclue = ('{"Latitude": 38.8835824, "Longitude": -77.1141244, "Altitude": 91.6,'
                ' "Speed": -1, "Timestamp": [1795467900, 250000]}')
@@ -113,6 +119,10 @@ async def serves_one_client(module):
 
         async def get_speed(self):
             return 10.0
+
+        async def get_heading(self):
+            # Unknown heading is -1 in GeoClue.
+            return -1.0
 
         async def get_accuracy(self):
             return 10.0
