@@ -20,6 +20,7 @@ stdenv.mkDerivation {
   installPhase = ''
     install -Dm755 compass "$out/bin/compass"
     install -Dm644 ${./compass.desktop} "$out/share/applications/org.mobilelinux.Compass.desktop"
+    install -Dm644 ${./compass.svg} "$out/share/icons/hicolor/scalable/apps/compass.svg"
   '';
   meta = {
     description = "Compass rose for testing the OnePlus 8 host compass";

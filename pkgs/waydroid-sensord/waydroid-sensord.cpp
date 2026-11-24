@@ -141,6 +141,7 @@ struct Host {
   double heading = -1;
   double accel[3] = {NAN, NAN, NAN};
   guint subscription = 0;
+  bool claimed_ = false;
 
   bool open() {
     GError *error = nullptr;
@@ -200,6 +201,24 @@ struct Host {
     return inner;
   }
 
+  /* The proxy only computes the compass while someone holds the claim. */
+  void claim(bool enabled) {
+    if (claimed_ == enabled) return;
+    GError *error = nullptr;
+    GVariant *reply = g_dbus_connection_call_sync(
+        bus, kProxy, "/net/hadess/SensorProxy", kProxy,
+        enabled ? "ClaimAccelerometer" : "ReleaseAccelerometer", nullptr,
+        G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &error);
+    if (!reply) {
+      fprintf(stderr, "waydroid-sensord: claim %d: %s\n", int(enabled),
+              error ? error->message : "failed");
+      g_clear_error(&error);
+      return;
+    }
+    g_variant_unref(reply);
+    claimed_ = enabled;
+  }
+
   void refresh() {
     if (GVariant *v = property(bus, "/net/hadess/SensorProxy/Compass",
                                "net.hadess.SensorProxy.Compass", "CompassHeading")) {
@@ -237,8 +256,9 @@ class Service {
   }
 
   void sample() {
-    host_.refresh();
     std::lock_guard<std::mutex> lock(lock_);
+    host_.claim(mag_);
+    host_.refresh();
     if (mag_ && host_.heading >= 0) {
       sensors_event_t e = {};
       e.timestamp = boottime_ns();
