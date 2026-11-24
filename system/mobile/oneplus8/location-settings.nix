@@ -14,6 +14,7 @@
 let
   cfg = config.mobile.oneplus8.locationSettings;
   # Apply a dconf key in the live Phosh session when one is running.
+  phoshUser = config.services.xserver.desktopManager.phosh.user;
   sessionEnv = ''
     uid=$(id -u)
     if [ -S "/run/user/$uid/bus" ]; then
@@ -21,6 +22,9 @@ let
       DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
       export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
     fi
+  '';
+  submitConf = ''
+    printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' "$1"
   '';
   # The location schema ships in gsettings-desktop-schemas' gsettings-schemas
   # tree, which is not on the default data path of a non-desktop session.
@@ -52,8 +56,21 @@ in
     # Runtime state lives in this tmpfs so the configured default wins again
     # after a reboot, while the quick setting can change it immediately.
     systemd.tmpfiles.rules = [
-      "d /run/geoclue-submission 0755 root root -"
+      "d /run/geoclue-submission 0755 ${phoshUser} users -"
     ];
+    # The submission switch takes effect when GeoClue rereads conf.d. Allow
+    # only the desktop user to restart that unit, without a broad polkit grant.
+    security.polkit.extraConfig = ''
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            action.lookup("unit") == "geoclue.service" &&
+            (action.lookup("verb") == "restart" || action.lookup("verb") == "try-restart") &&
+            subject.user == "${phoshUser}" &&
+            subject.local && subject.active) {
+          return polkit.Result.YES;
+        }
+      });
+    '';
 
     systemd.services.geoclue-submission-default = {
       description = "Write the default Wi-Fi submission switch";
@@ -64,9 +81,9 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' \
-          ${if cfg.submissions.enable then "true" else "false"} \
+        ${submitConf} ${if cfg.submissions.enable then "true" else "false"} \
           > /run/geoclue-submission/90-wifi-submit.conf
+        chown ${phoshUser} /run/geoclue-submission/90-wifi-submit.conf
       '';
     };
 
@@ -93,8 +110,7 @@ in
 
           submission() {
             case "''${1:-}" in
-              on|off) printf '[wifi]\nsubmit-data=%s\nsubmission-url=${cfg.submissions.beaconDbUrl}\nsubmission-nick=geoclue\n' \
-                        "$([ "$1" = on ] && echo true || echo false)" \
+              on|off) ${submitConf} "$([ "$1" = on ] && echo true || echo false)" \
                         > /run/geoclue-submission/90-wifi-submit.conf
                       systemctl try-restart geoclue.service ;;
               *) echo "usage: $0 submission on|off" >&2; return 2 ;;
