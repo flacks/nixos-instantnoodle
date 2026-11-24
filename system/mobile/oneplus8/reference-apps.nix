@@ -19,6 +19,9 @@
     ++ lib.optionals config.mobile.oneplus8.gnss.enable [
       pkgs.gnome-maps
       pkgs.satellite
+    ]
+    ++ lib.optionals config.mobile.oneplus8.androidSensors.enable [
+      (pkgs.callPackage ../../../pkgs/compass-app { })
     ];
   };
 }

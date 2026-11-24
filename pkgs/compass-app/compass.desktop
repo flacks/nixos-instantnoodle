@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Compass
+Comment=Show the OnePlus 8 compass heading
+Exec=compass
+Icon=compass
+Terminal=false
+Categories=Utility;

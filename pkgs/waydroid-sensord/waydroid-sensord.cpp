@@ -465,8 +465,22 @@ static int self_test() {
   return 0;
 }
 
+/* Print the host values once, for checking the data source without binder. */
+static int status() {
+  Host host;
+  if (!host.open()) return 1;
+  host.refresh();
+  if (host.heading < 0) {
+    printf("compass=unavailable\n");
+    return 1;
+  }
+  printf("compass=%.1f\n", host.heading);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return self_test();
+  if (argc > 1 && strcmp(argv[1], "--status") == 0) return status();
   const char *device = argc > 1 ? argv[1] : "/dev/hwbinder";
   App app = {};
   app.ret = 1;
