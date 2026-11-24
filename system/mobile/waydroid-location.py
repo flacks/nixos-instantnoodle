@@ -159,7 +159,15 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
         loop.add_signal_handler(sig, stop.set)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-    server.bind(path)
+    # A killed predecessor may leave its socket behind; the HAL reconnects,
+    # so replacing it is safe and avoids a restart loop.
+    try:
+        server.bind(path)
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        os.unlink(path)
+        server.bind(path)
     # Android's gps HAL runs as uid/gid 1021 and must read the socket; apps
     # cannot reach it because only the containing directory is mounted.
     os.chmod(path, 0o660)
