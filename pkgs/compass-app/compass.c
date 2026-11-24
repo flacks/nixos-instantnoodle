@@ -166,10 +166,13 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   cairo_show_text(cr, text);
 }
 
+/* The compass claim lives on the Compass object, not the main one. */
 static void claim(GDBusConnection *bus, const char *method) {
   GError *error = NULL;
+  const char *path = strstr(method, "Compass") ? COMPASS_PATH : "/net/hadess/SensorProxy";
+  const char *iface = strstr(method, "Compass") ? COMPASS_IFACE : PROXY;
   GVariant *reply = g_dbus_connection_call_sync(
-      bus, PROXY, "/net/hadess/SensorProxy", "net.hadess.SensorProxy", method,
+      bus, PROXY, path, iface, method,
       NULL, G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
   if (!reply) {
     g_warning("%s: %s", method, error->message);
@@ -182,7 +185,9 @@ static void claim(GDBusConnection *bus, const char *method) {
 static void shutdown_app(GtkApplication *app, gpointer data) {
   (void)app;
   (void)data;
-  claim(g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL), "ReleaseAccelerometer");
+  GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+  claim(bus, "ReleaseCompass");
+  claim(bus, "ReleaseAccelerometer");
 }
 
 static void activate(GtkApplication *app, gpointer data) {
@@ -195,6 +200,7 @@ static void activate(GtkApplication *app, gpointer data) {
   gtk_window_set_child(GTK_WINDOW(window), area);
   GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
   /* The proxy only computes the heading while a client holds the claim. */
+  claim(bus, "ClaimCompass");
   claim(bus, "ClaimAccelerometer");
   g_dbus_connection_signal_subscribe(
       bus, PROXY, "org.freedesktop.DBus.Properties", "PropertiesChanged",
