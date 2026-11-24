@@ -86,8 +86,11 @@ in
       };
       script = ''
         ${submitConf}
-        write_submission ${if cfg.submissions.enable then "true" else "false"}
-        chown ${phoshUser} /run/geoclue-submission/90-wifi-submit.conf
+        # A restart of geoclue also restarts this unit; keep a runtime choice.
+        if [ ! -e /run/geoclue-submission/90-wifi-submit.conf ]; then
+          write_submission ${if cfg.submissions.enable then "true" else "false"}
+          chown ${phoshUser} /run/geoclue-submission/90-wifi-submit.conf
+        fi
       '';
     };
 
