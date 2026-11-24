@@ -232,8 +232,12 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
         for client_socket in clients:
             client_socket.close()
         server.close()
-        await release()
         os.unlink(path)
+        # A restarting GeoClue may never answer; shutdown must not hang.
+        try:
+            await asyncio.wait_for(release(), 5)
+        except Exception as error:
+            print(f'releasing GeoClue client: {error}', file=sys.stderr, flush=True)
         bus.disconnect()
 
 
