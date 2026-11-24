@@ -5,6 +5,7 @@
   glib,
   libgbinder,
   libglibutil,
+  libssc,
 }:
 
 stdenv.mkDerivation {
@@ -16,14 +17,17 @@ stdenv.mkDerivation {
     glib
     libgbinder
     libglibutil
+    libssc
   ];
   buildPhase = ''
     runHook preBuild
     $CXX -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
       $(pkg-config --cflags glib-2.0 gio-2.0) \
       -I${libgbinder.dev}/include/gbinder -I${libglibutil.dev}/include/gutil \
+      -I${libssc}/include/libssc \
       waydroid-sensord.cpp -o waydroid-sensord \
-      $(pkg-config --libs glib-2.0 gio-2.0) -lgbinder -lglibutil
+      -lgbinder -lglibutil $(pkg-config --libs glib-2.0 gio-2.0) \
+      -L${libssc}/lib -Wl,--no-as-needed -lssc -Wl,--as-needed
     runHook postBuild
   '';
   doCheck = true;
@@ -34,7 +38,7 @@ stdenv.mkDerivation {
     install -Dm755 waydroid-sensord "$out/bin/waydroid-sensord"
   '';
   meta = {
-    description = "Waydroid sensor HAL served over hwbinder from iio-sensor-proxy";
-    license = with lib.licenses; [ asl20 bsd3 ];
+    description = "Waydroid sensor HAL served over hwbinder from the stock sensor hub";
+    license = with lib.licenses; [ asl20 bsd3 gpl3Only ];
   };
 }
