@@ -171,5 +171,20 @@ in
     # PartOf propagates stop/restart without starting Waydroid at login.
     systemd.services.waydroid-container.after = lib.optional config.services.xserver.desktopManager.phosh.enable "phosh.service";
     systemd.services.waydroid-container.partOf = lib.optional config.services.xserver.desktopManager.phosh.enable "phosh.service";
+
+    # Start the Android session with the desktop session so services can
+    # depend on it. The session needs Phosh's Wayland socket and session bus,
+    # so it belongs to the user manager, not the system boot.
+    systemd.user.services.waydroid-session = {
+      description = "Waydroid Android session";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      serviceConfig = {
+        ExecStart = "${config.virtualisation.waydroid.package}/bin/waydroid session start";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
   };
 }
