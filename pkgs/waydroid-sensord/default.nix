@@ -1,29 +1,40 @@
 {
   lib,
   stdenv,
-  python3,
+  pkg-config,
+  glib,
+  libgbinder,
+  libglibutil,
 }:
 
-let
-  python = python3.withPackages (p: [ p.dbus-next ]);
-in
 stdenv.mkDerivation {
   pname = "waydroid-sensord";
   version = "0.1.0";
-  src = lib.cleanSource ../../system/mobile;
-  dontConfigure = true;
-  dontBuild = true;
-  nativeBuildInputs = [ python ];
+  src = lib.cleanSource ./.;
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [
+    glib
+    libgbinder
+    libglibutil
+  ];
+  buildPhase = ''
+    runHook preBuild
+    $CXX -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+      $(pkg-config --cflags glib-2.0 gio-2.0) \
+      -I${libgbinder.dev}/include/gbinder -I${libglibutil.dev}/include/gutil \
+      waydroid-sensord.cpp -o waydroid-sensord \
+      $(pkg-config --libs glib-2.0 gio-2.0) -lgbinder -lglibutil
+    runHook postBuild
+  '';
   doCheck = true;
   checkPhase = ''
-    python3 -B $src/tests/waydroid-sensord.py
+    ./waydroid-sensord --self-test
   '';
   installPhase = ''
-    install -Dm755 sensors/waydroid-sensord "$out/bin/waydroid-sensord"
-    patchShebangs "$out/bin"
+    install -Dm755 waydroid-sensord "$out/bin/waydroid-sensord"
   '';
   meta = {
-    description = "Host compass for the Waydroid sensor HAL";
-    license = lib.licenses.mit;
+    description = "Waydroid sensor HAL served over hwbinder from iio-sensor-proxy";
+    license = with lib.licenses; [ asl20 bsd3 ];
   };
 }
