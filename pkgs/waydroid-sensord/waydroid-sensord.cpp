@@ -140,6 +140,7 @@ struct Host {
   /* Latest iio-sensor-proxy values; -1 or NaN means unavailable. */
   double heading = -1;
   double accel[3] = {NAN, NAN, NAN};
+  guint subscription = 0;
 
   bool open() {
     GError *error = nullptr;
@@ -150,7 +151,36 @@ struct Host {
       g_clear_error(&error);
       return false;
     }
+    /* The proxy only keeps the heading current while someone watches for
+     * changes; a plain property read returns its last cached value. */
+    subscription = g_dbus_connection_signal_subscribe(
+        bus, kProxy, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        "/net/hadess/SensorProxy/Compass", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_changed, this, nullptr);
     return true;
+  }
+
+  ~Host() {
+    if (subscription) g_dbus_connection_signal_unsubscribe(bus, subscription);
+    if (bus) g_object_unref(bus);
+  }
+
+  static void on_changed(GDBusConnection *, const char *, const char *,
+                         const char *, const char *, GVariant *parameters,
+                         gpointer data) {
+    Host *host = static_cast<Host *>(data);
+    const char *changed = nullptr;
+    GVariant *values = nullptr;
+    g_variant_get(parameters, "(&sa{sv}as)", &changed, &values, nullptr);
+    if (g_strcmp0(changed, "net.hadess.SensorProxy.Compass") == 0) {
+      GVariant *v = g_variant_lookup_value(values, "CompassHeading",
+                                           G_VARIANT_TYPE_DOUBLE);
+      if (v) {
+        host->heading = g_variant_get_double(v);
+        g_variant_unref(v);
+      }
+    }
+    g_variant_unref(values);
   }
 
   static GVariant *property(GDBusConnection *bus, const char *path,

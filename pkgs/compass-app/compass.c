@@ -12,8 +12,33 @@
 #define COMPASS_IFACE "net.hadess.SensorProxy.Compass"
 
 static double heading = -1;
+static GtkWidget *area;
 
-static gboolean read_heading(gpointer area) {
+/* iio-sensor-proxy only keeps the heading current while a client watches for
+ * changes; reading the cached property alone returns a frozen value. */
+static void on_properties_changed(GDBusConnection *connection, const char *sender,
+                                  const char *path, const char *interface,
+                                  const char *signal, GVariant *parameters,
+                                  gpointer data) {
+  (void)connection; (void)sender; (void)path; (void)interface; (void)signal;
+  (void)data;
+  const char *changed = NULL;
+  GVariant *values = NULL;
+  g_variant_get(parameters, "(&sa{sv}as)", &changed, &values, NULL);
+  if (strcmp(changed, COMPASS_IFACE) != 0) {
+    g_variant_unref(values);
+    return;
+  }
+  GVariant *value = g_variant_lookup_value(values, "CompassHeading", G_VARIANT_TYPE_DOUBLE);
+  g_variant_unref(values);
+  if (!value) return;
+  heading = g_variant_get_double(value);
+  g_variant_unref(value);
+  gtk_widget_queue_draw(area);
+}
+
+static gboolean read_heading(gpointer data) {
+  (void)data;
   GError *error = NULL;
   GVariant *reply = g_dbus_connection_call_sync(
       g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL), PROXY, COMPASS_PATH,
@@ -22,18 +47,15 @@ static gboolean read_heading(gpointer area) {
       G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
   if (!reply) {
     g_clear_error(&error);
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
   }
   GVariant *inner = NULL;
   g_variant_get(reply, "(v)", &inner);
-  double value = g_variant_get_double(inner);
+  heading = g_variant_get_double(inner);
   g_variant_unref(inner);
   g_variant_unref(reply);
-  if (value != heading) {
-    heading = value;
-    gtk_widget_queue_draw(GTK_WIDGET(area));
-  }
-  return G_SOURCE_CONTINUE;
+  gtk_widget_queue_draw(area);
+  return G_SOURCE_REMOVE;
 }
 
 static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
@@ -98,10 +120,14 @@ static void activate(GtkApplication *app, gpointer data) {
   GtkWidget *window = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window), "Compass");
   gtk_window_set_default_size(GTK_WINDOW(window), 360, 420);
-  GtkWidget *area = gtk_drawing_area_new();
+  area = gtk_drawing_area_new();
   gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw, NULL, NULL);
   gtk_window_set_child(GTK_WINDOW(window), area);
-  g_timeout_add(200, read_heading, area);
+  g_dbus_connection_signal_subscribe(
+      g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL), PROXY,
+      "org.freedesktop.DBus.Properties", "PropertiesChanged", COMPASS_PATH, NULL,
+      G_DBUS_SIGNAL_FLAGS_NONE, on_properties_changed, NULL, NULL);
+  read_heading(NULL);
   gtk_window_present(GTK_WINDOW(window));
 }
 
