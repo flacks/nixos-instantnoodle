@@ -37,12 +37,14 @@ static void read_location_heading(const char *path) {
       g_variant_new("(ss)", "org.freedesktop.GeoClue2.Location", "Heading"),
       G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
   if (!reply) {
+    g_message("heading of %s: %s", path, error->message);
     g_clear_error(&error);
     return;
   }
   GVariant *inner = NULL;
   g_variant_get(reply, "(v)", &inner);
   heading = g_variant_get_double(inner);
+  g_message("heading of %s: %.1f", path, heading);
   g_variant_unref(inner);
   g_variant_unref(reply);
   gtk_widget_queue_draw(area);
@@ -57,6 +59,7 @@ static void read_current_location(void) {
       G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
   if (!reply) {
     /* No fix yet; LocationUpdated follows when there is one. */
+    g_message("client location: %s", error->message);
     g_clear_error(&error);
     return;
   }
@@ -212,12 +215,12 @@ static void on_client_ready(GObject *source, GAsyncResult *result, gpointer data
       g_variant_new("(ssv)", "org.freedesktop.GeoClue2.Client", "DesktopId",
                     g_variant_new_string("org.mobilelinux.Compass")),
       NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-  /* CITY only needs the network source; EXACT would demand a satellite fix
-   * that indoors never comes, and the compass rides on any location. */
+  /* EXACT: GeoClue only starts its compass source for high-accuracy
+   * clients, so a lower level reports an unknown heading. */
   g_dbus_connection_call_sync(
       connection, GEOCLUE, client_path, "org.freedesktop.DBus.Properties", "Set",
       g_variant_new("(ssv)", "org.freedesktop.GeoClue2.Client", "RequestedAccuracyLevel",
-                    g_variant_new_uint32(4)),
+                    g_variant_new_uint32(8)),
       NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
   g_dbus_connection_signal_subscribe(
       connection, GEOCLUE, "org.freedesktop.GeoClue2.Client", "LocationUpdated",

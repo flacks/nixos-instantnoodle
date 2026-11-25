@@ -237,15 +237,19 @@ class Service {
   }
 
   std::vector<sensor_t> sensors() {
-    std::vector<sensor_t> list(2);
+    std::vector<sensor_t> list(3);
     list[0] = info(kAccel, SENSOR_TYPE_ACCELEROMETER, "OnePlus 8 Accelerometer");
     list[1] = info(kMag, SENSOR_TYPE_MAGNETIC_FIELD, "OnePlus 8 Magnetometer");
+    /* GeoClue's compass reads Android's fused rotation vector, which the
+     * hub's own azimuth feeds directly. */
+    list[2] = info(kRotation, SENSOR_TYPE_ROTATION_VECTOR, "OnePlus 8 Rotation Vector");
     return list;
   }
 
   int activate(int32_t handle, bool enabled) {
     std::lock_guard<std::mutex> lock(lock_);
-    if (handle != kAccel && handle != kMag) return RESULT_BAD_VALUE;
+    if (handle != kAccel && handle != kMag && handle != kRotation)
+      return RESULT_BAD_VALUE;
     active_[handle] = enabled;
     wake_.notify_all();
     return RESULT_OK;
@@ -298,12 +302,28 @@ class Service {
       e.u.vec3 = {m[0], m[1], m[2], 3};
       push_locked(e);
     }
-    (void) heading;
+    /* Android's GeoMag rotation vector is what GeoClue's compass reads, so
+     * publish the hub's fused azimuth through it as well. The payload is
+     * [x, y, z, w, accuracy]; the azimuth is a rotation about Z. */
+    if (active_[kRotation] && heading >= 0) {
+      sensors_event_t e = {};
+      e.timestamp = now;
+      e.sensorHandle = kRotation;
+      e.sensorType = SENSOR_TYPE_ROTATION_VECTOR;
+      const double half = heading * M_PI / 180.0 / 2.0;
+      e.u.data[0] = 0;
+      e.u.data[1] = 0;
+      e.u.data[2] = float(sin(half));
+      e.u.data[3] = float(cos(half));
+      e.u.data[4] = 0.2f;  /* estimated accuracy in radians */
+      push_locked(e);
+    }
   }
 
   int batch(int32_t handle, int64_t period) {
     std::lock_guard<std::mutex> lock(lock_);
-    if (handle != kAccel && handle != kMag) return RESULT_BAD_VALUE;
+    if (handle != kAccel && handle != kMag && handle != kRotation)
+      return RESULT_BAD_VALUE;
     period_[handle] = period > 0 ? period : kDefaultPeriod;
     return RESULT_OK;
   }
@@ -324,6 +344,7 @@ class Service {
  private:
   static constexpr int32_t kAccel = 1;
   static constexpr int32_t kMag = 2;
+  static constexpr int32_t kRotation = 3;
   static constexpr int64_t kDefaultPeriod = 200000000;
   static constexpr size_t kMaxQueued = 256;
 
@@ -531,9 +552,10 @@ static int self_test() {
   /* No hardware: the build sandbox has no sensor hub. */
   Service service(false);
   std::vector<sensor_t> list = service.sensors();
-  if (list.size() != 2) return 1;
+  if (list.size() != 3) return 1;
   if (list[0].type != SENSOR_TYPE_ACCELEROMETER ||
-      list[1].type != SENSOR_TYPE_MAGNETIC_FIELD)
+      list[1].type != SENSOR_TYPE_MAGNETIC_FIELD ||
+      list[2].type != SENSOR_TYPE_ROTATION_VECTOR)
     return 1;
   if (list[0].name.len != strlen("OnePlus 8 Accelerometer")) return 1;
   if (service.activate(99, true) != RESULT_BAD_VALUE) return 1;
