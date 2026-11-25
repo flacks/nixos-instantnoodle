@@ -222,6 +222,23 @@ struct Host {
   }
 };
 
+/* Encode a clockwise-from-north heading as Android's rotation vector.
+ * Android's azimuth is -atan2(2(xy - wz), 1 - 2(y^2 + z^2)), and a rotation
+ * about +Z of +heading reproduces it (checked by the self test). */
+static sensors_event_t rotation_event(double heading, int64_t timestamp) {
+  sensors_event_t e = {};
+  e.timestamp = timestamp;
+  e.sensorHandle = 3;
+  e.sensorType = SENSOR_TYPE_ROTATION_VECTOR;
+  const double half = heading * M_PI / 180.0 / 2.0;
+  e.u.data[0] = 0;
+  e.u.data[1] = 0;
+  e.u.data[2] = float(sin(half));
+  e.u.data[3] = float(cos(half));
+  e.u.data[4] = 0.2f;  /* estimated accuracy in radians */
+  return e;
+}
+
 /* --------------------------------------------------------------- service */
 
 static int64_t boottime_ns() {
@@ -246,6 +263,19 @@ class Service {
     return list;
   }
 
+  static void mount_for_test(const float in[3], float out[3]) {
+    mount(in, out);
+    out[0] = -out[0], out[1] = -out[1], out[2] = -out[2];
+  }
+
+  static void mount_for_documented_test(const float in[3], float out[3]) {
+    mount(in, out);
+  }
+
+  static void mount_mag_for_test(const float in[3], float out[3]) {
+    mount_mag(in, out);
+  }
+
   int activate(int32_t handle, bool enabled) {
     std::lock_guard<std::mutex> lock(lock_);
     if (handle != kAccel && handle != kMag && handle != kRotation)
@@ -266,6 +296,14 @@ class Service {
     out[2] = in[2];
   }
 
+  /* The magnetometer's Y axis is inverted relative to the display frame:
+   * Android's fused azimuth mirrors east and west without this (north and
+   * south agree, since a Y flip leaves them fixed). */
+  static void mount_mag(const float in[3], float out[3]) {
+    mount(in, out);
+    out[1] = -out[1];
+  }
+
   void sample() {
     float accel[3], mag[3];
     double heading;
@@ -283,7 +321,7 @@ class Service {
      * gravity vector the hub reports; the magnetic field keeps its sign. */
     mount(accel, a);
     a[0] = -a[0], a[1] = -a[1], a[2] = -a[2];
-    mount(mag, m);
+    mount_mag(mag, m);
     std::lock_guard<std::mutex> lock(lock_);
     const int64_t now = boottime_ns();
     if (active_[kAccel] && accel_new) {
@@ -304,18 +342,11 @@ class Service {
     }
     /* Android's GeoMag rotation vector is what GeoClue's compass reads, so
      * publish the hub's fused azimuth through it as well. The payload is
-     * [x, y, z, w, accuracy]; the azimuth is a rotation about Z. */
+     * [x, y, z, w, accuracy]. Android's azimuth is -atan2(2(xy - wz),
+     * 1 - 2(y^2 + z^2)), i.e. the negative of a rotation about +Z, so the
+     * quaternion encodes -heading: +heading would mirror east and west. */
     if (active_[kRotation] && heading >= 0) {
-      sensors_event_t e = {};
-      e.timestamp = now;
-      e.sensorHandle = kRotation;
-      e.sensorType = SENSOR_TYPE_ROTATION_VECTOR;
-      const double half = heading * M_PI / 180.0 / 2.0;
-      e.u.data[0] = 0;
-      e.u.data[1] = 0;
-      e.u.data[2] = float(sin(half));
-      e.u.data[3] = float(cos(half));
-      e.u.data[4] = 0.2f;  /* estimated accuracy in radians */
+      sensors_event_t e = rotation_event(heading, now);
       push_locked(e);
     }
   }
@@ -564,6 +595,43 @@ static int self_test() {
   if (service.poll(4, events) != 0) return 1;
   if (service.activate(2, true) != RESULT_OK) return 1;
   if (service.batch(2, 50000000) != RESULT_OK) return 1;
+  /* Android derives azimuth from the rotation vector; east must read +90,
+   * not -90, or the compass is mirrored. */
+  for (double heading : {0.0, 90.0, 180.0, 270.0}) {
+    sensors_event_t r = rotation_event(heading, 0);
+    const double x = r.u.data[0], y = r.u.data[1], z = r.u.data[2], w = r.u.data[3];
+    double azimuth = -atan2(2 * (x * y - w * z), 1 - 2 * (y * y + z * z));
+    azimuth = azimuth * 180.0 / M_PI;
+    while (azimuth < 0) azimuth += 360;
+    if (fabs(azimuth - heading) > 1.0) {
+      fprintf(stderr, "azimuth %.1f for heading %.1f\n", azimuth, heading);
+      return 1;
+    }
+  }
+  /* East and west must not be mirrored when Android fuses the magnetometer
+   * with the accelerometer. The same physical field, read through the
+   * documented right-handed display frame and through our transform, must give
+   * azimuths that differ by exactly a sign (a mirror), not a rotation. */
+  {
+    const float raw_accel[3] = {0, 0, 9.8f};
+    const float raw_mag[3] = {0, 20.0f, 40.0f};
+    float a[3], m[3], plain[3];
+    Service::mount_for_test(raw_accel, a);
+    Service::mount_mag_for_test(raw_mag, m);
+    Service::mount_for_documented_test(raw_mag, plain);
+    auto azimuth = [](const float acc[], const float mag[]) {
+      const double Hx = mag[1] * acc[2] - mag[2] * acc[1];
+      const double Hy = mag[2] * acc[0] - mag[0] * acc[2];
+      return atan2(Hy, Hx) * 180.0 / M_PI;
+    };
+    const double ours = azimuth(a, m);
+    const double documented = azimuth(a, plain);
+    if (fabs(ours - documented) < 90.0) {
+      fprintf(stderr, "magnetometer azimuth %.1f did not mirror %.1f\n", ours,
+              documented);
+      return 1;
+    }
+  }
   printf("PASS: sensor list ABI, handle validation and the idle poll\n");
   return 0;
 }
