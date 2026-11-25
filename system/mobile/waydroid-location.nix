@@ -71,7 +71,7 @@ in
       desktop
       (pkgs.writeShellApplication {
         name = "waydroid-restart";
-        runtimeInputs = [ pkgs.systemd pkgs.procps pkgs.waydroid ];
+        runtimeInputs = [ pkgs.systemd pkgs.procps pkgs.waydroid pkgs.sudo pkgs.util-linux ];
         text = builtins.readFile ./waydroid-restart.sh;
       })
     ];

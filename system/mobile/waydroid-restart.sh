@@ -7,17 +7,25 @@
 # terminating what is left, is what makes a relaunch reliable.
 
 set -eu
-user=${WAYDROID_USER:-$(id -un)}
-runtime=/run/user/$(id -u)
+# The session belongs to the desktop user, even when this runs as root.
+user=${WAYDROID_USER:-${SUDO_USER:-$(id -un)}}
+uid=$(id -u "$user")
+gid=$(id -g "$user")
+runtime=/run/user/$uid
 as_user() {
-  setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+  setpriv --reuid="$uid" --regid="$gid" --clear-groups \
     env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" "$@"
 }
 waydroid=$(command -v waydroid)
 
+# The container is a system unit, so stopping and starting it needs root.
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo -n env WAYDROID_USER="$user" "$0" "$@"
+fi
+
 echo "Stopping the Waydroid session and container"
 as_user systemctl --user stop waydroid-session >/dev/null 2>&1 || true
-systemctl stop waydroid-container >/dev/null 2>&1 || true
+systemctl stop waydroid-container
 
 # Leftover session, camera, media and sensor processes keep the session
 # tracked and the container's binder devices busy.
@@ -35,7 +43,11 @@ if [ -n "$pids" ]; then
 fi
 
 echo "Starting the container and session"
-systemctl start waydroid-container
+systemctl start waydroid-container || {
+  echo "Could not start the container; see systemctl status waydroid-container" >&2
+  systemctl status waydroid-container --no-pager -n 10 >&2 || true
+  exit 1
+}
 as_user systemctl --user start waydroid-session
 
 for _ in $(seq 1 60); do
