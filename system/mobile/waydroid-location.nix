@@ -66,7 +66,15 @@ in
     systemd.tmpfiles.rules = [
       "d /run/waydroid-gnss 0755 ${phosh.user} waydroid-gps -"
     ];
-    environment.systemPackages = [ desktop ];
+    # waydroid-restart clears a tracked session that blocks a relaunch.
+    environment.systemPackages = [
+      desktop
+      (pkgs.writeShellApplication {
+        name = "waydroid-restart";
+        runtimeInputs = [ pkgs.systemd pkgs.procps pkgs.waydroid ];
+        text = builtins.readFile ./waydroid-restart.sh;
+      })
+    ];
     systemd.services.waydroid-gnss-prepare = {
       description = "Stage the Waydroid GNSS HAL";
       before = [ "waydroid-container.service" ];
@@ -108,5 +116,6 @@ in
       after = [ "waydroid-gnss-prepare.service" ];
     };
     system.build.oneplus8WaydroidGnssHal = hal;
+
   };
 }

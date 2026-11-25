@@ -296,12 +296,8 @@ class Service {
     out[2] = in[2];
   }
 
-  /* The magnetometer's Y axis is inverted relative to the display frame:
-   * Android's fused azimuth mirrors east and west without this (north and
-   * south agree, since a Y flip leaves them fixed). */
   static void mount_mag(const float in[3], float out[3]) {
     mount(in, out);
-    out[1] = -out[1];
   }
 
   void sample() {
@@ -605,30 +601,6 @@ static int self_test() {
     while (azimuth < 0) azimuth += 360;
     if (fabs(azimuth - heading) > 1.0) {
       fprintf(stderr, "azimuth %.1f for heading %.1f\n", azimuth, heading);
-      return 1;
-    }
-  }
-  /* East and west must not be mirrored when Android fuses the magnetometer
-   * with the accelerometer. The same physical field, read through the
-   * documented right-handed display frame and through our transform, must give
-   * azimuths that differ by exactly a sign (a mirror), not a rotation. */
-  {
-    const float raw_accel[3] = {0, 0, 9.8f};
-    const float raw_mag[3] = {0, 20.0f, 40.0f};
-    float a[3], m[3], plain[3];
-    Service::mount_for_test(raw_accel, a);
-    Service::mount_mag_for_test(raw_mag, m);
-    Service::mount_for_documented_test(raw_mag, plain);
-    auto azimuth = [](const float acc[], const float mag[]) {
-      const double Hx = mag[1] * acc[2] - mag[2] * acc[1];
-      const double Hy = mag[2] * acc[0] - mag[0] * acc[2];
-      return atan2(Hy, Hx) * 180.0 / M_PI;
-    };
-    const double ours = azimuth(a, m);
-    const double documented = azimuth(a, plain);
-    if (fabs(ours - documented) < 90.0) {
-      fprintf(stderr, "magnetometer azimuth %.1f did not mirror %.1f\n", ours,
-              documented);
       return 1;
     }
   }
