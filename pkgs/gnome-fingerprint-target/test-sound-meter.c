@@ -92,7 +92,7 @@ static void visibility_lifecycle (void)
   g_object_ref_sink (meter);
   GvcMixerStream *first = stream (7), *replacement = stream (9);
 
-  cc_level_bar_set_stream (meter, first);
+  cc_level_bar_set_stream (meter, first, CC_STREAM_TYPE_OUTPUT);
   g_assert_cmpuint (captures, ==, 0); /* The original bug: unshown meter captures. */
   gtk_window_set_child (window, GTK_WIDGET (meter));
   gtk_window_present (window); drain ();
@@ -108,7 +108,7 @@ static void visibility_lifecycle (void)
   focus (NULL);
   g_assert_cmpuint (captures, ==, 0);
   g_assert_cmpfloat (gtk_level_bar_get_value (meter->level_bar), ==, 0);
-  cc_level_bar_set_stream (meter, replacement);
+  cc_level_bar_set_stream (meter, replacement, CC_STREAM_TYPE_OUTPUT);
   g_object_unref (first);
   g_assert_cmpuint (captures, ==, 0);
   focus (window);
@@ -127,11 +127,11 @@ static void visibility_lifecycle (void)
   g_object_notify (G_OBJECT (window), "is-active");
   g_assert_cmpuint (captures, ==, 1); /* Old root no longer owns the meter. */
 
-  cc_level_bar_set_stream (meter, NULL);
+  cc_level_bar_set_stream (meter, NULL, CC_STREAM_TYPE_OUTPUT);
   g_assert_cmpuint (captures, ==, 0);
   focus (NULL); focus (other);
   g_assert_cmpuint (captures, ==, 0);
-  cc_level_bar_set_stream (meter, replacement);
+  cc_level_bar_set_stream (meter, replacement, CC_STREAM_TYPE_OUTPUT);
   g_assert_cmpuint (captures, ==, 1);
   focus (NULL);
   gtk_window_destroy (window); gtk_window_destroy (other);
@@ -150,7 +150,7 @@ static void server_and_cleanup (void)
   g_object_weak_ref (G_OBJECT (fresh), finalized, &fresh_freed);
   gtk_window_set_child (window, GTK_WIDGET (meter));
   gtk_window_present (window); drain (); focus (window);
-  cc_level_bar_set_stream (meter, old);
+  cc_level_bar_set_stream (meter, old, CC_STREAM_TYPE_OUTPUT);
   g_assert_cmpuint (captures, ==, 1);
   focus (NULL);
   g_object_set_data (old, "failed", GUINT_TO_POINTER (1));
@@ -158,7 +158,7 @@ static void server_and_cleanup (void)
   g_assert_false (old_freed);
   focus (window);
   g_assert_cmpuint (captures, ==, 0); /* No reconnect to a failed context. */
-  cc_level_bar_set_stream (meter, fresh);
+  cc_level_bar_set_stream (meter, fresh, CC_STREAM_TYPE_OUTPUT);
   g_assert_true (old_freed);
   g_assert_cmpuint (captures, ==, 1);
   g_assert_cmpuint (device_index, ==, 14);

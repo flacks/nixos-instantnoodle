@@ -44,6 +44,9 @@ typedef struct {
   double enroll_progress;
   gpointer cancel_button, done_button;
   gpointer device, manager, stack, prints_manager, enrollment_view, target;
+  gpointer progress_bar, enroll_result_image, enroll_message, enroll_result_message;
+  gpointer enroll_result_icon, add_finger_button, verify_state_menu_button, verify_state_image;
+  gboolean finger_on_reader;
   GCancellable *cancellable;
 } CcFingerprintDialog;
 /* The production async call owns a reference; this stack fixture stays alive
@@ -83,6 +86,10 @@ static const char *cc_fprintd_device_get_name (gpointer device) { return "Test r
 static const char *dbus_error_to_human (gpointer self, GError *error) { return error->message; }
 static void notify_error (gpointer self, const char *message) { notifications++; }
 static void gtk_widget_set_sensitive (gpointer widget, gboolean sensitive) {}
+static void update_prints_store (CcFingerprintDialog *self) {}
+static void gtk_widget_set_visible (gpointer widget, gboolean visible) {}
+static void gtk_progress_bar_set_fraction (gpointer bar, gdouble fraction) {}
+static void adw_status_page_set_title (gpointer page, const char *title) {}
 static void gtk_stack_set_visible_child (gpointer stack, gpointer child) { visible = child; }
 static void cc_fingerprint_manager_update_state (gpointer manager, gpointer a, gpointer b) { updates++; }
 static void clear_target (gpointer self) { target_closes++; }
@@ -95,7 +102,8 @@ static gboolean add_dialog_state (CcFingerprintDialog *self, guint flags)
   self->dialog_state |= flags;
   return TRUE;
 }
-static void cc_fprintd_device_call_enroll_stop (gpointer device, GCancellable *cancellable,
+static void cc_fprintd_device_call_enroll_stop (gpointer device, GDBusCallFlags flags, gint timeout,
+                                              GCancellable *cancellable,
                                               GAsyncReadyCallback callback, gpointer data)
 {
   g_assert_null (cancellable); /* The mask waits for the real reply, even if the UI closes. */
@@ -243,7 +251,9 @@ int main (int argc, char **argv)
 '''
 
 Path("dialog-test.c").write_text(
-    support + function("handle_enroll_signal") + function("enroll_stop_cb")
+    support + function("update_enroll_progress") + function("handle_enroll_stage_passed") + function("handle_enroll_completed")
+    + function("handle_enroll_failed") + function("handle_enroll_retry")
+    + function("handle_enroll_signal") + function("enroll_stop_cb")
     # Only the stack fixture's reference ownership differs from the real callback.
     + function("enroll_stop").replace("g_object_ref (self)", "self")
     + function("cancel_button_clicked_cb")

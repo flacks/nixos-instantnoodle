@@ -1,25 +1,573 @@
-From: Jean Lucas <jean@4ray.co>
-Subject: [PATCH] sound: keep device removal from changing the preferred route
-
-AdwComboRow chooses another item when the selected device disappears. Do not
-send that model-driven selection back to GVC as an explicit default change.
-Match the existing guards for device insertion and server selection updates,
-so reconnecting a headset can restore the user's prior route. User selection
-continues to change the default normally. This applies to input and output.
-
+--- a/panels/system/users/cc-fingerprint-dialog.c
++++ b/panels/system/users/cc-fingerprint-dialog.c
+@@ -27,6 +27,7 @@
+ #include "cc-fingerprint-dialog.h"
+ 
+ #include "cc-fingerprint-manager.h"
++#include "cc-fingerprint-target.h"
+ #include "cc-fprintd-generated.h"
+ #include "cc-list-row.h"
+ 
+@@ -109,6 +110,20 @@
+ 
+     GDBusProxy *screensaver_proxy;
+     gulong screensaver_lock_signal_id;
++    /* Optical enrollment target and session tracking. */
++    CcFingerprintTarget *target;
++    char *pending_finger;
++    guint claim_retry_id;
++    guint claim_retries;
++    guint enroll_stage_passed_id;
++    gboolean enroll_submitted;
++    gboolean session_locked;
++    gboolean session_state_known;
++    gboolean release_on_lock;
++    gboolean login_ready;
++    gboolean login_locked;
++    gboolean screen_blank;
++    gboolean screen_state_known;
+ };
+ 
+ /* TODO - fprintd and API changes required:
+@@ -163,6 +178,19 @@
+ 
+ static GParamSpec *properties[N_PROPS];
+ 
++static void cancel_button_clicked_cb (CcFingerprintDialog *self);
++static void claim_device (CcFingerprintDialog *self);
++static void release_device (CcFingerprintDialog *self);
++
++static void
++clear_target (CcFingerprintDialog *self)
++{
++  if (self->target)
++    cc_fingerprint_target_close (self->target);
++  g_clear_object (&self->target);
++  g_clear_pointer (&self->pending_finger, g_free);
++}
++
+ static void enroll_finger (CcFingerprintDialog *self, const char *finger_id);
+ static void update_prints_store (CcFingerprintDialog *self);
+ static void maybe_start_identification (CcFingerprintDialog *self);
+@@ -744,6 +772,8 @@
+     adw_status_page_set_icon_name (ADW_STATUS_PAGE (self->enrollment_view), icon_name);
+     adw_status_page_set_title (ADW_STATUS_PAGE (self->enrollment_view),
+                                message ? message : _("Touch finger on reader"));
++    if (self->target)
++        cc_fingerprint_target_set_feedback (self->target, message, enroll_state == ENROLL_STATE_SUCCESS);
+ }
+ 
+ static void
+@@ -779,11 +809,33 @@
+     g_debug ("Enroll state passed, %u/%u (%.2f%%)", self->enroll_stages_passed, enroll_stages, self->enroll_progress);
+ }
+ 
++static gboolean
++stage_passed_timeout_cb (gpointer user_data)
++{
++    CcFingerprintDialog *self = user_data;
++
++    self->enroll_stage_passed_id = 0;
++    set_enroll_result_message (self, ENROLL_STATE_SUCCESS, NULL);
++    return G_SOURCE_REMOVE;
++}
++
+ static void
+ handle_enroll_stage_passed (CcFingerprintDialog *self)
+ {
++    guint enroll_stages = cc_fprintd_device_get_num_enroll_stages (self->device);
++    const char *message = NULL;
++
+     update_enroll_progress (self);
+-    set_enroll_result_message (self, ENROLL_STATE_SUCCESS, NULL);
++
++    if (self->target) {
++        if (enroll_stages >= 34 && self->enroll_stages_passed >= enroll_stages - 2)
++            message = _("Lift and place the same finger again to confirm");
++        else
++            message = _("Scan accepted — lift and reposition your finger");
++    }
++    set_enroll_result_message (self, ENROLL_STATE_SUCCESS, message);
++
++    self->enroll_stage_passed_id = g_timeout_add (750, stage_passed_timeout_cb, self);
+ }
+ 
+ static void
+@@ -900,11 +952,25 @@
+     CcFingerprintDialog *self = user_data;
+ 
+     cc_fprintd_device_call_enroll_stop_finish (fprintd_device, res, &error);
++    /* The uncancelled reply arrives after fprintd has drained the hardware helper. */
++    clear_target (self);
+ 
+-    if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    /* Closing the dialog must make a late reply inert. */
++    if (self->device != fprintd_device || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+         return;
+ 
+-    state_remover = auto_state_remover (self, DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STOPPING);
++    /* Cancellation may race with the device finishing the operation. */
++    if (error) {
++        g_autofree char *remote_error = g_dbus_error_get_remote_error (error);
++
++        if (g_strcmp0 (remote_error, CC_FPRINTD_NAME ".Error.NoActionInProgress") == 0)
++            g_clear_error (&error);
++    }
++
++    state_remover = auto_state_remover (self, DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STARTING
++                                              | DIALOG_STATE_DEVICE_ENROLL_STOPPING
++                                              | DIALOG_STATE_DEVICE_RELEASING);
++    self->enroll_submitted = FALSE;
+     gtk_widget_set_sensitive (self->enrollment_view, TRUE);
+     gtk_stack_set_visible_child (self->stack, self->prints_manager);
+ 
+@@ -920,6 +986,14 @@
+     }
+ 
+     cc_fingerprint_manager_update_state (self->manager, NULL, NULL);
++
++    /* A Release deferred while enrolling must run once the stop reply lands. */
++    if (self->release_on_lock) {
++        self->release_on_lock = FALSE;
++        remove_dialog_state (self, DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STARTING
++                                   | DIALOG_STATE_DEVICE_ENROLL_STOPPING | DIALOG_STATE_DEVICE_RELEASING);
++        release_device (self);
++    }
+ }
+ 
+ static void
+@@ -930,9 +1004,13 @@
+     if (!add_dialog_state (self, DIALOG_STATE_DEVICE_ENROLL_STOPPING))
+         return;
+ 
++    if (self->target)
++        cc_fingerprint_target_begin_cleanup (self->target);
++
+     gtk_widget_set_sensitive (self->enrollment_view, FALSE);
+-    cc_fprintd_device_call_enroll_stop (self->device, G_DBUS_CALL_FLAGS_NONE, -1, self->cancellable, enroll_stop_cb,
+-                                        self);
++    /* The mask waits for the real reply, even if the UI closes. */
++    cc_fprintd_device_call_enroll_stop (self->device, G_DBUS_CALL_FLAGS_NONE, -1, NULL, enroll_stop_cb,
++                                        g_object_ref (self));
+ }
+ 
+ static char *
+@@ -1017,18 +1095,26 @@
+     }
+ 
+     remove_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMED);
++    remove_dialog_state (self, DIALOG_STATE_DEVICE_RELEASING);
++    self->release_on_lock = FALSE;
++    if (!self->session_locked && gtk_stack_get_visible_child (self->stack) == self->prints_manager)
++        claim_device (self);
+ }
+ 
+ static void
+ release_device (CcFingerprintDialog *self)
+ {
+-    if (!self->device || !(self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED))
++    if (!self->device || !(self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED)
++        || (self->dialog_state & (DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STOPPING))
++        || !add_dialog_state (self, DIALOG_STATE_DEVICE_RELEASING))
+         return;
+ 
+     disconnect_device_signals (self);
++    gtk_widget_set_sensitive (self->prints_manager, FALSE);
+ 
+-    cc_fprintd_device_call_release (self->device, G_DBUS_CALL_FLAGS_NONE, -1, self->cancellable, release_device_cb,
+-                                    self);
++    /* Release must complete even if the modal closes while it is in flight. */
++    cc_fprintd_device_call_release (self->device, G_DBUS_CALL_FLAGS_NONE, -1, NULL, release_device_cb,
++                                    g_object_ref (self));
+ }
+ 
+ static void
+@@ -1092,8 +1178,6 @@
+     }
+ }
+ 
+-static void claim_device (CcFingerprintDialog *self);
+-
+ static void
+ abort_operations_and_close (CcFingerprintDialog *self)
+ {
+@@ -1174,19 +1258,85 @@
+ }
+ 
+ static void
++session_active_changed (CcFingerprintDialog *self,
++                        gboolean             active)
++{
++  self->session_state_known = TRUE;
++  self->session_locked = active;
++  g_clear_handle_id (&self->claim_retry_id, g_source_remove);
++
++  if (active)
++    {
++      self->claim_retries = 0;
++      self->release_on_lock = (self->dialog_state &
++                              (DIALOG_STATE_DEVICE_CLAIMED | DIALOG_STATE_DEVICE_CLAIMING)) != 0;
++      gtk_widget_set_sensitive (self->prints_manager, FALSE);
++      if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING)
++        cancel_button_clicked_cb (self);
++      release_device (self);
++    }
++  else
++    {
++      /* Phosh may still be finishing VerifyStop/Release after authentication. */
++      self->claim_retries = 20;
++      if (gtk_stack_get_visible_child (self->stack) == self->prints_manager)
++        claim_device (self);
++    }
++}
++
++static void
++update_session_state (CcFingerprintDialog *self)
++{
++  gboolean active = self->screen_blank || self->login_locked;
++
++  if (self->screen_state_known && self->login_ready &&
++      (!self->session_state_known || self->session_locked != active))
++    session_active_changed (self, active);
++}
++
++static void
++screen_state_changed (CcFingerprintDialog *self,
++                      gboolean             active)
++{
++  self->screen_state_known = TRUE;
++  self->screen_blank = active;
++  update_session_state (self);
++}
++
++static gboolean
++retry_claim (gpointer user_data)
++{
++  CcFingerprintDialog *self = user_data;
++
++  self->claim_retry_id = 0;
++  claim_device (self);
++  return G_SOURCE_REMOVE;
++}
++
++static void
+ claim_device_cb (GObject *object, GAsyncResult *res, gpointer user_data)
+ {
+     g_autoptr(GError) error = NULL;
+-    g_autoptr(DialogStateRemover) state_remover = NULL;
+     CcFprintdDevice *fprintd_device = CC_FPRINTD_DEVICE (object);
+-    CcFingerprintDialog *self = user_data;
++    g_autoptr(CcFingerprintDialog) self = user_data;
+ 
+     cc_fprintd_device_call_claim_finish (fprintd_device, res, &error);
+ 
+-    if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    /* A successful late Claim still needs Release after the dialog closes. */
++    if (self->device != fprintd_device) {
++        remove_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMING);
++        if (!error) {
++            add_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMED | DIALOG_STATE_DEVICE_RELEASING);
++            cc_fprintd_device_call_release (fprintd_device, G_DBUS_CALL_FLAGS_NONE, -1, NULL, release_device_cb,
++                                            g_object_ref (self));
++        } else if (self->manager && self->device) {
++            self->release_on_lock = FALSE;
++            claim_device (self);
++        }
+         return;
++    }
+ 
+-    state_remover = auto_state_remover (self, DIALOG_STATE_DEVICE_CLAIMING);
++    remove_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMING);
+ 
+     if (error) {
+         g_autofree char *dbus_error = g_dbus_error_get_remote_error (error);
+@@ -1196,6 +1346,15 @@
+             && (self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED))
+             return;
+ 
++        self->release_on_lock = FALSE;
++        if (g_strcmp0 (dbus_error, CC_FPRINTD_NAME ".Error.AlreadyInUse") == 0 && !self->session_locked
++            && self->claim_retries > 0) {
++            self->claim_retries--;
++            self->claim_retry_id = g_timeout_add_full (G_PRIORITY_DEFAULT, 250, retry_claim,
++                                                      g_object_ref (self), g_object_unref);
++            return;
++        }
++
+         error_message =
+             g_strdup_printf (_("Failed to claim fingerprint device %s: %s"), cc_fprintd_device_get_name (self->device),
+                                dbus_error_to_human (self, error));
+@@ -1207,6 +1366,12 @@
+     if (!add_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMED))
+         return;
+ 
++    self->claim_retries = 0;
++    if (self->session_locked || self->release_on_lock) {
++        release_device (self);
++        return;
++    }
++
+     setup_screensaver_proxy (self);
+ 
+     gtk_widget_set_sensitive (self->prints_manager, TRUE);
+@@ -1225,7 +1390,10 @@
+ {
+     ActUser *user;
+ 
+-    g_return_if_fail (!(self->dialog_state & DIALOG_STATE_DEVICE_CLAIMED));
++    if (!self->device || !self->session_state_known || self->session_locked || self->release_on_lock
++        || self->claim_retry_id
++        || (self->dialog_state & (DIALOG_STATE_DEVICE_CLAIMED | DIALOG_STATE_DEVICE_RELEASING)))
++        return;
+ 
+     if (!add_dialog_state (self, DIALOG_STATE_DEVICE_CLAIMING))
+         return;
+@@ -1234,8 +1402,8 @@
+     gtk_widget_set_sensitive (self->prints_manager, FALSE);
+ 
+     cc_fprintd_device_call_claim (self->device, act_user_get_user_name (user),
+-                                  G_DBUS_CALL_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION, -1, self->cancellable,
+-                                  claim_device_cb, self);
++                                  G_DBUS_CALL_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION, -1, NULL, claim_device_cb,
++                                  g_object_ref (self));
+ }
+ 
+ static void
+@@ -1383,9 +1551,22 @@
+ static void
+ cancel_button_clicked_cb (CcFingerprintDialog *self)
+ {
++    /* Do not cancel the reply to an earlier EnrollStop request. */
++    if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLL_STOPPING)
++        return;
++
+     if (self->dialog_state & DIALOG_STATE_DEVICE_ENROLLING) {
+         g_cancellable_cancel (self->cancellable);
+-        g_set_object (&self->cancellable, g_cancellable_new ());
++        g_clear_object (&self->cancellable);
++        self->cancellable = g_cancellable_new ();
++
++        if (!self->enroll_submitted) {
++            clear_target (self);
++            remove_dialog_state (self, DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STARTING);
++            gtk_stack_set_visible_child (self->stack, self->prints_manager);
++            update_prints_store (self);
++            return;
++        }
+ 
+         g_debug ("Cancelling enroll operation");
+         enroll_stop (self);
+@@ -1422,6 +1603,10 @@
+         cc_fprintd_device_call_release (self->device, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+     }
+ 
++  /* An outstanding EnrollStop owns the target until its uncancelled reply. */
++  if (!(self->dialog_state & DIALOG_STATE_DEVICE_ENROLL_STOPPING))
++    clear_target (self);
++
+     g_clear_signal_handler (&self->screensaver_lock_signal_id, self->screensaver_proxy);
+     g_clear_object (&self->screensaver_proxy);
+ 
+--- a/panels/sound/cc-level-bar.c
++++ b/panels/sound/cc-level-bar.c
+@@ -25,12 +25,18 @@
+ 
+     GtkLevelBar *level_bar;
+     pa_stream *level_stream;
++    pa_context *context;
++    guint stream_index;
++    CcStreamType stream_type;
++    GtkWindow *window; /* Borrowed while rooted. */
+ };
+ 
+ G_DEFINE_FINAL_TYPE (CcLevelBar, cc_level_bar, GTK_TYPE_WIDGET)
+ 
+ #define SMOOTHING 0.3
+ 
++static void update_monitor (CcLevelBar *self);
++
+ static void
+ update_level (CcLevelBar *self, gdouble value)
+ {
+@@ -98,14 +104,71 @@
+ }
+ 
+ static void
+-cc_level_bar_dispose (GObject *object)
++stop_monitor (CcLevelBar *self)
+ {
+-    CcLevelBar *self = CC_LEVEL_BAR (object);
+-
+     close_stream (self->level_stream);
+     g_clear_pointer (&self->level_stream, pa_stream_unref);
++    if (self->level_bar)
++        gtk_level_bar_set_value (self->level_bar, 0.0);
++}
++
++static void
++detach_window (CcLevelBar *self)
++{
++    if (self->window)
++        g_signal_handlers_disconnect_by_func (self->window, update_monitor, self);
++    self->window = NULL;
++    stop_monitor (self);
++}
++
++static void
++cc_level_bar_root (GtkWidget *widget)
++{
++    CcLevelBar *self = CC_LEVEL_BAR (widget);
++    GtkRoot *root;
++
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->root (widget);
++    root = gtk_widget_get_root (widget);
++    if (GTK_IS_WINDOW (root)) {
++        self->window = GTK_WINDOW (root);
++        g_signal_connect_object (self->window, "notify::is-active", G_CALLBACK (update_monitor), self,
++                                 G_CONNECT_SWAPPED);
++    }
++    update_monitor (self);
++}
++
++static void
++cc_level_bar_unroot (GtkWidget *widget)
++{
++    detach_window (CC_LEVEL_BAR (widget));
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->unroot (widget);
++}
++
++static void
++cc_level_bar_map (GtkWidget *widget)
++{
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->map (widget);
++    update_monitor (CC_LEVEL_BAR (widget));
++}
++
++static void
++cc_level_bar_unmap (GtkWidget *widget)
++{
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->unmap (widget);
++    stop_monitor (CC_LEVEL_BAR (widget));
++}
++
++static void
++cc_level_bar_dispose (GObject *object)
++{
++    CcLevelBar *self = CC_LEVEL_BAR (object);
+ 
+-    gtk_widget_unparent (GTK_WIDGET (self->level_bar));
++    detach_window (self);
++    g_clear_pointer (&self->context, pa_context_unref);
++    if (self->level_bar) {
++        gtk_widget_unparent (GTK_WIDGET (self->level_bar));
++        self->level_bar = NULL;
++    }
+ 
+     G_OBJECT_CLASS (cc_level_bar_parent_class)->dispose (object);
+ }
+@@ -117,6 +180,10 @@
+     GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+ 
+     object_class->dispose = cc_level_bar_dispose;
++    widget_class->root = cc_level_bar_root;
++    widget_class->unroot = cc_level_bar_unroot;
++    widget_class->map = cc_level_bar_map;
++    widget_class->unmap = cc_level_bar_unmap;
+ 
+     gtk_widget_class_set_layout_manager_type (widget_class, GTK_TYPE_BIN_LAYOUT);
+ }
+@@ -134,8 +201,8 @@
+     gtk_widget_set_parent (GTK_WIDGET (self->level_bar), GTK_WIDGET (self));
+ }
+ 
+-void
+-cc_level_bar_set_stream (CcLevelBar *self, GvcMixerStream *stream, CcStreamType type)
++static void
++update_monitor (CcLevelBar *self)
+ {
+     pa_context *context;
+     pa_sample_spec sample_spec;
+@@ -143,17 +210,18 @@
+     pa_buffer_attr attr;
+     g_autofree gchar *device = NULL;
+ 
+-    g_return_if_fail (CC_IS_LEVEL_BAR (self));
+-
+-    close_stream (self->level_stream);
+-    g_clear_pointer (&self->level_stream, pa_stream_unref);
+-
+-    if (stream == NULL) {
+-        gtk_level_bar_set_value (self->level_bar, 0.0);
++    /* Peak detection opens the microphone just like a recorder. Keep only
++     * this widget's monitoring stream while the meter can be seen. */
++    if (!self->context || !self->window || !gtk_widget_get_mapped (GTK_WIDGET (self))
++        || !gtk_window_is_active (self->window)
++        || pa_context_get_state (self->context) != PA_CONTEXT_READY) {
++        stop_monitor (self);
+         return;
+     }
++    if (self->level_stream)
++        return;
+ 
+-    context = gvc_mixer_stream_get_pa_context (stream);
++    context = self->context;
+ 
+     if (pa_context_get_server_protocol_version (context) < 13) {
+         g_warning ("Unsupported version of PulseAudio");
+@@ -176,19 +244,35 @@
+     pa_stream_set_read_callback (self->level_stream, read_cb, self);
+     pa_stream_set_suspended_callback (self->level_stream, suspended_cb, self);
+ 
+-    if (type == CC_STREAM_TYPE_INPUT) {
+-        guint sink_idx = gvc_mixer_stream_get_id (stream);
+-        pa_stream_set_monitor_stream (self->level_stream, sink_idx);
+-    }
++    if (self->stream_type == CC_STREAM_TYPE_INPUT)
++        pa_stream_set_monitor_stream (self->level_stream, self->stream_index);
+ 
+     memset (&attr, 0, sizeof (attr));
+     attr.fragsize = sizeof (float);
+     attr.maxlength = (uint32_t) -1;
+-    device = g_strdup_printf ("%u", gvc_mixer_stream_get_index (stream));
++    device = g_strdup_printf ("%u", self->stream_index);
+     if (pa_stream_connect_record (
+             self->level_stream, device, &attr,
+             (pa_stream_flags_t) (PA_STREAM_DONT_MOVE | PA_STREAM_PEAK_DETECT | PA_STREAM_ADJUST_LATENCY))
+         < 0) {
+         g_warning ("Failed to connect monitoring stream");
++        stop_monitor (self);
++    }
++}
++
++void
++cc_level_bar_set_stream (CcLevelBar *self, GvcMixerStream *stream, CcStreamType type)
++{
++    g_return_if_fail (CC_IS_LEVEL_BAR (self));
++
++    stop_monitor (self);
++    g_clear_pointer (&self->context, pa_context_unref);
++    if (stream) {
++        /* GvcMixerStream borrows its context. Retain it while the widget has
++         * no Pulse stream, including across audio-server disconnection. */
++        self->context = pa_context_ref (gvc_mixer_stream_get_pa_context (stream));
++        self->stream_index = gvc_mixer_stream_get_index (stream);
++        self->stream_type = type;
+     }
++    update_monitor (self);
+ }
 --- a/panels/sound/cc-device-combo-row.c
 +++ b/panels/sound/cc-device-combo-row.c
-@@ -220,8 +220,13 @@
-   GvcMixerUIDevice *device = lookup_device_id (self, id);
-   guint position;
+@@ -214,8 +214,13 @@
+     GvcMixerUIDevice *device = lookup_device_id (self, id);
+     guint position;
  
-+  /* Model changes must not turn the fallback selection into a user choice. */
-+  g_signal_handlers_block_by_func (self, selection_changed_cb, self);
++    /* Model changes must not turn the fallback selection into a user choice. */
++    g_signal_handlers_block_by_func (self, selection_changed_cb, self);
 +
-   if (g_list_store_find (self->device_list, device, &position))
-     g_list_store_remove (self->device_list, position);
+     if (g_list_store_find (self->device_list, device, &position))
+         g_list_store_remove (self->device_list, position);
 +
-+  g_signal_handlers_unblock_by_func (self, selection_changed_cb, self);
++    g_signal_handlers_unblock_by_func (self, selection_changed_cb, self);
  }
  
  static void

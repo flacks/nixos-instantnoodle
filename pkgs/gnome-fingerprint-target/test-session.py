@@ -13,7 +13,8 @@ def function(name, result="void"):
     start = source.index(f"static {result}\n{name} (")
     end = source.index("\n}\n", start) + 3
     # References protect production async callbacks. The fixture lives on the stack.
-    return source[start:end].replace("g_object_ref (self)", "self")
+    return (source[start:end].replace("g_object_ref (self)", "self")
+                            .replace("g_object_unref", "fixture_unref"))
 
 
 support = r'''
@@ -21,21 +22,32 @@ support = r'''
 #define _(text) (text)
 #define CC_FPRINTD_NAME "net.reactivated.Fprint"
 #define CC_FPRINTD_DEVICE(object) (object)
-#define DIALOG_STATE_DEVICE_CLAIMING (1 << 0)
-#define DIALOG_STATE_DEVICE_CLAIMED (1 << 1)
-#define DIALOG_STATE_DEVICE_RELEASING (1 << 2)
-#define DIALOG_STATE_DEVICE_ENROLLING (1 << 3)
-#define DIALOG_STATE_DEVICE_ENROLL_STOPPING (1 << 4)
+#define DIALOG_STATE_DEVICES_LISTING (1 << 0)
+#define DIALOG_STATE_DEVICE_CLAIMING (1 << 1)
+#define DIALOG_STATE_DEVICE_CLAIMED (1 << 2)
+#define DIALOG_STATE_DEVICE_PRINTS_LISTING (1 << 3)
+#define DIALOG_STATE_DEVICE_RELEASING (1 << 4)
+#define DIALOG_STATE_DEVICE_ENROLL_STARTING (1 << 5)
+#define DIALOG_STATE_DEVICE_ENROLLING (1 << 6)
+#define DIALOG_STATE_DEVICE_ENROLL_STOPPING (1 << 7)
+#define DIALOG_STATE_DEVICE_DELETING (1 << 8)
+#define DIALOG_STATE_DEVICE_VERIFY_STARTING (1 << 9)
+#define DIALOG_STATE_DEVICE_VERIFYING (1 << 10)
+#define DIALOG_STATE_DEVICE_VERIFY_STOPPING (1 << 11)
 typedef GObject CcFprintdDevice;
 typedef GObject ActUser;
 typedef struct {
+  GCancellable *cancellable;
   guint dialog_state, claim_retry_id, claim_retries;
   gboolean session_locked, session_state_known, release_on_lock;
   gboolean login_ready, login_locked, screen_blank, screen_state_known;
-  gulong device_signal_id, device_name_owner_id;
+  gulong device_signal_id, device_name_owner_id, device_finger_status_id;
   gpointer device, manager, stack, prints_manager;
 } CcFingerprintDialog;
 static void fixture_unref (CcFingerprintDialog *self) {}
+/* The fixture lives on the stack; dropping its ref must not unref it. */
+#undef g_clear_object
+#define g_clear_object(pp) G_STMT_START { *(pp) = NULL; } G_STMT_END
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (CcFingerprintDialog, fixture_unref)
 static GError *reply;
 static guint claims, releases, stops, notifications;
@@ -46,6 +58,8 @@ static void release_device (CcFingerprintDialog *self);
 static gpointer gtk_stack_get_visible_child (gpointer stack) { return stack; }
 static void gtk_widget_set_sensitive (gpointer widget, gboolean sensitive) {}
 static void disconnect_device_signals (CcFingerprintDialog *self) {}
+static void update_prints_store (CcFingerprintDialog *self) {}
+static void setup_screensaver_proxy (CcFingerprintDialog *self) {}
 static const char *cc_fprintd_device_get_name (gpointer device) { return "Test reader"; }
 static const char *dbus_error_to_human (gpointer self, GError *error) { return error->message; }
 static void notify_error (gpointer self, const char *message) { notifications++; }
@@ -66,16 +80,17 @@ static void cc_fprintd_device_call_claim_finish (gpointer object, gpointer res, 
 static void cc_fprintd_device_call_release_finish (gpointer object, gpointer res, GError **error)
 { if (reply) *error = g_error_copy (reply); }
 static void cc_fprintd_device_call_claim (gpointer device, const char *user,
+                                        GDBusCallFlags flags, gint timeout,
                                         GCancellable *cancellable, GAsyncReadyCallback cb, gpointer data)
 { g_assert_null (cancellable); claims++; }
-static void cc_fprintd_device_call_release (gpointer device, GCancellable *cancellable,
-                                          GAsyncReadyCallback cb, gpointer data)
+static void cc_fprintd_device_call_release (gpointer device, GDBusCallFlags flags, gint timeout,
+                                          GCancellable *cancellable, GAsyncReadyCallback cb, gpointer data)
 { g_assert_null (cancellable); releases++; }
 static ActUser *cc_fingerprint_manager_get_user (gpointer manager) { return manager; }
 static const char *act_user_get_user_name (ActUser *user) { return "fixture"; }
 #define g_signal_connect_object(...) ((gulong) 1)
 static guint fixture_timeout (gint priority, guint interval, GSourceFunc callback,
-                              gpointer data, GDestroyNotify destroy)
+                              gpointer data, gpointer destroy)
 {
   g_assert_cmpuint (interval, ==, 250);
   timer = callback;
@@ -210,11 +225,14 @@ int main (int argc, char **argv)
 '''
 
 Path("session-test.c").write_text(
-    support + function("release_device_cb") + function("release_device")
+    support
+    + function("release_device_cb") + function("release_device")
     + function("retry_claim", "gboolean") + function("session_active_changed")
     + function("claim_device_cb") + function("claim_device")
-    + function("update_session_state") + function("screen_state_changed") + tests
+    + function("update_session_state") + function("screen_state_changed")
+    + tests
 )
+
 flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
 subprocess.run(
     shlex.split(os.environ.get("CC", "cc"))

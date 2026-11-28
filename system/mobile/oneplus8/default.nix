@@ -93,9 +93,13 @@
 
   # A phone need not be a build server to have its kernel built with the same
   # persistent ccache wrapper on pyrocene/ideal. The builder role already adds it.
-  nixpkgs.overlays = lib.mkIf (!(config.module.build-ccache.enable or false)) (
-    lib.mkAfter [ (import ../kernel-ccache-overlay.nix { }) ]
-  );
+  nixpkgs.overlays = lib.optional (!(config.module.build-ccache.enable or false)) (
+    import ../kernel-ccache-overlay.nix { }
+  ) ++ [
+    # This kernel is built without module signing, so the module aggregator
+    # must not merge per-module certificates that kbuild never produced.
+    (import ../kernel-modules-signing-overlay.nix)
+  ];
 
   environment.systemPackages = [
     (lib.getBin pkgs.e2fsprogs)
