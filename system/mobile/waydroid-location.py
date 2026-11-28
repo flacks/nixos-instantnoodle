@@ -50,9 +50,10 @@ def nmea_position(latitude, longitude, altitude, speed, timestamp, accuracy=None
     # Android treats an absent accuracy flag as an optimistic 1 m fix, so
     # default to a conservative 50 m HDOP when the source has no accuracy.
     hdop = f'{(accuracy if accuracy and accuracy > 0 else 50) / 5:.1f}'
+    height = '' if altitude is None else f'{altitude:.1f}'
     # Course over ground is only meaningful when the source reports one.
     course = f'{bearing % 360:.2f}' if bearing is not None and bearing >= 0 else ''
-    gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,00,{hdop},{altitude:.1f},M,0.0,M,,'
+    gga = f'GPGGA,{hhmmss},{lat},{ns},{lon},{ew},1,00,{hdop},{height},M,0.0,M,,'
     rmc = f'GPRMC,{hhmmss},A,{lat},{ns},{lon},{ew},{speed * 1.943844:.2f},{course},{ddmmyy},,,A'
     return nmea_sentence(gga) + nmea_sentence(rmc)
 
@@ -75,7 +76,12 @@ def location_fields(payload):
         values = json.loads(payload)
         latitude = float(values['Latitude'])
         longitude = float(values['Longitude'])
-        altitude = float(values.get('Altitude', 0))
+        altitude = values.get('Altitude')
+        if altitude is not None:
+            altitude = float(altitude)
+            # GeoClue reserves the lowest double for an unknown altitude.
+            if altitude == -sys.float_info.max or not math.isfinite(altitude):
+                altitude = None
         speed = float(values.get('Speed', -1))
         timestamp = geoclue_timestamp(values['Timestamp'])
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:

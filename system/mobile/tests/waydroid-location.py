@@ -42,6 +42,19 @@ def main():
     unknown = module.nmea_position(0, 0, 0, -1, '2023-01-02T03:04:05Z')
     assert unknown.split('\r\n')[0].split(',')[8] == '10.0', unknown
 
+    # GeoClue uses -DBL_MAX for an unknown altitude. Android applications
+    # must receive a position without altitude when the source has none.
+    position = {'Latitude': 0, 'Longitude': 0, 'Timestamp': [1672628645, 0]}
+    for altitude in (-sys.float_info.max, None, float('nan'), float('inf'), -float('inf')):
+        fields = module.location_fields(json.dumps(dict(position, Altitude=altitude)))
+        gga = module.nmea_position(*fields).split('\r\n')[0].split(',')
+        assert gga[9] == '', 'an unavailable altitude was encoded as a measurement'
+    fields = module.location_fields(json.dumps(position))
+    assert module.nmea_position(*fields).split('\r\n')[0].split(',')[9] == ''
+    for altitude in (0, -23.5):
+        gga = module.nmea_position(0, 0, altitude, -1, '2023-01-02T03:04:05Z')
+        assert gga.split('\r\n')[0].split(',')[9] == f'{altitude:.1f}'
+
     # Course over ground goes in RMC field 8; an unknown heading stays empty.
     moving = module.nmea_position(0, 0, 0, 1.0, '2023-01-02T03:04:05Z', bearing=270.0)
     assert moving.split('\r\n')[1].split(',')[8] == '270.00', moving
