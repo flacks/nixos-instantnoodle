@@ -5,12 +5,12 @@
   ...
 }:
 
-# The host half of Android sensor forwarding: publish the OnePlus 8's stock
-# compass on a private socket that only the Waydroid container's HAL reads.
+# Serve the host compass and raw vectors to the Waydroid sensor HAL over hwbinder.
 
 let
   cfg = config.mobile.oneplus8.androidSensors;
-  daemon = pkgs.callPackage ../../../pkgs/waydroid-sensord { };
+  libssc = pkgs.callPackage ../../../pkgs/libssc { };
+  daemon = pkgs.callPackage ../../../pkgs/waydroid-sensord { inherit libssc; };
 in
 {
   options.mobile.oneplus8.androidSensors = {

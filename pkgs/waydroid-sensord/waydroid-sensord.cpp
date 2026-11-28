@@ -1,7 +1,7 @@
 /*
  * android.hardware.sensors@1.0::ISensors served over hwbinder, with the
- * OnePlus 8's accelerometer, magnetometer and fused compass azimuth read
- * directly from the stock sensor hub through libssc.
+ * OnePlus 8's accelerometer and magnetometer from libssc and the magnetic
+ * heading shared with native applications by iio-sensor-proxy.
  *
  * The Waydroid container shares the host's hwbinder domain. Installing this
  * program as `waydroid-sensord` stops Waydroid from enabling its stub HAL
@@ -30,12 +30,10 @@ extern "C" {
 #include <unistd.h>
 
 #include <algorithm>
-#include <chrono>
-#include <condition_variable>
+#include <array>
 #include <deque>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 /* ------------------------------------------------------------------ ABI */
@@ -139,27 +137,33 @@ static const char kName[] = "default";
 
 /* ------------------------------------------------------------- host data */
 
-/* The stock sensor hub is read directly through libssc: iio-sensor-proxy
- * exposes only the derived heading and orientation strings, not the vectors
- * Android fuses into a rotation vector. */
+/* iio-sensor-proxy owns the fused compass stream. The raw sensors still need
+ * libssc because the proxy does not publish their vectors. */
 struct Host {
   SSCSensorAccelerometer *accel = nullptr;
   SSCSensorMagnetometer *mag = nullptr;
-  SSCSensorCompass *compass = nullptr;
   std::mutex lock;
-  /* Latest values, guarded by lock; a flag says whether one arrived. */
+  /* Latest values, guarded by lock. */
   float accel_v[3] = {0, 0, 0};
   float mag_v[3] = {0, 0, 0};
   double heading = -1;
-  bool accel_new = false;
-  bool mag_new = false;
+  /* When each value last arrived, in milliseconds. */
+  int64_t accel_at = 0;
+  int64_t mag_at = 0;
+  int64_t heading_at = 0;
+
+  static int64_t now_ms() {
+    timespec now = {};
+    clock_gettime(CLOCK_BOOTTIME, &now);
+    return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+  }
 
   static void on_accel(SSCSensorAccelerometer *, gfloat x, gfloat y, gfloat z,
                        gpointer data) {
     Host *host = static_cast<Host *>(data);
     std::lock_guard<std::mutex> guard(host->lock);
     host->accel_v[0] = x, host->accel_v[1] = y, host->accel_v[2] = z;
-    host->accel_new = true;
+    host->accel_at = now_ms();
   }
 
   static void on_mag(SSCSensorMagnetometer *, gfloat x, gfloat y, gfloat z,
@@ -167,98 +171,244 @@ struct Host {
     Host *host = static_cast<Host *>(data);
     std::lock_guard<std::mutex> guard(host->lock);
     host->mag_v[0] = x, host->mag_v[1] = y, host->mag_v[2] = z;
-    host->mag_new = true;
+    host->mag_at = now_ms();
   }
 
-  static void on_compass(SSCSensorCompass *, gfloat azimuth, gpointer data) {
-    Host *host = static_cast<Host *>(data);
-    std::lock_guard<std::mutex> guard(host->lock);
-    host->heading = azimuth;
+  void start_compass() {
+    compass_calls_ = g_cancellable_new();
+    g_object_set_data(G_OBJECT(compass_calls_), "heading-host", this);
+    g_dbus_proxy_new_for_bus(G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, nullptr,
+                             kSensorProxy, kCompassPath, kCompassInterface,
+                             compass_calls_, compass_ready, g_object_ref(compass_calls_));
   }
 
-  bool open() {
-    GError *error = nullptr;
-    /* Each open can fail independently (no hub, no service); keep whichever
-     * sensors are available and report the first failure once. */
-    accel = ssc_sensor_accelerometer_new_sync(nullptr, &error);
-    if (accel && !ssc_sensor_accelerometer_open_sync(accel, nullptr, &error)) {
-      g_object_unref(accel), accel = nullptr;
+  /* libssc's discovery blocks its callback while it retries, so the sensors
+   * are opened strictly one at a time, and a failed or silent sensor is
+   * reopened later instead of staying dead for the process lifetime. */
+  void maintain(bool need_accel = true, bool need_mag = true) {
+    std::lock_guard<std::mutex> guard(open_lock);
+    const int64_t now = now_ms();
+    if (need_accel && next_try_[0] <= now) {
+      if (!accel || !accel_at || silent(accel_at, now)) {
+        close_accel();
+        accel = open_accel();
+        next_try_[0] = now + (accel ? kSilentMs : kRetryMs);
+      }
     }
-    if (!accel && !error) g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED, "no accelerometer");
-    mag = ssc_sensor_magnetometer_new_sync(nullptr, error ? nullptr : &error);
-    if (mag && !ssc_sensor_magnetometer_open_sync(mag, nullptr, &error)) {
-      g_object_unref(mag), mag = nullptr;
+    if (need_mag && next_try_[1] <= now) {
+      if (!mag || !mag_at || silent(mag_at, now)) {
+        close_mag();
+        mag = open_mag();
+        next_try_[1] = now + (mag ? kSilentMs : kRetryMs);
+      }
     }
-    compass = ssc_sensor_compass_new_sync(nullptr, error ? nullptr : &error);
-    if (compass && !ssc_sensor_compass_open_sync(compass, nullptr, &error)) {
-      g_object_unref(compass), compass = nullptr;
-    }
-    if (error) {
-      fprintf(stderr, "waydroid-sensord: opening sensors: %s\n", error->message);
-      g_clear_error(&error);
-    }
-    if (accel)
-      g_signal_connect(accel, "measurement", G_CALLBACK(on_accel), this);
-    if (mag)
-      g_signal_connect(mag, "measurement", G_CALLBACK(on_mag), this);
-    if (compass)
-      g_signal_connect(compass, "measurement", G_CALLBACK(on_compass), this);
-    return accel || mag || compass;
   }
 
   ~Host() {
-    if (accel) {
-      ssc_sensor_accelerometer_close_sync(accel, nullptr, nullptr);
-      g_object_unref(accel);
+    if (compass_calls_) {
+      g_object_set_data(G_OBJECT(compass_calls_), "heading-host", nullptr);
+      g_cancellable_cancel(compass_calls_);
     }
-    if (mag) {
-      ssc_sensor_magnetometer_close_sync(mag, nullptr, nullptr);
-      g_object_unref(mag);
+    if (compass_proxy_) {
+      g_signal_handlers_disconnect_by_data(compass_proxy_, this);
+      if (compass_claimed_)
+        g_dbus_connection_call(g_dbus_proxy_get_connection(compass_proxy_),
+                               compass_owner_.c_str(), kCompassPath, kCompassInterface,
+                               "ReleaseCompass", nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE,
+                               1000, nullptr, nullptr, nullptr);
     }
-    if (compass) {
-      ssc_sensor_compass_close_sync(compass, nullptr, nullptr);
-      g_object_unref(compass);
+    g_clear_object(&compass_proxy_);
+    g_clear_object(&compass_calls_);
+    close_accel();
+    close_mag();
+  }
+
+ private:
+  static constexpr char kSensorProxy[] = "net.hadess.SensorProxy";
+  static constexpr char kCompassPath[] = "/net/hadess/SensorProxy/Compass";
+  static constexpr char kCompassInterface[] = "net.hadess.SensorProxy.Compass";
+  static constexpr int64_t kRetryMs = 5000;
+  static constexpr int64_t kSilentMs = 15000;
+  std::mutex open_lock;
+  int64_t next_try_[2] = {};
+  GDBusProxy *compass_proxy_ = nullptr;
+  GCancellable *compass_calls_ = nullptr;
+  std::string compass_owner_;
+  bool compass_claimed_ = false;
+
+  struct CompassClaim {
+    GCancellable *calls;
+    std::string owner;
+  };
+
+  void update_heading() {
+    double next = -1;
+    if (compass_claimed_) {
+      g_autoptr(GVariant) available =
+          g_dbus_proxy_get_cached_property(compass_proxy_, "HasCompass");
+      g_autoptr(GVariant) value =
+          g_dbus_proxy_get_cached_property(compass_proxy_, "CompassHeading");
+      if (available && g_variant_is_of_type(available, G_VARIANT_TYPE_BOOLEAN) &&
+          g_variant_get_boolean(available) && value &&
+          g_variant_is_of_type(value, G_VARIANT_TYPE_DOUBLE)) {
+        const double degrees = g_variant_get_double(value);
+        if (isfinite(degrees) && degrees >= 0 && degrees <= 360)
+          next = degrees == 360 ? 0 : degrees;
+      }
+    }
+    std::lock_guard<std::mutex> guard(lock);
+    heading = next;
+    heading_at = next < 0 ? 0 : now_ms();
+  }
+
+  static void compass_claimed(GObject *source, GAsyncResult *result, gpointer data) {
+    auto *claim = static_cast<CompassClaim *>(data);
+    auto *host = static_cast<Host *>(g_object_get_data(G_OBJECT(claim->calls), "heading-host"));
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GVariant) reply =
+        g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    if (host && claim->owner == host->compass_owner_) {
+      host->compass_claimed_ = reply != nullptr;
+      if (error)
+        fprintf(stderr, "waydroid-sensord: compass claim: %s\n", error->message);
+      host->update_heading();
+    }
+    g_object_unref(claim->calls);
+    delete claim;
+  }
+
+  static void compass_owner_changed(GDBusProxy *proxy, GParamSpec *, gpointer data) {
+    auto *host = static_cast<Host *>(data);
+    g_autofree char *owner = g_dbus_proxy_get_name_owner(proxy);
+    if (host->compass_owner_ == (owner ? owner : "")) return;
+    host->compass_owner_ = owner ? owner : "";
+    host->compass_claimed_ = false;
+    host->update_heading();
+    if (owner) {
+      auto *claim = new CompassClaim{static_cast<GCancellable *>(g_object_ref(host->compass_calls_)), owner};
+      g_dbus_connection_call(g_dbus_proxy_get_connection(proxy), owner, kCompassPath,
+                             kCompassInterface, "ClaimCompass", nullptr, G_VARIANT_TYPE_UNIT,
+                             G_DBUS_CALL_FLAGS_NONE, 3000, host->compass_calls_, compass_claimed, claim);
     }
   }
+
+  static void compass_properties_changed(GDBusProxy *, GVariant *, const char *const *, gpointer data) {
+    static_cast<Host *>(data)->update_heading();
+  }
+
+  static void compass_ready(GObject *, GAsyncResult *result, gpointer data) {
+    g_autoptr(GCancellable) calls = static_cast<GCancellable *>(data);
+    auto *host = static_cast<Host *>(g_object_get_data(G_OBJECT(calls), "heading-host"));
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GDBusProxy) proxy = g_dbus_proxy_new_for_bus_finish(result, &error);
+    if (!host) return;
+    if (!proxy) {
+      fprintf(stderr, "waydroid-sensord: compass proxy: %s\n", error->message);
+      return;
+    }
+    host->compass_proxy_ = g_steal_pointer(&proxy);
+    g_signal_connect(host->compass_proxy_, "notify::g-name-owner", G_CALLBACK(compass_owner_changed), host);
+    g_signal_connect(host->compass_proxy_, "g-properties-changed", G_CALLBACK(compass_properties_changed), host);
+    compass_owner_changed(host->compass_proxy_, nullptr, host);
+  }
+
+  static bool silent(int64_t at, int64_t now) {
+    return at != 0 && now - at > kSilentMs;
+  }
+
+  SSCSensorAccelerometer *open_accel() {
+    GError *error = nullptr;
+    SSCSensorAccelerometer *sensor = ssc_sensor_accelerometer_new_sync(nullptr, &error);
+    if (sensor) {
+      g_signal_connect(sensor, "measurement", G_CALLBACK(on_accel), this);
+      if (!ssc_sensor_accelerometer_open_sync(sensor, nullptr, &error)) {
+        g_signal_handlers_disconnect_by_data(sensor, this);
+        g_clear_object(&sensor);
+      }
+    }
+    if (error) {
+      fprintf(stderr, "waydroid-sensord: accelerometer: %s\n", error->message);
+      g_clear_error(&error);
+    }
+    return sensor;
+  }
+
+  SSCSensorMagnetometer *open_mag() {
+    GError *error = nullptr;
+    SSCSensorMagnetometer *sensor = ssc_sensor_magnetometer_new_sync(nullptr, &error);
+    if (sensor) {
+      g_signal_connect(sensor, "measurement", G_CALLBACK(on_mag), this);
+      if (!ssc_sensor_magnetometer_open_sync(sensor, nullptr, &error)) {
+        g_signal_handlers_disconnect_by_data(sensor, this);
+        g_clear_object(&sensor);
+      }
+    }
+    if (error) {
+      fprintf(stderr, "waydroid-sensord: magnetometer: %s\n", error->message);
+      g_clear_error(&error);
+    }
+    return sensor;
+  }
+
+  void close_accel() {
+    if (!accel) return;
+    g_signal_handlers_disconnect_by_func(accel, (gpointer) on_accel, this);
+    ssc_sensor_accelerometer_close_sync(accel, nullptr, nullptr);
+    g_object_unref(accel);
+    accel = nullptr;
+    accel_at = 0;
+  }
+
+  void close_mag() {
+    if (!mag) return;
+    g_signal_handlers_disconnect_by_func(mag, (gpointer) on_mag, this);
+    ssc_sensor_magnetometer_close_sync(mag, nullptr, nullptr);
+    g_object_unref(mag);
+    mag = nullptr;
+    mag_at = 0;
+  }
+
 };
 
-/* Encode a clockwise-from-north heading as Android's rotation vector.
- * Android's azimuth is -atan2(2(xy - wz), 1 - 2(y^2 + z^2)), and a rotation
- * about +Z of +heading reproduces it (checked by the self test). */
+/* --------------------------------------------------------------- service */
+
+/* SensorManager.getOrientation uses atan2(R[1], R[4]). The host proxy
+ * supplies azimuth only, so encode heading around Z with unknown accuracy. */
 static sensors_event_t rotation_event(double heading, int64_t timestamp) {
   sensors_event_t e = {};
   e.timestamp = timestamp;
   e.sensorHandle = 3;
   e.sensorType = SENSOR_TYPE_ROTATION_VECTOR;
-  const double half = heading * M_PI / 180.0 / 2.0;
+  const double half = -remainder(heading, 360.0) * M_PI / 360.0;
   e.u.data[0] = 0;
   e.u.data[1] = 0;
   e.u.data[2] = float(sin(half));
   e.u.data[3] = float(cos(half));
-  e.u.data[4] = 0.2f;  /* estimated accuracy in radians */
+  e.u.data[4] = -1.0f;
   return e;
-}
-
-/* --------------------------------------------------------------- service */
-
-static int64_t boottime_ns() {
-  timespec now = {};
-  clock_gettime(CLOCK_BOOTTIME, &now);
-  return int64_t(now.tv_sec) * 1000000000LL + now.tv_nsec;
 }
 
 class Service {
  public:
-  explicit Service(bool hardware = true) {
-    if (hardware) host_.open();
+  static constexpr size_t kMaxQueued = 256;
+
+  void start() { host_.start_compass(); }
+
+  void maintain() {
+    bool accel, mag;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      accel = active_[kAccel];
+      mag = active_[kMag];
+    }
+    host_.maintain(accel, mag);
   }
 
   std::vector<sensor_t> sensors() {
     std::vector<sensor_t> list(3);
     list[0] = info(kAccel, SENSOR_TYPE_ACCELEROMETER, "OnePlus 8 Accelerometer");
     list[1] = info(kMag, SENSOR_TYPE_MAGNETIC_FIELD, "OnePlus 8 Magnetometer");
-    /* GeoClue's compass reads Android's fused rotation vector, which the
-     * hub's own azimuth feeds directly. */
+    /* Map applications such as CoMaps consume azimuth through this sensor. */
     list[2] = info(kRotation, SENSOR_TYPE_ROTATION_VECTOR, "OnePlus 8 Rotation Vector");
     return list;
   }
@@ -278,15 +428,18 @@ class Service {
 
   int activate(int32_t handle, bool enabled) {
     std::lock_guard<std::mutex> lock(lock_);
-    if (handle != kAccel && handle != kMag && handle != kRotation)
+    if (!known_handle(handle))
       return RESULT_BAD_VALUE;
+    if (active_[handle] == enabled) return RESULT_OK;
     active_[handle] = enabled;
-    wake_.notify_all();
+    last_sent_[handle] = 0;
+    if (!enabled)
+      queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [handle](const auto &event) {
+        return event.sensorHandle == handle;
+      }), queue_.end());
     return RESULT_OK;
   }
 
-  /* Convert the latest host values into HAL events. Called on every libssc
-   * sample; the vectors are what Android fuses into a rotation vector. */
   /* The panel is mounted rotated 180 degrees about Z relative to the hub,
    * which is the mount matrix the phone's sensor configuration already used
    * for iio-sensor-proxy. */
@@ -303,14 +456,15 @@ class Service {
   void sample() {
     float accel[3], mag[3];
     double heading;
-    bool accel_new, mag_new;
+    int64_t accel_at, mag_at, heading_at;
     {
       std::lock_guard<std::mutex> host_lock(host_.lock);
       memcpy(accel, host_.accel_v, sizeof accel);
       memcpy(mag, host_.mag_v, sizeof mag);
       heading = host_.heading;
-      accel_new = host_.accel_new, host_.accel_new = false;
-      mag_new = host_.mag_new, host_.mag_new = false;
+      accel_at = host_.accel_at;
+      mag_at = host_.mag_at;
+      heading_at = host_.heading_at;
     }
     float a[3], m[3];
     /* Android's accelerometer is proper acceleration, so it is the negated
@@ -319,48 +473,39 @@ class Service {
     a[0] = -a[0], a[1] = -a[1], a[2] = -a[2];
     mount_mag(mag, m);
     std::lock_guard<std::mutex> lock(lock_);
-    const int64_t now = boottime_ns();
-    if (active_[kAccel] && accel_new) {
+    if (send_sample(kAccel, accel_at)) {
       sensors_event_t e = {};
-      e.timestamp = now;
+      e.timestamp = accel_at * 1000000;
       e.sensorHandle = kAccel;
       e.sensorType = SENSOR_TYPE_ACCELEROMETER;
       e.u.vec3 = {a[0], a[1], a[2], 3};
       push_locked(e);
     }
-    if (active_[kMag] && mag_new) {
+    if (send_sample(kMag, mag_at)) {
       sensors_event_t e = {};
-      e.timestamp = now;
+      e.timestamp = mag_at * 1000000;
       e.sensorHandle = kMag;
       e.sensorType = SENSOR_TYPE_MAGNETIC_FIELD;
       e.u.vec3 = {m[0], m[1], m[2], 3};
       push_locked(e);
     }
-    /* Android's GeoMag rotation vector is what GeoClue's compass reads, so
-     * publish the hub's fused azimuth through it as well. The payload is
-     * [x, y, z, w, accuracy]. Android's azimuth is -atan2(2(xy - wz),
-     * 1 - 2(y^2 + z^2)), i.e. the negative of a rotation about +Z, so the
-     * quaternion encodes -heading: +heading would mirror east and west. */
-    if (active_[kRotation] && heading >= 0) {
-      sensors_event_t e = rotation_event(heading, now);
+    if (heading >= 0 && send_sample(kRotation, heading_at)) {
+      sensors_event_t e = rotation_event(heading, heading_at * 1000000);
       push_locked(e);
     }
   }
 
   int batch(int32_t handle, int64_t period) {
     std::lock_guard<std::mutex> lock(lock_);
-    if (handle != kAccel && handle != kMag && handle != kRotation)
+    if (!known_handle(handle))
       return RESULT_BAD_VALUE;
-    period_[handle] = period > 0 ? period : kDefaultPeriod;
+    period_[handle] = std::clamp(period > 0 ? period : kDefaultPeriod, kMinPeriod, kMaxPeriod);
     return RESULT_OK;
   }
 
-  /* Block until an event is available (or 500 ms pass), like the HAL poll. */
-  size_t poll(int32_t max, sensors_event_t *out) {
-    std::unique_lock<std::mutex> lock(lock_);
-    wake_.wait_for(lock, std::chrono::milliseconds(500),
-                   [this] { return !queue_.empty(); });
-    size_t count = std::min<size_t>(size_t(max), queue_.size());
+  size_t dequeue(size_t max, sensors_event_t *out) {
+    std::lock_guard<std::mutex> lock(lock_);
+    size_t count = std::min(max, queue_.size());
     for (size_t i = 0; i < count; i++) {
       out[i] = queue_.front();
       queue_.pop_front();
@@ -372,8 +517,20 @@ class Service {
   static constexpr int32_t kAccel = 1;
   static constexpr int32_t kMag = 2;
   static constexpr int32_t kRotation = 3;
+  static constexpr int64_t kMinPeriod = 40000000;
+  static constexpr int64_t kMaxPeriod = 1000000000;
   static constexpr int64_t kDefaultPeriod = 200000000;
-  static constexpr size_t kMaxQueued = 256;
+
+  static bool known_handle(int32_t handle) { return handle >= kAccel && handle <= kRotation; }
+
+  bool send_sample(int32_t handle, int64_t milliseconds) {
+    const int64_t timestamp = milliseconds * 1000000;
+    if (!active_[handle] || timestamp == 0 ||
+        (last_sent_[handle] && timestamp - last_sent_[handle] < period_[handle]))
+      return false;
+    last_sent_[handle] = timestamp;
+    return true;
+  }
 
   static sensor_t info(int32_t handle, int32_t type, const char *name) {
     sensor_t out = {};
@@ -396,8 +553,8 @@ class Service {
     out.maxRange = type == SENSOR_TYPE_ACCELEROMETER ? 39.2f : 360.0f;
     out.resolution = 0.01f;
     out.power = 0.5f;
-    out.minDelay = 40000;
-    out.maxDelay = 1000000;
+    out.minDelay = kMinPeriod / 1000;
+    out.maxDelay = kMaxPeriod / 1000;
     out.flags = SENSOR_FLAG_CONTINUOUS_MODE;
     return out;
   }
@@ -405,15 +562,14 @@ class Service {
   void push_locked(const sensors_event_t &event) {
     if (queue_.size() >= kMaxQueued) queue_.pop_front();
     queue_.push_back(event);
-    wake_.notify_all();
   }
 
   Host host_;
   std::mutex lock_;
-  std::condition_variable wake_;
   std::deque<sensors_event_t> queue_;
-  bool active_[4] = {false, false, false, false};
-  int64_t period_[3] = {kDefaultPeriod, kDefaultPeriod, kDefaultPeriod};
+  std::array<bool, kRotation + 1> active_{};
+  std::array<int64_t, kRotation + 1> last_sent_{};
+  std::array<int64_t, kRotation + 1> period_{0, kDefaultPeriod, kDefaultPeriod, kDefaultPeriod};
 };
 
 /* --------------------------------------------------------------- binder */
@@ -422,8 +578,10 @@ struct App {
   GBinderServiceManager *sm;
   GBinderLocalObject *obj;
   GMainLoop *loop;
-  int ret;
   Service *service;
+  GBinderRemoteRequest *pending_poll;
+  size_t poll_max;
+  int64_t poll_deadline;
 };
 
 static void write_string_with_parent(GBinderWriter *writer, const hidl_string *str,
@@ -453,6 +611,17 @@ static GBinderLocalReply *reply_with_writer(GBinderLocalObject *obj, int *status
   gbinder_local_reply_append_int32(reply, GBINDER_STATUS_OK);
   *status = GBINDER_STATUS_OK;
   gbinder_local_reply_init_writer(reply, writer);
+  return reply;
+}
+
+static GBinderLocalReply *poll_reply(GBinderLocalObject *obj, int *status, int32_t result,
+                                    const sensors_event_t *events, size_t count) {
+  GBinderWriter writer;
+  GBinderLocalReply *reply = reply_with_writer(obj, status, &writer);
+  gbinder_writer_append_int32(&writer, result);
+  gbinder_writer_append_hidl_vec(&writer, events, count, sizeof(sensors_event_t));
+  /* This HAL does not add dynamic sensors. */
+  gbinder_writer_append_hidl_vec(&writer, nullptr, 0, sizeof(sensor_t));
   return reply;
 }
 
@@ -505,20 +674,23 @@ static GBinderLocalReply *on_request(GBinderLocalObject *obj,
     }
     case POLL: {
       int32_t max = 0;
-      gbinder_reader_read_int32(&reader, &max);
-      reply = reply_with_writer(obj, status, &writer);
-      if (max <= 0) {
-        gbinder_writer_append_int32(&writer, RESULT_BAD_VALUE);
-        gbinder_writer_append_hidl_vec(&writer, nullptr, 0, sizeof(sensors_event_t));
-      } else {
-        std::vector<sensors_event_t> events(max);
-        size_t count = app->service->poll(max, events.data());
-        gbinder_writer_append_int32(&writer, RESULT_OK);
-        gbinder_writer_append_hidl_vec(&writer, events.data(), count, sizeof(sensors_event_t));
-      }
-      /* poll also returns dynamic sensors, which this HAL never adds. */
-      gbinder_writer_append_hidl_vec(&writer, nullptr, 0, sizeof(sensor_t));
-      break;
+      if (!gbinder_reader_read_int32(&reader, &max) || max <= 0)
+        return poll_reply(obj, status, RESULT_BAD_VALUE, nullptr, 0);
+      if (app->pending_poll)
+        return poll_reply(obj, status, RESULT_INVALID_OPERATION, nullptr, 0);
+      std::array<sensors_event_t, Service::kMaxQueued> events;
+      const size_t limit = std::min(static_cast<size_t>(max), events.size());
+      const size_t count = app->service->dequeue(limit, events.data());
+      if (count)
+        return poll_reply(obj, status, RESULT_OK, events.data(), count);
+
+      /* GBinder dispatches transactions on the same main context as sensor
+       * callbacks. Defer the reply so a poll can wait for those callbacks. */
+      gbinder_remote_request_block(req);
+      app->pending_poll = gbinder_remote_request_ref(req);
+      app->poll_max = limit;
+      app->poll_deadline = g_get_monotonic_time() + 500000;
+      return nullptr;
     }
     case BATCH: {
       int32_t handle = 0;
@@ -567,17 +739,33 @@ static gboolean on_signal(gpointer data) {
   return G_SOURCE_CONTINUE;
 }
 
-/* Feed the host compass into the poll queue while Android has it enabled. */
+static gboolean on_maintenance(gpointer data) {
+  static_cast<App *>(data)->service->maintain();
+  return G_SOURCE_CONTINUE;
+}
+
 static gboolean on_sample(gpointer data) {
   App *app = static_cast<App *>(data);
   app->service->sample();
+  if (app->pending_poll) {
+    std::array<sensors_event_t, Service::kMaxQueued> events;
+    const size_t count = app->service->dequeue(app->poll_max, events.data());
+    if (count || g_get_monotonic_time() >= app->poll_deadline) {
+      int status = 0;
+      GBinderLocalReply *reply = poll_reply(app->obj, &status, RESULT_OK, events.data(), count);
+      gbinder_remote_request_complete(app->pending_poll, reply, status);
+      gbinder_local_reply_unref(reply);
+      gbinder_remote_request_unref(app->pending_poll);
+      app->pending_poll = nullptr;
+    }
+  }
   return G_SOURCE_CONTINUE;
 }
 
 /* Exercise the service without binder or a host sensor bus. */
 static int self_test() {
   /* No hardware: the build sandbox has no sensor hub. */
-  Service service(false);
+  Service service;
   std::vector<sensor_t> list = service.sensors();
   if (list.size() != 3) return 1;
   if (list[0].type != SENSOR_TYPE_ACCELEROMETER ||
@@ -588,32 +776,32 @@ static int self_test() {
   if (service.activate(99, true) != RESULT_BAD_VALUE) return 1;
   if (service.batch(99, 1000) != RESULT_BAD_VALUE) return 1;
   sensors_event_t events[4];
-  if (service.poll(4, events) != 0) return 1;
+  if (service.dequeue(4, events) != 0) return 1;
   if (service.activate(2, true) != RESULT_OK) return 1;
   if (service.batch(2, 50000000) != RESULT_OK) return 1;
+  if (service.batch(3, 66667000) != RESULT_OK) return 1;
   /* Android derives azimuth from the rotation vector; east must read +90,
    * not -90, or the compass is mirrored. */
   for (double heading : {0.0, 90.0, 180.0, 270.0}) {
     sensors_event_t r = rotation_event(heading, 0);
     const double x = r.u.data[0], y = r.u.data[1], z = r.u.data[2], w = r.u.data[3];
-    double azimuth = -atan2(2 * (x * y - w * z), 1 - 2 * (y * y + z * z));
-    azimuth = azimuth * 180.0 / M_PI;
-    while (azimuth < 0) azimuth += 360;
-    if (fabs(azimuth - heading) > 1.0) {
+    double azimuth = atan2(2 * (x * y - w * z), 1 - 2 * (x * x + z * z)) * 180.0 / M_PI;
+    if (fabs(remainder(azimuth - heading, 360.0)) > 0.1 || r.u.data[4] != -1.0f) {
       fprintf(stderr, "azimuth %.1f for heading %.1f\n", azimuth, heading);
       return 1;
     }
   }
-  printf("PASS: sensor list ABI, handle validation and the idle poll\n");
+  printf("PASS: sensor list ABI, rotation batching, idle dequeue and Android azimuth\n");
   return 0;
 }
 
 /* Print the host values once, for checking the data source without binder. */
 static int status() {
   Host host;
-  if (!host.open()) return 1;
-  /* Samples arrive on the main loop; collect what the sensors report. */
-  for (int i = 0; i < 50; i++) {
+  host.start_compass();
+  /* Samples arrive on the main loop; give discovery time to open them. */
+  for (int i = 0; i < 100; i++) {
+    host.maintain();
     if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(100000);
   }
   std::lock_guard<std::mutex> guard(host.lock);
@@ -627,29 +815,67 @@ static int status() {
   return 0;
 }
 
+/* Print the raw hub vectors and the heading for every sample. Point the phone
+ * at a known direction (the host compass app is authoritative) and compare
+ * each axis' sign to locate a mirrored axis. */
+static int vectors() {
+  Host host;
+  host.start_compass();
+  printf("age_s  heading  ax ay az  mx my mz (raw hub frame)\n");
+  fflush(stdout);
+  /* Print once a second with the age of each value, so a stopped stream is
+   * visible as a growing age instead of a repeated line. */
+  for (int i = 0; i < 600; i++) {
+    host.maintain();
+    g_main_context_iteration(nullptr, FALSE);
+    if (i % 10 == 0) {
+      std::lock_guard<std::mutex> guard(host.lock);
+      const int64_t now = Host::now_ms();
+      printf("%5.1f  %6.1f  %+6.2f %+6.2f %+6.2f  %+7.1f %+7.1f %+7.1f\n",
+             (now - std::max({host.accel_at, host.mag_at, host.heading_at})) / 1000.0,
+             host.heading, host.accel_v[0], host.accel_v[1], host.accel_v[2],
+             host.mag_v[0], host.mag_v[1], host.mag_v[2]);
+      fflush(stdout);
+    }
+    g_usleep(100000);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return self_test();
   if (argc > 1 && strcmp(argv[1], "--status") == 0) return status();
+  if (argc > 1 && strcmp(argv[1], "--vectors") == 0) return vectors();
   const char *device = argc > 1 ? argv[1] : "/dev/hwbinder";
   App app = {};
-  app.ret = 1;
-  app.service = new Service();
+  Service service;
+  app.service = &service;
   app.sm = gbinder_servicemanager_new2(device, "hidl", "hidl");
   if (!gbinder_servicemanager_wait(app.sm, -1)) return 1;
   app.obj = gbinder_servicemanager_new_local_object(app.sm, kIface, on_request, &app);
   app.loop = g_main_loop_new(nullptr, TRUE);
-  g_unix_signal_add(SIGTERM, on_signal, app.loop);
-  g_unix_signal_add(SIGINT, on_signal, app.loop);
-  g_timeout_add(200, on_sample, &app);
   if (gbinder_servicemanager_add_service_sync(app.sm, kName, app.obj) !=
       GBINDER_STATUS_OK) {
     fprintf(stderr, "waydroid-sensord: could not register %s\n", kName);
     return 1;
   }
+  service.start();
+  const guint term = g_unix_signal_add(SIGTERM, on_signal, app.loop);
+  const guint interrupt = g_unix_signal_add(SIGINT, on_signal, app.loop);
+  const guint sampling = g_timeout_add(40, on_sample, &app);
+  const guint maintenance = g_timeout_add_seconds(1, on_maintenance, &app);
   fprintf(stderr, "waydroid-sensord: registered %s on %s\n", kName, device);
   g_main_loop_run(app.loop);
+  g_source_remove(maintenance);
+  g_source_remove(sampling);
+  g_source_remove(term);
+  g_source_remove(interrupt);
+  if (app.pending_poll) {
+    gbinder_remote_request_complete(app.pending_poll, nullptr, -ECANCELED);
+    gbinder_remote_request_unref(app.pending_poll);
+  }
   gbinder_local_object_unref(app.obj);
   gbinder_servicemanager_unref(app.sm);
   g_main_loop_unref(app.loop);
-  return app.ret;
+  return 0;
 }

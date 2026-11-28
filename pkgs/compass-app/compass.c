@@ -1,73 +1,87 @@
-/* A compass rose that displays the heading GeoClue reports.
- *
- * iio-sensor-proxy documents GeoClue as the compass's default claimant, and
- * GeoClue transforms the magnetic heading to true north, so this reads the
- * same heading applications such as GNOME Maps receive.
- */
+/* An offline compass rose backed by iio-sensor-proxy. */
 #include <gtk/gtk.h>
 #include <math.h>
 
-#define GEOCLUE "org.freedesktop.GeoClue2"
-#define MANAGER "/org/freedesktop/GeoClue2/Manager"
+#define SENSOR_PROXY "net.hadess.SensorProxy"
+#define COMPASS_PATH "/net/hadess/SensorProxy/Compass"
+#define COMPASS_INTERFACE "net.hadess.SensorProxy.Compass"
 
 static double heading = -1;
 static GtkWidget *area;
-static GDBusConnection *bus;
-static char *client_path;
+static GDBusProxy *sensor_proxy;
+static GCancellable *sensor_calls;
+static char *claim_owner;
+static gboolean claimed;
 
-static void read_location_heading(const char *path);
+static void update_heading(void) {
+  double next = -1;
+  if (claimed) {
+    g_autoptr(GVariant) available = g_dbus_proxy_get_cached_property(sensor_proxy, "HasCompass");
+    g_autoptr(GVariant) value = g_dbus_proxy_get_cached_property(sensor_proxy, "CompassHeading");
+    if (available && g_variant_is_of_type(available, G_VARIANT_TYPE_BOOLEAN) &&
+        g_variant_get_boolean(available) && value && g_variant_is_of_type(value, G_VARIANT_TYPE_DOUBLE)) {
+      double sample = g_variant_get_double(value);
+      if (isfinite(sample) && sample >= 0 && sample <= 360)
+        next = sample == 360 ? 0 : sample;
+    }
+  }
+  if (heading != next) {
+    heading = next;
+    g_debug("Magnetic heading %.2f", heading);
+    gtk_widget_queue_draw(area);
+  }
+}
 
-static void on_location_updated(GDBusConnection *connection, const char *sender,
-                                const char *path, const char *interface,
-                                const char *signal, GVariant *parameters,
-                                gpointer data) {
-  (void)connection; (void)sender; (void)path; (void)interface; (void)signal;
+static void on_claim_ready(GObject *source, GAsyncResult *result, gpointer data) {
+  g_autofree char *owner = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+  if (g_strcmp0(owner, claim_owner) != 0)
+    return;
+  claimed = reply != NULL;
+  if (error)
+    g_warning("Could not claim the compass (%s)", error->message);
+  update_heading();
+}
+
+static void on_owner_changed(GDBusProxy *proxy, GParamSpec *property, gpointer data) {
+  (void)property;
   (void)data;
-  const char *old_path = NULL, *new_path = NULL;
-  g_variant_get(parameters, "(&o&o)", &old_path, &new_path);
-  read_location_heading(new_path);
+  g_autofree char *owner = g_dbus_proxy_get_name_owner(proxy);
+  if (g_strcmp0(owner, claim_owner) == 0)
+    return;
+  g_free(claim_owner);
+  claim_owner = g_strdup(owner);
+  claimed = FALSE;
+  update_heading();
+  if (owner)
+    g_dbus_connection_call(g_dbus_proxy_get_connection(proxy), owner, COMPASS_PATH,
+                           COMPASS_INTERFACE, "ClaimCompass", NULL, G_VARIANT_TYPE_UNIT,
+                           G_DBUS_CALL_FLAGS_NONE, 3000, sensor_calls, on_claim_ready, g_strdup(owner));
 }
 
-/* Read the heading of a GeoClue location object, if it has one yet. */
-static void read_location_heading(const char *path) {
-  if (!path || !*path || strcmp(path, "/") == 0) return;
-  GError *error = NULL;
-  GVariant *reply = g_dbus_connection_call_sync(
-      bus, GEOCLUE, path, "org.freedesktop.DBus.Properties", "Get",
-      g_variant_new("(ss)", "org.freedesktop.GeoClue2.Location", "Heading"),
-      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
-  if (!reply) {
-    g_message("heading of %s: %s", path, error->message);
-    g_clear_error(&error);
-    return;
-  }
-  GVariant *inner = NULL;
-  g_variant_get(reply, "(v)", &inner);
-  heading = g_variant_get_double(inner);
-  g_message("heading of %s: %.1f", path, heading);
-  g_variant_unref(inner);
-  g_variant_unref(reply);
-  gtk_widget_queue_draw(area);
+static void on_properties_changed(GDBusProxy *proxy, GVariant *changed,
+                                  const char *const *invalidated, gpointer data) {
+  (void)proxy;
+  (void)changed;
+  (void)invalidated;
+  (void)data;
+  update_heading();
 }
 
-static void read_current_location(void) {
-  if (!client_path) return;
-  GError *error = NULL;
-  GVariant *reply = g_dbus_connection_call_sync(
-      bus, GEOCLUE, client_path, "org.freedesktop.DBus.Properties", "Get",
-      g_variant_new("(ss)", "org.freedesktop.GeoClue2.Client", "Location"),
-      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
-  if (!reply) {
-    /* No fix yet; LocationUpdated follows when there is one. */
-    g_message("client location: %s", error->message);
-    g_clear_error(&error);
+static void on_proxy_ready(GObject *source, GAsyncResult *result, gpointer data) {
+  (void)source;
+  (void)data;
+  g_autoptr(GError) error = NULL;
+  sensor_proxy = g_dbus_proxy_new_for_bus_finish(result, &error);
+  if (!sensor_proxy) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_warning("Could not connect to the compass (%s)", error->message);
     return;
   }
-  GVariant *inner = NULL;
-  g_variant_get(reply, "(v)", &inner);
-  read_location_heading(g_variant_get_string(inner, NULL));
-  g_variant_unref(inner);
-  g_variant_unref(reply);
+  g_signal_connect(sensor_proxy, "notify::g-name-owner", G_CALLBACK(on_owner_changed), NULL);
+  g_signal_connect(sensor_proxy, "g-properties-changed", G_CALLBACK(on_properties_changed), NULL);
+  on_owner_changed(sensor_proxy, NULL, NULL);
 }
 
 static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
@@ -129,8 +143,6 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   }
 
   if (heading >= 0) {
-    /* The dial is fixed and the needle points north, so it turns against
-     * the heading. */
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
     /* The heading is where the phone points, so the needle points there. */
@@ -170,87 +182,57 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   if (heading >= 0) {
     /* Comparisons can be judged against this, independent of the drawing. */
     static const char *const directions[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-    snprintf(text, sizeof text, "%.1f°  %s", heading,
+    snprintf(text, sizeof text, "%.1f°  %s  magnetic", heading,
              directions[(int) floor((heading + 22.5) / 45) % 8]);
   } else {
-    snprintf(text, sizeof text, "no compass");
+    snprintf(text, sizeof text, "Compass unavailable");
   }
   cairo_set_source_rgb(cr, 0.85, 0.86, 0.9);
-  cairo_set_font_size(cr, radius / 5);
+  cairo_set_font_size(cr, radius / 6);
   cairo_text_extents_t ext;
   cairo_text_extents(cr, text, &ext);
   cairo_move_to(cr, cx - ext.width / 2 - ext.x_bearing, height - 18);
   cairo_show_text(cr, text);
 }
 
-/* GeoClue proxies the compass: it owns the sensor claim and reports the
- * heading as true north, so this app is an ordinary GeoClue client. */
 static void shutdown_app(GtkApplication *app, gpointer data) {
   (void)app;
   (void)data;
-  if (!client_path) return;
-  g_dbus_connection_call_sync(
-      bus, GEOCLUE, client_path, "org.freedesktop.GeoClue2.Client", "Stop",
-      NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-}
-
-static void on_client_ready(GObject *source, GAsyncResult *result, gpointer data) {
-  (void)data;
-  GError *error = NULL;
-  GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
-  if (!reply) {
-    g_warning("GeoClue client: %s", error->message);
-    g_clear_error(&error);
-    return;
-  }
-  const char *path = NULL;
-  g_variant_get(reply, "(&o)", &path);
-  client_path = g_strdup(path);
-  g_variant_unref(reply);
-
-  GDBusConnection *connection = G_DBUS_CONNECTION(source);
-  /* The desktop id names this client in GeoClue's policy and consent prompt. */
-  g_dbus_connection_call_sync(
-      connection, GEOCLUE, client_path, "org.freedesktop.DBus.Properties", "Set",
-      g_variant_new("(ssv)", "org.freedesktop.GeoClue2.Client", "DesktopId",
-                    g_variant_new_string("org.mobilelinux.Compass")),
-      NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-  /* EXACT: GeoClue only starts its compass source for high-accuracy
-   * clients, so a lower level reports an unknown heading. */
-  g_dbus_connection_call_sync(
-      connection, GEOCLUE, client_path, "org.freedesktop.DBus.Properties", "Set",
-      g_variant_new("(ssv)", "org.freedesktop.GeoClue2.Client", "RequestedAccuracyLevel",
-                    g_variant_new_uint32(8)),
-      NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-  g_dbus_connection_signal_subscribe(
-      connection, GEOCLUE, "org.freedesktop.GeoClue2.Client", "LocationUpdated",
-      client_path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_location_updated, NULL, NULL);
-  g_dbus_connection_call_sync(
-      connection, GEOCLUE, client_path, "org.freedesktop.GeoClue2.Client", "Start",
-      NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-  read_current_location();
+  if (sensor_calls)
+    g_cancellable_cancel(sensor_calls);
+  if (claimed)
+    g_dbus_connection_call(g_dbus_proxy_get_connection(sensor_proxy), claim_owner, COMPASS_PATH,
+                           COMPASS_INTERFACE, "ReleaseCompass", NULL, NULL,
+                           G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL, NULL);
+  g_clear_object(&sensor_proxy);
+  g_clear_object(&sensor_calls);
+  g_clear_pointer(&claim_owner, g_free);
 }
 
 static void activate(GtkApplication *app, gpointer data) {
   (void)data;
+  GtkWindow *active = gtk_application_get_active_window(app);
+  if (active) {
+    gtk_window_present(active);
+    return;
+  }
   GtkWidget *window = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window), "Compass");
   gtk_window_set_default_size(GTK_WINDOW(window), 360, 420);
   area = gtk_drawing_area_new();
   gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw, NULL, NULL);
   gtk_window_set_child(GTK_WINDOW(window), area);
-  bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-  g_dbus_connection_call(
-      bus, GEOCLUE, MANAGER, "org.freedesktop.GeoClue2.Manager", "GetClient",
-      NULL, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
-      on_client_ready, NULL);
-  g_signal_connect(app, "shutdown", G_CALLBACK(shutdown_app), NULL);
+  sensor_calls = g_cancellable_new();
+  g_dbus_proxy_new_for_bus(G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_NONE, NULL,
+                           SENSOR_PROXY, COMPASS_PATH, COMPASS_INTERFACE, sensor_calls,
+                           on_proxy_ready, NULL);
   gtk_window_present(GTK_WINDOW(window));
 }
 
 int main(int argc, char **argv) {
   GtkApplication *app = gtk_application_new("org.mobilelinux.Compass", G_APPLICATION_DEFAULT_FLAGS);
   g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
+  g_signal_connect(app, "shutdown", G_CALLBACK(shutdown_app), NULL);
   int status = g_application_run(G_APPLICATION(app), argc, argv);
   g_object_unref(app);
   return status;

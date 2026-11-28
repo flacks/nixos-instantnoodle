@@ -38,7 +38,7 @@ stdenv.mkDerivation {
     install -Dm755 waydroid-sensord "$out/bin/waydroid-sensord"
   '';
   meta = {
-    description = "Waydroid sensor HAL served over hwbinder from the stock sensor hub";
+    description = "Waydroid sensor HAL serving the host compass and raw sensor vectors";
     license = with lib.licenses; [ asl20 bsd3 gpl3Only ];
   };
 }
