@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* SDX55 voice mailbox. Published mappings are retained until reboot. */
+#include <linux/cma.h>
 #include <linux/device/bus.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
+#include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/iommu.h>
 #include <linux/jiffies.h>
@@ -28,7 +31,8 @@
 #include "q6voice-common.h"
 
 #define MAILBOX_SIZE SZ_128K
-#define ALLOCATION_SIZE SZ_4M
+#define MAILBOX_ALIGNMENT SZ_4M
+#define MAILBOX_PAGES (MAILBOX_SIZE / PAGE_SIZE)
 #define SET_MAILBOX_CONFIG 0x0001333b
 
 struct mailbox_command {
@@ -252,6 +256,38 @@ static struct notifier_block audio_notifier = {
 	.notifier_call = audio_reset,
 };
 
+static bool mailbox_physical_valid(phys_addr_t physical)
+{
+	return IS_ALIGNED(physical, MAILBOX_ALIGNMENT) &&
+		physical <= BIT_ULL(32) - MAILBOX_SIZE;
+}
+
+static struct page *mailbox_alloc(struct device *dev, struct cma **pool)
+{
+	struct page *pages;
+	unsigned long pfn;
+	unsigned int i;
+
+	/* Keep the stock alignment even though the mailbox is only 128 KiB. */
+	*pool = dev_get_cma_area(dev);
+	if (IS_ENABLED(CONFIG_DMA_CMA) && *pool) {
+		pages = cma_alloc(*pool, MAILBOX_PAGES,
+				  get_order(MAILBOX_ALIGNMENT), true);
+		if (pages && mailbox_physical_valid(page_to_phys(pages))) {
+			pfn = page_to_pfn(pages);
+			for (i = 0; i < MAILBOX_PAGES; i++)
+				clear_highpage(pfn_to_page(pfn + i));
+			pr_info("oneplus8-voice-mailbox: allocated aligned 128 KiB from CMA\n");
+			return pages;
+		}
+		if (pages)
+			cma_release(*pool, pages, MAILBOX_PAGES);
+	}
+	*pool = NULL;
+	return alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO,
+			   get_order(MAILBOX_ALIGNMENT));
+}
+
 static bool mapping_matches(struct iommu_domain *domain, dma_addr_t iova,
 			    phys_addr_t physical)
 {
@@ -355,6 +391,7 @@ static int mailbox_probe(struct mhi_device *mhi_dev,
 			 const struct mhi_device_id *id)
 {
 	struct iommu_domain *audio_domain, *modem_domain;
+	struct cma *pool;
 	struct of_phandle_args args;
 	struct device_node *node;
 	phys_addr_t physical;
@@ -416,15 +453,13 @@ static int mailbox_probe(struct mhi_device *mhi_dev,
 		ret = -EINVAL;
 		goto put_audio;
 	}
-	mailbox_pages = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO,
-				    get_order(ALLOCATION_SIZE));
+	mailbox_pages = mailbox_alloc(&modem->dev, &pool);
 	if (!mailbox_pages) {
 		ret = -ENOMEM;
 		goto put_audio;
 	}
 	physical = page_to_phys(mailbox_pages);
-	if (!IS_ALIGNED(physical, ALLOCATION_SIZE) ||
-	    physical + MAILBOX_SIZE > BIT_ULL(32)) {
+	if (!mailbox_physical_valid(physical)) {
 		ret = -ERANGE;
 		goto free_pages;
 	}
@@ -467,7 +502,10 @@ unmap_modem:
 unmap_audio:
 	dma_unmap_page(&audio->dev, audio_iova, MAILBOX_SIZE, DMA_BIDIRECTIONAL);
 free_pages:
-	__free_pages(mailbox_pages, get_order(ALLOCATION_SIZE));
+	if (IS_ENABLED(CONFIG_DMA_CMA) && pool)
+		cma_release(pool, mailbox_pages, MAILBOX_PAGES);
+	else
+		__free_pages(mailbox_pages, get_order(MAILBOX_ALIGNMENT));
 put_audio:
 	device_unlock(&audio->dev);
 	put_device(&audio->dev);

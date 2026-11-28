@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""Fingerprint services must survive either encrypted-root unlock method."""
+"""Check fingerprint services with both unlock methods on the operator flake."""
 
+import argparse
 import json
-from pathlib import Path
 import subprocess
 
-repo = Path(__file__).resolve().parents[4]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--flake", default=".", help="Flake exporting chimera and crystal")
+parser.add_argument("--override-input", nargs=2, action="append", default=[], metavar=("INPUT", "REF"))
+args = parser.parse_args()
+
 expression = r'''cs: let
   inspect = host: automatic: let
     c = (cs.${host}.extendModules {
       modules = [{ mobile.oneplus8.encryptedRoot.automaticUnlock = automatic; }];
     }).config;
+    boot = c.mobile.boot.stage-1.bootConfig;
   in {
     inherit host automatic;
     enabled = c.module.services.oneplus8-fingerprint-development.enable;
     backend = c.module.services.oneplus8-fingerprint-development.backend.enable;
     lockscreen = c.mobile.phosh.fingerprint.enable;
     keyRelease = c.mobile.oneplus8.keymasterUnlock.enable;
-    passwordFallback = c.boot.initrd.luks.devices.mobile-root.fallbackToPassword;
+    passwordFallback = boot.luksDevices.mobile-root.fallbackToPassword;
+    provider = boot.luksUnlockProviders ? mobile-root;
     root = c.fileSystems."/".device;
     modules = c.boot.kernelModules;
     modprobe = c.boot.extraModprobeConfig;
@@ -30,14 +36,15 @@ expression = r'''cs: let
     failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
   };
 in builtins.concatMap (host: map (inspect host) [ true false ]) [ "chimera" "crystal" ]'''
-cases = json.loads(subprocess.check_output([
-    "nix", "eval", "--json", "--no-update-lock-file",
-    str(repo) + "#nixosConfigurations", "--apply", expression,
-], text=True))
+command = ["nix", "eval", "--impure", "--json", "--no-update-lock-file"]
+for name, ref in args.override_input:
+    command += ["--override-input", name, ref]
+command += [args.flake + "#nixosConfigurations", "--apply", expression]
+cases = json.loads(subprocess.check_output(command, text=True))
 for case in cases:
     assert not case["failedAssertions"], case
     assert case["enabled"] and case["backend"] and case["lockscreen"], case
-    assert case["keyRelease"] == case["automatic"], case
+    assert case["keyRelease"] == case["provider"] == case["automatic"], case
     assert case["passwordFallback"] and case["root"] == "/dev/mapper/mobile-root", case
     assert {"qseecom_checked_tee", "oneplus8_fingerprint_power"} <= set(case["modules"])
     assert "options qseecom_checked_tee allow_keymaster=1 load_buffer_size=16777216" in case["modprobe"]

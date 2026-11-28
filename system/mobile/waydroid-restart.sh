@@ -18,14 +18,18 @@ as_user() {
 }
 waydroid=$(command -v waydroid)
 
-# The container is a system unit, so stopping and starting it needs root.
-if [ "$(id -u)" -ne 0 ]; then
-  exec sudo -n env WAYDROID_USER="$user" "$0" "$@"
-fi
-
+# The container is a system unit. The desktop user may manage it through a
+# polkit rule, so no root is needed when that rule applies; otherwise retry
+# under sudo, and say so plainly when neither works.
 echo "Stopping the Waydroid session and container"
+if ! systemctl stop waydroid-container 2>/dev/null; then
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    exec sudo -n env WAYDROID_USER="$user" "$0" "$@"
+  fi
+  echo "Cannot manage waydroid-container; run this as root." >&2
+  exit 1
+fi
 as_user systemctl --user stop waydroid-session >/dev/null 2>&1 || true
-systemctl stop waydroid-container
 
 # Leftover session, camera, media and sensor processes keep the session
 # tracked and the container's binder devices busy.

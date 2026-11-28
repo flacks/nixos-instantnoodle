@@ -1,0 +1,187 @@
+--- a/panels/sound/cc-level-bar.c
++++ b/panels/sound/cc-level-bar.c
+@@ -25,12 +25,18 @@
+
+     GtkLevelBar *level_bar;
+     pa_stream *level_stream;
++    pa_context *context;
++    guint stream_index;
++    CcStreamType stream_type;
++    GtkWindow *window; /* Borrowed while rooted. */
+ };
+
+ G_DEFINE_FINAL_TYPE (CcLevelBar, cc_level_bar, GTK_TYPE_WIDGET)
+
+ #define SMOOTHING 0.3
+
++static void update_monitor (CcLevelBar *self);
++
+ static void
+ update_level (CcLevelBar *self, gdouble value)
+ {
+@@ -98,14 +104,71 @@
+ }
+
+ static void
+-cc_level_bar_dispose (GObject *object)
++stop_monitor (CcLevelBar *self)
+ {
+-    CcLevelBar *self = CC_LEVEL_BAR (object);
+-
+     close_stream (self->level_stream);
+     g_clear_pointer (&self->level_stream, pa_stream_unref);
++    if (self->level_bar)
++        gtk_level_bar_set_value (self->level_bar, 0.0);
++}
++
++static void
++detach_window (CcLevelBar *self)
++{
++    if (self->window)
++        g_signal_handlers_disconnect_by_func (self->window, update_monitor, self);
++    self->window = NULL;
++    stop_monitor (self);
++}
++
++static void
++cc_level_bar_root (GtkWidget *widget)
++{
++    CcLevelBar *self = CC_LEVEL_BAR (widget);
++    GtkRoot *root;
++
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->root (widget);
++    root = gtk_widget_get_root (widget);
++    if (GTK_IS_WINDOW (root)) {
++        self->window = GTK_WINDOW (root);
++        g_signal_connect_object (self->window, "notify::is-active", G_CALLBACK (update_monitor), self,
++                                 G_CONNECT_SWAPPED);
++    }
++    update_monitor (self);
++}
++
++static void
++cc_level_bar_unroot (GtkWidget *widget)
++{
++    detach_window (CC_LEVEL_BAR (widget));
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->unroot (widget);
++}
++
++static void
++cc_level_bar_map (GtkWidget *widget)
++{
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->map (widget);
++    update_monitor (CC_LEVEL_BAR (widget));
++}
++
++static void
++cc_level_bar_unmap (GtkWidget *widget)
++{
++    GTK_WIDGET_CLASS (cc_level_bar_parent_class)->unmap (widget);
++    stop_monitor (CC_LEVEL_BAR (widget));
++}
++
++static void
++cc_level_bar_dispose (GObject *object)
++{
++    CcLevelBar *self = CC_LEVEL_BAR (object);
+
+-    gtk_widget_unparent (GTK_WIDGET (self->level_bar));
++    detach_window (self);
++    g_clear_pointer (&self->context, pa_context_unref);
++    if (self->level_bar) {
++        gtk_widget_unparent (GTK_WIDGET (self->level_bar));
++        self->level_bar = NULL;
++    }
+
+     G_OBJECT_CLASS (cc_level_bar_parent_class)->dispose (object);
+ }
+@@ -117,6 +180,10 @@
+     GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+
+     object_class->dispose = cc_level_bar_dispose;
++    widget_class->root = cc_level_bar_root;
++    widget_class->unroot = cc_level_bar_unroot;
++    widget_class->map = cc_level_bar_map;
++    widget_class->unmap = cc_level_bar_unmap;
+
+     gtk_widget_class_set_layout_manager_type (widget_class, GTK_TYPE_BIN_LAYOUT);
+ }
+@@ -134,8 +201,8 @@
+     gtk_widget_set_parent (GTK_WIDGET (self->level_bar), GTK_WIDGET (self));
+ }
+
+-void
+-cc_level_bar_set_stream (CcLevelBar *self, GvcMixerStream *stream, CcStreamType type)
++static void
++update_monitor (CcLevelBar *self)
+ {
+     pa_context *context;
+     pa_sample_spec sample_spec;
+@@ -143,17 +210,18 @@
+     pa_buffer_attr attr;
+     g_autofree gchar *device = NULL;
+
+-    g_return_if_fail (CC_IS_LEVEL_BAR (self));
+-
+-    close_stream (self->level_stream);
+-    g_clear_pointer (&self->level_stream, pa_stream_unref);
+-
+-    if (stream == NULL) {
+-        gtk_level_bar_set_value (self->level_bar, 0.0);
++    /* Peak detection opens the microphone just like a recorder. Keep only
++     * this widget's monitoring stream while the meter can be seen. */
++    if (!self->context || !self->window || !gtk_widget_get_mapped (GTK_WIDGET (self))
++        || !gtk_window_is_active (self->window)
++        || pa_context_get_state (self->context) != PA_CONTEXT_READY) {
++        stop_monitor (self);
+         return;
+     }
++    if (self->level_stream)
++        return;
+
+-    context = gvc_mixer_stream_get_pa_context (stream);
++    context = self->context;
+
+     if (pa_context_get_server_protocol_version (context) < 13) {
+         g_warning ("Unsupported version of PulseAudio");
+@@ -176,19 +244,35 @@
+     pa_stream_set_read_callback (self->level_stream, read_cb, self);
+     pa_stream_set_suspended_callback (self->level_stream, suspended_cb, self);
+
+-    if (type == CC_STREAM_TYPE_INPUT) {
+-        guint sink_idx = gvc_mixer_stream_get_id (stream);
+-        pa_stream_set_monitor_stream (self->level_stream, sink_idx);
+-    }
++    if (self->stream_type == CC_STREAM_TYPE_INPUT)
++        pa_stream_set_monitor_stream (self->level_stream, self->stream_index);
+
+     memset (&attr, 0, sizeof (attr));
+     attr.fragsize = sizeof (float);
+     attr.maxlength = (uint32_t) -1;
+-    device = g_strdup_printf ("%u", gvc_mixer_stream_get_index (stream));
++    device = g_strdup_printf ("%u", self->stream_index);
+     if (pa_stream_connect_record (
+             self->level_stream, device, &attr,
+             (pa_stream_flags_t) (PA_STREAM_DONT_MOVE | PA_STREAM_PEAK_DETECT | PA_STREAM_ADJUST_LATENCY))
+         < 0) {
+         g_warning ("Failed to connect monitoring stream");
++        stop_monitor (self);
++    }
++}
++
++void
++cc_level_bar_set_stream (CcLevelBar *self, GvcMixerStream *stream, CcStreamType type)
++{
++    g_return_if_fail (CC_IS_LEVEL_BAR (self));
++
++    stop_monitor (self);
++    g_clear_pointer (&self->context, pa_context_unref);
++    if (stream) {
++        /* GvcMixerStream borrows its context. Retain it while the widget has
++         * no Pulse stream, including across audio-server disconnection. */
++        self->context = pa_context_ref (gvc_mixer_stream_get_pa_context (stream));
++        self->stream_index = gvc_mixer_stream_get_index (stream);
++        self->stream_type = type;
+     }
++    update_monitor (self);
+ }

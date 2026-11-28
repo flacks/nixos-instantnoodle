@@ -1,0 +1,20 @@
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -392,6 +392,17 @@
+ 			g_debug ("No '%s' sensor available", priv->data_type);
+ 			ssc_suid_response__free_unpacked (suid_msg, NULL);
+ 
++			/* Oplus firmware exposes its standard light protocol as wise_light.
++			 * Prefer ambient_light and retry only an empty discovery result.
++			 * Changing the requested type bounds the fallback to one attempt.
++			 */
++			if (g_strcmp0 (priv->data_type, "ambient_light") == 0) {
++				g_free (priv->data_type);
++				priv->data_type = g_strdup ("wise_light");
++				discover (ctx);
++				return;
++			}
++
+ 			report_context_complete (ctx, FALSE, NULL);
+ 
+ 			return;

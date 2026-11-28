@@ -13,6 +13,22 @@ let
   backing = "/run/initramfs/oneplus8-storage";
   directory = "${backing}/var/lib/mobile-nixos";
   active = cfg.enable && !config.mobile.boot.stage-1.standaloneRecovery;
+  luksDevicesPath =
+    if lib.hasAttrByPath [ "mobile" "boot" "stage-1" "luks" "devices" ] options then
+      [
+        "mobile"
+        "boot"
+        "stage-1"
+        "luks"
+        "devices"
+      ]
+    else
+      [
+        "boot"
+        "initrd"
+        "luks"
+        "devices"
+      ];
 in
 {
   options.mobile.oneplus8.encryptedRoot = {
@@ -44,10 +60,6 @@ in
             "noexec"
           ];
         };
-        boot.initrd.luks.devices.mobile-root = {
-          device = "${directory}/encrypted-root.luks";
-          fallbackToPassword = true;
-        };
         mobile.boot.stage-1.kernel.modules = [ "loop" ];
         fileSystems."/" = {
           device = lib.mkForce "/dev/mapper/mobile-root";
@@ -63,6 +75,10 @@ in
           };
         };
       }
+      (lib.setAttrByPath (luksDevicesPath ++ [ "mobile-root" ]) {
+        device = "${directory}/encrypted-root.luks";
+        fallbackToPassword = true;
+      })
       # Keep compatibility with the stable Mobile input while the generic gate
       # is qualified. Once available, the backing filesystem must stay unmounted
       # during a low-battery hold, including when automatic unlock is disabled.

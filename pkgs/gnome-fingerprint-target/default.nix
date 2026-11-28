@@ -15,10 +15,6 @@
   (old: {
     patches = (old.patches or [ ]) ++ [
       ./enroll-target.patch
-      ./fingerprint-management.patch
-      ./illumination-mask.patch
-      ./session-claim.patch
-      ./readable-feedback.patch
       ./sound-meter-visibility.patch
       ./sound-device-removal.patch
     ];

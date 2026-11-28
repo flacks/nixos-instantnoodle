@@ -27,8 +27,6 @@ let
     patches = (old.patches or [ ]) ++ [
       ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
       ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
-      # Upstream 0.7.2 fix: subtract sensor black before white-balance gains.
-      ../../../pkgs/libcamera-patches/software-isp-black-level.patch
       ../../../pkgs/libcamera-patches/native-range-size.patch
       ../../../pkgs/libcamera-patches/simple-frame-controls.patch
     ];

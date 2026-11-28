@@ -1,12 +1,536 @@
-diff --git a/src/libssc-sensor-gyroscope.c b/src/libssc-sensor-gyroscope.c
+Subject: [PATCH] Preserve sensor errors and clear report handlers
+
+Synchronous calls dispatch in the context used to create the task.
+Propagate open and close errors. Disconnect the matching report handler
+after a failed open so retries cannot leave stale subscriptions. Keep
+GLib's full-width handler IDs for every sensor.
+
+--- a/src/libssc-common-private.h
++++ b/src/libssc-common-private.h
+@@ -95,4 +95,7 @@
+ void
+ ssc_common_callback_sync_context (GObject *source, GAsyncResult *result, gpointer user_data);
+
++void
++ssc_common_clear_report_handler (GObject *sensor, gulong *report_id);
++
+ #endif /* _LIBSSC_COMMON_H_ */
+--- a/src/libssc-common.c
++++ b/src/libssc-common.c
+@@ -17,6 +17,7 @@
+  */
+
+ #include "libssc-common-private.h"
++#include "libssc-sensor.h"
+
+ void
+ ssc_common_dump_protobuf (GArray *protobuf)
+@@ -50,10 +51,12 @@
+
+ void
+ ssc_common_wait_sync_context (SyncContext *ctx) {
++	g_autoptr (GMainContext) context = g_main_context_ref_thread_default ();
++
+ 	g_mutex_lock (&ctx->mutex);
+ 	while (!ctx->finished) {
+ 		g_mutex_unlock (&ctx->mutex);
+-		g_main_context_iteration (g_main_context_default (), FALSE);
++		g_main_context_iteration (context, FALSE);
+ 		g_mutex_lock (&ctx->mutex);
+ 	}
+ 	g_mutex_unlock (&ctx->mutex);
+@@ -77,3 +80,15 @@
+ 	g_cond_clear (&ctx->condition);
+ 	g_object_unref (ctx->result);
+ }
++
++void
++ssc_common_clear_report_handler (GObject *sensor, gulong *report_id)
++{
++	g_autoptr (GObject) client = NULL;
++
++	if (*report_id == 0)
++		return;
++
++	g_object_get (sensor, SSC_SENSOR_CLIENT, &client, NULL);
++	g_clear_signal_handler (report_id, client);
++}
+--- a/src/libssc-sensor-accelerometer.c
++++ b/src/libssc-sensor-accelerometer.c
+@@ -29,7 +29,7 @@
+ static guint signals[N_SIGNALS];
+
+ typedef struct _SSCSensorAccelerometerPrivate {
+-	guint report_id;
++	gulong report_id;
+ } SSCSensorAccelerometerPrivate;
+
+ G_DEFINE_TYPE_WITH_CODE (SSCSensorAccelerometer, ssc_sensor_accelerometer, SSC_TYPE_SENSOR,
+@@ -116,7 +116,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_accelerometer_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -135,7 +135,6 @@
+ ssc_sensor_accelerometer_close (SSCSensorAccelerometer *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorAccelerometerPrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_accelerometer_parent_class)->close &&
+@@ -145,12 +144,7 @@
+ 	priv = ssc_sensor_accelerometer_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_accelerometer_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)accelerometer_close_ready, task);
+@@ -180,7 +174,12 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_accelerometer_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorAccelerometerPrivate *priv = ssc_sensor_accelerometer_get_instance_private (SSC_SENSOR_ACCELEROMETER (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -198,7 +197,7 @@
+ void
+ ssc_sensor_accelerometer_open (SSCSensorAccelerometer *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	SSCSensorAccelerometerPrivate *priv = NULL;
+ 	GTask *task = NULL;
+
+@@ -213,11 +212,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 					    "report",
+ 					    G_CALLBACK (report_received),
+ 					    self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_accelerometer_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)accelerometer_open_ready, task);
+ }
+--- a/src/libssc-sensor-compass.c
++++ b/src/libssc-sensor-compass.c
+@@ -29,7 +29,7 @@
+ static guint signals[N_SIGNALS];
+
+ typedef struct _SSCSensorCompassPrivate {
+-	guint report_id;
++	gulong report_id;
+ } SSCSensorCompassPrivate;
+
+ G_DEFINE_TYPE_WITH_CODE (SSCSensorCompass, ssc_sensor_compass, SSC_TYPE_SENSOR,
+@@ -143,7 +143,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -162,7 +162,6 @@
+ ssc_sensor_compass_close (SSCSensorCompass *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorCompassPrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->close &&
+@@ -172,12 +171,7 @@
+ 	priv = ssc_sensor_compass_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)compass_close_ready, task);
+@@ -207,7 +201,12 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorCompassPrivate *priv = ssc_sensor_compass_get_instance_private (SSC_SENSOR_COMPASS (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -226,7 +225,7 @@
+ ssc_sensor_compass_open (SSCSensorCompass *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	SSCSensorCompassPrivate *priv = NULL;
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	GTask *task = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->open &&
+@@ -240,11 +239,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 			"report",
+ 			G_CALLBACK (report_received),
+ 			self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_compass_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)compass_open_ready, task);
+ }
 --- a/src/libssc-sensor-gyroscope.c
 +++ b/src/libssc-sensor-gyroscope.c
 @@ -29,7 +29,7 @@
  static guint signals[N_SIGNALS];
- 
+
  typedef struct _SSCSensorGyroscopePrivate {
 -	guint report_id;
 +	gulong report_id;
  } SSCSensorGyroscopePrivate;
- 
+
  G_DEFINE_TYPE_WITH_CODE (SSCSensorGyroscope, ssc_sensor_gyroscope, SSC_TYPE_SENSOR,
+@@ -111,7 +111,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_gyroscope_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -130,7 +130,6 @@
+ ssc_sensor_gyroscope_close (SSCSensorGyroscope *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorGyroscopePrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_gyroscope_parent_class)->close &&
+@@ -140,12 +139,7 @@
+ 	priv = ssc_sensor_gyroscope_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_gyroscope_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)gyroscope_close_ready, task);
+@@ -175,7 +169,12 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_gyroscope_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorGyroscopePrivate *priv = ssc_sensor_gyroscope_get_instance_private (SSC_SENSOR_GYROSCOPE (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -193,7 +192,7 @@
+ void
+ ssc_sensor_gyroscope_open (SSCSensorGyroscope *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	SSCSensorGyroscopePrivate *priv = NULL;
+ 	GTask *task = NULL;
+
+@@ -208,11 +207,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 					    "report",
+ 					    G_CALLBACK (report_received),
+ 					    self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_gyroscope_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)gyroscope_open_ready, task);
+ }
+--- a/src/libssc-sensor-light.c
++++ b/src/libssc-sensor-light.c
+@@ -29,7 +29,7 @@
+ static guint signals[N_SIGNALS];
+
+ typedef struct _SSCSensorLightPrivate {
+-	guint report_id;
++	gulong report_id;
+ } SSCSensorLightPrivate;
+
+ G_DEFINE_TYPE_WITH_CODE (SSCSensorLight, ssc_sensor_light, SSC_TYPE_SENSOR,
+@@ -106,7 +106,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -125,7 +125,6 @@
+ ssc_sensor_light_close (SSCSensorLight *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorLightPrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->close &&
+@@ -135,12 +134,7 @@
+ 	priv = ssc_sensor_light_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)light_close_ready, task);
+@@ -172,7 +166,12 @@
+
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorLightPrivate *priv = ssc_sensor_light_get_instance_private (SSC_SENSOR_LIGHT (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -191,7 +190,7 @@
+ ssc_sensor_light_open (SSCSensorLight *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	SSCSensorLightPrivate *priv = NULL;
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	GTask *task = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->open &&
+@@ -205,11 +204,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 					    "report",
+ 					    G_CALLBACK (report_received),
+ 					    self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)light_open_ready, task);
+ }
+--- a/src/libssc-sensor-magnetometer.c
++++ b/src/libssc-sensor-magnetometer.c
+@@ -29,7 +29,7 @@
+ static guint signals[N_SIGNALS];
+
+ typedef struct _SSCSensorMagnetometerPrivate {
+-	guint report_id;
++	gulong report_id;
+ } SSCSensorMagnetometerPrivate;
+
+ G_DEFINE_TYPE_WITH_CODE (SSCSensorMagnetometer, ssc_sensor_magnetometer, SSC_TYPE_SENSOR,
+@@ -111,7 +111,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -130,7 +130,6 @@
+ ssc_sensor_magnetometer_close (SSCSensorMagnetometer *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorMagnetometerPrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->close &&
+@@ -140,12 +139,7 @@
+ 	priv = ssc_sensor_magnetometer_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)magnetometer_close_ready, task);
+@@ -175,7 +169,12 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorMagnetometerPrivate *priv = ssc_sensor_magnetometer_get_instance_private (SSC_SENSOR_MAGNETOMETER (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -194,7 +193,7 @@
+ ssc_sensor_magnetometer_open (SSCSensorMagnetometer *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	SSCSensorMagnetometerPrivate *priv = NULL;
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	GTask *task = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->open &&
+@@ -208,11 +207,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 			"report",
+ 			G_CALLBACK (report_received),
+ 			self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_magnetometer_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)magnetometer_open_ready, task);
+ }
+--- a/src/libssc-sensor-proximity.c
++++ b/src/libssc-sensor-proximity.c
+@@ -33,7 +33,7 @@
+ static guint signals[N_SIGNALS];
+
+ typedef struct _SSCSensorProximityPrivate {
+-	guint report_id;
++	gulong report_id;
+ 	gboolean near;
+ 	gboolean reported_once;
+ } SSCSensorProximityPrivate;
+@@ -157,7 +157,7 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_proximity_parent_class)->close_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -176,7 +176,6 @@
+ ssc_sensor_proximity_close (SSCSensorProximity *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
+ 	SSCSensorProximityPrivate *priv = NULL;
+
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_proximity_parent_class)->close &&
+@@ -186,11 +185,7 @@
+ 	priv = ssc_sensor_proximity_get_instance_private (self);
+
+ 	/* Stop listening for reports */
+-	g_object_get (SSC_SENSOR (self),
+-		      SSC_SENSOR_CLIENT, &client,
+-		      NULL);
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	ssc_common_clear_report_handler (G_OBJECT (self), &priv->report_id);
+
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_proximity_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)proximity_close_ready, task);
+@@ -220,7 +215,12 @@
+ 	g_autoptr (GError) error = NULL;
+
+ 	if (!SSC_SENSOR_CLASS (ssc_sensor_proximity_parent_class)->open_finish (sensor, result, &error)) {
+-		g_task_return_boolean (task, FALSE);
++		SSCSensorProximityPrivate *priv = ssc_sensor_proximity_get_instance_private (SSC_SENSOR_PROXIMITY (sensor));
++		gulong report_id = GPOINTER_TO_SIZE (g_task_get_task_data (task));
++
++		if (priv->report_id == report_id)
++			ssc_common_clear_report_handler (G_OBJECT (sensor), &priv->report_id);
++		g_task_return_error (task, g_steal_pointer (&error));
+ 		g_object_unref (task);
+ 		return;
+ 	}
+@@ -238,7 +238,7 @@
+ void
+ ssc_sensor_proximity_open (SSCSensorProximity *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+-	SSCClient *client = NULL;
++	g_autoptr (SSCClient) client = NULL;
+ 	SSCSensorProximityPrivate *priv = NULL;
+ 	GTask *task = NULL;
+
+@@ -254,11 +254,14 @@
+ 	g_object_get (SSC_SENSOR (self),
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
++	g_clear_signal_handler (&priv->report_id, client);
+ 	priv->report_id = g_signal_connect (client,
+ 					    "report",
+ 					    G_CALLBACK (report_received),
+ 					    self);
+
++	g_task_set_task_data (task, GSIZE_TO_POINTER (priv->report_id), NULL);
++
+ 	/* Open sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_proximity_parent_class)->open (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)proximity_open_ready, task);
+ }

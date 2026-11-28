@@ -46,7 +46,8 @@ let
     postBuild = ''
       wrapProgram "$out/bin/keepassxc" --set-default QT_QPA_PLATFORM wayland
     '';
-    inherit (pkgs.keepassxc) meta;
+    # symlinkJoin has only an 'out' output, so do not advertise the man page.
+    meta = pkgs.keepassxc.meta // { outputsToInstall = [ "out" ]; };
   };
 in
 {

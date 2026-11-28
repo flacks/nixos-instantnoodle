@@ -36,8 +36,15 @@ begin
     raise "reply changed" unless value == SECRET
     raise "ask command retained" if Progress[:command]
   when "splash"
+    Configuration = {}
     module Args
       def self.get(key, default); key == :verbose ? true : default; end
+    end
+    class BatteryDisplay
+      def initialize(timeout); end
+      def holding=(holding); end
+      def tick; end
+      def restore; end
     end
     class UI
       def fade_in(*args); end
@@ -63,7 +70,8 @@ begin
       end
     end
     module LVGUI
-      def self.main_loop
+      REFRESH_RATE = 30
+      def self.main_loop(refresh_rate:)
         yield
         puts 'RESULT {"passed":true,"splash":true}'
         exit 0

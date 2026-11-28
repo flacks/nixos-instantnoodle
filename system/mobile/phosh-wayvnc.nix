@@ -49,10 +49,12 @@ in
       }
     ];
     programs.wayvnc.enable = true;
-    # Phosh already owns the panel's exclusive output-power control. Capture
-    # must continue when that separate control request is rejected.
+    # WayVNC 0.10.1 resumes capture when the panel's exclusive power
+    # control request is rejected because Phosh already owns it.
     programs.wayvnc.package = pkgs.wayvnc.overrideAttrs (old: {
-      patches = (old.patches or [ ]) ++ [ ./wayvnc-power-fallback.patch ];
+      patches =
+        (old.patches or [ ])
+        ++ lib.optional (lib.versionOlder old.version "0.10.1") ./wayvnc-power-fallback.patch;
     });
 
     # SSH owns authentication/encryption. Pin the loopback listener in both

@@ -1,4 +1,10 @@
-diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+Subject: [PATCH] camera: Release inactive preview after a configurable timeout
+
+Stop the camera pipeline after the configured background deadline and
+resume when the window becomes active. Preserve recordings, countdowns
+and pending photos. Synchronize idle inhibition with preview release
+so the background timeout and window suspension allow the screen to idle.
+
 --- a/aperture/src/viewfinder.rs
 +++ b/aperture/src/viewfinder.rs
 @@ -40,6 +40,9 @@
@@ -14,7 +20,7 @@ diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
 @@ -184,6 +187,19 @@
              self.obj().notify_detect_codes();
          }
- 
+
 +        fn set_stream_paused(&self, paused: bool) {
 +            if paused == self.stream_paused.replace(paused) {
 +                return;
@@ -34,21 +40,21 @@ diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
 @@ -930,7 +946,7 @@
      pub fn take_picture<P: AsRef<Path>>(&self, location: P) -> Result<(), crate::CaptureError> {
          let imp = self.imp();
- 
+
 -        if !matches!(self.state(), ViewfinderState::Ready) {
 +        if self.stream_paused() || !matches!(self.state(), ViewfinderState::Ready) {
              return Err(crate::CaptureError::NotReady);
          }
- 
+
 @@ -975,7 +991,7 @@
      pub fn start_recording<P: AsRef<Path>>(&self, location: P) -> Result<(), crate::CaptureError> {
          let imp = self.imp();
- 
+
 -        if !matches!(self.state(), ViewfinderState::Ready) {
 +        if self.stream_paused() || !matches!(self.state(), ViewfinderState::Ready) {
              return Err(crate::CaptureError::NotReady);
          }
- 
+
 @@ -1086,7 +1102,9 @@
              #[weak(rename_to = obj)]
              self,
@@ -86,7 +92,6 @@ diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
          let mut tags = gst::TagList::new();
          tags.get_mut()
              .unwrap()
-diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
 --- a/data/org.gnome.Snapshot.gschema.xml.in
 +++ b/data/org.gnome.Snapshot.gschema.xml.in
 @@ -49,6 +49,12 @@
@@ -102,7 +107,6 @@ diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gs
      <key name="capture-mode" enum="org.gnome.Snapshot.CaptureMode">
        <default>"picture"</default>
        <summary>Capture mode</summary>
-diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
 --- a/data/resources/ui/preferences_window.ui
 +++ b/data/resources/ui/preferences_window.ui
 @@ -10,6 +10,21 @@
@@ -127,7 +131,6 @@ diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/prefere
                <object class="AdwSwitchRow">
                  <property name="title" translatable="yes">_Shutter Sound</property>
                  <property name="action-name">preferences-window.play-shutter-sound</property>
-diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
 --- a/src/widgets/camera.rs
 +++ b/src/widgets/camera.rs
 @@ -1102,6 +1102,15 @@
@@ -153,7 +156,6 @@ diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
 +        crate::Window::check_background_timeout();
      }
  }
-diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
 --- a/src/widgets/preferences_window.rs
 +++ b/src/widgets/preferences_window.rs
 @@ -25,6 +25,8 @@
@@ -162,7 +164,7 @@ diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.
          pub photo_resolution: TemplateChild<adw::ComboRow>,
 +        #[template_child]
 +        pub background_timeout: TemplateChild<adw::ComboRow>,
- 
+
          #[template_child]
          pub experimental_group: TemplateChild<adw::PreferencesGroup>,
 @@ -87,6 +89,26 @@
@@ -192,13 +194,12 @@ diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.
                  .bind("video-quality", &*self.video_quality, "selected")
                  .build();
              self.photo_quality
-diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 --- a/src/widgets/window.rs
 +++ b/src/widgets/window.rs
 @@ -9,6 +9,31 @@
  use crate::config::{APP_ID, IS_DEVEL, VERSION};
  use crate::utils;
- 
+
 +#[derive(Debug, PartialEq, Eq)]
 +enum PreviewActivity {
 +    Running,
@@ -226,14 +227,14 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +
  mod imp {
      use std::cell::{Cell, RefCell};
- 
+
 @@ -36,6 +61,8 @@
          pub settings: gio::Settings,
          pub countdown_timer_id: RefCell<Option<glib::SourceId>>,
          pub is_active_handle: RefCell<Option<glib::SignalHandlerId>>,
 +        pub background_timer_id: RefCell<Option<glib::SourceId>>,
 +        pub capture_pending: Cell<bool>,
- 
+
          pub inhibit_cookie: Cell<Option<u32>>,
      }
 @@ -53,6 +80,8 @@
@@ -242,7 +243,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
                  is_active_handle: Default::default(),
 +                background_timer_id: Default::default(),
 +                capture_pending: Default::default(),
- 
+
                  inhibit_cookie: Default::default(),
              }
 @@ -64,6 +93,7 @@
@@ -250,7 +251,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
          fn on_camera_page_hidden(&self) {
              let obj = self.obj();
 +            obj.countdown_cancel();
- 
+
              if self.camera.is_recording_active() {
                  self.camera.stop_recording();
 @@ -72,6 +102,8 @@
@@ -259,7 +260,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
              self.camera.stop_stream();
 +            self.camera.imp().viewfinder.set_stream_paused(true);
 +            obj.cancel_background_timer();
- 
+
              match obj.capture_mode() {
                  CaptureMode::Picture => obj.set_shutter_mode(crate::ShutterMode::Picture),
 @@ -85,8 +117,10 @@
@@ -276,7 +277,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 @@ -180,18 +214,44 @@
                  }
              ));
- 
+
 -            obj.connect_suspended_notify(|window| {
 -                let imp = window.imp();
 -                if window.is_suspended() && !imp.camera.is_recording_active() {
@@ -327,7 +328,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +                        obj.update_camera_activity();
 +                    }
 +                ));
- 
+
              // Load latest window state
              obj.load_window_size();
 @@ -223,6 +283,13 @@
@@ -342,12 +343,12 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +            }
 +        }
      }
- 
+
      impl WidgetImpl for Window {}
 @@ -244,6 +311,50 @@
      impl AdwApplicationWindowImpl for Window {}
  }
- 
+
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -395,10 +396,10 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
  glib::wrapper! {
      pub struct Window(ObjectSubclass<imp::Window>)
          @extends gtk::Widget, gtk::Window, gtk::ApplicationWindow, adw::ApplicationWindow,
-@@ -255,6 +366,115 @@
+@@ -255,6 +366,121 @@
          glib::Object::builder().property("application", app).build()
      }
- 
+
 +    fn cancel_background_timer(&self) {
 +        if let Some(timer) = self.imp().background_timer_id.take() {
 +            timer.remove();
@@ -428,6 +429,9 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +        match activity {
 +            PreviewActivity::Running => {
 +                self.cancel_background_timer();
++                imp.camera.set_page_visible(
++                    imp.navigation_view.visible_page().as_ref() == Some(&*imp.camera_page),
++                );
 +                if viewfinder.stream_paused() {
 +                    log::debug!("Camera active: resuming stream");
 +                    viewfinder.set_stream_paused(false);
@@ -435,6 +439,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +            }
 +            PreviewActivity::Paused => {
 +                self.cancel_background_timer();
++                imp.camera.set_page_visible(false);
 +                viewfinder.set_stream_paused(true);
 +            }
 +            PreviewActivity::Background(seconds) => {
@@ -452,7 +457,7 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +                            // Recheck focus and capture state at the deadline.
 +                            if matches!(window.camera_activity(), PreviewActivity::Background(_)) {
 +                                log::debug!("Camera background timeout: releasing stream");
-+                                window.imp().camera.imp().viewfinder.set_stream_paused(true);
++                                window.apply_camera_activity(PreviewActivity::Paused);
 +                            } else {
 +                                window.update_camera_activity();
 +                            }
@@ -483,9 +488,11 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +            std::thread::sleep(std::time::Duration::from_millis(5));
 +        }
 +        assert!(imp.camera.imp().viewfinder.stream_paused());
++        assert!(!imp.camera.imp().page_visible.get());
 +        assert!(imp.background_timer_id.borrow().is_none());
 +        window.apply_camera_activity(PreviewActivity::Running);
 +        assert!(!imp.camera.imp().viewfinder.stream_paused());
++        assert!(imp.camera.imp().page_visible.get());
 +        window.update_camera_activity();
 +        assert!(imp.background_timer_id.borrow().is_some());
 +        // Capture starts cancel the actual pending timer, not only its policy.
@@ -510,22 +517,22 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +
      fn setup_gactions(&self) {
          let imp = self.imp();
- 
-@@ -336,6 +556,7 @@
- 
+
+@@ -336,6 +562,7 @@
+
      fn countdown_cleanup(&self) {
          self.imp().camera.stop_countdown();
 +        self.update_camera_activity();
      }
- 
+
      fn countdown_start(&self) {
-@@ -386,9 +607,22 @@
+@@ -386,9 +613,22 @@
          {
              old_id.remove();
          }
 +        self.update_camera_activity();
      }
- 
+
      async fn shutter_action(&self) -> anyhow::Result<()> {
 +        self.imp().capture_pending.set(true);
 +        self.update_camera_activity();
@@ -540,77 +547,5 @@ diff --git a/src/widgets/window.rs b/src/widgets/window.rs
 +
 +    async fn shutter_action_inner(&self) -> anyhow::Result<()> {
          let imp = self.imp();
- 
+
          if matches!(self.capture_mode(), CaptureMode::Video) {
-diff --git a/src/widgets/window.rs.rej b/src/widgets/window.rs.rej
-new file mode 100644
---- /dev/null
-+++ b/src/widgets/window.rs.rej
-@@ -0,0 +1,67 @@
-+--- src/widgets/window.rs
-++++ src/widgets/window.rs
-+@@ -116,7 +148,9 @@ mod imp {
-+         #[template_callback]
-+         fn on_camera_page_showing(&self) {
-+             log::debug!("Camera page showing: starting stream");
-++            self.camera.imp().viewfinder.set_stream_paused(false);
-+             self.camera.start_stream();
-++            self.obj().update_camera_activity();
-+             self.obj().set_shutter_enabled(true);
-+         }
-+     }
-+@@ -210,16 +244,44 @@ mod imp {
-+                 }
-+             ));
-+ 
-+-            obj.connect_suspended_notify(|window| {
-+-                let imp = window.imp();
-+-                if window.is_suspended() && !imp.camera.is_recording_active() {
-+-                    log::debug!("Window suspended: stopping stream");
-+-                    imp.camera.stop_stream();
-+-                } else {
-+-                    log::debug!("Window un-suspended: starting stream");
-+-                    imp.camera.start_stream();
-+-                }
-+-            });
-++            obj.connect_suspended_notify(|window| window.update_camera_activity());
-++            obj.connect_is_active_notify(|window| window.update_camera_activity());
-++            self.navigation_view
-++                .connect_visible_page_notify(glib::clone!(
-++                    #[weak]
-++                    obj,
-++                    move |_| obj.update_camera_activity()
-++                ));
-++            self.settings.connect_changed(
-++                Some("background-camera-timeout"),
-++                glib::clone!(
-++                    #[weak]
-++                    obj,
-++                    move |_, _| {
-++                        obj.cancel_background_timer();
-++                        obj.update_camera_activity();
-++                    }
-++                ),
-++            );
-++            self.camera
-++                .imp()
-++                .viewfinder
-++                .connect_is_recording_notify(glib::clone!(
-++                    #[weak]
-++                    obj,
-++                    move |_| obj.update_camera_activity()
-++                ));
-++            self.camera
-++                .imp()
-++                .viewfinder
-++                .connect_picture_done(glib::clone!(
-++                    #[weak]
-++                    obj,
-++                    move |_, _| {
-++                        obj.imp().capture_pending.set(false);
-++                        obj.update_camera_activity();
-++                    }
-++                ));
-+ 
-+             // Load latest window state
-+             obj.load_window_size();

@@ -17,9 +17,9 @@ let
   phoshUser = config.services.xserver.desktopManager.phosh.user;
   sessionEnv = ''
     uid=$(id -u)
-    if [ -S "/run/user/$uid/bus" ]; then
-      XDG_RUNTIME_DIR=/run/user/$uid
-      DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+    if [ -S "/run/user/''${uid}/bus" ]; then
+      XDG_RUNTIME_DIR=/run/user/''${uid}
+      DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/''${uid}/bus
       export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
     fi
   '';
@@ -69,6 +69,20 @@ in
         if (action.id == "org.freedesktop.systemd1.manage-units" &&
             action.lookup("unit") == "geoclue.service" &&
             (action.lookup("verb") == "restart" || action.lookup("verb") == "try-restart") &&
+            subject.user == "${phoshUser}" &&
+            subject.local && subject.active) {
+          return polkit.Result.YES;
+        }
+      });
+
+      // waydroid-restart manages the container: let the desktop user stop and
+      // start that unit without a password prompt, nothing else.
+      polkit.addRule(function(action, subject) {
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            (action.lookup("unit") == "waydroid-container.service" ||
+             action.lookup("unit") == "waydroid-sensord.service") &&
+            (action.lookup("verb") == "start" || action.lookup("verb") == "stop" ||
+             action.lookup("verb") == "restart") &&
             subject.user == "${phoshUser}" &&
             subject.local && subject.active) {
           return polkit.Result.YES;

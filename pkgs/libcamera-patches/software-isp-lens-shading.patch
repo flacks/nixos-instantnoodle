@@ -1,23 +1,27 @@
-diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+Subject: [PATCH] software_isp: add sensor-space RGB lens shading
+
+Interpolate tuning meshes in sensor coordinates. Apply shading after
+black-level normalization and before white balance, the colour correction
+matrix and gamma. Exercise both shaders against scalar results, and test
+the CPU path across Bayer orders, crops and packing.
+
 --- a/include/libcamera/internal/software_isp/debayer_params.h
 +++ b/include/libcamera/internal/software_isp/debayer_params.h
 @@ -13,12 +13,14 @@
  #include <stdint.h>
- 
+
  #include "libcamera/internal/matrix.h"
 +#include "libcamera/internal/software_isp/lens_shading.h"
  #include "libcamera/internal/software_isp/swfocusstats.h"
  #include "libcamera/internal/vector.h"
- 
+
  namespace libcamera {
- 
+
  struct DebayerParams {
 +	LensShadingParams lensShading;
  	Matrix<float, 3, 3> combinedMatrix = { { 1.0, 0.0, 0.0,
  						 0.0, 1.0, 0.0,
  						 0.0, 0.0, 1.0 } };
-diff --git a/include/libcamera/internal/software_isp/lens_shading.h b/include/libcamera/internal/software_isp/lens_shading.h
-new file mode 100644
 --- /dev/null
 +++ b/include/libcamera/internal/software_isp/lens_shading.h
 @@ -0,0 +1,89 @@
@@ -110,7 +114,6 @@ new file mode 100644
 +};
 +
 +} /* namespace libcamera */
-diff --git a/include/libcamera/internal/software_isp/meson.build b/include/libcamera/internal/software_isp/meson.build
 --- a/include/libcamera/internal/software_isp/meson.build
 +++ b/include/libcamera/internal/software_isp/meson.build
 @@ -4,6 +4,7 @@
@@ -121,8 +124,6 @@ diff --git a/include/libcamera/internal/software_isp/meson.build b/include/libca
      'software_isp.h',
      'swfocusstats.h',
      'swisp_stats.h',
-diff --git a/src/ipa/simple/algorithms/lsc.cpp b/src/ipa/simple/algorithms/lsc.cpp
-new file mode 100644
 --- /dev/null
 +++ b/src/ipa/simple/algorithms/lsc.cpp
 @@ -0,0 +1,101 @@
@@ -227,8 +228,6 @@ new file mode 100644
 +} /* namespace ipa::soft::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/lsc.h b/src/ipa/simple/algorithms/lsc.h
-new file mode 100644
 --- /dev/null
 +++ b/src/ipa/simple/algorithms/lsc.h
 @@ -0,0 +1,35 @@
@@ -267,7 +266,6 @@ new file mode 100644
 +} /* namespace ipa::soft::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
 --- a/src/ipa/simple/algorithms/meson.build
 +++ b/src/ipa/simple/algorithms/meson.build
 @@ -7,4 +7,5 @@
@@ -276,19 +274,17 @@ diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/m
      'ccm.cpp',
 +    'lsc.cpp',
  ])
-diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
 --- a/src/libcamera/shaders/bayer_1x_packed.frag
 +++ b/src/libcamera/shaders/bayer_1x_packed.frag
-@@ -225,6 +225,8 @@
- 		(even_row ?
- 			vec3(patterns.y, C, patterns.x) :
- 			vec3(patterns.wz, C));
+@@ -231,6 +231,8 @@
+ 	 * reworked into a single multiplication.
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
 +	if (lsc_enabled)
 +		rgb = max(rgb, 0.0) * lens_shading((center_pixel + 0.5) / tex_size);
- 
- 	/*
- 	 * \todo: Black level normalising, AWB and digital gain could be
-diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+ 	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
 --- a/src/libcamera/shaders/bayer_unpacked.frag
 +++ b/src/libcamera/shaders/bayer_unpacked.frag
 @@ -29,6 +29,7 @@
@@ -296,20 +292,18 @@ diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/b
  uniform float           gamma;
  uniform float           contrastExp;
 +uniform float           stride_factor;
- 
+
  float apply_contrast(float value)
  {
-@@ -129,6 +130,8 @@
-             vec3(PATTERN.w, C, PATTERN.z) :
-             vec3(PATTERN.yx, C));
- 
+@@ -134,6 +135,8 @@
+      * reworked into a single multiplication.
+      */
+     rgb = (rgb - blacklevel) / (1.0 - blacklevel);
 +    if (lsc_enabled)
 +        rgb = max(rgb, 0.0) * lens_shading(vec2(center.x / stride_factor, center.y));
-     /*
-      * \todo: Black level normalising, AWB and digital gain could be
-      * reworked into a single multiplication.
-diff --git a/src/libcamera/shaders/lens_shading.glsl b/src/libcamera/shaders/lens_shading.glsl
-new file mode 100644
+
+     /* Apply AWB gains, and saturate each channel at sensor range */
+     rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
 --- /dev/null
 +++ b/src/libcamera/shaders/lens_shading.glsl
 @@ -0,0 +1,28 @@
@@ -341,7 +335,6 @@ new file mode 100644
 +                      texture2D(tex_lsc, origin + step).rgb, fraction.x);
 +    return mix(top, bottom, fraction.y);
 +}
-diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
 --- a/src/libcamera/shaders/meson.build
 +++ b/src/libcamera/shaders/meson.build
 @@ -7,6 +7,7 @@
@@ -350,14 +343,13 @@ diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.bui
      'identity.vert',
 +    'lens_shading.glsl',
  ])
- 
+
  # Generate header from shaders
-diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
 --- a/src/libcamera/software_isp/debayer_cpu.cpp
 +++ b/src/libcamera/software_isp/debayer_cpu.cpp
 @@ -132,7 +132,9 @@
  	*dst++ = gammaLut_[std::clamp(value, 0, static_cast<int>(gammaLut_.size()) - 1)]
- 
+
  #define STORE_PIXEL(b_, g_, r_)                         \
 -	if constexpr (ccmEnabled) {                     \
 +	if (params_.lensShading.enabled()) {            \
@@ -368,10 +360,10 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
  		const CcmColumn &red = redCcm_[r_];     \
 @@ -659,6 +661,7 @@
  	}
- 
+
  	inputConfig_.stride = inputCfg.stride;
 +	inputSize_ = inputCfg.size;
- 
+
  	if (outputCfgs.size() != 1) {
  		LOG(Debayer, Error)
 @@ -896,13 +899,13 @@
@@ -382,7 +374,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
 +		debayer_->debayer0(dst, linePointers, y);
  		src += inputStride;
  		dst += outputStride;
- 
+
  		shiftLinePointers(linePointers, src);
  		memcpyNextLine(linePointers);
 -		debayer_->debayer1(dst, linePointers);
@@ -398,7 +390,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
 +		debayer_->debayer0(dst, linePointers, yEnd);
  		src += inputStride;
  		dst += outputStride;
- 
+
  		shiftLinePointers(linePointers, src);
  		/* next line may point outside of src, use prev. */
  		linePointers[2] = linePointers[0];
@@ -407,7 +399,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
  		src += inputStride;
  		dst += outputStride;
  	}
-@@ -952,31 +955,59 @@
+@@ -952,31 +955,57 @@
  		shiftLinePointers(linePointers, src);
  		memcpyNextLine(linePointers);
  		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
@@ -415,14 +407,14 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
 +		debayer_->debayer0(dst, linePointers, y);
  		src += inputStride;
  		dst += outputStride;
- 
+
  		shiftLinePointers(linePointers, src);
  		memcpyNextLine(linePointers);
 -		debayer_->debayer1(dst, linePointers);
 +		debayer_->debayer1(dst, linePointers, y + 1);
  		src += inputStride;
  		dst += outputStride;
- 
+
  		shiftLinePointers(linePointers, src);
  		memcpyNextLine(linePointers);
  		debayer_->stats_->processLine2(frame, y, linePointers, threadIndex_);
@@ -430,7 +422,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
 +		debayer_->debayer2(dst, linePointers, y + 2);
  		src += inputStride;
  		dst += outputStride;
- 
+
  		shiftLinePointers(linePointers, src);
  		memcpyNextLine(linePointers);
 -		debayer_->debayer3(dst, linePointers);
@@ -439,7 +431,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
  		dst += outputStride;
  	}
  }
- 
+
 +thread_local unsigned int DebayerCpu::currentY_ = 0;
 +
 +void DebayerCpu::storeShadedPixel(uint8_t *&dst, int blue, int green, int red, unsigned int x)
@@ -452,18 +444,16 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
 +	RGB<float> rgb({ float(red), float(green), float(blue) });
 +	if (swapRedBlueGains_)
 +		std::swap(rgb[0], rgb[2]);
-+	/* Match the GPU's linear domain: black subtraction, shading, then CCM. */
-+	rgb = (rgb / 255.0f - params_.blackLevel).max(0.0f) * RGB<float>(gain);
++	/* Match the EGL shaders' black level, shading and white-balance order. */
++	const RGB<float> blackRange = (RGB<float>(1.0f) - params_.blackLevel).max(1.0f / 255.0f);
++	rgb = (rgb / 255.0f - params_.blackLevel).max(0.0f) / blackRange;
++	rgb = (rgb * RGB<float>(gain) * params_.gains).clamp(0.0f, 1.0f);
 +	if (ccmEnabled_)
 +		rgb = params_.combinedMatrix * rgb;
-+	else
-+		rgb = rgb * params_.gains;
 +	if (swapRedBlueGains_)
 +		std::swap(rgb[0], rgb[2]);
 +	for (unsigned int c : { 2U, 1U, 0U }) {
 +		unsigned int index = std::clamp(rgb[c], 0.0f, 1.0f) * (gammaTable_.size() - 1);
-+		if (x == 0 && currentY_ == 0)
-+			fprintf(stderr, "DBG c=%u rgb=%.6f idx=%u out=%.1f\n", c, rgb[c], index, gammaTable_[index]);
 +		*dst++ = gammaTable_[index];
 +	}
 +}
@@ -471,13 +461,12 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software
  void DebayerCpu::updateGammaTable(const DebayerParams &params)
  {
  	const float gamma = params.gamma;
-diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
 --- a/src/libcamera/software_isp/debayer_cpu.h
 +++ b/src/libcamera/software_isp/debayer_cpu.h
 @@ -82,10 +82,10 @@
  	 */
  	using debayerFn = void (DebayerCpu::*)(uint8_t *dst, const uint8_t *src[]);
- 
+
 -	void debayer0(uint8_t *dst, const uint8_t *src[]) { (this->*debayer0_)(dst, src); }
 -	void debayer1(uint8_t *dst, const uint8_t *src[]) { (this->*debayer1_)(dst, src); }
 -	void debayer2(uint8_t *dst, const uint8_t *src[]) { (this->*debayer2_)(dst, src); }
@@ -486,7 +475,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_i
 +	void debayer1(uint8_t *dst, const uint8_t *src[], unsigned int y) { currentY_ = y; (this->*debayer1_)(dst, src); }
 +	void debayer2(uint8_t *dst, const uint8_t *src[], unsigned int y) { currentY_ = y; (this->*debayer2_)(dst, src); }
 +	void debayer3(uint8_t *dst, const uint8_t *src[], unsigned int y) { currentY_ = y; (this->*debayer3_)(dst, src); }
- 
+
  	/* 8-bit raw bayer format */
  	template<bool addAlphaByte, bool ccmEnabled>
 @@ -120,6 +120,7 @@
@@ -494,7 +483,7 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_i
  	template<bool addAlphaByte, bool ccmEnabled>
  	void debayer12P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[]);
 +	void storeShadedPixel(uint8_t *&dst, int blue, int green, int red, unsigned int x);
- 
+
  	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
  	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
 @@ -155,6 +156,9 @@
@@ -506,13 +495,12 @@ diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_i
 +	static thread_local unsigned int currentY_;
  	std::unique_ptr<SwStatsCpu> stats_;
  	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
- 
-diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
 @@ -116,6 +116,10 @@
  	attributeTexture_ = glGetAttribLocation(programId_, "textureIn");
- 
+
  	textureUniformBayerDataIn_ = glGetUniformLocation(programId_, "tex_y");
 +	shadingTextureUniform_ = glGetUniformLocation(programId_, "tex_lsc");
 +	shadingEnabledUniform_ = glGetUniformLocation(programId_, "lsc_enabled");
@@ -524,7 +512,7 @@ diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software
 @@ -258,8 +262,9 @@
  	}
  	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId_); });
- 
+
 -	if (egl_.compileFragmentShader(fragmentShaderId_, fragmentShaderData,
 -				       shaderEnv)) {
 +	std::vector<std::string> fragmentEnv = shaderEnv;
@@ -536,7 +524,7 @@ diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software
 @@ -567,6 +572,41 @@
  	return eglImageOut;
  }
- 
+
 +int DebayerEGL::updateLensShading(const LensShadingParams &params)
 +{
 +	glUniform1i(shadingEnabledUniform_, params.enabled());
@@ -576,25 +564,25 @@ diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software
  			   const DebayerParams &params,
  			   std::optional<MappedFrameBuffer> *inMapped,
 @@ -577,6 +617,8 @@
- 
+
  	/* eGL context switch */
  	egl_.makeCurrent();
 +	if (updateLensShading(params.lensShading))
 +		return -ENODEV;
- 
+
  	eglImageIn = getCachedInputFrameBuffer(input, inMapped, inDmaSyncer);
  	if (!eglImageIn)
 @@ -585,7 +627,7 @@
  	if (!eglImageOut)
  		return -ENOMEM;
- 
+
 -	setShaderVariableValues(params);
 +	setShaderVariableValues(*eglImageIn, params);
  	glViewport(0, 0, geometry_.viewport.width, geometry_.viewport.height);
  	glClear(GL_COLOR_BUFFER_BIT);
  	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
 @@ -668,6 +710,11 @@
- 
+
  void DebayerEGL::stop()
  {
 +	if (shadingTexture_) {
@@ -604,8 +592,7 @@ diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software
 +	}
  	eglImageOutCache_.clear();
  	eglImageInCache_.clear();
- 
-diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+
 --- a/src/libcamera/software_isp/debayer_egl.h
 +++ b/src/libcamera/software_isp/debayer_egl.h
 @@ -68,6 +68,7 @@
@@ -626,10 +613,9 @@ diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_i
 +	GLint shadingEnabledUniform_;
 +	GLint shadingSizeUniform_;
 +	GLint shadingTransformUniform_;
- 
+
  	/* Pointer to object representing input texture */
  	std::deque<std::pair<SharedFD, std::unique_ptr<eGLImage>>> eglImageInCache_;
-diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
 --- a/test/egl-resources.cpp
 +++ b/test/egl-resources.cpp
 @@ -23,6 +23,9 @@
@@ -679,7 +665,7 @@ diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
 +		params.lensShading.mesh.height = 2;
 +		for (unsigned int i = 0; i < 4; ++i)
 +			params.lensShading.mesh.gains[i] = { 1, 1, 1 };
- 
+
  		for (unsigned int cycle = 0; cycle < 3; ++cycle) {
  			CHECK(debayer.start() == 0);
 @@ -244,7 +273,9 @@
@@ -709,12 +695,11 @@ diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
  		std::cout << "EGL images released across frames, restarts and drawing errors" << std::endl;
  		return TestPass;
  	}
-diff --git a/test/ipa/meson.build b/test/ipa/meson.build
 --- a/test/ipa/meson.build
 +++ b/test/ipa/meson.build
 @@ -3,6 +3,13 @@
  subdir('libipa')
- 
+
  if softisp_enabled
 +    exe = executable('simple-lsc',
 +                     ['simple-lsc.cpp', '../../src/ipa/simple/algorithms/lsc.cpp'],
@@ -726,8 +711,6 @@ diff --git a/test/ipa/meson.build b/test/ipa/meson.build
      exe = executable('simple-af',
                       ['simple-af.cpp', '../../src/ipa/simple/algorithms/af.cpp'],
                       dependencies : [libcamera_private, libipa_dep],
-diff --git a/test/ipa/simple-lsc.cpp b/test/ipa/simple-lsc.cpp
-new file mode 100644
 --- /dev/null
 +++ b/test/ipa/simple-lsc.cpp
 @@ -0,0 +1,97 @@
@@ -828,11 +811,9 @@ new file mode 100644
 +};
 +
 +TEST_REGISTER(SimpleLscTest)
-diff --git a/test/lens-shading-cpu.cpp b/test/lens-shading-cpu.cpp
-new file mode 100644
 --- /dev/null
 +++ b/test/lens-shading-cpu.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,140 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Exercise the CPU fallback on actual buffers, Bayer orders, crops and packing. */
 +
@@ -915,10 +896,10 @@ new file mode 100644
 +		const std::array<FrameBuffer::Plane, 1> outPlanes{ { { outputFd, 0, output.frameSize } } };
 +		FrameBuffer in(inPlanes), out(outPlanes);
 +		DebayerParams params{};
-+		params.blackLevel = RGB<float>(16.0f / 255);
++	params.blackLevel = RGB<float>({ 16.0f / 255, 32.0f / 255, 24.0f / 255 });
 +		params.gamma = 0.5f;
 +		params.contrastExp = 1;
-+		params.gains = RGB<float>({ 1.1f, 0.9f, 1.0f });
++	params.gains = RGB<float>({ 1.85f, 0.75f, 1.2f });
 +		params.combinedMatrix = { { 1.1f, -0.1f, 0, 0, 0.9f, 0.1f, 0.1f, 0, 0.9f } };
 +		auto &mesh = params.lensShading.mesh;
 +		mesh.width = 3;
@@ -938,19 +919,22 @@ new file mode 100644
 +				const auto gains = params.lensShading.sample((crop.x + x + 0.5f) / 64,
 +									     (crop.y + y + 0.5f) / 48);
 +				/*
-+				 * Mirror the documented pipeline: one raw sample per pixel
-+				 * (128), black subtraction, shading, colour matrix, gamma.
-+				 * Only the pixel's own raw channel is non-zero.
++				 * All channels carry the raw sample. Normalize black levels,
++				 * then apply shading and white balance before the colour matrix.
 +				 */
-+				const float rawLinear = 128.0f / 255 - params.blackLevel[0];
++				RGB<float> linear;
++				for (unsigned int c = 0; c < 3; ++c) {
++					const float black = params.blackLevel[c];
++					const float rawLinear = (128.0f / 255 - black) / (1.0f - black);
++					linear[c] = std::clamp(rawLinear * gains[c] * params.gains[c], 0.0f, 1.0f);
++				}
++				if (ccm)
++					linear = params.combinedMatrix * linear;
 +				/*
 +				 * The driver indexes a 1024-entry gamma table with a
 +				 * truncated index, whose largest step is ~8 codes.
 +				 */
 +				constexpr float kGammaQuantisation = 8.0f;
-+				/* All three channels carry the sample, as the driver does. */
-+				RGB<float> linear = RGB<float>(rawLinear) * RGB<float>(gains);
-+				linear = ccm ? params.combinedMatrix * linear : linear * params.gains;
 +				for (unsigned int c = 0; c < 3; ++c) {
 +					unsigned int channel = outputFormat == formats::XRGB8888 ? 2 - c : c;
 +					int actual = pixels[y * output.stride + x * 4 + channel];
@@ -970,11 +954,9 @@ new file mode 100644
 +};
 +
 +TEST_REGISTER(LensShadingCpuTest)
-diff --git a/test/lens-shading-gpu.cpp b/test/lens-shading-gpu.cpp
-new file mode 100644
 --- /dev/null
 +++ b/test/lens-shading-gpu.cpp
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,202 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Compare the real Bayer shaders with a scalar oracle, without camera hardware. */
 +
@@ -1101,7 +1083,10 @@ new file mode 100644
 +	/* Non-diagonal matrix makes the shading/CCM ordering observable. */
 +	const float matrix[] = { 1.1f, -0.1f, 0, 0, 0.9f, 0.1f, 0.1f, 0, 0.9f };
 +	glUniformMatrix3fv(glGetUniformLocation(program, "ccm"), 1, GL_FALSE, matrix);
-+	glUniform3f(glGetUniformLocation(program, "blacklevel"), 16.0f / 255, 16.0f / 255, 16.0f / 255);
++	const std::array<float, 3> black{ 16.0f / 255, 32.0f / 255, 24.0f / 255 };
++	const std::array<float, 3> awb{ 1.85f, 0.75f, 1.2f };
++	glUniform3fv(glGetUniformLocation(program, "blacklevel"), 1, black.data());
++	glUniform3fv(glGetUniformLocation(program, "awb"), 1, awb.data());
 +	glUniform1f(glGetUniformLocation(program, "gamma"), 0.5f);
 +	glUniform1f(glGetUniformLocation(program, "contrastExp"), 1);
 +	glViewport(0, 0, crop.width, crop.height);
@@ -1116,8 +1101,11 @@ new file mode 100644
 +					    : LensShadingMesh::Gain{ 1, 1, 1 };
 +			for (unsigned int c = 0; c < 3; ++c) {
 +				float expected = 0;
-+				for (unsigned int k = 0; k < 3; ++k)
-+					expected += matrix[c * 3 + k] * gain[k] * (112.0f / 255);
++				for (unsigned int k = 0; k < 3; ++k) {
++					const float rawLinear = (128.0f / 255 - black[k]) / (1.0f - black[k]);
++					const float balanced = std::clamp(rawLinear * gain[k] * awb[k], 0.0f, 1.0f);
++					expected += matrix[k * 3 + c] * balanced;
++				}
 +				expected = std::sqrt(std::clamp(expected, 0.0f, 1.0f)) * 255;
 +				int actual = pixels[(y * crop.width + x) * 4 + c];
 +				if (std::abs(actual - expected) > 2) {
@@ -1171,8 +1159,6 @@ new file mode 100644
 +	eglTerminate(display);
 +	return result;
 +}
-diff --git a/test/lens-shading.cpp b/test/lens-shading.cpp
-new file mode 100644
 --- /dev/null
 +++ b/test/lens-shading.cpp
 @@ -0,0 +1,99 @@
@@ -1275,7 +1261,6 @@ new file mode 100644
 +{
 +	return LensShadingTest().run();
 +}
-diff --git a/test/meson.build b/test/meson.build
 --- a/test/meson.build
 +++ b/test/meson.build
 @@ -61,6 +61,7 @@
@@ -1288,7 +1273,7 @@ diff --git a/test/meson.build b/test/meson.build
      {'name': 'object-delete', 'sources': ['object-delete.cpp']},
 @@ -80,10 +81,17 @@
  ]
- 
+
  if softisp_enabled and mesa_works
 +    internal_tests += [
 +    {'name': 'lens-shading-gpu', 'sources': ['lens-shading-gpu.cpp'],
@@ -1298,7 +1283,7 @@ diff --git a/test/meson.build b/test/meson.build
 +    ]
      internal_tests += [{'name': 'egl-resources', 'sources': ['egl-resources.cpp'], 'dependencies': [libegl, libglesv2]}]
  endif
- 
+
  if softisp_enabled
 +    internal_tests += [{'name': 'lens-shading-cpu', 'sources': ['lens-shading-cpu.cpp']}]
      internal_tests += [{'name': 'debayer_crop', 'sources': ['debayer_crop.cpp']}]
@@ -1307,10 +1292,10 @@ diff --git a/test/meson.build b/test/meson.build
 @@ -121,7 +129,8 @@
                       link_with : test_libraries,
                       include_directories : test_includes_internal)
- 
+
 -    test(test['name'], exe, should_fail : test.get('should_fail', false))
 +    test(test['name'], exe, should_fail : test.get('should_fail', false),
 +         args : test.get('args', []), env : test.get('env', []))
  endforeach
- 
+
  foreach test : internal_non_parallel_tests

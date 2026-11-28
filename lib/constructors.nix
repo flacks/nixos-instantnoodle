@@ -24,7 +24,7 @@ let
                     config.mobile.oneplus8.keymasterUnlock.enable
                     == config.mobile.oneplus8.encryptedRoot.automaticUnlock
                   )
-                  && config.boot.initrd.luks.devices.mobile-root.fallbackToPassword
+                  && (config.mobile.boot.stage-1.bootConfig.luksDevices.mobile-root.fallbackToPassword or false)
                   && config.fileSystems."/".device == "/dev/mapper/mobile-root"
                   && config.networking.hostName == base.config.networking.hostName;
                 message = "OnePlus 8 fingerprint support must preserve the handset's identity, encrypted root, selected unlock provider and password fallback.";

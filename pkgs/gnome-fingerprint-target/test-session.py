@@ -36,13 +36,16 @@ support = r'''
 #define DIALOG_STATE_DEVICE_VERIFY_STOPPING (1 << 11)
 typedef GObject CcFprintdDevice;
 typedef GObject ActUser;
+typedef void GtkWidget;
 typedef struct {
   GCancellable *cancellable;
   guint dialog_state, claim_retry_id, claim_retries;
   gboolean session_locked, session_state_known, release_on_lock;
-  gboolean login_ready, login_locked, screen_blank, screen_state_known;
+  gboolean login_ready, login_locked, screen_blank, screen_state_known, session_signal_seen;
   gulong device_signal_id, device_name_owner_id, device_finger_status_id;
   gpointer device, manager, stack, prints_manager;
+  GtkWidget *no_fingerprints_enrolled_page, *finger_selection_page;
+  char *pending_finger;
 } CcFingerprintDialog;
 static void fixture_unref (CcFingerprintDialog *self) {}
 /* The fixture lives on the stack; dropping its ref must not unref it. */
@@ -50,16 +53,19 @@ static void fixture_unref (CcFingerprintDialog *self) {}
 #define g_clear_object(pp) G_STMT_START { *(pp) = NULL; } G_STMT_END
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (CcFingerprintDialog, fixture_unref)
 static GError *reply;
-static guint claims, releases, stops, notifications;
+static guint claims, releases, stops, verify_stops, notifications;
 static GSourceFunc timer;
 static gpointer timer_data;
 static void claim_device (CcFingerprintDialog *self);
 static void release_device (CcFingerprintDialog *self);
 static gpointer gtk_stack_get_visible_child (gpointer stack) { return stack; }
+static void gtk_stack_set_visible_child (gpointer stack, gpointer child) {}
 static void gtk_widget_set_sensitive (gpointer widget, gboolean sensitive) {}
 static void disconnect_device_signals (CcFingerprintDialog *self) {}
 static void update_prints_store (CcFingerprintDialog *self) {}
-static void setup_screensaver_proxy (CcFingerprintDialog *self) {}
+static void prepare_enrollment_target (CcFingerprintDialog *self) {}
+static void target_failed (CcFingerprintDialog *self, GError *error) {}
+static void maybe_start_identification (CcFingerprintDialog *self) {}
 static const char *cc_fprintd_device_get_name (gpointer device) { return "Test reader"; }
 static const char *dbus_error_to_human (gpointer self, GError *error) { return error->message; }
 static void notify_error (gpointer self, const char *message) { notifications++; }
@@ -79,6 +85,11 @@ static void cc_fprintd_device_call_claim_finish (gpointer object, gpointer res, 
 { if (reply) *error = g_error_copy (reply); }
 static void cc_fprintd_device_call_release_finish (gpointer object, gpointer res, GError **error)
 { if (reply) *error = g_error_copy (reply); }
+static void cc_fprintd_device_call_verify_stop_finish (gpointer object, gpointer res, GError **error)
+{ if (reply) *error = g_error_copy (reply); }
+static void cc_fprintd_device_call_verify_stop (gpointer device, GDBusCallFlags flags, gint timeout,
+                                              GCancellable *cancellable, GAsyncReadyCallback cb, gpointer data)
+{ g_assert_null (cancellable); verify_stops++; }
 static void cc_fprintd_device_call_claim (gpointer device, const char *user,
                                         GDBusCallFlags flags, gint timeout,
                                         GCancellable *cancellable, GAsyncReadyCallback cb, gpointer data)
@@ -126,7 +137,9 @@ int main (int argc, char **argv)
   update_session_state (&self);
   g_assert_cmpuint (releases, ==, 1);
   release_device_cb (device, NULL, &self);
-  screen_state_changed (&self, FALSE);
+  g_autoptr(GVariant) awake = g_variant_ref_sink (g_variant_new ("(b)", FALSE));
+  screen_active_changed (NULL, NULL, NULL, NULL, NULL, awake, &self);
+  g_assert_true (self.session_signal_seen);
   g_assert_true (self.session_locked);
   g_assert_cmpuint (claims, ==, 1);
   self.login_locked = FALSE;
@@ -218,6 +231,17 @@ int main (int argc, char **argv)
   release_device_cb (device, NULL, &self);
   g_assert_cmpuint (claims, ==, 5);
   g_assert_cmpuint (notifications, ==, 0);
+
+  /* Upstream identification must also finish before the reader is released. */
+  self.device = device;
+  self.manager = &self;
+  self.dialog_state = DIALOG_STATE_DEVICE_CLAIMED | DIALOG_STATE_DEVICE_VERIFYING;
+  session_active_changed (&self, TRUE);
+  g_assert_cmpuint (verify_stops, ==, 1);
+  g_assert_cmpuint (releases, ==, 6);
+  identification_stop_cb (device, NULL, &self);
+  g_assert_cmpuint (releases, ==, 7);
+  release_device_cb (device, NULL, &self);
   g_object_unref (device);
   g_print ("PASS: lock, scan cleanup, delayed claims, unlock contention and closed modal\n");
   return 0;
@@ -227,9 +251,11 @@ int main (int argc, char **argv)
 Path("session-test.c").write_text(
     support
     + function("release_device_cb") + function("release_device")
+    + function("identification_stop_cb") + function("stop_identification")
     + function("retry_claim", "gboolean") + function("session_active_changed")
     + function("claim_device_cb") + function("claim_device")
     + function("update_session_state") + function("screen_state_changed")
+    + function("screen_active_changed")
     + tests
 )
 

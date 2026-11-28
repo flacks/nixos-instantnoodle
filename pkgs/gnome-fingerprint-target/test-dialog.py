@@ -35,6 +35,9 @@ support = r'''
 #define DIALOG_STATE_DEVICE_CLAIMING (1 << 4)
 #define DIALOG_STATE_DEVICE_RELEASING (1 << 5)
 typedef GObject CcFprintdDevice;
+typedef GObject CcFingerprintTarget;
+typedef void GtkWidget;
+#define CC_FINGERPRINT_TARGET(object) (object)
 typedef struct {
   guint dialog_state;
   gboolean enroll_submitted;
@@ -44,9 +47,11 @@ typedef struct {
   double enroll_progress;
   gpointer cancel_button, done_button;
   gpointer device, manager, stack, prints_manager, enrollment_view, target;
+  GtkWidget *no_fingerprints_enrolled_page, *finger_selection_page;
   gpointer progress_bar, enroll_result_image, enroll_message, enroll_result_message;
   gpointer enroll_result_icon, add_finger_button, verify_state_menu_button, verify_state_image;
   gboolean finger_on_reader;
+  char *pending_finger;
   GCancellable *cancellable;
 } CcFingerprintDialog;
 /* The production async call owns a reference; this stack fixture stays alive
@@ -76,6 +81,7 @@ static void release_device (CcFingerprintDialog *self)
     release_calls++;
 }
 static void cancel_button_clicked_cb (CcFingerprintDialog *self);
+static void stop_identification (CcFingerprintDialog *self) {}
 
 static gpointer visible;
 static gpointer gtk_stack_get_visible_child (gpointer stack) { return visible; }
@@ -92,7 +98,12 @@ static void gtk_progress_bar_set_fraction (gpointer bar, gdouble fraction) {}
 static void adw_status_page_set_title (gpointer page, const char *title) {}
 static void gtk_stack_set_visible_child (gpointer stack, gpointer child) { visible = child; }
 static void cc_fingerprint_manager_update_state (gpointer manager, gpointer a, gpointer b) { updates++; }
-static void clear_target (gpointer self) { target_closes++; }
+static void clear_target (CcFingerprintDialog *self)
+{
+  self->target = NULL;
+  g_clear_pointer (&self->pending_finger, g_free);
+  target_closes++;
+}
 static void cc_fingerprint_target_begin_cleanup (gpointer target) { cleanup_starts++; }
 static void remove_dialog_state (CcFingerprintDialog *self, guint flags) { self->dialog_state &= ~flags; }
 static gboolean add_dialog_state (CcFingerprintDialog *self, guint flags)
@@ -108,6 +119,24 @@ static void cc_fprintd_device_call_enroll_stop (gpointer device, GDBusCallFlags 
 {
   g_assert_null (cancellable); /* The mask waits for the real reply, even if the UI closes. */
   stop_calls++;
+}
+
+static guint start_calls;
+static gboolean target_ready;
+static void enroll_start_cb (GObject *object, GAsyncResult *result, gpointer data) {}
+static void cc_fprintd_device_call_enroll_start (gpointer device, const char *finger_id,
+                                               GDBusCallFlags flags, gint timeout, GCancellable *cancellable,
+                                               GAsyncReadyCallback callback, gpointer data)
+{
+  g_assert_cmpstr (finger_id, ==, "right-index-finger");
+  start_calls++;
+}
+static gboolean cc_fingerprint_target_prepare_finish (CcFingerprintTarget *target,
+                                                      GAsyncResult *result, GError **error)
+{
+  if (!target_ready)
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "Target unavailable");
+  return target_ready;
 }
 
 
@@ -244,6 +273,27 @@ int main (int argc, char **argv)
   g_clear_handle_id (&self.enroll_stage_passed_id, g_source_remove);
   g_free (feedback);
   g_object_unref (self.cancellable);
+  g_autoptr(GObject) target = g_object_new (G_TYPE_OBJECT, NULL);
+  self.target = target;
+  self.dialog_state = DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STARTING;
+  self.pending_finger = g_strdup ("right-index-finger");
+  self.enroll_submitted = FALSE;
+  target_prepared (device, NULL, &self);
+  g_assert_cmpuint (start_calls, ==, 0);
+  target_prepared (target, NULL, &self);
+  g_assert_cmpuint (start_calls, ==, 0);
+  g_assert_null (self.target);
+  g_assert_null (self.pending_finger);
+  g_assert_false (self.enroll_submitted);
+
+  self.target = target;
+  self.dialog_state = DIALOG_STATE_DEVICE_ENROLLING | DIALOG_STATE_DEVICE_ENROLL_STARTING;
+  self.pending_finger = g_strdup ("right-index-finger");
+  target_ready = TRUE;
+  target_prepared (target, NULL, &self);
+  g_assert_cmpuint (start_calls, ==, 1);
+  g_assert_true (self.enroll_submitted);
+  g_assert_null (self.pending_finger);
   g_object_unref (device);
   g_print ("PASS: enrollment cancellation is idempotent and preserves real errors\n");
   return 0;
@@ -257,6 +307,8 @@ Path("dialog-test.c").write_text(
     # Only the stack fixture's reference ownership differs from the real callback.
     + function("enroll_stop").replace("g_object_ref (self)", "self")
     + function("cancel_button_clicked_cb")
+    + function("start_enrollment").replace("g_object_ref (self)", "self")
+    + function("target_failed") + function("target_prepared")
     + function("session_active_changed") + tests
 )
 flags = subprocess.check_output(

@@ -20,6 +20,8 @@ typedef uint64_t __le64, dma_addr_t, phys_addr_t;
 #define SZ_128K (128 * 1024)
 #define SZ_4M (4 * 1024 * 1024)
 #define PAGE_SIZE 4096
+#define CONFIG_DMA_CMA 1
+#define IS_ENABLED(option) (option)
 #define GFP_KERNEL 0
 #define GFP_DMA32 0
 #define __GFP_ZERO 0
@@ -91,6 +93,7 @@ struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned l
 struct device_node { int unused; };
 struct of_phandle_args { struct device_node *np; int args_count, args[2]; };
 struct page { phys_addr_t physical; };
+struct cma { phys_addr_t physical; };
 struct apr_hdr { uint16_t pkt_size; u8 unused[14]; u32 opcode; } __packed;
 struct kernel_param { int unused; };
 struct kernel_param_ops { int (*set)(const char *, const struct kernel_param *); int (*get)(char *, const struct kernel_param *); };
@@ -121,6 +124,10 @@ static struct mhi_controller controller_fixture = {.cntrl_dev = &modem_fixture.d
 static struct mhi_device voices[5];
 static struct device_node node_fixture;
 static struct page *allocated_page;
+static struct cma mailbox_cma_fixture = {.physical = SZ_4M};
+static bool cma_available, fragmented_buddy, using_cma;
+static int cma_releases;
+static unsigned int cleared_pages;
 static struct notifier_block *audio_listener, *pci_listener;
 static int pci_bus_type;
 static int allocations, frees, maps, unmaps, pins, commands, votes;
@@ -159,11 +166,73 @@ static void device_unlock(struct device *d) { assert(d == &audio_fixture.dev && 
 static struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { return d->domain; }
 static unsigned int get_order(size_t n) { assert(n == SZ_4M); return 10; }
 static struct page *alloc_pages(int flags, unsigned int order)
-{ assert(order == 10 && !allocated_page); ++allocations; allocated_page = calloc(1, sizeof(*allocated_page)); assert(allocated_page); allocated_page->physical = SZ_4M; return allocated_page; }
+{
+	assert(order == 10 && !allocated_page);
+	if (fragmented_buddy)
+		return NULL;
+	++allocations;
+	allocated_page = calloc(1, sizeof(*allocated_page));
+	assert(allocated_page);
+	allocated_page->physical = SZ_4M;
+	return allocated_page;
+}
+static struct cma *dev_get_cma_area(struct device *dev)
+{
+	assert(dev == &modem_fixture.dev);
+	return cma_available ? &mailbox_cma_fixture : NULL;
+}
+static struct page *cma_alloc(struct cma *cma, unsigned long count,
+			      unsigned int order, bool no_warn)
+{
+	assert(cma == &mailbox_cma_fixture && count == SZ_128K / PAGE_SIZE);
+	assert(order == 10 && !allocated_page);
+	++allocations;
+	allocated_page = calloc(count, sizeof(*allocated_page));
+	assert(allocated_page);
+	allocated_page->physical = cma->physical;
+	using_cma = true;
+	return allocated_page;
+}
+static bool cma_release(struct cma *cma, const struct page *page,
+			unsigned long count)
+{
+	assert(cma == &mailbox_cma_fixture && count == SZ_128K / PAGE_SIZE);
+	assert(page == allocated_page && using_cma);
+	assert(maps == unmaps);
+	++cma_releases;
+	free(allocated_page);
+	allocated_page = NULL;
+	using_cma = false;
+	return true;
+}
+static unsigned long page_to_pfn(const struct page *page)
+{
+	assert(page == allocated_page);
+	return page->physical / PAGE_SIZE;
+}
+static struct page *pfn_to_page(unsigned long pfn)
+{
+	unsigned long start = page_to_pfn(allocated_page);
+
+	assert(pfn >= start && pfn - start < SZ_128K / PAGE_SIZE);
+	return allocated_page + (pfn - start);
+}
+static void clear_highpage(struct page *page)
+{
+	assert(page == allocated_page + cleared_pages);
+	assert(cleared_pages < SZ_128K / PAGE_SIZE);
+	++cleared_pages;
+}
 static phys_addr_t page_to_phys(struct page *p) { return p->physical; }
-static void __free_pages(struct page *p, unsigned int order) { ++frees; free(p); allocated_page = NULL; }
+static void __free_pages(struct page *p, unsigned int order) { assert(order == 10 && !using_cma); ++frees; free(p); allocated_page = NULL; }
 static dma_addr_t dma_map_page(struct device *d, struct page *p, int offset, size_t size, int direction)
-{ assert(size == SZ_128K && p == allocated_page && !offset); ++maps; return d == &audio_fixture.dev ? 0x10000000 : 0x20000000; }
+{
+	assert(size == SZ_128K && p == allocated_page && !offset);
+	if (using_cma)
+		assert(cleared_pages == size / PAGE_SIZE);
+	++maps;
+	return d == &audio_fixture.dev ? 0x10000000 : 0x20000000;
+}
 static bool dma_mapping_error(struct device *d, dma_addr_t iova) { return !iova; }
 static void dma_unmap_page(struct device *d, dma_addr_t iova, size_t size, int direction) { ++unmaps; }
 static phys_addr_t iommu_iova_to_phys(struct iommu_domain *d, dma_addr_t iova)
@@ -182,7 +251,7 @@ static int kstrtouint(const char *text, int base, unsigned int *out) { *out = st
 static int q6voice_service_command(int service, struct apr_hdr *header)
 {
 	assert(service == Q6VOICE_SERVICE_MVM && header->opcode == 0x1333b && header->pkt_size == 40);
-	assert(pins == 1 && allocations == 1 && maps == 2 && !frees && !unmaps);
+	assert(pins == 1 && allocations == 1 + cma_releases && maps == 2 && !frees && !unmaps);
 	if (!commands) memcpy(first_command, header, sizeof(first_command));
 	else assert(!memcmp(first_command, header, sizeof(first_command)));
 	++commands;
@@ -296,6 +365,30 @@ int main(int argc, char **argv)
         generation_case(name);
     } else if (!strcmp(name, "initial")) {
 		fixture_start(false);
+	} else if (!strcmp(name, "fragmented-buddy")) {
+		cma_available = true;
+		fragmented_buddy = true;
+		fixture_start(false);
+		assert(cleared_pages == SZ_128K / PAGE_SIZE && !cma_releases);
+	} else if (!strcmp(name, "cma-outside-dma32")) {
+		cma_available = true;
+		mailbox_cma_fixture.physical = BIT_ULL(32);
+		fixture_start(false);
+		assert(cma_releases == 1 && !using_cma && !cleared_pages);
+	} else if (!strcmp(name, "cma-prepublish-unwind")) {
+		cma_available = true;
+		fragmented_buddy = true;
+		assert(set_parameter("arm", true));
+		voices[0].mhi_cntrl = &controller_fixture;
+		fail_vote = 1;
+		assert(mailbox_init() == 0 && probe_voice(0) == -EIO);
+		assert(!submitted && !commands && !pins && !votes);
+		assert(allocations == 1 && cma_releases == 1 && !frees);
+		assert(cleared_pages == SZ_128K / PAGE_SIZE && maps == 2 && unmaps == 2);
+		assert(!audio_listener && !audio_references && !modem_references);
+		mailbox_exit();
+		printf("PASS: %s\n", name);
+		return 0;
 	} else if (!strcmp(name, "default-off")) {
 		fixture_start(false); mailbox_remove(&voices[0]);
 		assert(probe_voice(1) == -ESHUTDOWN && commands == 1 && !votes);
@@ -386,7 +479,7 @@ int main(int argc, char **argv)
 	} else {
 		fprintf(stderr, "unknown case: %s\n", name); return 2;
 	}
-	assert(allocations == 1 && maps == 2 && pins == 1 && !frees && !unmaps);
+	assert(allocations == 1 + cma_releases && maps == 2 && pins == 1 && !frees && !unmaps);
 	assert(!audio_device_locks && audio_references == 1 && modem_references == 1);
 	/* Test process termination models a full reboot, not a driver unload. */
 	free(allocated_page);

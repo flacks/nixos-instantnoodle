@@ -43,8 +43,8 @@ in
       );
       description = ''
         Existing LUKS mappings to open through the hardware release provider.
-        Define matching boot.initrd.luks.devices entries and explicitly choose
-        fallbackToPassword there. This orange-state prototype does not enforce
+        Define a matching stage-1 LUKS device and set its fallbackToPassword
+        option to enable passphrase recovery. This orange-state prototype does not enforce
         authenticated boot or protect against replacement boot software.
       '';
     };

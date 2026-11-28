@@ -3,6 +3,7 @@
   python3,
   dbus,
   xvfb-run,
+  glibcLocales,
 }:
 
 package.overrideAttrs (
@@ -12,6 +13,8 @@ package.overrideAttrs (
     nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
       dbus
       xvfb-run
+      # GTK 4 aborts in gtk_test_init when it cannot set the test locale.
+      glibcLocales
     ];
     postPatch =
       (old.postPatch or "")

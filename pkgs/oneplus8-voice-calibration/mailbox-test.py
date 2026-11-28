@@ -31,7 +31,21 @@ if args.operational:
     for declaration in ["u64 recovery_generation;", "bool recovery_retired;"]:
         assert declaration in (args.kernel_source / "include/linux/mhi.h").read_text()
 harness = harness.replace("/* MHI CLIENT API */", api)
-cases = args.case or (["gen-status", "gen-next", "gen-stale", "gen-zero", "gen-no-runtime", "gen-blocked", "gen-detached", "gen-retired", "gen-mismatch", "gen-duplicate", "gen-vote-refusal", "gen-operation-refusal", "gen-closure-during-ack", "gen-timeout", "gen-adsp-invalid", "gen-repeated", "gen-renew-stale"] if args.operational else ["initial", "default-off", "reconnect", "replacement-pci", "unregistered-pci", "audio-domain", "modem-domain", "audio-translation", "modem-translation", "adsp-reset-before", "pci-remove-before", "adsp-reset-during-ack", "pci-remove-during-ack", "repeated", "recovery-timeout", "vote-failure", "initial-timeout", "initial-adsp-reset", "unrelated-pci-event", "init-bus-failure", "init-driver-failure", "initial-vote-failure"])
+generation_cases = [
+    "gen-status", "gen-next", "gen-stale", "gen-zero", "gen-no-runtime", "gen-blocked",
+    "gen-detached", "gen-retired", "gen-mismatch", "gen-duplicate", "gen-vote-refusal",
+    "gen-operation-refusal", "gen-closure-during-ack", "gen-timeout", "gen-adsp-invalid",
+    "gen-repeated", "gen-renew-stale",
+]
+mailbox_cases = [
+    "initial", "fragmented-buddy", "cma-outside-dma32", "cma-prepublish-unwind",
+    "default-off", "reconnect", "replacement-pci", "unregistered-pci", "audio-domain",
+    "modem-domain", "audio-translation", "modem-translation", "adsp-reset-before",
+    "pci-remove-before", "adsp-reset-during-ack", "pci-remove-during-ack", "repeated",
+    "recovery-timeout", "vote-failure", "initial-timeout", "initial-adsp-reset",
+    "unrelated-pci-event", "init-bus-failure", "init-driver-failure", "initial-vote-failure",
+]
+cases = args.case or (generation_cases if args.operational else mailbox_cases)
 if args.workdir:
     args.workdir.mkdir(parents=True, exist_ok=False)
 context = nullcontext(str(args.workdir)) if args.workdir else tempfile.TemporaryDirectory(prefix="mailbox-test-", dir=os.environ.get("NIX_BUILD_TOP"))
