@@ -1,0 +1,18 @@
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -455,10 +455,12 @@
+ 		g_debug ("Measurement received for '%s' sensor (%016lX %016lX), assuming enabled", priv->data_type, priv->uid_high, priv->uid_low);
+ 
+ 		if (ctx->task) {
+-			g_signal_handler_disconnect (self, priv->report_id);
+-			priv->report_id = 0;
++			/* Keep the report handler: measurements after enabling are the
++			 * sensor's actual stream, and disconnecting here delivered
++			 * exactly one sample per open. The handler's context is kept
++			 * alive by the report thread's own reference. */
+ 			g_task_return_boolean (ctx->task, TRUE);
+-			g_clear_object (&ctx->task);	
++			g_clear_object (&ctx->task);
+ 			g_slice_free (ReportReceivedContext, ctx);
+ 		}
+ 	}

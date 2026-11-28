@@ -24,23 +24,21 @@ Signed-off-by: Jean Lucas <jean@4ray.co>
  create mode 100644 test/ipa/simple-exposure.cpp
 
 diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
-index 13797d9b..d646214b 100644
 --- a/include/libcamera/internal/software_isp/software_isp.h
 +++ b/include/libcamera/internal/software_isp/software_isp.h
-@@ -65,7 +65,7 @@ public:
+@@ -65,7 +65,7 @@
  
  	int configure(const StreamConfiguration &inputCfg,
- 		      const std::vector<std::reference_wrapper<StreamConfiguration>> &outputCfgs,
+ 		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
 -		      const ipa::soft::IPAConfigInfo &configInfo);
 +		      const ipa::soft::IPAConfigInfo &configInfo, ControlInfoMap *ipaControls);
  
  	int exportBuffers(const Stream *stream, unsigned int count,
  			  std::vector<std::unique_ptr<FrameBuffer>> *buffers);
 diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
-index e70ce627..e4ccb913 100644
 --- a/include/libcamera/ipa/soft.mojom
 +++ b/include/libcamera/ipa/soft.mojom
-@@ -25,7 +25,7 @@ interface IPASoftInterface {
+@@ -25,7 +25,7 @@
  	start() => (int32 ret);
  	stop();
  	configure(IPAConfigInfo configInfo)
@@ -50,18 +48,9 @@ index e70ce627..e4ccb913 100644
  	[async] queueRequest(uint32 frame, libcamera.ControlList sensorControls);
  	[async] computeParams(uint32 frame);
 diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
-index 242fe0ec..68375eb9 100644
 --- a/src/ipa/simple/algorithms/agc.cpp
 +++ b/src/ipa/simple/algorithms/agc.cpp
-@@ -7,6 +7,7 @@
- 
- #include "agc.h"
- 
-+#include <cmath>
- #include <stdint.h>
- 
- #include <libcamera/base/log.h>
-@@ -41,6 +42,80 @@ Agc::Agc()
+@@ -65,6 +65,80 @@
  {
  }
  
@@ -81,7 +70,7 @@ index 242fe0ec..68375eb9 100644
 +		float(config.againMin), float(config.againMax));
 +}
 +
-+int Agc::init(IPAContext &context, [[maybe_unused]] const YamlObject &tuningData)
++int Agc::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
 +{
 +	updateControlInfo(context);
 +	return 0;
@@ -141,42 +130,50 @@ index 242fe0ec..68375eb9 100644
 +
  bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
  {
- 	/*
-@@ -57,13 +132,14 @@ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
- 	const double oldGain = context.activeState.agc.again;
+ 	int32_t &exposure = frameContext.sensor.exposure;
+@@ -75,7 +149,7 @@
+ 	double error = kExposureOptimal - exposureMSV;
  
- 	if (exposureMSV < kExposureOptimal - kExposureSatisfactory) {
+ 	if (std::abs(error) <= kExposureSatisfactory)
+-		return;
++		return false;
+ 
+ 	/*
+ 	 * Compute a proportional correction factor. The sign of the error
+@@ -88,10 +162,12 @@
+ 
+ 	if (factor > 1.0f) {
+ 		/* Scene too dark: increase exposure first, then gain. */
 -		if (exposure < context.configuration.agc.exposureMax) {
 +		if (frameContext.agc.exposureAutomatic &&
-+		    (exposure < context.configuration.agc.exposureMax || !frameContext.agc.gainAutomatic)) {
- 			int32_t next = exposure * kExpNumeratorUp / kExpDenominator;
- 			if (next - exposure < 1)
- 				exposure += 1;
- 			else
- 				exposure = next;
++		    (exposure < context.configuration.agc.exposureMax ||
++		     !frameContext.agc.gainAutomatic)) {
+ 			int32_t next = static_cast<int32_t>(exposure * factor);
+ 			exposure = std::max(next, exposure + 1);
 -		} else {
 +		} else if (frameContext.agc.gainAutomatic) {
- 			double next = again * kExpNumeratorUp / kExpDenominator;
+ 			double next = again * factor;
  			if (next - again < context.configuration.agc.againMinStep)
  				again += context.configuration.agc.againMinStep;
-@@ -73,13 +149,14 @@ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
- 	}
- 
- 	if (exposureMSV > kExposureOptimal + kExposureSatisfactory) {
+@@ -100,13 +176,15 @@
+ 		}
+ 	} else {
+ 		/* Scene too bright: decrease gain first, then exposure. */
 -		if (again > context.configuration.agc.again10) {
 +		if (frameContext.agc.gainAutomatic &&
-+		    (again > context.configuration.agc.again10 || !frameContext.agc.exposureAutomatic)) {
- 			double next = again * kExpNumeratorDown / kExpDenominator;
++		    (again > context.configuration.agc.again10 ||
++		     !frameContext.agc.exposureAutomatic)) {
+ 			double next = again * factor;
  			if (again - next < context.configuration.agc.againMinStep)
  				again -= context.configuration.agc.againMinStep;
  			else
  				again = next;
 -		} else {
 +		} else if (frameContext.agc.exposureAutomatic) {
- 			int32_t next = exposure * kExpNumeratorDown / kExpDenominator;
- 			if (exposure - next < 1)
- 				exposure -= 1;
-@@ -112,6 +189,14 @@ void Agc::process(IPAContext &context,
+ 			int32_t next = static_cast<int32_t>(exposure * factor);
+ 			exposure = std::min(next, exposure - 1);
+ 		}
+@@ -137,6 +215,14 @@
  		context.configuration.agc.lineDuration * frameContext.sensor.exposure;
  	metadata.set(controls::ExposureTime, exposureTime.get<std::micro>());
  	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
@@ -191,7 +188,7 @@ index 242fe0ec..68375eb9 100644
  
  	if (!context.activeState.agc.valid) {
  		/*
-@@ -124,13 +209,30 @@ void Agc::process(IPAContext &context,
+@@ -149,13 +235,30 @@
  		context.activeState.agc.valid = true;
  	}
  
@@ -224,7 +221,7 @@ index 242fe0ec..68375eb9 100644
  		return;
  	}
  
-@@ -157,7 +259,11 @@ void Agc::process(IPAContext &context,
+@@ -182,7 +285,11 @@
  	}
  
  	for (unsigned int i = 0; i < histogramSize; i++) {
@@ -238,14 +235,13 @@ index 242fe0ec..68375eb9 100644
  	}
  
 diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
-index c72f1581..0f7ddf4a 100644
 --- a/src/ipa/simple/algorithms/agc.h
 +++ b/src/ipa/simple/algorithms/agc.h
-@@ -19,12 +19,18 @@ public:
+@@ -19,12 +19,18 @@
  	Agc();
  	~Agc() = default;
  
-+	int init(IPAContext &context, const YamlObject &tuningData) override;
++	int init(IPAContext &context, const ValueNode &tuningData) override;
 +	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
 +	void queueRequest(IPAContext &context, const uint32_t frame,
 +			  IPAFrameContext &frameContext, const ControlList &controls) override;
@@ -261,10 +257,9 @@ index c72f1581..0f7ddf4a 100644
  			    double exposureMSV);
  };
 diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
-index 86ffcb6d..aa0992a4 100644
 --- a/src/ipa/simple/ipa_context.h
 +++ b/src/ipa/simple/ipa_context.h
-@@ -47,6 +47,11 @@ struct IPAActiveState {
+@@ -47,6 +47,11 @@
  		double again;
  		unsigned int stableSamples;
  		bool valid;
@@ -276,7 +271,7 @@ index 86ffcb6d..aa0992a4 100644
  	} agc;
  
  	struct {
-@@ -81,6 +86,14 @@ struct IPAActiveState {
+@@ -81,6 +86,14 @@
  };
  
  struct IPAFrameContext : public FrameContext {
@@ -292,10 +287,9 @@ index 86ffcb6d..aa0992a4 100644
  	SwIspFocusRegion focus;
  
 diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
-index 7c05983a..75f3746a 100644
 --- a/src/ipa/simple/soft_simple.cpp
 +++ b/src/ipa/simple/soft_simple.cpp
-@@ -58,7 +58,7 @@ public:
+@@ -58,7 +58,7 @@
  		 const ControlInfoMap &sensorControls,
  		 ControlInfoMap *ipaControls,
  		 bool *ccmEnabled) override;
@@ -304,7 +298,7 @@ index 7c05983a..75f3746a 100644
  
  	int start() override;
  	void stop() override;
-@@ -72,7 +72,7 @@ protected:
+@@ -72,7 +72,7 @@
  	std::string logPrefix() const override;
  
  private:
@@ -313,7 +307,7 @@ index 7c05983a..75f3746a 100644
  
  	DebayerParams *params_;
  	SwIspStats *stats_;
-@@ -109,6 +109,10 @@ int IPASoftSimple::init(const IPASettings &settings,
+@@ -109,6 +109,10 @@
  
  	context_.sensorInfo = sensorInfo;
  
@@ -324,7 +318,7 @@ index 7c05983a..75f3746a 100644
  	/* Load the tuning data file */
  	File file(settings.configurationFile);
  	if (!file.open(File::OpenModeFlag::ReadOnly)) {
-@@ -181,38 +185,18 @@ int IPASoftSimple::init(const IPASettings &settings,
+@@ -181,39 +185,19 @@
  	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
  	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
  
@@ -353,24 +347,25 @@ index 7c05983a..75f3746a 100644
 -	context_.sensorInfo = configInfo.sensorInfo;
 -	sensorInfoMap_ = configInfo.sensorControls;
 -	lensInfoMap_ = configInfo.lensControls;
--
--	const ControlInfo &exposureInfo = sensorInfoMap_.find(V4L2_CID_EXPOSURE)->second;
--	const ControlInfo &gainInfo = sensorInfoMap_.find(V4L2_CID_ANALOGUE_GAIN)->second;
 +	if (!sensorControls.count(V4L2_CID_EXPOSURE) ||
 +	    !sensorControls.count(V4L2_CID_ANALOGUE_GAIN) ||
 +	    !context_.sensorInfo.pixelRate || !context_.sensorInfo.minLineLength)
 +		return -EINVAL;
  
+-	const ControlInfo &exposureInfo = sensorInfoMap_.find(V4L2_CID_EXPOSURE)->second;
+-	const ControlInfo &gainInfo = sensorInfoMap_.find(V4L2_CID_ANALOGUE_GAIN)->second;
++	const ControlInfo &exposureInfo = sensorControls.find(V4L2_CID_EXPOSURE)->second;
++	const ControlInfo &gainInfo = sensorControls.find(V4L2_CID_ANALOGUE_GAIN)->second;
+ 
 -	/* Clear the IPA context before the streaming session. */
 -	context_.configuration = {};
 -	context_.activeState = {};
 -	context_.frameContexts.clear();
-+	const ControlInfo &exposureInfo = sensorControls.find(V4L2_CID_EXPOSURE)->second;
-+	const ControlInfo &gainInfo = sensorControls.find(V4L2_CID_ANALOGUE_GAIN)->second;
- 
+-
  	context_.configuration.agc.lineDuration =
  		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
-@@ -252,12 +236,33 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	context_.configuration.agc.exposureMin = exposureInfo.min().get<int32_t>();
+@@ -252,12 +236,33 @@
  		context_.configuration.agc.againMinStep = 1.0;
  	}
  
@@ -392,7 +387,7 @@ index 7c05983a..75f3746a 100644
 +	if (sensorRet)
 +		return sensorRet;
 +
- 	for (auto const &algo : algorithms()) {
+ 	for (const auto &algo : algorithms()) {
  		int ret = algo->configure(context_, configInfo);
  		if (ret)
  			return ret;
@@ -405,10 +400,9 @@ index 7c05983a..75f3746a 100644
  		<< "Exposure " << context_.configuration.agc.exposureMin << "-"
  		<< context_.configuration.agc.exposureMax
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 516e0be8..573b31ef 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
-@@ -1658,7 +1658,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+@@ -1670,7 +1670,8 @@
  		CameraLens *focusLens = data->sensor_->focusLens();
  		if (focusLens)
  			configInfo.lensControls = focusLens->controls();
@@ -419,13 +413,12 @@ index 516e0be8..573b31ef 100644
  }
  
 diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
-index 29a3a1ce..fb6361fb 100644
 --- a/src/libcamera/software_isp/software_isp.cpp
 +++ b/src/libcamera/software_isp/software_isp.cpp
-@@ -265,11 +265,11 @@ SoftwareIsp::strideAndFrameSize(const PixelFormat &outputFormat, const Size &siz
+@@ -311,11 +311,11 @@
   */
  int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
- 			   const std::vector<std::reference_wrapper<StreamConfiguration>> &outputCfgs,
+ 			   const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
 -			   const ipa::soft::IPAConfigInfo &configInfo)
 +			   const ipa::soft::IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
  {
@@ -437,13 +430,12 @@ index 29a3a1ce..fb6361fb 100644
  		return ret;
  
 diff --git a/test/ipa/meson.build b/test/ipa/meson.build
-index e96d9913..73d6d944 100644
 --- a/test/ipa/meson.build
 +++ b/test/ipa/meson.build
-@@ -3,6 +3,13 @@
- subdir('libipa')
- 
- if softisp_enabled
+@@ -10,6 +10,13 @@
+                      include_directories : [test_includes_internal,
+                                             '../../src/ipa/simple'])
+     test('simple-lsc', exe, suite : 'ipa')
 +    exe = executable('simple-exposure',
 +                     ['simple-exposure.cpp', '../../src/ipa/simple/algorithms/agc.cpp'],
 +                     dependencies : [libcamera_private, libipa_dep],
@@ -451,12 +443,11 @@ index e96d9913..73d6d944 100644
 +                     include_directories : [test_includes_internal, '../../src/ipa',
 +                                            '../../src/ipa/simple'])
 +    test('simple-exposure', exe, suite : 'ipa')
-     exe = executable('simple-lsc',
-                      ['simple-lsc.cpp', '../../src/ipa/simple/algorithms/lsc.cpp'],
+     exe = executable('simple-af',
+                      ['simple-af.cpp', '../../src/ipa/simple/algorithms/af.cpp'],
                       dependencies : [libcamera_private, libipa_dep],
 diff --git a/test/ipa/simple-exposure.cpp b/test/ipa/simple-exposure.cpp
 new file mode 100644
-index 00000000..75a180a7
 --- /dev/null
 +++ b/test/ipa/simple-exposure.cpp
 @@ -0,0 +1,141 @@
@@ -601,6 +592,3 @@ index 00000000..75a180a7
 +};
 +
 +TEST_REGISTER(SimpleExposureTest)
--- 
-2.55.0
-

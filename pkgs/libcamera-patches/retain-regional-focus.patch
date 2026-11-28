@@ -12,10 +12,9 @@ Preserve the AF mode and metering window with a verified lens position across a 
  3 files changed, 57 insertions(+), 8 deletions(-)
 
 diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
-index f4c4049..ae11bf1 100644
 --- a/src/ipa/simple/algorithms/af.cpp
 +++ b/src/ipa/simple/algorithms/af.cpp
-@@ -81,11 +81,10 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+@@ -81,11 +81,10 @@
  	    !sensor.outputSize.width || !sensor.outputSize.height)
  		return -EINVAL;
  	const bool resume = search_.canResume(configInfo.lensPosition, inactiveFor) &&
@@ -28,7 +27,7 @@ index f4c4049..ae11bf1 100644
  	if (!resume)
  		search_.cancel();
  	monitor_ = {};
-@@ -103,10 +102,14 @@ int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+@@ -103,10 +102,14 @@
  					 ? configInfo.lensPosition
  					 : lens->second.def().get<int32_t>();
  	af.position = std::clamp(position, focus.min, focus.max);
@@ -47,7 +46,7 @@ index f4c4049..ae11bf1 100644
  	af.state = resume ? controls::AfStateFocused : controls::AfStateScanning;
  	af.pendingScan = !resume;
  	if (resume) {
-@@ -212,7 +215,9 @@ void Af::process(IPAContext &context, uint32_t frame,
+@@ -212,7 +215,9 @@
  		af.state = controls::AfStateFailed;
  	}
  	if (current && stats->focusValid) {
@@ -59,10 +58,9 @@ index f4c4049..ae11bf1 100644
  			af.pendingScan = false;
  			search_.start(focus.min, focus.max, af.position);
 diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
-index 08d4a79..19d6221 100644
 --- a/src/ipa/simple/algorithms/af.h
 +++ b/src/ipa/simple/algorithms/af.h
-@@ -25,7 +25,9 @@ private:
+@@ -25,7 +25,9 @@
  	ContrastAfMonitor monitor_;
  	std::chrono::steady_clock::time_point lastFrame_{};
  	uint64_t regionSequence_ = 0;
@@ -74,10 +72,9 @@ index 08d4a79..19d6221 100644
  	Size previousSize_;
  };
 diff --git a/test/ipa/simple-af.cpp b/test/ipa/simple-af.cpp
-index 9b6d51f..e1b5327 100644
 --- a/test/ipa/simple-af.cpp
 +++ b/test/ipa/simple-af.cpp
-@@ -177,6 +177,48 @@ protected:
+@@ -177,6 +177,48 @@
  		af.prepare(context, 17, repeat, &repeatParams);
  		CHECK(repeatParams.focus.window == Rectangle(1000, 500, 200, 100));
  		CHECK(repeatParams.focus.generation != secondParams.focus.generation);
@@ -126,6 +123,3 @@ index 9b6d51f..e1b5327 100644
  		return TestPass;
  	}
  };
--- 
-2.55.0
-

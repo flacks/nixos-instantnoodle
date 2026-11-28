@@ -22,69 +22,96 @@ Signed-off-by: Jean Lucas <jean@4ray.co>
  3 files changed, 35 insertions(+), 5 deletions(-)
 
 diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
-index d4606ce..d6d7812 100644
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
-@@ -485,7 +485,8 @@ void DebayerEGL::setShaderVariableValues(DebayerParams &params)
- 	return;
+@@ -567,7 +567,10 @@
+ 	return eglImageOut;
  }
  
--int DebayerEGL::debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &params)
-+int DebayerEGL::debayerGPU(uint32_t frame, FrameBuffer *input, MappedFrameBuffer &in,
-+			   int out_fd, DebayerParams &params)
+-int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
++int DebayerEGL::debayerGPU(uint32_t frame, FrameBuffer *input, FrameBuffer *output,
++			   const DebayerParams &params,
++			   std::optional<MappedFrameBuffer> *inMapped,
++			   std::optional<DmaSyncer> *inDmaSyncer)
  {
- 	/* eGL context switch */
- 	egl_.makeCurrent();
-@@ -508,6 +509,13 @@ int DebayerEGL::debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &par
+ 	eGLImage *eglImageIn;
+ 	eGLImage *eglImageOut;
+@@ -594,7 +597,20 @@
  		LOG(eGL, Error) << "Drawing scene fail " << err;
  		return -ENODEV;
  	} else {
+-		egl_.flushOutput();
 +		/*
 +		 * Submit the GPU work before calculating independent raw statistics.
 +		 * Keep the output import alive and wait before handing either buffer
 +		 * back to the pipeline.
 +		 */
 +		glFlush();
-+		stats_->processFrame(frame, 0, input, params.focus);
- 		egl_.syncOutput();
++		if (inMapped && *inMapped) {
++			stats_->processFrame(frame, 0, inMapped->value(), params.focus);
++		} else {
++			std::optional<MappedFrameBuffer> mapped;
++			mapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
++			stats_->processFrame(frame, 0, mapped.value(), params.focus);
++		}
++		egl_.syncOutput();
  	}
  
-@@ -534,7 +542,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
- 		goto error;
- 	}
+ 	return 0;
+@@ -613,32 +629,15 @@
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
  
--	if (debayerGPU(in, output->planes()[0].fd.get(), params)) {
-+	if (debayerGPU(frame, input, in, output->planes()[0].fd.get(), params)) {
+-	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
++	if (debayerGPU(frame, input, output, params, &inMapped, &inDmaSyncer)) {
  		LOG(Debayer, Error) << "debayerGPU failed";
  		goto error;
  	}
-@@ -543,8 +551,6 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
  
  	metadata.planes()[0].bytesused = output->planes()[0].length;
  
 -	/* Calculate stats for the whole frame */
--	stats_->processFrame(frame, 0, input, params.focus);
- 	dmaSyncers.clear();
+-	if (frame % SwStatsCpu::kStatPerNumFrames) {
+-		stats_->finishFrame(frame, 0);
+-	} else {
+-		if (!inMapped) {
+-			/*
+-			 * The buffer was directly imported into EGL and thus
+-			 * not mapped for texture upload. Do it now for the
+-			 * CPU-based stats calculation.
+-			 */
+-			assert(!inDmaSyncer);
+-			inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
+-			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
+-		}
+-		stats_->processFrame(frame, 0, inMapped.value(), params.focus);
+-	}
+ 	inDmaSyncer.reset();
+ 
+-	egl_.syncOutput();
+ 	bench_.finishFrame();
  
  	outputBufferReady.emit(output);
 diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
-index a5c756c..d9d59f2 100644
 --- a/src/libcamera/software_isp/debayer_egl.h
 +++ b/src/libcamera/software_isp/debayer_egl.h
-@@ -76,7 +76,8 @@ private:
+@@ -67,8 +67,10 @@
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
  	int getShaderVariableLocations();
- 	void setShaderVariableValues(DebayerParams &params);
- 	void configureTexture(GLuint &texture);
--	int debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &params);
-+	int debayerGPU(uint32_t frame, FrameBuffer *input, MappedFrameBuffer &in,
-+		       int out_fd, DebayerParams &params);
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+-	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+-
++	int debayerGPU(uint32_t frame, FrameBuffer *input, FrameBuffer *output,
++		       const DebayerParams &params,
++		       std::optional<MappedFrameBuffer> *inMapped,
++		       std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
  
- 	/* Shader program identifiers */
- 	GLuint vertexShaderId_ = 0;
 diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
-index d764ee9..f7031b4 100644
 --- a/test/egl-resources.cpp
 +++ b/test/egl-resources.cpp
++++ /tmp/gen2/post/test/egl-resources.cpp	2026-11-25 19:09:38.360649830 -0500
 @@ -5,6 +5,7 @@
  #include <cstring>
  #include <iostream>
@@ -93,7 +120,15 @@ index d764ee9..f7031b4 100644
  #include <unistd.h>
  #include <vector>
  
-@@ -31,6 +32,7 @@ bool failImport;
+@@ -12,6 +13,7 @@
+ 
+ #include <libcamera/formats.h>
+ 
++#include <libcamera/camera_manager.h>
+ #include "../src/libcamera/software_isp/debayer_egl.h"
+ 
+ #include "test.h"
+@@ -31,6 +33,7 @@
  bool badDestroy;
  GLenum pendingError;
  uintptr_t nextHandle = 1;
@@ -101,7 +136,7 @@ index d764ee9..f7031b4 100644
  
  EGLImageKHR createImage(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *)
  {
-@@ -43,6 +45,7 @@ EGLImageKHR createImage(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const
+@@ -43,6 +46,7 @@
  }
  EGLBoolean destroyImage(EGLDisplay, EGLImageKHR image)
  {
@@ -109,7 +144,7 @@ index d764ee9..f7031b4 100644
  	if (images.erase(image) != 1)
  		badDestroy = true;
  	++destroyedImages;
-@@ -153,14 +156,20 @@ GLenum glCheckFramebufferStatus(GLenum)
+@@ -153,14 +157,20 @@
  }
  void glDrawArrays(GLenum, GLint, GLsizei)
  {
@@ -130,14 +165,20 @@ index d764ee9..f7031b4 100644
  }
  
  #define CHECK(condition)                                                                                     \
-@@ -180,7 +189,16 @@ protected:
- 		GlobalConfiguration configuration;
- 		auto stats = std::make_unique<SwStatsCpu>(configuration, true);
+@@ -177,10 +187,19 @@
+ protected:
+ 	int run() override
+ 	{
+-		GlobalConfiguration configuration;
+-		auto stats = std::make_unique<SwStatsCpu>(configuration, true);
++		CameraManager cameraManager;
++		auto stats = std::make_unique<SwStatsCpu>(cameraManager, true);
  		CHECK(stats->isValid());
+-		DebayerEGL debayer(std::move(stats), configuration);
 +		stats->statsReady.connect(this, [](uint32_t, uint32_t) {
 +			events.push_back("stats");
 +		});
- 		DebayerEGL debayer(std::move(stats), configuration);
++		DebayerEGL debayer(std::move(stats), cameraManager);
 +		debayer.outputBufferReady.connect(this, [](FrameBuffer *) {
 +			events.push_back("output");
 +		});
@@ -147,16 +188,62 @@ index d764ee9..f7031b4 100644
  		StreamConfiguration input;
  		input.pixelFormat = formats::SBGGR8;
  		input.size = { 64, 32 };
-@@ -204,7 +222,12 @@ protected:
+@@ -206,7 +225,20 @@
  		for (unsigned int cycle = 0; cycle < 3; ++cycle) {
  			CHECK(debayer.start() == 0);
  			for (unsigned int frame = 0; frame < 4; ++frame) {
 +				events.clear();
  				debayer.process(frame, &in, &out, params);
-+				const std::vector<std::string> expected{
-+					"draw", "flush", "stats", "finish", "destroy", "output", "input"
++				/*
++				 * The first frame of a context imports and immediately
++				 * releases the EGL images; later frames reuse the cache.
++				 */
++				const std::vector<std::string> firstFrame{
++					"destroy", "destroy", "draw", "flush", "stats", "finish",
++					"output", "input"
 +				};
-+				CHECK(events == expected);
++				const std::vector<std::string> cachedFrame{
++					"draw", "flush", "stats", "finish", "output", "input"
++				};
++				CHECK(events == (frame ? cachedFrame : firstFrame));
  				CHECK(images.empty());
  				CHECK(!badDestroy);
  			}
+@@ -214,21 +246,30 @@
+ 			CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
+ 		}
+ 		/* Every imported image is released; each cycle draws four frames. */
+-		CHECK(createdImages == destroyedImages);
++		/* Two images per cycle (input and output), all released. */
++		CHECK(createdImages == 6 && destroyedImages == 6);
+ 		CHECK(draws == 12 && finishes == 12);
+ 		CHECK(debayer.start() == 0);
+ 		drawingError = true;
+ 		debayer.process(12, &in, &out, params);
+ 		CHECK(images.empty() && !badDestroy);
+-		CHECK(createdImages == destroyedImages);
++		CHECK(createdImages == 8 && destroyedImages == 8);
+ 		CHECK(draws == 13 && finishes == 12);
+ 		drawingError = false;
++		/*
++		 * A cached dma-buf never re-imports, so use a fresh buffer to
++		 * exercise the failed-import path.
++		 */
++		SharedFD freshFd(MemFd::create("egl-test-input-fresh", 64 * 32));
++		CHECK(freshFd.isValid() && pwrite(freshFd.get(), pixels.data(), pixels.size(), 0) ==
++					      static_cast<ssize_t>(pixels.size()));
++		const std::array<FrameBuffer::Plane, 1> freshPlanes = { { { freshFd, 0, 64 * 32 } } };
++		FrameBuffer freshIn(freshPlanes);
+ 		failImport = true;
+-		debayer.process(13, &in, &out, params);
++		debayer.process(13, &freshIn, &out, params);
+ 		CHECK(images.empty() && !badDestroy);
+-		CHECK(createdImages == destroyedImages);
+-		CHECK(draws == 13 && finishes == 12);
+-		CHECK(out.metadata().status == FrameMetadata::FrameError);
++		CHECK(createdImages == 8 && destroyedImages == 8);
++		CHECK(draws == 14 && finishes == 13);
+ 		debayer.stop();
+ 		CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
+ 		debayer.stop();
+

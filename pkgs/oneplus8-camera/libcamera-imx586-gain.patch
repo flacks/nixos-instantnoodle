@@ -14,12 +14,11 @@ Signed-off-by: Jean Lucas <jean@4ray.co>
  1 file changed, 13 insertions(+)
 
 diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
-index 4ed377b..9d5ad39 100644
 --- a/src/ipa/libipa/camera_sensor_helper.cpp
 +++ b/src/ipa/libipa/camera_sensor_helper.cpp
-@@ -642,6 +642,19 @@ public:
+@@ -664,6 +664,19 @@
  };
- REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
+ REGISTER_CAMERA_SENSOR_HELPER("imx678", CameraSensorHelperImx678)
  
 +class CameraSensorHelperImx586 : public CameraSensorHelper
 +{
@@ -37,5 +36,3 @@ index 4ed377b..9d5ad39 100644
  class CameraSensorHelperImx708 : public CameraSensorHelper
  {
  public:
--- 
-2.55.0

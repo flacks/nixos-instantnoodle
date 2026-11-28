@@ -29,7 +29,6 @@ changed sensor modes, stale measurements and cancellation.
  test/swfocusstats.cpp                         |   3 +
  11 files changed, 356 insertions(+), 20 deletions(-)
  create mode 100644 test/ipa/simple-af.cpp
-
 diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
 index b994bbd..15ea906 100644
 --- a/include/libcamera/internal/software_isp/swisp_stats.h
@@ -111,10 +110,10 @@ index da19681..f4c4049 100644
 +
 +} /* namespace */
 +
- int Af::init(IPAContext &context, const YamlObject &tuningData)
+ int Af::init(IPAContext &context, const ValueNode &tuningData)
  {
  	const auto minimum = tuningData["minimum"].get<int32_t>();
-@@ -27,6 +62,12 @@ int Af::init(IPAContext &context, const YamlObject &tuningData)
+@@ -27,6 +62,12 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
  	context.ctrlMap[&controls::AfMode] =
  		ControlInfo(controls::AfModeValues, controls::AfModeContinuous);
  	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
@@ -315,7 +314,7 @@ index ff883fb..08d4a79 100644
  
  } /* namespace libcamera::ipa::soft::algorithms */
 diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
-index bfbc6af..86ffcb6 100644
+index b9f00f5..8df5ed2 100644
 --- a/src/ipa/simple/ipa_context.h
 +++ b/src/ipa/simple/ipa_context.h
 @@ -14,6 +14,7 @@
@@ -341,9 +340,9 @@ index bfbc6af..86ffcb6 100644
 +	SwIspFocusRegion focus;
  
  	struct {
- 		int32_t exposure;
+ 		int32_t position;
 diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
-index d19d608..7c05983 100644
+index 4465d1f..f0152b4 100644
 --- a/src/ipa/simple/soft_simple.cpp
 +++ b/src/ipa/simple/soft_simple.cpp
 @@ -202,6 +202,7 @@ int IPASoftSimple::init(const IPASettings &settings,
@@ -355,7 +354,7 @@ index d19d608..7c05983 100644
  	lensInfoMap_ = configInfo.lensControls;
  
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index f446223..516e0be 100644
+index 9ea4479..76e93e3 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -30,6 +30,7 @@
@@ -375,7 +374,7 @@ index f446223..516e0be 100644
  
  	/* Find the first subdev that can generate a frame start signal, if any. */
  	frameStartEmitter_ = nullptr;
-@@ -1644,6 +1647,12 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+@@ -1656,6 +1659,12 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
  		return data->converter_->configure(inputCfg, outputCfgs);
  	} else {
  		ipa::soft::IPAConfigInfo configInfo;
@@ -389,17 +388,17 @@ index f446223..516e0be 100644
  		configInfo.lensPosition = data->appliedFocus_;
  		CameraLens *focusLens = data->sensor_->focusLens();
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index c84a138..a140f3e 100644
+index 277fff5..9a6aeb3 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
-@@ -352,6 +352,7 @@ void SwStatsCpu::startFrame(uint32_t frame, const SwIspFocusRegion &focus,
-  */
- void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
- {
-+	stats_.frame = frame;
- 	stats_.valid = frame % kStatPerNumFrames == 0;
- 	stats_.focusValid = (focusStatistics_ || stats_.valid) && focusStats_.valid();
- 	stats_.sharpness = stats_.focusValid ? focusStats_.sharpness() : 0;
+@@ -419,6 +419,7 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	for (const SwFocusStats &partial : focusStats_)
+ 		focusStats.merge(partial);
+ 
++	sharedStats_->frame = frame;
+ 	sharedStats_->valid = valid;
+ 	sharedStats_->focusValid = (focusStatistics_ || valid) && focusStats.valid();
+ 	sharedStats_->sharpness = sharedStats_->focusValid ? focusStats.sharpness() : 0;
 diff --git a/test/ipa/meson.build b/test/ipa/meson.build
 index ceed15b..17ce429 100644
 --- a/test/ipa/meson.build
@@ -612,25 +611,25 @@ index 0000000..9b6d51f
 +
 +TEST_REGISTER(SimpleAfTest)
 diff --git a/test/swfocusstats.cpp b/test/swfocusstats.cpp
-index 5990b80..5201c15 100644
+index 44cecfc..70c8e45 100644
 --- a/test/swfocusstats.cpp
 +++ b/test/swfocusstats.cpp
-@@ -84,12 +84,14 @@ protected:
- 			stats.processFrame(0, 0, &buffer, {});
+@@ -87,12 +87,14 @@ protected:
+ 			stats.processFrame(0, 0, mappedInput, {});
  			const SwIspStats baseline = *result;
  			CHECK(baseline.valid && baseline.focusValid);
 +			CHECK(baseline.frame == 0);
  			CHECK(baseline.sharpness == 226562);
  
  			SwIspFocusRegion region{ { 0, 0, 32, 16 }, 41, true };
- 			stats.processFrame(4, 0, &buffer, region);
+ 			stats.processFrame(4, 0, mappedInput, region);
  			CHECK(result->focusValid && result->sharpness > 100000);
  			CHECK(result->focusGeneration == 41);
 +			CHECK(result->frame == 4);
  			CHECK(result->sum_ == baseline.sum_);
  			CHECK(result->yHistogram == baseline.yHistogram);
  
-@@ -150,6 +152,7 @@ protected:
+@@ -153,6 +155,7 @@ protected:
  			}
  			stats.finishFrame(32, 0);
  			CHECK(result->focusGeneration == 44);

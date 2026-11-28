@@ -27,7 +27,6 @@ Cover pixel-centre sampling and configured CPU/EGL crops across Bayer formats. T
 
 diff --git a/include/libcamera/internal/software_isp/debayer_geometry.h b/include/libcamera/internal/software_isp/debayer_geometry.h
 new file mode 100644
-index 0000000..5f56ca7
 --- /dev/null
 +++ b/include/libcamera/internal/software_isp/debayer_geometry.h
 @@ -0,0 +1,32 @@
@@ -64,7 +63,6 @@ index 0000000..5f56ca7
 +
 +} /* namespace libcamera */
 diff --git a/include/libcamera/internal/software_isp/meson.build b/include/libcamera/internal/software_isp/meson.build
-index 689b92d..357e3a2 100644
 --- a/include/libcamera/internal/software_isp/meson.build
 +++ b/include/libcamera/internal/software_isp/meson.build
 @@ -2,6 +2,7 @@
@@ -76,10 +74,9 @@ index 689b92d..357e3a2 100644
      'software_isp.h',
      'swfocusstats.h',
 diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
-index b64033e..13797d9 100644
 --- a/include/libcamera/internal/software_isp/software_isp.h
 +++ b/include/libcamera/internal/software_isp/software_isp.h
-@@ -101,6 +101,7 @@ private:
+@@ -101,6 +101,7 @@
  	DebayerParams debayerParams_;
  	DmaBufAllocator dmaHeap_;
  	bool ccmEnabled_;
@@ -88,14 +85,12 @@ index b64033e..13797d9 100644
  	std::unique_ptr<ipa::soft::IPAProxySoft> ipa_;
  	std::deque<FrameBuffer *> queuedInputBuffers_;
 diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
-index dccdd86..1f1f04a 100644
 --- a/src/libcamera/software_isp/debayer.cpp
 +++ b/src/libcamera/software_isp/debayer.cpp
-@@ -66,6 +66,16 @@ Debayer::~Debayer()
- {
+@@ -66,6 +66,16 @@
  }
  
-+/**
+ /**
 + * \fn Rectangle Debayer::inputCrop() const
 + * \brief Get the input rectangle used to produce the configured output
 + *
@@ -105,14 +100,14 @@ index dccdd86..1f1f04a 100644
 + * \return The crop in input-buffer pixel coordinates
 + */
 +
- /**
++/**
   * \fn int Debayer::configure()
   * \brief Configure the debayer object according to the passed in parameters
+  * \param[in] inputCfg The input configuration
 diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
-index 652cff4..2892bbd 100644
 --- a/src/libcamera/software_isp/debayer.h
 +++ b/src/libcamera/software_isp/debayer.h
-@@ -52,6 +52,7 @@ public:
+@@ -53,6 +53,7 @@
  	virtual void stop() {}
  
  	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
@@ -121,22 +116,20 @@ index 652cff4..2892bbd 100644
  	virtual const SharedFD &getStatsFD() = 0;
  
 diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
-index b5cbb5b..d6c7fd3 100644
 --- a/src/libcamera/software_isp/debayer_cpu.h
 +++ b/src/libcamera/software_isp/debayer_cpu.h
-@@ -41,6 +41,7 @@ public:
- 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size);
- 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, DebayerParams params);
- 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
+@@ -47,6 +47,7 @@
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
 +	Rectangle inputCrop() const override { return window_.translatedBy({ static_cast<int>(xShift_), 0 }); }
- 	const SharedFD &getStatsFD() { return stats_->getStatsFD(); }
  
  private:
+ 	friend class DebayerCpuThread;
 diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
-index be111cc..6376d5f 100644
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
-@@ -339,6 +339,7 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+@@ -338,6 +338,7 @@
  		    ~(inputConfig_.patternSize.height - 1);
  	window_.width = outputCfg.size.width;
  	window_.height = outputCfg.size.height;
@@ -144,16 +137,17 @@ index be111cc..6376d5f 100644
  
  	/* Statistics read the original input buffer, before the EGL crop. */
  	stats_->setWindow(window_);
-@@ -393,19 +394,6 @@ void DebayerEGL::setShaderVariableValues(DebayerParams &params)
+@@ -401,20 +402,6 @@
  	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
  			   1.0f / (height_ - 1) };
  	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
 -	/*
--	 * Scale input to output size, keeping the aspect ratio and preferring
--	 * cropping over black bars.
+-	 * Scale the output size from the native size the algorithm produces for
+-	 * the input size. Keep the aspect ratio and prefer cropping over black
+-	 * bars.
 -	 */
--	GLfloat scale = std::max((GLfloat)window_.width / width_,
--				 (GLfloat)window_.height / height_);
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
 -	GLfloat trans = -(1.0f - scale);
 -	GLfloat projMatrix[] = {
 -		scale, 0, 0, 0,
@@ -164,7 +158,7 @@ index be111cc..6376d5f 100644
  	/* Static const coordinates */
  	static const GLfloat vcoordinates[4][2] = {
  		{ -1.0f, -1.0f },
-@@ -413,12 +401,6 @@ void DebayerEGL::setShaderVariableValues(DebayerParams &params)
+@@ -422,12 +409,6 @@
  		{ +1.0f, +1.0f },
  		{ +1.0f, -1.0f },
  	};
@@ -177,7 +171,7 @@ index be111cc..6376d5f 100644
  
  	/* vertexIn - bayer_8.vert */
  	glEnableVertexAttribArray(attributeVertex_);
-@@ -428,7 +410,7 @@ void DebayerEGL::setShaderVariableValues(DebayerParams &params)
+@@ -437,7 +418,7 @@
  	/* textureIn - bayer_8.vert */
  	glEnableVertexAttribArray(attributeTexture_);
  	glVertexAttribPointer(attributeTexture_, 2, GL_FLOAT, GL_TRUE,
@@ -186,7 +180,7 @@ index be111cc..6376d5f 100644
  
  	/*
  	 * Set the sampler2D to the respective texture unit for each texutre
-@@ -449,7 +431,7 @@ void DebayerEGL::setShaderVariableValues(DebayerParams &params)
+@@ -458,7 +439,7 @@
  	glUniform2fv(textureUniformSize_, 1, imgSize);
  	glUniform2fv(textureUniformStep_, 1, Step);
  	glUniform1f(textureUniformStrideFactor_, Stride);
@@ -195,48 +189,50 @@ index be111cc..6376d5f 100644
  
  	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
  			    << " tex_y " << textureUniformBayerDataIn_
-@@ -515,7 +497,7 @@ int DebayerEGL::debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &par
- 	egl_.createOutputDMABufTexture2D(*eglImageBayerOut_, out_fd);
+@@ -601,10 +582,8 @@
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
  
- 	setShaderVariableValues(params);
+-	egl_.attachTextureToFBO(*eglImageOut);
+-	setShaderVariableValues(*eglImageIn, params);
+-
 -	glViewport(0, 0, width_, height_);
++	setShaderVariableValues(params);
 +	glViewport(0, 0, geometry_.viewport.width, geometry_.viewport.height);
  	glClear(GL_COLOR_BUFFER_BIT);
  	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
  
 diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
-index cfbaf8e..a5c756c 100644
 --- a/src/libcamera/software_isp/debayer_egl.h
 +++ b/src/libcamera/software_isp/debayer_egl.h
 @@ -22,6 +22,7 @@
- #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/egl.h"
  #include "libcamera/internal/mapped_framebuffer.h"
  #include "libcamera/internal/software_isp/benchmark.h"
 +#include "libcamera/internal/software_isp/debayer_geometry.h"
  #include "libcamera/internal/software_isp/swstats_cpu.h"
  
  #include <EGL/egl.h>
-@@ -58,6 +59,7 @@ public:
- 	unsigned int frameSize();
+@@ -60,6 +61,7 @@
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
  
- 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
 +	Rectangle inputCrop() const override { return window_; }
  
  private:
  	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
-@@ -111,6 +113,7 @@ private:
- 	GLint contrastExpUniformDataIn_;
+@@ -113,6 +115,7 @@
  
+ 	Size nativeOutputSize_;
  	Rectangle window_;
 +	DebayerGeometry geometry_;
  	std::unique_ptr<SwStatsCpu> stats_;
  	eGL egl_;
  	uint32_t width_;
 diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
-index deb5331..29a3a1c 100644
 --- a/src/libcamera/software_isp/software_isp.cpp
 +++ b/src/libcamera/software_isp/software_isp.cpp
-@@ -17,6 +17,7 @@
+@@ -19,6 +19,7 @@
  #include <libcamera/base/thread.h>
  #include <libcamera/base/utils.h>
  
@@ -244,7 +240,7 @@ index deb5331..29a3a1c 100644
  #include <libcamera/controls.h>
  #include <libcamera/formats.h>
  #include <libcamera/stream.h>
-@@ -163,7 +164,10 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -174,7 +175,10 @@
  	ipa_->setIspParams.connect(this, &SoftwareIsp::saveIspParams);
  	ipa_->metadataReady.connect(this,
  				    [this](uint32_t frame, const ControlList &metadata) {
@@ -256,15 +252,10 @@ index deb5331..29a3a1c 100644
  				    });
  	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
  
-@@ -269,7 +273,25 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+@@ -297,6 +301,20 @@
  	if (ret < 0)
  		return ret;
  
--	return debayer_->configure(inputCfg, outputCfgs, ccmEnabled_);
-+	ret = debayer_->configure(inputCfg, outputCfgs, ccmEnabled_);
-+	if (ret < 0)
-+		return ret;
-+
 +	/*
 +	 * Report the delivered image in native sensor coordinates. Only infer
 +	 * this mapping when the pipeline delivers the complete sensor output;
@@ -279,16 +270,14 @@ index deb5331..29a3a1c 100644
 +				      .scaledBy(sensor.analogCrop.size(), sensor.outputSize)
 +				      .translatedBy(sensor.analogCrop.topLeft());
 +
-+	return 0;
- }
- 
- /**
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+ 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
 diff --git a/test/debayer_crop.cpp b/test/debayer_crop.cpp
 new file mode 100644
-index 0000000..83d6394
 --- /dev/null
 +++ b/test/debayer_crop.cpp
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +#include <iostream>
@@ -296,6 +285,8 @@ index 0000000..83d6394
 +#include <tuple>
 +
 +#include <libcamera/formats.h>
++
++#include "libcamera/internal/camera_manager.h"
 +
 +#include "../src/libcamera/software_isp/debayer_cpu.h"
 +#if HAVE_DEBAYER_EGL
@@ -312,11 +303,11 @@ index 0000000..83d6394
 +	template<typename Backend>
 +	int check(bool shifted)
 +	{
-+		GlobalConfiguration configuration;
-+		auto stats = std::make_unique<SwStatsCpu>(configuration, true);
++		CameraManager cameraManager;
++		auto stats = std::make_unique<SwStatsCpu>(cameraManager, true);
 +		if (!stats->isValid())
 +			return TestFail;
-+		Backend debayer(std::move(stats), configuration);
++		Backend debayer(std::move(stats), cameraManager);
 +		for (const auto &[format, bytes, shift] : {
 +			     std::tuple{ formats::SBGGR8, 1U, 0 },
 +			     std::tuple{ formats::SGBRG8, 1U, 1 },
@@ -362,7 +353,6 @@ index 0000000..83d6394
 +TEST_REGISTER(DebayerCropTest)
 diff --git a/test/debayer_geometry.cpp b/test/debayer_geometry.cpp
 new file mode 100644
-index 0000000..e708946
 --- /dev/null
 +++ b/test/debayer_geometry.cpp
 @@ -0,0 +1,52 @@
@@ -419,10 +409,9 @@ index 0000000..e708946
 +
 +TEST_REGISTER(DebayerGeometryTest)
 diff --git a/test/meson.build b/test/meson.build
-index 54d01ed..f9ef8b5 100644
 --- a/test/meson.build
 +++ b/test/meson.build
-@@ -79,6 +79,8 @@ internal_tests = [
+@@ -80,6 +80,8 @@
  ]
  
  if softisp_enabled

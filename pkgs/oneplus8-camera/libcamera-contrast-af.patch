@@ -80,40 +80,39 @@ index d9d0d9b..fcc51df 100644
  
  } /* namespace libcamera */
 diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
-index 64b3e23..7058f05 100644
 --- a/include/libcamera/internal/software_isp/swstats_cpu.h
 +++ b/include/libcamera/internal/software_isp/swstats_cpu.h
-@@ -34,7 +34,7 @@ struct StreamConfiguration;
+@@ -35,7 +35,7 @@
  class SwStatsCpu
  {
  public:
--	SwStatsCpu(const GlobalConfiguration &configuration);
-+	SwStatsCpu(const GlobalConfiguration &configuration, bool focusStatistics = false);
+-	SwStatsCpu(const CameraManager &cm);
++	SwStatsCpu(const CameraManager &cm, bool focusStatistics = false);
  	~SwStatsCpu() = default;
  
  	/*
-@@ -59,7 +59,7 @@ public:
+@@ -60,7 +60,7 @@
  
- 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[])
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
  	{
 -		if (frame % kStatPerNumFrames)
 +		if (!focusStatistics_ && frame % kStatPerNumFrames)
  			return;
  
  		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
-@@ -71,7 +71,7 @@ public:
+@@ -72,7 +72,7 @@
  
- 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[])
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
  	{
 -		if (frame % kStatPerNumFrames)
 +		if (!focusStatistics_ && frame % kStatPerNumFrames)
  			return;
  
  		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
-@@ -118,6 +118,7 @@ private:
+@@ -123,6 +123,7 @@
  
+ 	std::vector<SwIspStats> stats_;
  	SharedMemObject<SwIspStats> sharedStats_;
- 	SwIspStats stats_;
 +	const bool focusStatistics_;
  	Benchmark bench_;
  };
@@ -169,7 +168,7 @@ index 0000000..da19681
 +
 +namespace ipa::soft::algorithms {
 +
-+int Af::init(IPAContext &context, const YamlObject &tuningData)
++int Af::init(IPAContext &context, const ValueNode &tuningData)
 +{
 +	const auto minimum = tuningData["minimum"].get<int32_t>();
 +	const auto maximum = tuningData["maximum"].get<int32_t>();
@@ -313,7 +312,7 @@ index 0000000..ff883fb
 +class Af : public Algorithm
 +{
 +public:
-+	int init(IPAContext &context, const YamlObject &tuningData) override;
++	int init(IPAContext &context, const ValueNode &tuningData) override;
 +	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
 +	void queueRequest(IPAContext &context, uint32_t frame,
 +			  IPAFrameContext &frameContext, const ControlList &controls) override;
@@ -629,10 +628,9 @@ index efe2961..f446223 100644
  	}
  }
 diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
-index a83986b..deb5331 100644
 --- a/src/libcamera/software_isp/software_isp.cpp
 +++ b/src/libcamera/software_isp/software_isp.cpp
-@@ -75,10 +75,10 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+@@ -77,10 +77,10 @@
   * \param[in] pipe The pipeline handler in use
   * \param[in] sensor Pointer to the CameraSensor instance owned by the pipeline
   * \param[out] ipaControls The IPA controls to update
@@ -645,17 +643,17 @@ index a83986b..deb5331 100644
  	: ispWorkerThread_("SWIspWorker"),
  	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
  		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
-@@ -97,7 +97,8 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -99,7 +99,8 @@
  
- 	const GlobalConfiguration &configuration = pipe->cameraManager()->_d()->configuration();
+ 	const CameraManager &cm = *pipe->cameraManager();
  
--	auto stats = std::make_unique<SwStatsCpu>(configuration);
+-	auto stats = std::make_unique<SwStatsCpu>(cm);
 +	/* Preserve the slower AE/AWB cadence while letting the lens settle in frames. */
-+	auto stats = std::make_unique<SwStatsCpu>(configuration, hasFocusLens);
++	auto stats = std::make_unique<SwStatsCpu>(cm, hasFocusLens);
  	if (!stats->isValid()) {
  		LOG(SoftwareIsp, Error) << "Failed to create SwStatsCpu object";
  		return;
-@@ -195,10 +196,10 @@ SoftwareIsp::~SoftwareIsp()
+@@ -206,10 +207,10 @@
   * values for the sensor.
   */
  void SoftwareIsp::processStats(const uint32_t frame, const uint32_t bufferId,
@@ -668,7 +666,7 @@ index a83986b..deb5331 100644
  }
  
  /**
-@@ -406,9 +407,10 @@ void SoftwareIsp::saveIspParams()
+@@ -436,9 +437,10 @@
  	debayerParams_ = *sharedParams_;
  }
  
@@ -682,94 +680,66 @@ index a83986b..deb5331 100644
  
  void SoftwareIsp::statsReady(uint32_t frame, uint32_t bufferId)
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index 5c3011a..d8e08ed 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
-@@ -36,9 +36,10 @@ namespace libcamera {
+@@ -36,9 +36,10 @@
   */
  
  /**
-- * \fn SwStatsCpu::SwStatsCpu(const GlobalConfiguration &configuration)
-+ * \fn SwStatsCpu::SwStatsCpu(const GlobalConfiguration &configuration, bool focusStatistics)
+- * \fn SwStatsCpu::SwStatsCpu(const CameraManager &cm)
++ * \fn SwStatsCpu::SwStatsCpu(const CameraManager &cm, bool focusStatistics)
   * \brief Construct a SwStatsCpu object
-  * \param[in] configuration Global configuration reference
+  * \param[in] cm The camera manager
 + * \param[in] focusStatistics Gather sharpness every frame for an attached lens
   *
   * Creates a SwStatsCpu object and initialises shared memory for statistics
   * exchange.
-@@ -154,8 +155,8 @@ namespace libcamera {
+@@ -159,8 +160,8 @@
  
  LOG_DEFINE_CATEGORY(SwStatsCpu)
  
--SwStatsCpu::SwStatsCpu(const GlobalConfiguration &configuration)
--	: sharedStats_("softIsp_stats"), bench_(configuration)
-+SwStatsCpu::SwStatsCpu(const GlobalConfiguration &configuration, bool focusStatistics)
-+	: sharedStats_("softIsp_stats"), focusStatistics_(focusStatistics), bench_(configuration)
+-SwStatsCpu::SwStatsCpu(const CameraManager &cm)
+-	: sharedStats_("softIsp_stats"), bench_(cm, "CPU stats")
++SwStatsCpu::SwStatsCpu(const CameraManager &cm, bool focusStatistics)
++	: sharedStats_("softIsp_stats"), focusStatistics_(focusStatistics), bench_(cm, "CPU stats")
  {
  	if (!sharedStats_)
  		LOG(SwStatsCpu, Error)
-@@ -166,28 +167,38 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
- static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
- static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
- 
--#define SWSTATS_START_LINE_STATS(pixel_t) \
--	pixel_t r, g, g2, b;              \
--	uint64_t yVal;                    \
--                                          \
--	uint64_t sumR = 0;                \
--	uint64_t sumG = 0;                \
+@@ -177,7 +178,10 @@
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
 -	uint64_t sumB = 0;
--
--#define SWSTATS_ACCUMULATE_LINE_STATS(div) \
--	sumR += r;                         \
--	sumG += g;                         \
--	sumB += b;                         \
--                                           \
--	yVal = r * kRedYMul;               \
--	yVal += g * kGreenYMul;            \
--	yVal += b * kBlueYMul;             \
--	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
--
--#define SWSTATS_FINISH_LINE_STATS() \
--	stats_.sum_.r() += sumR;    \
--	stats_.sum_.g() += sumG;    \
--	stats_.sum_.b() += sumB;
-+#define SWSTATS_START_LINE_STATS(pixel_t)                                               \
-+	pixel_t r, g, g2, b;                                                            \
-+	uint64_t yVal;                                                                  \
-+                                                                                        \
-+	uint64_t sumR = 0;                                                              \
-+	uint64_t sumG = 0;                                                              \
-+	uint64_t sumB = 0;                                                              \
-+	uint64_t edges = 0;                                                             \
-+	pixel_t previousG = 0;                                                          \
++	uint64_t sumB = 0;                \
++	uint64_t edges = 0;               \
++	pixel_t previousG = 0;            \
 +	bool havePrevious = false;
-+
-+#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                              \
-+	sumR += r;                                                                      \
-+	sumG += g;                                                                      \
-+	sumB += b;                                                                      \
-+                                                                                        \
-+	yVal = r * kRedYMul;                                                            \
-+	yVal += g * kGreenYMul;                                                         \
-+	yVal += b * kBlueYMul;                                                          \
-+	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;  \
-+	if (havePrevious) {                                                             \
-+		const int64_t delta = static_cast<int64_t>(g) - previousG;              \
-+		edges += static_cast<uint64_t>(delta * delta);                          \
-+	}                                                                               \
-+	previousG = g;                                                                  \
-+	havePrevious = true;
-+
-+#define SWSTATS_FINISH_LINE_STATS()                                                     \
-+	stats_.sum_.r() += sumR;                                                        \
-+	stats_.sum_.g() += sumG;                                                        \
-+	stats_.sum_.b() += sumB;                                                        \
-+	stats_.sharpness += edges;
  
- void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[])
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+ 	sumR += r;                         \
+@@ -187,12 +191,19 @@
+ 	yVal = r * kRedYMul;               \
+ 	yVal += g * kGreenYMul;            \
+ 	yVal += b * kBlueYMul;             \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++	if (havePrevious) {                                                        \
++		const int64_t delta = static_cast<int64_t>(g) - previousG;         \
++		edges += static_cast<uint64_t>(delta * delta);                     \
++	}                                                                          \
++	previousG = g;                                                             \
++	havePrevious = true;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+ 	stats.sum_.g() += sumG;     \
+-	stats.sum_.b() += sumB;
++	stats.sum_.b() += sumB;     \
++	stats.sharpness += edges;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
  {
-@@ -326,7 +337,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[])
+@@ -383,7 +394,7 @@
   */
  void SwStatsCpu::startFrame(uint32_t frame)
  {
@@ -778,35 +748,53 @@ index 5c3011a..d8e08ed 100644
  		return;
  
  	if (window_.width == 0)
-@@ -334,6 +345,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
- 
- 	stats_.sum_ = RGB<uint64_t>({ 0, 0, 0 });
- 	stats_.yHistogram.fill(0);
-+	stats_.sharpness = 0;
+@@ -392,6 +403,7 @@
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
++		s.sharpness = 0;
+ 	}
  }
  
- /**
-@@ -346,7 +358,17 @@ void SwStatsCpu::startFrame(uint32_t frame)
- void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+@@ -406,19 +418,33 @@
  {
- 	stats_.valid = frame % kStatPerNumFrames == 0;
-+	stats_.focusValid = focusStatistics_ || stats_.valid;
- 	*sharedStats_ = stats_;
-+	if (stats_.focusValid) {
+ 	bool valid = frame % kStatPerNumFrames == 0;
+ 
+-	if (valid) {
++	sharedStats_->valid = valid;
++	sharedStats_->focusValid = focusStatistics_ || valid;
++	sharedStats_->sharpness = 0;
++
++	if (sharedStats_->focusValid) {
++		uint64_t sharpness = 0;
++
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
++			sharpness += s.sharpness;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+ 
+ 		sharedStats_->sum_ >>= sumShift_;
++
 +		uint64_t samples = 0;
-+		for (uint32_t count : stats_.yHistogram)
++		for (uint32_t count : sharedStats_->yHistogram)
 +			samples += count;
-+		const long double green = stats_.sum_.g();
++		const long double green = sharedStats_->sum_.g();
 +		sharedStats_->sharpness = green > 0
-+			? stats_.sharpness * static_cast<long double>(samples) * 1000000 /
++			? sharpness * static_cast<long double>(samples) * 1000000 /
 +			  (green * green) : 0;
-+	}
+ 	}
+ 
+-	sharedStats_->valid = valid;
  	statsReady.emit(frame, bufferId);
  }
  
-@@ -519,7 +541,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -604,7 +630,7 @@
   */
- void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, FrameBuffer *input)
+ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
  {
 -	if (frame % kStatPerNumFrames) {
 +	if (!focusStatistics_ && frame % kStatPerNumFrames) {

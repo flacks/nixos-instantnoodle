@@ -182,29 +182,22 @@ node rather than spidev or hidraw. Match its actual misc subsystem identity.
  
 --- a/meson.build
 +++ b/meson.build
-@@ -140,6 +140,7 @@
-     'upeksonly',
-     'upekts',
-     'goodixmoc',
-+    'goodixtee',
-     'nb1010',
-     'fpcmoc',
-     'realtek',
-@@ -211,6 +212,7 @@
-     'aes4000' : [ 'aeslib', 'aes3k' ],
-     'uru4000' : [ 'openssl' ],
-     'elanspi' : [ 'udev' ],
-+    'goodixtee' : [ 'udev' ],
-     'virtual_image'          : [ 'virtual' ],
-     'virtual_device'         : [ 'virtual' ],
-     'virtual_device_storage' : [ 'virtual' ],
+@@ -141,6 +141,7 @@ drivers = {
+     'upeksonly': {},
+     'upekts': {},
+     'goodixmoc': {},
++    'goodixtee': { 'helper': ['udev'] },
+     'nb1010': {},
+     'fpcmoc': {},
+     'realtek': {},
+
 --- a/libfprint/meson.build
 +++ b/libfprint/meson.build
-@@ -87,6 +87,7 @@
+@@ -88,6 +88,7 @@ driver_sources = [
  ]
  
  driver_sources = {
-+    'goodixtee' : [ 'drivers/goodixtee.c' ],
-     'upekts' :
-         [ 'drivers/upekts.c', 'drivers/upek_proto.c' ],
-     'upektc' :
++    'goodixtee' : files('drivers/goodixtee.c'),
+     'upekts' : files(
+         'drivers/upekts.c',
+         'drivers/upek_proto.c',

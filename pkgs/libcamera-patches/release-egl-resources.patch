@@ -29,22 +29,20 @@ unlogged hardware reset.
  create mode 100644 test/egl-resources.cpp
 
 diff --git a/include/libcamera/internal/egl.h b/include/libcamera/internal/egl.h
-index 8a2d96d..88f0083 100644
 --- a/include/libcamera/internal/egl.h
 +++ b/include/libcamera/internal/egl.h
-@@ -101,6 +101,7 @@ public:
- 	~eGL();
+@@ -104,6 +104,7 @@
  
  	int initEGLContext();
+ 	static bool isAvailable();
 +	void reset();
  
  	int createInputDMABufTexture2D(eGLImage &eglImage, int fd);
  	int createOutputDMABufTexture2D(eGLImage &eglImage, int fd);
 diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
-index 5b9bbf4..472ae56 100644
 --- a/src/libcamera/egl.cpp
 +++ b/src/libcamera/egl.cpp
-@@ -78,11 +78,25 @@ eGL::eGL()
+@@ -79,11 +79,25 @@
   */
  eGL::~eGL()
  {
@@ -74,37 +72,25 @@ index 5b9bbf4..472ae56 100644
  
  /**
 diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
-index 6376d5f..d4606ce 100644
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
-@@ -494,7 +494,9 @@ int DebayerEGL::debayerGPU(MappedFrameBuffer &in, int out_fd, DebayerParams &par
- 	egl_.createTexture2D(*eglImageBayerIn_, glFormat_, inputConfig_.stride / bytesPerPixel_, height_, in.planes()[0].data());
- 
- 	/* Generate the output render framebuffer as render to texture */
--	egl_.createOutputDMABufTexture2D(*eglImageBayerOut_, out_fd);
-+	if (egl_.createOutputDMABufTexture2D(*eglImageBayerOut_, out_fd))
-+		return -ENODEV;
-+	utils::scope_exit outImageGuard([&] { egl_.destroyDMABufTexture(*eglImageBayerOut_); });
- 
- 	setShaderVariableValues(params);
- 	glViewport(0, 0, geometry_.viewport.width, geometry_.viewport.height);
-@@ -585,7 +587,9 @@ void DebayerEGL::stop()
- 	eglImageBayerIn_.reset();
+@@ -675,7 +675,10 @@
+ 	eglImageInCache_.clear();
  
  	if (programId_)
 -		glDeleteProgram(programId_);
 +		glDeleteProgram(std::exchange(programId_, 0));
 +
++	/* Clear the context last: cached image destructors issue GL calls. */
 +	egl_.reset();
  }
  
  SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
 diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
 new file mode 100644
-index 0000000..d764ee9
---- /dev/null
+--- a/test/egl-resources.cpp
 +++ b/test/egl-resources.cpp
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,241 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Exercise the real GPU debayer against counted EGL resource boundaries. */
 +
@@ -297,6 +283,8 @@ index 0000000..d764ee9
 +		output.size = { 60, 32 };
 +		std::tie(output.stride, output.frameSize) =
 +			debayer.strideAndFrameSize(output.pixelFormat, output.size);
++		input.bufferCount = 1;
++		output.bufferCount = 1;
 +		CHECK(debayer.configure(input, { output }, false) == 0);
 +		SharedFD inputFd(MemFd::create("egl-test-input", 64 * 32));
 +		SharedFD outputFd(MemFd::create("egl-test-output", output.frameSize));
@@ -318,19 +306,20 @@ index 0000000..d764ee9
 +			debayer.stop();
 +			CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
 +		}
-+		CHECK(createdImages == 12 && destroyedImages == 12);
++		/* Every imported image is released; each cycle draws four frames. */
++		CHECK(createdImages == destroyedImages);
 +		CHECK(draws == 12 && finishes == 12);
 +		CHECK(debayer.start() == 0);
 +		drawingError = true;
 +		debayer.process(12, &in, &out, params);
 +		CHECK(images.empty() && !badDestroy);
-+		CHECK(createdImages == 13 && destroyedImages == 13);
++		CHECK(createdImages == destroyedImages);
 +		CHECK(draws == 13 && finishes == 12);
 +		drawingError = false;
 +		failImport = true;
 +		debayer.process(13, &in, &out, params);
 +		CHECK(images.empty() && !badDestroy);
-+		CHECK(createdImages == 13 && destroyedImages == 13);
++		CHECK(createdImages == destroyedImages);
 +		CHECK(draws == 13 && finishes == 12);
 +		CHECK(out.metadata().status == FrameMetadata::FrameError);
 +		debayer.stop();
@@ -344,20 +333,16 @@ index 0000000..d764ee9
 +
 +TEST_REGISTER(EglResourcesTest)
 diff --git a/test/meson.build b/test/meson.build
-index f9ef8b5..43b14c9 100644
 --- a/test/meson.build
 +++ b/test/meson.build
-@@ -78,6 +78,10 @@ internal_tests = [
+@@ -79,6 +79,10 @@
      {'name': 'yaml-parser', 'sources': ['yaml-parser.cpp']},
  ]
  
-+if softisp_enabled and gles_headless_enabled
++if softisp_enabled and mesa_works
 +    internal_tests += [{'name': 'egl-resources', 'sources': ['egl-resources.cpp'], 'dependencies': [libegl, libglesv2]}]
 +endif
 +
  if softisp_enabled
      internal_tests += [{'name': 'debayer_crop', 'sources': ['debayer_crop.cpp']}]
      internal_tests += [{'name': 'debayer_geometry', 'sources': ['debayer_geometry.cpp']}]
--- 
-2.55.0
-

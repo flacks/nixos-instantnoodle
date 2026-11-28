@@ -37,7 +37,8 @@ let
       runHook preCheck
       # Run the upstream stream-format test without enabling virtual camera
       # pipelines and unrelated hardware tests in the production library.
-      "$CXX" -std=c++17 -I../include -Iinclude -I../test/libtest \
+      "$CXX" -std=c++20 -DLIBCAMERA_BASE_PRIVATE -include "$PWD/config.h" \
+        -I../include -Iinclude -I../test/libtest \
         ../test/stream/stream_formats.cpp ../test/libtest/test.cpp \
         -Lsrc/libcamera -Lsrc/libcamera/base -lcamera -lcamera-base \
         -o stream-formats-check
@@ -129,13 +130,7 @@ let
     else
       shadingLibcamera;
   cameraPipewire = (pkgs.pipewire.override { libcamera = cameraLibcamera; }).overrideAttrs (old: {
-    # WirePlumber's staged portal permissions can announce metadata twice.
-    # Backport the upstream listener lifetime fix until the pinned PipeWire has it.
     patches = (old.patches or [ ]) ++ [
-      (pkgs.fetchurl {
-        url = "https://github.com/PipeWire/pipewire/commit/1e817dff65c7a39384af75aa50e9ae4a95b201a9.patch";
-        hash = "sha256-0sU/z1vX2CmZCL6QRz6AwJ93CDEshKzvStZobB9+N/w=";
-      })
       ../../../pkgs/pipewire-patches/libcamera-rectangle-controls.patch
       ../../../pkgs/pipewire-patches/libcamera-request-metadata.patch
       ../../../pkgs/pipewire-patches/gstreamer-camera-controls.patch
