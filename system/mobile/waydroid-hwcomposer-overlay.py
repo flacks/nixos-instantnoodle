@@ -79,7 +79,8 @@ def reconcile(root, library, manifest):
                     if image_identity(image) != identity:
                         raise RuntimeError("Android image changed during verification")
                 cache[name] = {"identity": identity, "expected": expected, "observed": observed}
-                supported = supported and observed == expected
+                accepted = observed in expected if isinstance(expected, list) else observed == expected
+                supported = supported and accepted
 
         if not supported:
             if owned:
@@ -115,10 +116,17 @@ def main():
     if bool(args.library) != bool(args.images):
         parser.error("--library and --images must be supplied together")
     manifest = json.loads(args.images.read_text()) if args.images else {}
-    if args.library and (set(manifest) != {"system.img", "vendor.img"} or
-                         not all(isinstance(v, str) and len(v) == 64 and
-                                 all(c in "0123456789abcdef" for c in v) for v in manifest.values())):
-        parser.error("Expected exactly two pinned Android image hashes")
+    if args.library:
+        if not isinstance(manifest, dict) or set(manifest) != {"system.img", "vendor.img"}:
+            parser.error("Expected pinned hashes for system.img and vendor.img")
+        for name, expected in manifest.items():
+            hashes = [expected] if isinstance(expected, str) else expected
+            if not isinstance(hashes, list) or not hashes or not all(
+                isinstance(value, str) and len(value) == 64 and
+                all(character in "0123456789abcdef" for character in value)
+                for value in hashes
+            ):
+                parser.error(f"Invalid pinned hashes for {name}")
     reconcile(args.root, args.library, manifest)
 
 

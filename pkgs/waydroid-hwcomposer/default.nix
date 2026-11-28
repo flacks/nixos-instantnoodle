@@ -182,7 +182,17 @@ stdenv.mkDerivation {
   # dependencies from the pinned system/vendor ABI; never inject host RPATHs.
   dontFixup = true;
   allowedReferences = [ ];
-  passthru.supportedImages = builtins.fromJSON (builtins.readFile ./supported-images.json);
+  passthru.supportedImages =
+    let
+      baseline = builtins.fromJSON (builtins.readFile ./supported-images.json);
+    in
+    baseline // {
+      "vendor.img" = [
+        baseline."vendor.img"
+        # The 2026-10-22 MAINLINE vendor retains the same HWC link libraries.
+        "6dbf79ef655804c3f5d6eebbcac13108fe3bb8c2448bae4c04528a63920ff533"
+      ];
+    };
   meta = {
     description = "Waydroid Android display component with stable focus transitions";
     homepage = "https://github.com/waydroid/android_hardware_waydroid";
