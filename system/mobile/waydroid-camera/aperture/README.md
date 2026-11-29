@@ -16,7 +16,7 @@ The Android tools keep the separate debug signing identity in `$ANDROID_USER_HOM
 
 ## Install and record
 
-With Waydroid running, install the APK and open it by its application ID.
+With Waydroid running, install the APK. Open **Aperture (Waydroid)** in the app launcher, or start it by its application ID.
 
 ```sh
 waydroid app install ./Aperture-canary.apk
