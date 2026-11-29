@@ -34,7 +34,7 @@ struct Producer {
     std::string socket;
     ino_t inode = 0;
     gint64 trace_time = 0;
-    int output_fd = -1, out_width = 0, out_height = 0;
+    int output_fd = -1, out_width = 1280, out_height = 960;
     GstVideoFormat out_format = GST_VIDEO_FORMAT_I420;
     std::vector<uint8_t> packed;
 
@@ -146,16 +146,16 @@ struct Producer {
                 width > INT32_MAX || height > INT32_MAX) {
                 gst_structure_free(state); return;
             }
+            const auto region = mobile_camera::focus_region(wanted.active_width, wanted.active_height,
+                {wanted.x, wanted.y, wanted.width, wanted.height}, {x, y, int32_t(width), int32_t(height)},
+                out_width, out_height);
             const int mode = mobile_camera::native_mode(wanted.mode, wanted.trigger);
             auto* controls = gst_structure_new("controls", "AfMode", G_TYPE_STRING,
                 mode == 0 ? "AfModeManual" : mode == 1 ? "AfModeAuto" : "AfModeContinuous",
-                "AfMetering", G_TYPE_STRING, wanted.width && wanted.height ? "AfMeteringWindows" : "AfMeteringAuto", nullptr);
+                "AfMetering", G_TYPE_STRING, region ? "AfMeteringWindows" : "AfMeteringAuto", nullptr);
             GValue windows = G_VALUE_INIT;
             g_value_init(&windows, GST_TYPE_ARRAY);
-            if (wanted.width && wanted.height) {
-                const auto region = mobile_camera::focus_region(wanted.active_width, wanted.active_height,
-                    {wanted.x,wanted.y,wanted.width,wanted.height}, {x,y,int32_t(width),int32_t(height)});
-                if (!region) { g_value_unset(&windows); gst_structure_free(controls); gst_structure_free(state); return; }
+            if (region) {
                 auto* rectangle = gst_structure_new("rectangle", "x", G_TYPE_INT, region->x,
                     "y", G_TYPE_INT, region->y, "width", G_TYPE_UINT, guint(region->width),
                     "height", G_TYPE_UINT, guint(region->height), nullptr);
@@ -175,7 +175,7 @@ struct Producer {
                 submitted = wanted.sequence; reply.ack = 0; reply.state = 0;
                 // Aggregate status only; never frames or application metadata.
                 g_printerr("Camera AF command submitted: mode=%d trigger=%d region=%d\n",
-                           wanted.mode, wanted.trigger, wanted.width > 0);
+                           wanted.mode, wanted.trigger, region.has_value());
             }
             gst_structure_free(controls);
         }
@@ -338,7 +338,11 @@ int main(int argc, char** argv) {
     if (!serial) { g_printerr("Configured native camera is unavailable or ambiguous\n"); return 1; }
     Producer producer;
     GError* error = nullptr;
-    const char* rate = planar ? "" : " ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1";
+    // A full contrast search needs more sensor samples than the 15 fps
+    // Android preview consumes. Decimate before scaling the full-field image.
+    const bool photo_preview = planar && fps == 15;
+    const int source_fps = photo_preview ? 30 : fps;
+    const char* rate = planar && !photo_preview ? "" : " ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1";
     const char* sink = planar ? "appsink name=relay sync=false emit-signals=true enable-last-sample=false max-buffers=1"
                               : "jpegenc quality=85 ! fdsink fd=1 sync=false";
     if (planar && !producer.open_output(out_width, out_height, fps)) {
@@ -366,7 +370,7 @@ int main(int argc, char** argv) {
             " ! glupload ! glcolorscale ! video/x-raw(memory:GLMemory),format=RGBA,width=%d,height=%d,pixel-aspect-ratio=1/1"
             " ! glcolorconvert ! video/x-raw(memory:GLMemory),format=%s,colorimetry=%s"
             " ! gldownload ! video/x-raw,format=%s ! %s",
-            serial, width, height, fps, rate, out_width, out_height, relay_format, colorimetry, relay_format, sink);
+            serial, width, height, source_fps, rate, out_width, out_height, relay_format, colorimetry, relay_format, sink);
     }
     gst_caps_unref(wanted);
     if (planar) g_printerr("Camera relay %dx%d at %d: %s to %s\n", out_width, out_height, fps,

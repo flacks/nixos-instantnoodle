@@ -32,21 +32,29 @@ inline bool needs_front_sd_output(bool front, const Formats& formats) {
     return source;
 }
 struct Rect { int32_t x, y, width, height; };
-inline std::optional<Rect> focus_region(int32_t width, int32_t height, Rect region, Rect crop) {
+inline std::optional<Rect> focus_region(int32_t width, int32_t height, Rect region, Rect crop,
+                                        int32_t stream_width, int32_t stream_height) {
     constexpr int64_t limit = std::numeric_limits<int32_t>::max();
-    if (width <= 0 || height <= 0 || region.width <= 0 || region.height <= 0 ||
+    if (width <= 0 || height <= 0 || stream_width <= 0 || stream_height <= 0 ||
+        region.width <= 0 || region.height <= 0 ||
         crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0 ||
         int64_t(crop.x) + crop.width > limit || int64_t(crop.y) + crop.height > limit)
         return std::nullopt;
-    int64_t left = std::clamp<int64_t>(region.x, 0, width);
-    int64_t top = std::clamp<int64_t>(region.y, 0, height);
-    int64_t right = std::clamp<int64_t>(int64_t(region.x) + region.width, 0, width);
-    int64_t bottom = std::clamp<int64_t>(int64_t(region.y) + region.height, 0, height);
+    // Camera2 metering regions use the active array. Each output stream
+    // presents a centered crop of that array at its own aspect ratio.
+    const int64_t visible_width = std::min<int64_t>(width, int64_t(height) * stream_width / stream_height);
+    const int64_t visible_height = std::min<int64_t>(height, int64_t(width) * stream_height / stream_width);
+    const int64_t origin_x = (width - visible_width) / 2;
+    const int64_t origin_y = (height - visible_height) / 2;
+    int64_t left = std::clamp<int64_t>(region.x - origin_x, 0, visible_width);
+    int64_t top = std::clamp<int64_t>(region.y - origin_y, 0, visible_height);
+    int64_t right = std::clamp<int64_t>(region.x - origin_x + region.width, 0, visible_width);
+    int64_t bottom = std::clamp<int64_t>(region.y - origin_y + region.height, 0, visible_height);
     if (right <= left || bottom <= top) return std::nullopt;
-    int64_t x = crop.x + left * crop.width / width;
-    int64_t y = crop.y + top * crop.height / height;
-    int64_t end_x = crop.x + (right * crop.width + width - 1) / width;
-    int64_t end_y = crop.y + (bottom * crop.height + height - 1) / height;
+    int64_t x = crop.x + left * crop.width / visible_width;
+    int64_t y = crop.y + top * crop.height / visible_height;
+    int64_t end_x = crop.x + (right * crop.width + visible_width - 1) / visible_width;
+    int64_t end_y = crop.y + (bottom * crop.height + visible_height - 1) / visible_height;
     return Rect{int32_t(x), int32_t(y), int32_t(end_x - x), int32_t(end_y - y)};
 }
 // Android AF state values; native state is libcamera Idle/Scanning/Focused/Failed.
