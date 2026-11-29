@@ -150,7 +150,12 @@ in
         ExecStart = [
           "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${lib.optionalString rearVideo "--planar-rear"}"
           "${overlay} --package ${adapter} --images ${images}"
-          (if cfg.hardwareEncoding then "${overlay} --encoder --package ${encoder} --images ${images}" else "${overlay} --encoder --disable")
+          (
+            if cfg.hardwareEncoding then
+              "${overlay} --encoder --package ${encoder} --images ${images}"
+            else
+              "${overlay} --encoder --disable"
+          )
           "${encoderNode} --state /var/lib/waydroid/.mobile-venus-encoder/state.json"
         ];
         ExecStop = [
