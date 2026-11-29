@@ -1,0 +1,147 @@
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index b3ae6fc..429f13e 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -155,15 +155,25 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
+     display->height = height;
+ }
+ 
++// Match the startup density to each live Wayland scale.
++static long host_density(struct display *d)
++{
++    return lround(180 * d->scale);
++}
++
++static void publish_display_scale(struct display *d)
++{
++    property_set("waydroid.display_scale", std::to_string(d->scale).c_str());
++    property_set("waydroid.host_density", std::to_string(host_density(d)).c_str());
++}
++
+ void
+ finished_calibrating(struct display *d)
+ {
+     char property[PROPERTY_VALUE_MAX];
+-    int default_density = 180;
+-    std::string display_scale = std::to_string(d->scale);
+-    property_set("waydroid.display_scale", display_scale.c_str());
++    publish_display_scale(d);
+     if (property_get("ro.sf.lcd_density", property, nullptr) <= 0) {
+-        std::string lcd_density = std::to_string(int(default_density * d->scale));
++        std::string lcd_density = std::to_string(host_density(d));
+         property_set("ro.sf.lcd_density", lcd_density.c_str());
+     }
+ 
+@@ -435,6 +445,8 @@ void window::minimize() {
+ }
+ 
+ window::~window() {
++    if (fractional_scale)
++        wp_fractional_scale_v1_destroy(fractional_scale);
+     if (xdg_toplevel)
+         xdg_toplevel_destroy(xdg_toplevel);
+     if (xdg_surface)
+@@ -463,6 +475,19 @@ window::~window() {
+     wl_display_flush(display->display);
+ }
+ 
++static void update_display_scale(struct display *d, double scale)
++{
++    if (scale <= 0 || scale == d->scale)
++        return;
++
++    d->scale = scale;
++    // Initial calibration publishes both the scale and final logical size.
++    if (d->width && d->height) {
++        publish_display_scale(d);
++        do_hotplug(d);
++    }
++}
++
+ static void fractional_scale_handle_preferred_scale(void *data, struct wp_fractional_scale_v1 *,
+             uint32_t scale_times_120) {
+     struct display *display = (struct display *)data;
+@@ -471,7 +496,10 @@ static void fractional_scale_handle_preferred_scale(void *data, struct wp_fracti
+         // but for debugging purpuses we may decide to disable one
+         return;
+     }
+-    display->scale = scale_times_120 / 120.0;
++    if (scale_times_120) {
++        display->has_preferred_scale = true;
++        update_display_scale(display, scale_times_120 / 120.0);
++    }
+ }
+ 
+ static const struct wp_fractional_scale_v1_listener fractional_scale_listener = {
+@@ -490,6 +518,11 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+     wl_surface_set_user_data(window->surface, window.get());
+     if (display->viewporter)
+         window->viewport = wp_viewporter_get_viewport(display->viewporter, window->surface);
++    if (window->viewport && display->fractional_scale_manager) {
++        window->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
++                display->fractional_scale_manager, window->surface);
++        wp_fractional_scale_v1_add_listener(window->fractional_scale, &fractional_scale_listener, display);
++    }
+     window->taskID = std::move(taskID);
+     window->dedicated_background_surface = true;
+     window->bg_buffer = nullptr;
+@@ -554,14 +587,6 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+     } while (!window->configured);
+ 
+     if (calibrating) {
+-        wp_fractional_scale_v1* fs = nullptr;
+-        if (display->fractional_scale_manager) {
+-            // We only support one global scale
+-            fs = wp_fractional_scale_manager_v1_get_fractional_scale(
+-                    display->fractional_scale_manager, window->surface);
+-            wp_fractional_scale_v1_add_listener(fs, &fractional_scale_listener, display);
+-        }
+-
+         // Some compositors fail to give us a window size or scale without a buffer attached
+         // See: https://github.com/swaywm/sway/issues/2176
+         // Some other compositors may refine the window size after a buffer is attached (Hyprland)
+@@ -574,10 +599,6 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+         const int roundtrip = wl_display_roundtrip(display->display);
+         wl_buffer_destroy(buf);
+ 
+-        if (fs) {
+-            wp_fractional_scale_v1_destroy(fs);
+-        }
+-
+         if (roundtrip < 0) {
+             wl_shm_pool_destroy(pool);
+             munmap(shm_data, 4);
+@@ -1481,7 +1502,10 @@ output_handle_scale(void *data, struct wl_output *,
+             int32_t scale)
+ {
+     struct display *d = (struct display*)data;
+-    d->scale = std::max((int)d->scale, scale);
++    // wl_output only supplies an integer. Once a surface has a preferred
++    // fractional scale, rounding notifications must not overwrite it.
++    if (!d->has_preferred_scale)
++        update_display_scale(d, scale);
+ }
+ 
+ static const struct wl_output_listener output_listener = {
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index eb52dde..21c23bd 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -191,6 +191,7 @@ struct window {
+ 
+     /* Used for the background color */
+     bool dedicated_background_surface;
++    struct wp_fractional_scale_v1 *fractional_scale = nullptr;
+     struct wl_surface *surface;
+     struct wp_viewport *viewport;
+     struct wl_buffer *bg_buffer;
+@@ -330,7 +331,8 @@ struct display {
+ 
+     int system_version;
+     GrallocType gtype;
+-    double scale;
++    std::atomic<double> scale{1.0};
++    bool has_preferred_scale = false;
+ 
+     int input_fd[INPUT_TOTAL];
+     int ptrPrvX;

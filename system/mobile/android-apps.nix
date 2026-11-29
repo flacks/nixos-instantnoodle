@@ -45,7 +45,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Preserve the Android display across focus-only Wayland events. The
+        Follow the active Wayland scale and preserve the Android display across focus changes. The
         ARM64 Android 13 library is applied only to the qualified image pair;
         changing images restores their stock library until requalified.
       '';
@@ -141,6 +141,16 @@ in
         exec ${pkgs.python3}/bin/python3 ${./waydroid-hwcomposer-overlay.py} ${lib.optionalString cfg.displayFocusFix ''
           --library ${hwcomposer}/lib/hw/hwcomposer.waydroid.so \
           --images ${pkgs.writeText "waydroid-qualified-images.json" (builtins.toJSON hwcomposer.supportedImages)}
+        ''}
+      '')
+      (pkgs.writeShellScript "waydroid-display-density-overlay" ''
+        set -eu
+        root=/var/lib/waydroid/overlay/vendor/etc
+        ${if cfg.displayFocusFix then ''
+          ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.rc} "$root/init/mobile-display-density.rc"
+          ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.sh} "$root/mobile-display-density.sh"
+        '' else ''
+          ${pkgs.coreutils}/bin/rm -f "$root/init/mobile-display-density.rc" "$root/mobile-display-density.sh"
         ''}
       '')
       (pkgs.writeShellScript "waydroid-gpu-composition-overlay" ''

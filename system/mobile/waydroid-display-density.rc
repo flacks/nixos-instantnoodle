@@ -1,0 +1,10 @@
+# Restart coalesces rapid output changes, including one during a Binder call.
+on property:sys.boot_completed=1 && property:waydroid.host_density=*
+    restart mobile-display-density
+
+service mobile-display-density /system/bin/sh /vendor/etc/mobile-display-density.sh
+    class late_start
+    disabled
+    oneshot
+    user system
+    group system

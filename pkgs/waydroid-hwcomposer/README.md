@@ -1,4 +1,4 @@
-# Waydroid display focus recovery
+# Waydroid display integration
 
 The September 2026 Android 13 ARM64 vendor image reconnects display 0 on
 `xdg_toplevel.configure`, including focus changes whose dimensions are unchanged.
@@ -11,6 +11,18 @@ properties. Focus-only configure events preserve the display and input device;
 real resize/rotation still updates geometry and calls the existing hotplug path.
 Requested dimensions are retained for calibration. No synthetic touch events,
 repaint timer, navigation changes, or software rendering are added.
+
+## Display scaling
+
+The composer listens to the mapped window's preferred Wayland scale for the
+lifetime of the surface. On compositors that provide only integer output
+scales, it accepts changes in either direction. Android renders at the new
+pixel size and updates display 0 to Waydroid's standard 180 dpi per 100% of
+host scale. For example, 150%, 200%, and 300% select 270, 360, and 540 dpi.
+Changing back to the startup density clears the Android display-size override.
+
+Phosh controls display size when its scale changes and when Android starts.
+Android's font-size setting remains independently adjustable.
 
 ## Build
 
