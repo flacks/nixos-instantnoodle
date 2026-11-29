@@ -61,6 +61,7 @@ let
         python3 ${../../system/mobile/waydroid-camera/config.py} external_camera_config.xml "$out/external_camera_config.xml"
       '';
   gralloc = callPackage ../waydroid-gralloc {
+    cacheEncoderSurfaces = hardwareEncoding;
     inherit sources;
     androidArm32 = { inherit ndk libraries; };
     inherit (callPackage ../waydroid-hwcomposer { }) androidArm64;

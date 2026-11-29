@@ -1,0 +1,70 @@
+--- a/gralloc_gbm.cpp
++++ b/gralloc_gbm.cpp
+@@ -41,6 +41,7 @@
+ 
+ #include <gbm.h>
+ #include <drm/drm_fourcc.h>
++extern "C" int msm_cached_prime_fd(int dev, uint64_t bytes);
+ 
+ #include "gralloc_gbm_priv.h"
+ #include <android/gralloc_handle.h>
+@@ -265,6 +266,48 @@
+ 	return bo;
+ }
+ 
++// GPU-rendered encoder surfaces are also read by the CPU color converter.
++// Preserve the exact linear layout chosen by Mesa, including its tail padding.
++static struct gbm_bo *cached_encoder_bo(struct gbm_device *gbm, struct gbm_bo *layout,
++                                        const gralloc_handle_t *handle)
++{
++	if (!(handle->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) ||
++	    !(handle->usage & GRALLOC_USAGE_SW_READ_MASK) ||
++	    (handle->format != HAL_PIXEL_FORMAT_RGBA_8888 &&
++	     handle->format != HAL_PIXEL_FORMAT_RGBX_8888 &&
++	     handle->format != HAL_PIXEL_FORMAT_BGRA_8888) ||
++	    gbm_bo_get_modifier(layout) != DRM_FORMAT_MOD_LINEAR ||
++	    gbm_bo_get_plane_count(layout) != 1)
++		return nullptr;
++	const int dev = gbm_device_get_fd(gbm);
++	int original = gbm_bo_get_fd(layout);
++	if (original < 0)
++		return nullptr;
++	const off64_t bytes = lseek64(original, 0, SEEK_END);
++	close(original);
++	const uint32_t stride = gbm_bo_get_stride(layout);
++	if (bytes <= 0 || uint64_t(bytes) < uint64_t(stride) * handle->height)
++		return nullptr;
++	const int cached_fd = msm_cached_prime_fd(dev, bytes);
++	if (cached_fd < 0)
++		return nullptr;
++	gbm_import_fd_modifier_data data = {};
++	data.width = handle->width;
++	data.height = handle->height;
++	data.format = gbm_bo_get_format(layout);
++	data.num_fds = 1;
++	data.fds[0] = cached_fd;
++	data.strides[0] = stride;
++	data.modifier = DRM_FORMAT_MOD_LINEAR;
++	auto cached = gbm_bo_import(gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, GBM_BO_USE_RENDERING);
++	close(cached_fd);
++	if (cached && gbm_bo_get_stride(cached) != stride) {
++		gbm_bo_destroy(cached);
++		return nullptr;
++	}
++	return cached;
++}
++
+ static struct gbm_bo *gbm_alloc(struct gbm_device *gbm,
+ 		buffer_handle_t _handle)
+ {
+@@ -320,6 +363,10 @@
+ 		return NULL;
+ 	}
+ 
++	if (auto cached = cached_encoder_bo(gbm, bo, handle)) {
++		gbm_bo_destroy(bo);
++		bo = cached;
++	}
+ 	handle->prime_fd = gbm_bo_get_fd(bo);
+ 	handle->stride = gbm_bo_get_stride(bo);
+ 	#ifdef GBM_BO_IMPORT_FD_MODIFIER

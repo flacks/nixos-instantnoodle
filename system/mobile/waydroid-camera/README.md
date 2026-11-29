@@ -142,8 +142,12 @@ starts. On a pre-existing installation where it is hidden, set `NoDisplay=false`
 in `~/.local/share/applications/waydroid.org.lineageos.aperture.desktop`.
 An ordinary system image update supplies the next version of Camera.
 
-The factory LineageOS 20 app cropped portrait 1080p and recorded about 13.5 fps
-with 4K60 selected on the tested image. The separate [Aperture test build](aperture/README.md)
+The factory LineageOS 20 app uses a shared camera stream for portrait video.
+With the hardware encoder enabled, the allocator uses coherent linear buffers
+for CPU-readable RGB encoder surfaces on MSM. In the Performance profile,
+stock Camera saved 474 frames at 2160×3840 in 8.59 seconds (55.2 fps) with
+4K60 selected. The previous allocator delivered about 13.5 fps. The stock app
+can crop the portrait 1080p recording. The separate [Aperture test build](aperture/README.md)
 is for comparing CameraX stream selection. The normal installation uses the
 factory app. Camera HAL and encoder overlays are qualified against specific
 system and vendor image pairs. A new image pair needs independent testing.
