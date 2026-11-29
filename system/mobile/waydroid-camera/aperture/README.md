@@ -1,4 +1,6 @@
-# Aperture for Waydroid
+# Experimental Aperture for Waydroid
+
+The normal desktop shortcut opens the stock LineageOS Camera. Use this separate app only for recording experiments.
 
 This recipe builds the upstream Aperture debug application ID `org.lineageos.aperture.dev` for installation alongside the stock camera. It uses LineageOS 20 Aperture commit `8fa490c1cfaf7a5892b903d5238e77f9bebde579` and the project's CameraX 1.4.0-alpha04 artifacts from revision `c8fdd97d7a0a080cb520acd7855717b9f60cec1f`. The recipe verifies the CameraX Java source archive, POM and original AAR against SHA-256 hashes before applying the source change.
 

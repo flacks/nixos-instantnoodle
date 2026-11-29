@@ -121,7 +121,10 @@ in
         message = "The OnePlus 8 Android camera relay requires Waydroid, the legacy GPU allocator, the rear sensor, and Phosh.";
       }
     ];
-    mobile.androidApps.extraPatches = [ ../waydroid-camera/nodes.patch ];
+    mobile.androidApps.extraPatches = [
+      ../waydroid-camera/nodes.patch
+      ../waydroid-camera/desktop.patch
+    ];
     boot.extraModulePackages = [ loopback ];
     # Android opens these private relays directly. Keep them out of desktop camera pickers.
     services.pipewire.wireplumber.extraConfig."53-oneplus8-waydroid-camera"."monitor.v4l2.rules" = [

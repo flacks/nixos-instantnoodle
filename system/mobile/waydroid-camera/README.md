@@ -130,10 +130,17 @@ and 4K at 59.97 fps. The 4K test used the Performance power profile.
 Both MP4 files decoded in full. The image's software encoder previously
 delivered 32.67 fps for the same 1080p60 request.
 
-The LineageOS 20 Aperture app needs a CameraX change to record full-resolution
-portrait video at these rates. The [Aperture build and installation guide](aperture/README.md)
-provides source patches for a separately installable app. In its **Video** mode,
-open **Pro** to choose resolution and frame rate.
+Phosh and the Android launcher both open the Camera supplied by LineageOS
+(`org.lineageos.aperture`). Waydroid exports the desktop entry when Android
+starts. On a pre-existing installation where it is hidden, set `NoDisplay=false`
+in `~/.local/share/applications/waydroid.org.lineageos.aperture.desktop`.
+An ordinary system image update supplies the next version of Camera.
+
+The factory LineageOS 20 app cropped portrait 1080p and recorded about 13.5 fps
+with 4K60 selected on the tested image. The separate [Aperture test build](aperture/README.md)
+is for comparing CameraX stream selection. The normal installation uses the
+factory app. Camera HAL and encoder overlays are qualified against specific
+system and vendor image pairs. A new image pair needs independent testing.
 
 On the tested LineageOS 20 image, SystemUI sometimes repeatedly toggles the
 navigation-hint overlay during startup. This can relaunch the launcher and
