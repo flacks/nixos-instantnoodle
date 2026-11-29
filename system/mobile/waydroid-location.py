@@ -120,6 +120,21 @@ def location_enabled():
     return result.stdout.strip() != 'false'
 
 
+def wait_for_location():
+    """Sleep until the desktop allows GeoClue to start a client."""
+    from gi.repository import Gio, GLib
+
+    settings = Gio.Settings.new('org.gnome.system.location')
+    loop = GLib.MainLoop()
+    # Subscribe before reading so a toggle during startup also wakes the loop.
+    handler = settings.connect('changed::enabled', lambda *_: loop.quit())
+    try:
+        while not settings.get_boolean('enabled'):
+            loop.run()
+    finally:
+        settings.disconnect(handler)
+
+
 async def dbus_connect(name, path, bus=None):
     from dbus_next.aio import MessageBus
     from dbus_next.constants import BusType
@@ -252,6 +267,7 @@ def main():
     parser.add_argument('--socket', required=True)
     parser.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args()
+    wait_for_location()
     asyncio.run(serve(args.socket, args.timeout))
 
 

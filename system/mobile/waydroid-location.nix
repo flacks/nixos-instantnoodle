@@ -8,7 +8,7 @@ let
   cfg = config.mobile.androidApps.location;
   phosh = config.services.xserver.desktopManager.phosh;
   hal = pkgs.callPackage ../../pkgs/waydroid-gnss-hal { };
-  python = pkgs.python3.withPackages (p: [ p.dbus-next ]);
+  python = pkgs.python3.withPackages (p: [ p.dbus-next p.pygobject3 ]);
   desktop = pkgs.makeDesktopItem {
     name = "org.mobilelinux.waydroid-location";
     desktopName = "Waydroid Location";
@@ -23,6 +23,10 @@ let
     name = "waydroid-location";
     runtimeInputs = [ python pkgs.dconf ];
     text = ''
+      export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
+      export GI_TYPELIB_PATH=${pkgs.glib}/lib/girepository-1.0
+      export GIO_EXTRA_MODULES=${pkgs.dconf.lib}/lib/gio/modules
+      export GSETTINGS_SCHEMA_DIR=${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}/glib-2.0/schemas
       exec ${python}/bin/python3 ${./waydroid-location.py} "$@"
     '';
   };
