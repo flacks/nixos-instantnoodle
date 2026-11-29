@@ -1,0 +1,19 @@
+--- a/androidx/camera/camera2/internal/SupportedSurfaceCombination.java
++++ b/androidx/camera/camera2/internal/SupportedSurfaceCombination.java
+@@ -1246,6 +1246,16 @@
+ 
+         mSurfaceCombinations.addAll(
+                 mExtraSupportedSurfaceCombinationsContainer.get(mCameraId, mHardwareLevel));
++        if (WaydroidRecording.supports(mHardwareLevel,
++                mCharacteristics.get(CameraCharacteristics.LENS_FACING))) {
++            SurfaceCombination previewAndRecording = new SurfaceCombination();
++            previewAndRecording.addSurfaceConfig(SurfaceConfig.create(
++                    SurfaceConfig.ConfigType.PRIV, SurfaceConfig.ConfigSize.PREVIEW));
++            previewAndRecording.addSurfaceConfig(SurfaceConfig.create(
++                    SurfaceConfig.ConfigType.PRIV, SurfaceConfig.ConfigSize.RECORD));
++            mSurfaceCombinations.add(previewAndRecording);
++            android.util.Log.i(TAG, "Enabled native Waydroid preview and recording for camera " + mCameraId);
++        }
+     }
+ 
+     private void generateUltraHighSupportedCombinationList() {

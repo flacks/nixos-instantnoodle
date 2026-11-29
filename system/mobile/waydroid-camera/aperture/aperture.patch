@@ -1,0 +1,131 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 3a660c1..a06c980 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -71,6 +71,7 @@ android {
+ }
+ 
+ dependencies {
++    compileOnly("com.google.auto.value:auto-value-annotations:1.6.3")
+     // Align versions of all Kotlin components
+     implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.0"))
+ 
+diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+index 32e701c..f25af27 100644
+--- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
++++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
+@@ -54,6 +54,7 @@ import androidx.camera.core.ImageCaptureException
+ import androidx.camera.core.MirrorMode
+ import androidx.camera.core.resolutionselector.AspectRatioStrategy
+ import androidx.camera.core.resolutionselector.ResolutionSelector
++import androidx.camera.core.resolutionselector.ResolutionStrategy
+ import androidx.camera.extensions.ExtensionMode
+ import androidx.camera.video.Quality
+ import androidx.camera.video.QualitySelector
+@@ -186,6 +187,14 @@ open class CameraActivity : AppCompatActivity() {
+     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
+     private val powerManager by lazy { getSystemService(PowerManager::class.java) }
+ 
++    private val nativeRecordingPreview = ResolutionSelector.Builder()
++        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
++        .setResolutionStrategy(ResolutionStrategy(
++            android.util.Size(1920, 1080),
++            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
++        ))
++        .build()
++
+     // Core camera utils
+     private lateinit var cameraManager: CameraManager
+     private val cameraController: LifecycleCameraController
+@@ -1534,6 +1543,15 @@ open class CameraActivity : AppCompatActivity() {
+             photoEffect = ExtensionMode.NONE
+         }
+ 
++        // FIT uses the common sensor area of all bound streams. A 4:3 preview
++        // would crop a 16:9 recording and force CameraX to copy and rotate it.
++        val previewSelector = nativeRecordingPreview.takeIf {
++            cameraMode == CameraMode.VIDEO && camera.usesNativeRecording
++        }
++        if (cameraController.previewResolutionSelector != previewSelector) {
++            cameraController.previewResolutionSelector = previewSelector
++        }
++
+         // Initialize the use case we want and set its properties
+         val cameraUseCases = when (cameraMode) {
+             CameraMode.QR -> {
+@@ -1572,6 +1590,12 @@ open class CameraActivity : AppCompatActivity() {
+                     videoFrameRate ?: FrameRate.FPS_30, supportedVideoFrameRates
+                 )
+ 
++                val encoderFrameRate = if (camera.usesNativeRecording) videoFrameRate?.range else null
++                val targetFrameRate = encoderFrameRate ?: android.util.Range(0, 0)
++                if (cameraController.videoCaptureTargetFrameRate != targetFrameRate) {
++                    cameraController.videoCaptureTargetFrameRate = targetFrameRate
++                }
++
+                 // Set video dynamic range
+                 videoDynamicRange = videoDynamicRange.takeIf {
+                     supportedVideoDynamicRanges.contains(it)
+diff --git a/app/src/main/java/org/lineageos/aperture/camera/Camera.kt b/app/src/main/java/org/lineageos/aperture/camera/Camera.kt
+index f8cad35..be6b9ee 100644
+--- a/app/src/main/java/org/lineageos/aperture/camera/Camera.kt
++++ b/app/src/main/java/org/lineageos/aperture/camera/Camera.kt
+@@ -38,6 +38,10 @@ class Camera(cameraInfo: CameraInfo, cameraManager: CameraManager) {
+ 
+     private val camera2CameraInfo = Camera2CameraInfo.from(cameraInfo)
+     val cameraId = camera2CameraInfo.cameraId
++    val usesNativeRecording = androidx.camera.camera2.internal.WaydroidRecording.supports(
++        camera2CameraInfo.getCameraCharacteristic(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL),
++        camera2CameraInfo.getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
++    )
+ 
+     val cameraFacing = when (cameraInfo.lensFacing) {
+         CameraSelector.LENS_FACING_UNKNOWN -> CameraFacing.UNKNOWN
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index b23a790..5daedbb 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -13,6 +13,10 @@ pluginManagement {
+ dependencyResolutionManagement {
+     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+     repositories {
++        exclusiveContent {
++            forRepository { maven(uri("canary-maven")) }
++            filter { includeModule("androidx.camera", "camera-camera2") }
++        }
+         maven("https://raw.githubusercontent.com/lineage-next/camerax-aperture/c8fdd97d7a0a080cb520acd7855717b9f60cec1f/.m2")
+         google()
+         mavenCentral()
+diff --git a/app/src/main/java/androidx/camera/camera2/internal/WaydroidRecording.java b/app/src/main/java/androidx/camera/camera2/internal/WaydroidRecording.java
+new file mode 100644
+index 0000000..92c4eaf
+--- /dev/null
++++ b/app/src/main/java/androidx/camera/camera2/internal/WaydroidRecording.java
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: Apache-2.0
++package androidx.camera.camera2.internal;
++
++import android.hardware.camera2.CameraCharacteristics;
++import android.media.MediaCodecInfo;
++import android.media.MediaCodecList;
++import android.os.Build;
++
++/** Identifies the rear relay with the native hardware recorder qualified for this app. */
++public final class WaydroidRecording {
++    private WaydroidRecording() {}
++
++    public static boolean supports(Integer level, Integer facing) {
++        if (Build.VERSION.SDK_INT < 29 || !"waydroid_arm64".equals(Build.DEVICE)
++                || level == null || level != CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL
++                || facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) {
++            return false;
++        }
++        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
++            if (codec.isEncoder() && codec.isHardwareAccelerated()
++                    && "OMX.venus.video.encoder.avc".equals(codec.getName())) {
++                return true;
++            }
++        }
++        return false;
++    }
++}

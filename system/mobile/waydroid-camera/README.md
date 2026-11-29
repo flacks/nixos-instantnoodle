@@ -29,7 +29,7 @@ physical producer and awaits its complete release before selecting the other
 sensor. Consumer close, watcher failure and service stop all release capture.
 Neither watcher nor supervisor reads or saves image pixels.
 
-The path is libcamera through the existing PipeWire camera node, full-field RGBA,
+The default preview path is libcamera through the existing PipeWire camera node, full-field RGBA,
 GPU resize/color conversion, 1280×960 MJPEG at 15 fps, v4l2loopback, then Android
 Camera2. Full sensor output avoids the tight crop caused by requesting a small
 sensor mode directly. Android mounting metadata rotates the delivered image.
@@ -121,6 +121,11 @@ With a live preview, an Android MediaRecorder test saved 1080p at 60.00 fps
 and 4K at 59.97 fps. The 4K test used the Performance power profile.
 Both MP4 files decoded in full. The image's software encoder previously
 delivered 32.67 fps for the same 1080p60 request.
+
+The LineageOS 20 Aperture app needs a CameraX change to record full-resolution
+portrait video at these rates. The [Aperture build and installation guide](aperture/README.md)
+provides source patches for a separately installable app. In its **Video** mode,
+open **Pro** to choose resolution and frame rate.
 
 On the tested LineageOS 20 image, SystemUI sometimes repeatedly toggles the
 navigation-hint overlay during startup. This can relaunch the launcher and
