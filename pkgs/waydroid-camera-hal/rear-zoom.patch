@@ -1,0 +1,271 @@
+Subject: [PATCH] apply per-request center zoom to rear Camera2 outputs
+diff --git camera/device/3.4/default/ExternalCameraDevice.cpp camera/device/3.4/default/ExternalCameraDevice.cpp
+index 8be65bf..51d174f 100644
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -28,4 +28,5 @@
+ #include "ExternalCameraDevice_3_4.h"
+ #include "profile.h"
++#include "zoom.h"
+ 
+ namespace android {
+@@ -766,4 +767,8 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
+     }
+     if (maximumFormat.fourcc == V4L2_PIX_FMT_NV12) {
++        if (mDevicePath == "/dev/video42") {
++            const float maxZoom = mobile_camera::max_digital_zoom;
++            UPDATE(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &maxZoom, 1);
++        }
+         // Bound JPEG still capture for this rear profile independently of the front sensor.
+         const int32_t jpegMaxSize = std::max<int32_t>(mCfg.maxJpegBufSize,
+diff --git camera/device/3.4/default/ExternalCameraDeviceSession.cpp camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+index 7fdf5e3..061f237 100644
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -34,4 +34,5 @@
+ #include <libyuv.h>
+ #include "nv12-output.h"
++#include "zoom.h"
+ 
+ #include <jpeglib.h>
+@@ -948,4 +949,27 @@ void ExternalCameraDeviceSession::OutputThread::setExifMakeModel(
+ }
+ 
++// Android 13 translates zoomRatio and metering regions into crop-region
++// coordinates for HALs that advertise only availableMaxDigitalZoom.
++struct RearZoom {
++    mobile_camera::Rect active{}, crop{};
++    bool cropped() const { return crop.width != active.width || crop.height != active.height; }
++    IMapper::Rect forStream(const Size& src, const Size& dst) const {
++        const auto r = mobile_camera::stream_crop(active, crop, src.width, src.height,
++                                                  dst.width, dst.height);
++        return {r.x, r.y, r.width, r.height};
++    }
++};
++
++static RearZoom requestZoom(const common::V1_0::helper::CameraMetadata& chars,
++                            const common::V1_0::helper::CameraMetadata& settings) {
++    const auto limit = chars.find(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
++    if (limit.count != 1 || limit.data.f[0] <= 1) return {};
++    const auto array = chars.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++    if (array.count != 4) return {};
++    const mobile_camera::Rect active{0, 0, array.data.i32[2], array.data.i32[3]};
++    const auto region = settings.find(ANDROID_SCALER_CROP_REGION);
++    return {active, mobile_camera::center_zoom(active, region.count == 4 ? region.data.i32 : nullptr)};
++}
++
+ int ExternalCameraDeviceSession::OutputThread::cropAndScaleLocked(
+         sp<AllocatedFrame>& in, const Size& outSz, YCbCrLayout* out) {
+@@ -971,14 +995,19 @@ int ExternalCameraDeviceSession::OutputThread::cropAndScaleLocked(
+     }
+ 
++    return scaleCroppedLocked(in, inputCrop, outSz, out);
++}
++
++int ExternalCameraDeviceSession::OutputThread::scaleCroppedLocked(
++        sp<AllocatedFrame>& in, const IMapper::Rect& inputCrop,
++        const Size& outSz, YCbCrLayout* out, bool thumbnail) {
+     YCbCrLayout croppedLayout;
+-    ret = in->getCroppedLayout(inputCrop, &croppedLayout);
++    int ret = in->getCroppedLayout(inputCrop, &croppedLayout);
+     if (ret != 0) {
+         ALOGE("%s: failed to crop input image %dx%d to output size %dx%d",
+-                __FUNCTION__, inSz.width, inSz.height, outSz.width, outSz.height);
++                __FUNCTION__, in->mWidth, in->mHeight, outSz.width, outSz.height);
+         return ret;
+     }
+ 
+-    if ((mCroppingType == VERTICAL && inSz.width == outSz.width) ||
+-            (mCroppingType == HORIZONTAL && inSz.height == outSz.height)) {
++    if (inputCrop.width == int32_t(outSz.width) && inputCrop.height == int32_t(outSz.height)) {
+         // No scale is needed
+         *out = croppedLayout;
+@@ -986,23 +1015,33 @@ int ExternalCameraDeviceSession::OutputThread::cropAndScaleLocked(
+     }
+ 
+-    auto it = mScaledYu12Frames.find(outSz);
++    YCbCrLayout outLayout;
+     sp<AllocatedFrame> scaledYu12Buf;
+-    if (it != mScaledYu12Frames.end()) {
+-        scaledYu12Buf = it->second;
++    if (thumbnail) {
++        const uint64_t pixels = uint64_t(outSz.width) * outSz.height;
++        if ((outSz.width | outSz.height) & 1 || !pixels ||
++                pixels > uint64_t(mYu12ThumbFrame->mWidth) * mYu12ThumbFrame->mHeight)
++            return -EINVAL;
++        // A supported wide thumbnail may have more columns than the largest
++        // thumbnail by area. Pack this size at its own stride in the allocation.
++        auto* y = static_cast<uint8_t*>(mYu12ThumbFrameLayout.y);
++        outLayout.y = y;
++        outLayout.cb = y + pixels;
++        outLayout.cr = y + pixels + pixels / 4;
++        outLayout.yStride = outSz.width;
++        outLayout.cStride = outSz.width / 2;
++        outLayout.chromaStep = 1;
+     } else {
+-        it = mIntermediateBuffers.find(outSz);
+-        if (it == mIntermediateBuffers.end()) {
+-            ALOGE("%s: failed to find intermediate buffer size %dx%d",
+-                    __FUNCTION__, outSz.width, outSz.height);
+-            return -1;
++        auto& buf = mIntermediateBuffers[outSz];
++        if (!buf) {
++            // A zoomed JPEG can need scaling even at the relay's own size.
++            buf = new AllocatedFrame(outSz.width, outSz.height);
++            if (buf->allocate() != 0) {
++                buf.clear();
++                return -ENOMEM;
++            }
+         }
+-        scaledYu12Buf = it->second;
+-    }
+-    // Scale
+-    YCbCrLayout outLayout;
+-    ret = scaledYu12Buf->getLayout(&outLayout);
+-    if (ret != 0) {
+-        ALOGE("%s: failed to get output buffer layout", __FUNCTION__);
+-        return ret;
++        scaledYu12Buf = buf;
++        ret = buf->getLayout(&outLayout);
++        if (ret != 0) return ret;
+     }
+ 
+@@ -1035,5 +1074,5 @@ int ExternalCameraDeviceSession::OutputThread::cropAndScaleLocked(
+ 
+     *out = outLayout;
+-    mScaledYu12Frames.insert({outSz, scaledYu12Buf});
++    if (!thumbnail) mScaledYu12Frames.insert({outSz, scaledYu12Buf});
+     return 0;
+ }
+@@ -1338,7 +1377,20 @@ int ExternalCameraDeviceSession::OutputThread::createJpegLocked(
+     std::vector<uint8_t> thumbCode(outputThumbnail ? maxThumbCodeSize : 0);
+ 
++    const auto zoom = requestZoom(mCameraCharacteristics, setting);
++    IMapper::Rect jpegCrop{};
++    if (zoom.cropped()) {
++        jpegCrop = zoom.forStream({mYu12Frame->mWidth, mYu12Frame->mHeight}, jpegSize);
++    }
+     YCbCrLayout yu12Thumb;
+     if (outputThumbnail) {
+-        ret = cropAndScaleThumbLocked(mYu12Frame, thumbSize, &yu12Thumb);
++        if (zoom.cropped() && thumbSize.width && thumbSize.height) {
++            const auto thumb = mobile_camera::aspect_crop(
++                    {jpegCrop.left, jpegCrop.top, jpegCrop.width, jpegCrop.height},
++                    thumbSize.width, thumbSize.height);
++            ret = scaleCroppedLocked(mYu12Frame, {thumb.x, thumb.y, thumb.width, thumb.height},
++                                     thumbSize, &yu12Thumb, true);
++        } else {
++            ret = cropAndScaleThumbLocked(mYu12Frame, thumbSize, &yu12Thumb);
++        }
+ 
+         if (ret != 0) {
+@@ -1349,5 +1401,6 @@ int ExternalCameraDeviceSession::OutputThread::createJpegLocked(
+ 
+     /* Scale and crop main jpeg */
+-    ret = cropAndScaleLocked(mYu12Frame, jpegSize, &yu12Main);
++    ret = zoom.cropped() ? scaleCroppedLocked(mYu12Frame, jpegCrop, jpegSize, &yu12Main)
++                         : cropAndScaleLocked(mYu12Frame, jpegSize, &yu12Main);
+ 
+     if (ret != 0) {
+@@ -1506,4 +1559,5 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+     // Both full-size and scaled YUV outputs read the mapped NV12 frame.
+     // JPEG and camera mute continue to use the existing YU12 intermediate.
++    const auto zoom = requestZoom(mCameraCharacteristics, req->setting);
+     const bool directNv12 = planar && !mCameraMuted &&
+             std::all_of(req->buffers.begin(), req->buffers.end(), [](const auto& b) {
+@@ -1626,5 +1680,5 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+                     const Size dst{halBuf.width, halBuf.height};
+                     int ret;
+-                    if (src == dst) {
++                    if (src == dst && !zoom.cropped()) {
+                         ret = mobile_camera::copy_nv12(inData, inDataSize, src.width, src.height,
+                                 outLayout.y, outLayout.yStride, outLayout.cb, outLayout.cr,
+@@ -1632,10 +1686,15 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+                     } else {
+                         IMapper::Rect crop;
+-                        auto it = mIntermediateBuffers.find(dst);
+                         uint8_t* scratch = nullptr;
+                         size_t scratchBytes = 0;
+-                        ret = getCropRect(mCroppingType, src, dst, &crop);
+-                        if (ret == 0) ret = it == mIntermediateBuffers.end() ? -EINVAL :
+-                                it->second->getData(&scratch, &scratchBytes);
++                        if (zoom.cropped()) {
++                            crop = zoom.forStream(src, dst);
++                            ret = 0;
++                        } else {
++                            ret = getCropRect(mCroppingType, src, dst, &crop);
++                        }
++                        // This frame is unused by the direct NV12 path. Its backing
++                        // storage also covers full-size planar and NV21 destinations.
++                        if (ret == 0) ret = mYu12Frame->getData(&scratch, &scratchBytes);
+                         if (ret == 0) ret = mobile_camera::scale_nv12(inData, inDataSize,
+                                 src.width, src.height, crop, dst.width, dst.height, outLayout,
+@@ -1660,8 +1719,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+                 YCbCrLayout cropAndScaled;
+                 ATRACE_BEGIN("cropAndScaleLocked");
+-                int ret = cropAndScaleLocked(
+-                        mYu12Frame,
+-                        Size { halBuf.width, halBuf.height },
+-                        &cropAndScaled);
++                const Size dst{halBuf.width, halBuf.height};
++                int ret = zoom.cropped() ? scaleCroppedLocked(mYu12Frame,
++                        zoom.forStream({mYu12Frame->mWidth, mYu12Frame->mHeight}, dst),
++                        dst, &cropAndScaled) : cropAndScaleLocked(mYu12Frame, dst, &cropAndScaled);
+                 ATRACE_END();
+                 if (ret != 0) {
+@@ -2619,4 +2678,7 @@ status_t ExternalCameraDeviceSession::initDefaultRequests() {
+     ::android::hardware::camera::common::V1_0::helper::CameraMetadata md;
+ 
++    const auto active = mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++    if (active.count == 4) UPDATE(md, ANDROID_SCALER_CROP_REGION, active.data.i32, 4);
++
+     const uint8_t aberrationMode = ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF;
+     UPDATE(md, ANDROID_COLOR_CORRECTION_ABERRATION_MODE, &aberrationMode, 1);
+@@ -2756,4 +2818,5 @@ status_t ExternalCameraDeviceSession::fillCaptureResult(
+     camera_metadata_ro_entry activeArraySize =
+             mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
++    const auto zoom = requestZoom(mCameraCharacteristics, md);
+     uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+     if (isRearCamera(mCameraCharacteristics) && activeArraySize.count == 4) {
+@@ -2767,9 +2830,12 @@ status_t ExternalCameraDeviceSession::fillCaptureResult(
+             const auto region = md.find(ANDROID_CONTROL_AF_REGIONS);
+             if (region.count >= 5 && region.data.i32[4] > 0) {
+-                const int32_t left = std::clamp(region.data.i32[0], 0, request.active_width);
+-                const int32_t top = std::clamp(region.data.i32[1], 0, request.active_height);
+-                const int32_t right = std::clamp(region.data.i32[2], left, request.active_width);
+-                const int32_t bottom = std::clamp(region.data.i32[3], top, request.active_height);
+-                request.x = left; request.y = top; request.width = right - left; request.height = bottom - top;
++                const auto bounds = zoom.active.width ? zoom.crop :
++                        mobile_camera::Rect{0, 0, request.active_width, request.active_height};
++                const auto roi = mobile_camera::metering_intersection(bounds, region.data.i32);
++                request.x = roi.x; request.y = roi.y;
++                request.width = roi.width; request.height = roi.height;
++                const int32_t applied[] = {roi.x, roi.y, roi.x + roi.width, roi.y + roi.height,
++                        roi.width ? region.data.i32[4] : 0};
++                UPDATE(md, ANDROID_CONTROL_AF_REGIONS, applied, 5);
+             }
+         }
+@@ -2778,5 +2844,10 @@ status_t ExternalCameraDeviceSession::fillCaptureResult(
+     UPDATE(md, ANDROID_CONTROL_AF_STATE, &afState, 1);
+ 
+-    return fillCaptureResultCommon(md, timestamp, activeArraySize);
++    const auto status = fillCaptureResultCommon(md, timestamp, activeArraySize);
++    if (status == OK && zoom.cropped()) {
++        const int32_t applied[] = {zoom.crop.x, zoom.crop.y, zoom.crop.width, zoom.crop.height};
++        UPDATE(md, ANDROID_SCALER_CROP_REGION, applied, 4);
++    }
++    return status;
+ }
+ 
+diff --git camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h
+index 9e477b6..fd94136 100644
+--- a/camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h
++++ b/camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h
+@@ -150,4 +150,7 @@ struct ExternalCameraDeviceSession : public virtual RefBase,
+                 YCbCrLayout* out);
+ 
++        int scaleCroppedLocked(sp<AllocatedFrame>& in, const IMapper::Rect& crop,
++                const Size& outSize, YCbCrLayout* out, bool thumbnail = false);
++
+         int cropAndScaleThumbLocked(
+                 sp<AllocatedFrame>& in, const Size& outSize,

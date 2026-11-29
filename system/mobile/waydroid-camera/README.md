@@ -52,6 +52,12 @@ generations acknowledge focus. Continuous START maps to native Auto for a real
 focus lock; CANCEL restores continuous AF. The front camera is fixed-focus and
 advertises OFF only. No success is fabricated for an unacknowledged request.
 
+With rear video modes enabled, Camera2 supports centered digital zoom from 1×
+to 4×. Pinch the stock Camera viewfinder to adjust it. The persistent 1×
+button identifies the rear lens. At 4×, a 1280×960 rear JPEG captured from a
+sensor test pattern matched the center 320×240 pixels of the 1× photo enlarged
+to the same output size.
+
 Signal ScannerView21 at upstream revision
 `db06ef04799796836b773164b49e018f5ec87dc9` has no tap gesture handler. The bridge
 can honor Camera2 focus requests, but Signal QR tap-to-focus needs a separate app

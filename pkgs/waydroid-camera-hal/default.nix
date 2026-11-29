@@ -115,6 +115,10 @@ stdenv.mkDerivation {
     patch -d source -p1 < ${./front-camera.patch}
     ${lib.optionalString rearVideo "patch --fuzz=0 -d source -p1 < ${./planar-rear.patch}"}
     ${lib.optionalString rearVideo "cp ${./nv12-output.h} source/camera/device/3.4/default/nv12-output.h"}
+    ${lib.optionalString rearVideo ''
+      patch --fuzz=0 -d source -p1 < ${./rear-zoom.patch}
+      cp ${./zoom.h} source/camera/device/3.4/default/zoom.h
+    ''}
     ${lib.optionalString hardwareEncoding "patch --fuzz=0 -d source -p1 < ${./front-recording.patch}"}
     cp ${./profile.h} source/camera/device/3.4/default/profile.h
     cp ${./control.h} source/camera/device/3.4/default/control.h
@@ -158,6 +162,8 @@ stdenv.mkDerivation {
       ./front-scale-test
     ''}
     ${lib.optionalString rearVideo ''
+      $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} ${./zoom-test.cpp} -o zoom-test
+      ./zoom-test
       $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} -I${lib.getDev libyuv}/include \
         ${./nv12-output-test.cpp} -L${lib.getLib libyuv}/lib -lyuv -o nv12-output-test
       ./nv12-output-test

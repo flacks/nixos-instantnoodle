@@ -1,4 +1,5 @@
 #include "nv12-output.h"
+#include "zoom.h"
 #include <array>
 #include <cassert>
 #include <vector>
@@ -56,6 +57,14 @@ static void testScaledCrop(const Crop crop, int w, int h) {
 int main() {
     testScaledCrop({4, 2, 24, 20}, 12, 10);
     testScaledCrop({4, 0, 24, 24}, 10, 10);
+    // A full-resolution zoomed recorder still needs the scaler. Check each
+    // padded gralloc layout against the point-sampled I420 used for JPEGs.
+    const mobile_camera::Rect active{0, 0, 32, 24};
+    const int32_t zoomRequest[] = {12, 8, 8, 6};
+    const auto zoom = mobile_camera::center_zoom(active, zoomRequest);
+    const auto fullSize = mobile_camera::stream_crop(active, zoom, 32, 24, 32, 24);
+    assert(fullSize.width == 8 && fullSize.height == 6);
+    testScaledCrop({fullSize.x, fullSize.y, fullSize.width, fullSize.height}, 32, 24);
     constexpr int width = 8, height = 4;
     std::array<uint8_t, 48> source;
     for (unsigned i = 0; i < source.size(); ++i) source[i] = i + 1;
