@@ -30,7 +30,7 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 @@ -758,0 +766,6 @@
 +    }
 +    if (maximumFormat.fourcc == V4L2_PIX_FMT_NV12) {
-+        // Bound JPEG still capture for this rear profile independently of the front sensor.
++        // Bound the JPEG buffer using the largest mode on this private relay.
 +        const int32_t jpegMaxSize = std::max<int32_t>(mCfg.maxJpegBufSize,
 +                int32_t(maximumFormat.width * maximumFormat.height * 2));
 +        UPDATE(ANDROID_JPEG_MAX_SIZE, &jpegMaxSize, 1);

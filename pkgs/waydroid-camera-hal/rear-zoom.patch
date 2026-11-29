@@ -16,7 +16,7 @@ index 8be65bf..51d174f 100644
 +            const float maxZoom = mobile_camera::max_digital_zoom;
 +            UPDATE(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &maxZoom, 1);
 +        }
-         // Bound JPEG still capture for this rear profile independently of the front sensor.
+         // Bound the JPEG buffer using the largest mode on this private relay.
          const int32_t jpegMaxSize = std::max<int32_t>(mCfg.maxJpegBufSize,
 diff --git camera/device/3.4/default/ExternalCameraDeviceSession.cpp camera/device/3.4/default/ExternalCameraDeviceSession.cpp
 index 7fdf5e3..061f237 100644
