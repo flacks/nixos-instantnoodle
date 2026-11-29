@@ -11,7 +11,7 @@ index 3a660c1..a06c980 100644
      implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.0"))
  
 diff --git a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
-index 32e701c..f25af27 100644
+index 32e701c..67f1645 100644
 --- a/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 +++ b/app/src/main/java/org/lineageos/aperture/CameraActivity.kt
 @@ -54,6 +54,7 @@ import androidx.camera.core.ImageCaptureException
@@ -37,7 +37,7 @@ index 32e701c..f25af27 100644
      // Core camera utils
      private lateinit var cameraManager: CameraManager
      private val cameraController: LifecycleCameraController
-@@ -1534,6 +1543,15 @@ open class CameraActivity : AppCompatActivity() {
+@@ -1534,6 +1543,19 @@ open class CameraActivity : AppCompatActivity() {
              photoEffect = ExtensionMode.NONE
          }
  
@@ -47,13 +47,17 @@ index 32e701c..f25af27 100644
 +            cameraMode == CameraMode.VIDEO && camera.usesNativeRecording
 +        }
 +        if (cameraController.previewResolutionSelector != previewSelector) {
++            // CameraX 1.4.0-alpha04 recreates Preview without transferring its
++            // surface provider. Reattach the view while the lifecycle is unbound.
++            viewFinder.controller = null
 +            cameraController.previewResolutionSelector = previewSelector
++            viewFinder.controller = cameraController
 +        }
 +
          // Initialize the use case we want and set its properties
          val cameraUseCases = when (cameraMode) {
              CameraMode.QR -> {
-@@ -1572,6 +1590,12 @@ open class CameraActivity : AppCompatActivity() {
+@@ -1572,6 +1594,12 @@ open class CameraActivity : AppCompatActivity() {
                      videoFrameRate ?: FrameRate.FPS_30, supportedVideoFrameRates
                  )
  

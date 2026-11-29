@@ -25,6 +25,10 @@ waydroid app launch org.lineageos.aperture.dev
 
 Choose the rear lens and **Video**, then open **Pro**. Set the resolution to **1080p** or **2160p** and choose **30 FPS** or **60 FPS**. Use the system's Performance profile for 2160p at 60 fps. Close the panel and tap the shutter to start and stop the recording.
 
+## Check the live preview
+
+Launch the app from the desktop shortcut, switch from Photo to Video and back to Photo, then return to the home screen and reopen the shortcut. Move the camera during each step. The preview should follow the movement in both modes and after reopening. CameraX 1.4.0-alpha04 replaces the preview use case when its resolution selector changes. The app reconnects the view to that new use case so frames keep reaching the display.
+
 ## Check a saved portrait clip
 
 Copy your clip to a computer with FFmpeg and Python 3.10 or later. Pass its selected resolution and frame rate to the checker.
