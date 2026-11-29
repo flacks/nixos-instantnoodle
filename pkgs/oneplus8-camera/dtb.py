@@ -46,6 +46,7 @@ def prepare_camera(
     rear_focus=False,
     rear_flash=False,
     ultrawide_probe=False,
+    ultrawide_stream=False,
     macro_probe=False,
 ):
     require(
@@ -53,6 +54,10 @@ def prepare_camera(
     )
     require(not rear_focus or rear_stream, "Rear focus requires rear streaming")
     require(not rear_flash or rear_stream, "Rear flash requires rear streaming")
+    require(
+        not (ultrawide_probe and ultrawide_stream),
+        "Ultrawide probe and stream are mutually exclusive",
+    )
     raw = source.read_bytes()
     old = fdt_properties(raw)
     require(
@@ -83,7 +88,7 @@ def prepare_camera(
     supplies = dict(SUPPLIES)
     replacements = {}
     uw_pmic = "/soc@0/spmi@c440000/pmic@a/gpio@c000"
-    if ultrawide_probe:
+    if ultrawide_probe or ultrawide_stream:
         bus = CCI + "/i2c-bus@1"
         require(
             old.get((bus, "reg")) == u32(1)
@@ -117,6 +122,10 @@ def prepare_camera(
             uw_pmic + "/camera-ultrawide-vana-state",
         )
 
+    if ultrawide_stream:
+        port = CAMSS + "/ports/port@3"
+        require(old.get((port, "reg")) == u32(3), "Unexpected ultrawide CSIPHY port")
+        new_roots += (port + "/endpoint",)
     if rear_probe or rear_stream or macro_probe:
         require(
             old.get((REAR_CCI, "status")) == b"disabled\0",
@@ -197,7 +206,7 @@ def prepare_camera(
     tokens = {}
     targets = {"TLMM": TLMM, "CAMCC": CAMCC}
     additions = {}
-    if ultrawide_probe:
+    if ultrawide_probe or ultrawide_stream:
         targets["UW_PMIC"] = uw_pmic
     for token, node in targets.items():
         require((node, "phandle") in old, "Missing controller phandle")
@@ -381,7 +390,11 @@ def prepare_camera(
                 check=True,
             )
             merged = flashed
-        for name, enabled in (("ultrawide", ultrawide_probe), ("macro", macro_probe)):
+        for name, enabled in (
+            ("ultrawide-probe", ultrawide_probe or ultrawide_stream),
+            ("ultrawide-stream", ultrawide_stream),
+            ("macro-probe", macro_probe),
+        ):
             if not enabled:
                 continue
             overlay = temp / f"{name}.dtbo"
@@ -395,7 +408,7 @@ def prepare_camera(
                     "dtb",
                     "-o",
                     str(overlay),
-                    str(Path(__file__).with_name(f"{name}-probe.dts")),
+                    str(Path(__file__).with_name(f"{name}.dts")),
                 ],
                 check=True,
             )
@@ -437,20 +450,18 @@ def prepare_camera(
         )
     for key, value in changes.items():
         require(new.get(key) == value, "Camera topology change missing")
-    source_ep = SENSOR + "/port/endpoint"
-    sink_ep = CAMSS + "/ports/port@2/endpoint"
-    require(
-        new[(source_ep, "remote-endpoint")] == new[(sink_ep, "phandle")]
-        and new[(sink_ep, "remote-endpoint")] == new[(source_ep, "phandle")],
-        "Camera endpoint links are not reciprocal",
-    )
+    endpoints = [(SENSOR, 2)]
     if rear_stream:
-        source_ep = REAR_SENSOR + "/port/endpoint"
-        sink_ep = CAMSS + "/ports/port@0/endpoint"
+        endpoints.append((REAR_SENSOR, 0))
+    if ultrawide_stream:
+        endpoints.append((CCI + "/i2c-bus@1/camera@1a", 3))
+    for sensor, port in endpoints:
+        source_ep = sensor + "/port/endpoint"
+        sink_ep = CAMSS + f"/ports/port@{port}/endpoint"
         require(
             new[(source_ep, "remote-endpoint")] == new[(sink_ep, "phandle")]
             and new[(sink_ep, "remote-endpoint")] == new[(source_ep, "phandle")],
-            "Rear camera endpoint links are not reciprocal",
+            f"Camera endpoint links are not reciprocal on CSIPHY{port}",
         )
     with output.open("xb") as stream:
         stream.write(result)
@@ -465,7 +476,9 @@ if __name__ == "__main__":
     rear.add_argument("--rear-stream", action="store_true")
     parser.add_argument("--rear-focus", action="store_true")
     parser.add_argument("--rear-flash", action="store_true")
-    parser.add_argument("--ultrawide-probe", action="store_true")
+    ultrawide = parser.add_mutually_exclusive_group()
+    ultrawide.add_argument("--ultrawide-probe", action="store_true")
+    ultrawide.add_argument("--ultrawide-stream", action="store_true")
     parser.add_argument("--macro-probe", action="store_true")
     args = parser.parse_args()
     prepare_camera(
@@ -476,5 +489,6 @@ if __name__ == "__main__":
         rear_focus=args.rear_focus,
         rear_flash=args.rear_flash,
         ultrawide_probe=args.ultrawide_probe,
+        ultrawide_stream=args.ultrawide_stream,
         macro_probe=args.macro_probe,
     )

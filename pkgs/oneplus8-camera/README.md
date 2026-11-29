@@ -19,8 +19,22 @@ Both options default to off.
 
 The GC2375 stock module overrides the board's 19.2 MHz clock default during
 power-up. Its single-lane RAW10 mode is 1600 × 1200. A successful diagnostic
-logs the chip ID followed by power release. Frame capture and camera selection
-for these two sensors require streaming drivers and media endpoints.
+logs the chip ID followed by power release. Both modules returned the expected
+IDs on a development handset. Macro capture still requires a streaming driver.
+
+### Native ultrawide capture canary
+
+`mobile.oneplus8.camera.ultrawideStream.enable` selects the IMX481 streaming
+driver and its CSIPHY3 endpoints. This option defaults to off and is mutually
+exclusive with the ultrawide identification probe.
+
+The single native mode uses 4656 × 3496 RGGB RAW10 on virtual channel 0,
+four D-PHY lanes at 659.2 MHz and a frame rate of about 30.14 fps. The build
+extracts the register sequence from the stock OnePlus 8 ODM file
+`com.qti.sensormodule.ofilm_imx481.bin`. From a directory containing that
+file, run `nix-store --add-fixed sha256 com.qti.sensormodule.ofilm_imx481.bin`.
+Its SHA-256 is `06b0c2174b6724e54f3368709bea61dc81487766050ed64459a30d571779cac7`.
+Native frame delivery and recovery after stream stop still require an optical test.
 
 ## Initial front-camera bring-up
 

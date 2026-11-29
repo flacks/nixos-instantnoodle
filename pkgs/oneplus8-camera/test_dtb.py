@@ -58,6 +58,27 @@ class CameraTreeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already enabled"):
             prepare_camera(self.source, self.output)
 
+    def test_ultrawide_stream_uses_csiphy3_and_preserves_other_cameras(self):
+        prepare_camera(self.source, self.output, rear_stream=True, ultrawide_stream=True)
+        tree = fdt_properties(self.output.read_bytes())
+        sensor = "/soc@0/cci@ac50000/i2c-bus@1/camera@1a"
+        self.assertEqual(tree[sensor, "compatible"], b"oneplus,instantnoodle-imx481\0")
+        for camera, port in ((SENSOR, 2), (REAR_SENSOR, 0), (sensor, 3)):
+            src = camera + "/port/endpoint"
+            sink = CAMSS + f"/ports/port@{port}/endpoint"
+            self.assertEqual(tree[src, "remote-endpoint"], tree[sink, "phandle"])
+            self.assertEqual(tree[sink, "remote-endpoint"], tree[src, "phandle"])
+        src = sensor + "/port/endpoint"
+        sink = CAMSS + "/ports/port@3/endpoint"
+        self.assertEqual(tree[src, "data-lanes"], b"".join(map(u32, (1, 2, 3, 4))))
+        self.assertEqual(tree[sink, "data-lanes"], b"".join(map(u32, (0, 1, 2, 3))))
+        self.assertEqual(tree[sink, "clock-lanes"], u32(7))
+        self.assertEqual(tree[src, "link-frequencies"], (659200000).to_bytes(8, "big"))
+
+    def test_ultrawide_drivers_are_exclusive(self):
+        with self.assertRaisesRegex(ValueError, "Ultrawide probe and stream"):
+            prepare_camera(self.source, self.output, ultrawide_probe=True, ultrawide_stream=True)
+
     def test_ultrawide_voltage_mismatch_rejected(self):
         self.change(
             "/soc@0/rsc@18200000/regulators-2/ldo4",
