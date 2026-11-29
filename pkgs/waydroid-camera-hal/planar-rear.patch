@@ -86,21 +86,20 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 -    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
 +    const bool planar = req->frameIn->mFourcc == V4L2_PIX_FMT_NV12;
 +    if (!planar && req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
-@@ -1490,0 +1506,8 @@
-+    // Full-size Android video outputs can receive the mapped capture frame
-+    // directly. JPEG, rotated/scaled buffers and privacy use the normal path.
+@@ -1490,0 +1506,7 @@
++    // Both full-size and scaled YUV outputs read the mapped NV12 frame.
++    // JPEG and camera mute continue to use the existing YU12 intermediate.
 +    const bool directNv12 = planar && !mCameraMuted &&
-+            std::all_of(req->buffers.begin(), req->buffers.end(), [&](const auto& b) {
-+                return (b.format == PixelFormat::YCBCR_420_888 || b.format == PixelFormat::YV12) &&
-+                        b.width == mYu12Frame->mWidth && b.height == mYu12Frame->mHeight;
++            std::all_of(req->buffers.begin(), req->buffers.end(), [](const auto& b) {
++                return b.format == PixelFormat::YCBCR_420_888 || b.format == PixelFormat::YV12;
 +            });
 +
-@@ -1492,2 +1515,2 @@
+@@ -1492,2 +1514,2 @@
 -    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
 -        ATRACE_BEGIN("MJPGtoI420");
 +    if (planar || req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
 +        ATRACE_BEGIN("ExternalCameraToI420");
-@@ -1502,0 +1526,10 @@
+@@ -1502,0 +1525,10 @@
 +        } else if (planar) {
 +            const int w = mYu12Frame->mWidth, h = mYu12Frame->mHeight;
 +            const size_t pixels = size_t(w) * h;
@@ -111,15 +110,31 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 +                        mYu12FrameLayout.y, mYu12FrameLayout.yStride, mYu12FrameLayout.cb,
 +                        mYu12FrameLayout.cr, mYu12FrameLayout.cStride, 1);
 +            }
-@@ -1587,0 +1621,16 @@
+@@ -1587,0 +1620,32 @@
 +                if (directNv12) {
 +                    if (!outLayout.y) {
 +                        lk.unlock();
 +                        return onDeviceError("%s: could not lock Android YUV output", __FUNCTION__);
 +                    }
-+                    int ret = mobile_camera::copy_nv12(inData, inDataSize, halBuf.width,
-+                            halBuf.height, outLayout.y, outLayout.yStride, outLayout.cb,
-+                            outLayout.cr, outLayout.cStride, outLayout.chromaStep);
++                    const Size src{mYu12Frame->mWidth, mYu12Frame->mHeight};
++                    const Size dst{halBuf.width, halBuf.height};
++                    int ret;
++                    if (src == dst) {
++                        ret = mobile_camera::copy_nv12(inData, inDataSize, src.width, src.height,
++                                outLayout.y, outLayout.yStride, outLayout.cb, outLayout.cr,
++                                outLayout.cStride, outLayout.chromaStep);
++                    } else {
++                        IMapper::Rect crop;
++                        auto it = mIntermediateBuffers.find(dst);
++                        uint8_t* scratch = nullptr;
++                        size_t scratchBytes = 0;
++                        ret = getCropRect(mCroppingType, src, dst, &crop);
++                        if (ret == 0) ret = it == mIntermediateBuffers.end() ? -EINVAL :
++                                it->second->getData(&scratch, &scratchBytes);
++                        if (ret == 0) ret = mobile_camera::scale_nv12(inData, inDataSize,
++                                src.width, src.height, crop, dst.width, dst.height, outLayout,
++                                scratch, scratchBytes);
++                    }
 +                    int relFence = sHandleImporter.unlock(*(halBuf.bufPtr));
 +                    if (relFence >= 0) halBuf.acquireFence = relFence;
 +                    if (ret != 0) {
@@ -128,15 +143,15 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 +                    }
 +                    break;
 +                }
-@@ -1928 +1977 @@
+@@ -1928 +1992 @@
 -    if (!mV4l2Streaming) {
 +    if (!mV4l2Streaming && !mPrivateStreamPrepared) {
-@@ -1944 +1993 @@
+@@ -1944 +2008 @@
 -    if (TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_STREAMOFF, &capture_type)) < 0) {
 +    if (mV4l2Streaming && TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_STREAMOFF, &capture_type)) < 0) {
-@@ -1959,0 +2009 @@
+@@ -1959,0 +2024 @@
 +    mPrivateStreamPrepared = false;
-@@ -2000,0 +2051,14 @@
+@@ -2000,0 +2066,14 @@
 +// A rejected host mode must release the demand lease even when no frame will
 +// ever arrive. Only one capture FD can dequeue from the private raw relay.
 +static bool planarFrameReady(int fd) {
@@ -151,27 +166,27 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 +    }
 +}
 +
-@@ -2011 +2075 @@
+@@ -2011 +2090 @@
 -    v4l2_format fmt;
 +    v4l2_format fmt{};
-@@ -2023 +2087 @@
+@@ -2023 +2102 @@
 -            if (numAttempt == MAX_RETRY) {
 +            if (numAttempt == (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 ? 150 : MAX_RETRY)) {
-@@ -2049,0 +2114,6 @@
+@@ -2049,0 +2129,6 @@
 +    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 &&
 +            (fmt.fmt.pix.bytesperline != v4l2Fmt.width ||
 +             bufferSize != size_t(v4l2Fmt.width) * v4l2Fmt.height * 3 / 2)) {
 +        ALOGE("Unexpected planar camera buffer layout");
 +        return -EINVAL;
 +    }
-@@ -2081 +2151 @@
+@@ -2081 +2166 @@
 -    if (fpsRet != 0 && fpsRet != -EINVAL) {
 +    if (fpsRet != 0 && (fpsRet != -EINVAL || v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12)) {
-@@ -2097,0 +2168,3 @@
+@@ -2097,0 +2183,3 @@
 +    // Track the buffer reservation independently of the streaming demand.
 +    mPrivateStreamPrepared = v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12;
 +
-@@ -2122,0 +2196,12 @@
+@@ -2122,0 +2211,12 @@
 +    // Camera2 supplies the AE target in the first request. Report the actual
 +    // allocated buffer count during configuration without starting a throwaway
 +    // 30 Hz ISP producer that the request may immediately tear down.
@@ -184,7 +199,7 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 +
 +int ExternalCameraDeviceSession::startV4l2StreamLocked(const SupportedV4L2Format& v4l2Fmt, double fps) {
 +    int ret;
-@@ -2138,3 +2223,13 @@
+@@ -2138,3 +2238,13 @@
 -            ALOGE("%s: VIDIOC_STREAMON ioctl failed: %s", __FUNCTION__, strerror(errno));
 -            return -errno;
 -        }
@@ -201,16 +216,16 @@ Subject: [PATCH] consume negotiated private rear NV12 streams
 +        mV4l2Streaming = true;  // STREAMON succeeded. Release the buffers and notify the watcher.
 +        v4l2StreamOffLocked();
 +        return -ETIMEDOUT;
-@@ -2144 +2239,2 @@
+@@ -2144 +2254,2 @@
 -    for (int i = 0; i < kBadFramesAfterStreamOn; i++) {
 +    // The private ISP supplies complete raw frames, including its first frame.
 +    for (int i = 0; v4l2Fmt.fourcc != V4L2_PIX_FMT_NV12 && i < kBadFramesAfterStreamOn; i++) {
-@@ -2184,0 +2281,4 @@
+@@ -2184,0 +2296,4 @@
 +    if (mV4l2StreamingFmt.fourcc == V4L2_PIX_FMT_NV12 && !planarFrameReady(mV4l2Fd.get())) {
 +        ALOGE("Private rear camera stopped delivering frames");
 +        return nullptr;
 +    }
-@@ -2459,0 +2560,6 @@
+@@ -2459,0 +2575,6 @@
 +                if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12) {
 +                    // The ISP and the RGB fallback both produce this YUV color space.
 +                    out->streams[i].overrideDataSpace = static_cast<int32_t>(Dataspace::STANDARD_BT709) |

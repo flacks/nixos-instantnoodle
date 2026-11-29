@@ -19,7 +19,10 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def reconcile(root, package=None, manifest=None):
+ENCODER_FILES = ("lib/libstagefrighthw.so", "etc/media_codecs.xml", "etc/media_profiles_V1_0.xml")
+
+
+def reconcile(root, package=None, manifest=None, *, encoder=False):
     pairs = []
     if package is not None:
         pairs = manifest if isinstance(manifest, list) else [manifest]
@@ -32,13 +35,15 @@ def reconcile(root, package=None, manifest=None):
         ):
             raise ValueError('Expected qualified Android image pairs with pinned hashes')
 
-    state_dir = root / '.mobile-camera'
+    state_dir = root / ('.mobile-venus-encoder' if encoder else '.mobile-camera')
+    if encoder and not package and not (state_dir / 'state.json').exists():
+        return False
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state_dir / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state_file = state_dir / 'state.json'
         state = json.loads(state_file.read_text()) if state_file.exists() else {}
-        names = ['lib/camera.device@3.4-external-impl.so', 'etc/external_camera_config.xml']
+        names = ENCODER_FILES if encoder else ['lib/camera.device@3.4-external-impl.so', 'etc/external_camera_config.xml']
         wanted = {name: digest(package / name) for name in names} if package else {}
         existing = {}
         for name in names:
@@ -96,7 +101,8 @@ def reconcile(root, package=None, manifest=None):
                 os.replace(staged, state_file)
             finally:
                 staged.unlink(missing_ok=True)
-        print('Qualified camera overlay ready' if supported else 'Android images unqualified; camera overlay disabled')
+        print(f"{'Encoder' if encoder else 'Camera'} overlay {'ready' if supported else 'disabled'}")
+        return supported
 
 
 if __name__ == '__main__':
@@ -105,13 +111,14 @@ if __name__ == '__main__':
     parser.add_argument('--package', type=Path)
     parser.add_argument('--images', type=Path)
     parser.add_argument('--disable', action='store_true')
+    parser.add_argument('--encoder', action='store_true')
     args = parser.parse_args()
     if args.disable:
         if args.package or args.images: parser.error('--disable cannot install an overlay')
-        reconcile(args.root)
+        reconcile(args.root, encoder=args.encoder)
         raise SystemExit(0)
     if not args.package or not args.images: parser.error('--package and --images are required')
     try:
-        reconcile(args.root, args.package, json.loads(args.images.read_text()))
+        reconcile(args.root, args.package, json.loads(args.images.read_text()), encoder=args.encoder)
     except ValueError as error:
         parser.error(str(error))

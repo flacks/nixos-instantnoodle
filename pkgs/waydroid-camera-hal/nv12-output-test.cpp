@@ -1,8 +1,61 @@
 #include "nv12-output.h"
 #include <array>
 #include <cassert>
+#include <vector>
+#include <libyuv/scale.h>
+
+struct Crop { int left, top, width, height; };
+struct Output { void* y; size_t yStride; void* cb; void* cr; size_t cStride, chromaStep; };
+
+static void testScaledCrop(const Crop crop, int w, int h) {
+    constexpr int sw = 32, sh = 24;
+    const int pixels = sw * sh;
+    std::vector<uint8_t> input(pixels * 3 / 2), srcU(pixels / 4), srcV(pixels / 4);
+    for (int i = 0; i < pixels; ++i) input[i] = i % 3 ? 235 : 16;
+    for (int i = 0; i < pixels / 4; ++i) {
+        input[pixels + i * 2] = srcU[i] = 16 + (i * 3 % 225);
+        input[pixels + i * 2 + 1] = srcV[i] = 240 - (i * 5 % 225);
+    }
+    // Match the existing HAL's cropped, point-sampled I420 output byte for byte.
+    std::vector<uint8_t> ey(w * h), eu(w * h / 4), ev(eu.size());
+    const int ci = crop.top / 2 * (sw / 2) + crop.left / 2;
+    assert(libyuv::I420Scale(input.data() + crop.top * sw + crop.left, sw,
+            srcU.data() + ci, sw / 2, srcV.data() + ci, sw / 2, crop.width, crop.height,
+            ey.data(), w, eu.data(), w / 2, ev.data(), w / 2, w, h, libyuv::kFilterNone) == 0);
+    for (int layout = 0; layout < 3; ++layout) {
+        const int step = layout ? 2 : 1, ys = w + 7, cs = w / 2 * step + 6;
+        std::vector<uint8_t> y(ys * h, 255), chroma(cs * h, 255);
+        std::vector<uint16_t> scratch(w * h / 4);
+        auto* u = chroma.data() + (layout == 2 ? 1 : 0);
+        auto* v = layout == 0 ? u + cs * h / 2 : (layout == 2 ? u - 1 : u + 1);
+        Output out{y.data(), size_t(ys), u, v, size_t(cs), size_t(step)};
+        auto render = [&](const Crop& region, size_t size) {
+            return mobile_camera::scale_nv12(input.data(), size, sw, sh, region, w, h,
+                    out, scratch.data(), scratch.size() * sizeof(uint16_t));
+        };
+        assert(render({1, 0, sw - 2, sh}, input.size()) != 0);
+        assert(render(crop, input.size() - 1) != 0);
+        assert(render(crop, input.size()) == 0);
+        for (int r = 0; r < h; ++r) {
+            for (int c = 0; c < w; ++c) assert(y[r * ys + c] == ey[r * w + c]);
+            for (int c = w; c < ys; ++c) assert(y[r * ys + c] == 255);
+        }
+        for (int r = 0; r < h / 2; ++r) {
+            for (int c = 0; c < w / 2; ++c) {
+                assert(u[r * cs + c * step] == eu[r * w / 2 + c]);
+                assert(v[r * cs + c * step] == ev[r * w / 2 + c]);
+            }
+            for (int c = w / 2 * step; c < cs; ++c) {
+                assert(chroma[r * cs + c] == 255);
+                if (layout == 0) assert(v[r * cs + c] == 255);
+            }
+        }
+    }
+}
 
 int main() {
+    testScaledCrop({4, 2, 24, 20}, 12, 10);
+    testScaledCrop({4, 0, 24, 24}, 10, 10);
     constexpr int width = 8, height = 4;
     std::array<uint8_t, 48> source;
     for (unsigned i = 0; i < source.size(); ++i) source[i] = i + 1;

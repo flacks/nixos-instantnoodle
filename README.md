@@ -158,9 +158,9 @@ the phone's Venus encoder.
 Use the system's Performance power profile for 4K60. A 61-second rear-camera
 recording averaged 59.78 fps including startup. Power Saver sustained 1080p60
 and gave a lower frame rate at 4K.
-Android apps can request the cameras through Camera2. See the
-[Waydroid camera integration](system/mobile/waydroid-camera/README.md) for
-the available streams and the Android recorder's codec requirements.
+Android apps can also record 1080p60 and 4K60 through Camera2 and the Venus
+H.264 encoder on qualified Waydroid images. See the available modes and
+recording tests in the [Waydroid camera guide](system/mobile/waydroid-camera/README.md).
 
 ## Verify and build
 

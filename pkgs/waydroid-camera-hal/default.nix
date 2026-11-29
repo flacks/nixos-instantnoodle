@@ -149,6 +149,7 @@ stdenv.mkDerivation {
   '';
   dontFixup = true;
   allowedReferences = [ ];
+  passthru.androidArm32 = { inherit ndk libraries; };
   passthru.supportedImages =
     let
       original = builtins.fromJSON (builtins.readFile ../waydroid-hwcomposer/supported-images.json);

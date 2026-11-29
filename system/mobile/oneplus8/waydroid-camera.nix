@@ -34,6 +34,12 @@ let
     source = pkgs.linuxPackages.v4l2loopback.src;
   };
   adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal { inherit rearVideo; };
+  encoder = pkgs.callPackage ../../../pkgs/waydroid-venus-encoder {
+    inherit (adapter) androidArm32;
+    enableFhdProfile = cfg.rearFhdFps != 0;
+    enableUhdProfile = cfg.rearUhdFps != 0;
+  };
+  encoderNode = "${pkgs.python3}/bin/python3 ${../waydroid-camera/encoder-node.py}";
   demand = pkgs.callPackage ../waydroid-camera/demand-package.nix { };
   producer = pkgs.callPackage ../../../pkgs/waydroid-camera-producer { };
   nodesCheck =
@@ -87,6 +93,12 @@ let
   '';
 in
 {
+  options.mobile.oneplus8.waydroidCamera.hardwareEncoding = lib.mkOption {
+    type = lib.types.bool;
+    default = camera.hardwareEncoding.enable && rearVideo;
+    defaultText = lib.literalMD "enabled with native hardware encoding and a rear video mode";
+    description = "Expose the Venus H.264 encoder to the qualified Android media service.";
+  };
   options.mobile.oneplus8.waydroidCamera.rearFhdFps = rearRateOption "1920×1080";
   options.mobile.oneplus8.waydroidCamera.rearUhdFps = rearRateOption "3840×2160";
   options.mobile.oneplus8.waydroidCamera.enable =
@@ -138,8 +150,14 @@ in
         ExecStart = [
           "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${lib.optionalString rearVideo "--planar-rear"}"
           "${overlay} --package ${adapter} --images ${images}"
+          (if cfg.hardwareEncoding then "${overlay} --encoder --package ${encoder} --images ${images}" else "${overlay} --encoder --disable")
+          "${encoderNode} --state /var/lib/waydroid/.mobile-venus-encoder/state.json"
         ];
-        ExecStop = "${overlay} --disable";
+        ExecStop = [
+          encoderNode
+          "${overlay} --encoder --disable"
+          "${overlay} --disable"
+        ];
         TimeoutStartSec = 120;
       };
     };
@@ -182,6 +200,7 @@ in
     system.build.oneplus8WaydroidCameraProducer = producer;
     system.build.oneplus8WaydroidCameraLoopback = loopback;
     system.build.oneplus8WaydroidCameraNodesCheck = nodesCheck;
+    system.build.oneplus8WaydroidVenusEncoder = encoder;
     system.build.oneplus8WaydroidCameraPipelineCheck = pipelineCheck;
   };
 }

@@ -93,8 +93,8 @@ from PipeWire. When that camera advertises the exact native NV12 mode with
 limited BT.709 matrix and primaries and sRGB transfer, the producer writes its
 visible Y and UV planes to the NV12 loopback. It honors padded strides and uses
 one write per frame. An RGB-only source takes the GL conversion path. Android
-copies full-sized video directly into the client's YUV layout. JPEG, resized
-outputs and privacy patterns use the existing intermediate buffer. The rear
+copies full-sized video directly into the client's YUV layout and scales a
+smaller preview separately. JPEG and privacy patterns use an intermediate buffer. The rear
 client usage event includes dimensions and rate so the demand supervisor
 releases and reopens the producer when Android changes streams. The front relay
 uses its original MJPEG path.
@@ -105,15 +105,18 @@ it received 60.23 fps on Performance. In one uninterrupted 3840×2160 session,
 switching the requested rate from 30 to 60 and back delivered 30.00, 60.08
 and 30.01 fps, with increasing image timestamps throughout.
 
-An Android app that records a movie also needs an Android encoder for its
-requested resolution and frame rate. The qualified Android 13 image provides
-software H.264 encoding. A Camera2 preview or analysis stream can deliver
-60 fps even when the Android encoder cannot save a movie at that rate. The
-native Camera app uses the phone's Venus hardware encoder.
+When native hardware encoding and rear video modes are enabled, the port
+registers the phone's Venus H.264 encoder with Android's media service on
+qualified images. Camera2 apps can use a MediaRecorder input surface and a
+separate preview. Apps select their own resolution and frame rate. Legacy
+camcorder profiles default to 30 fps. Set
+`mobile.oneplus8.waydroidCamera.hardwareEncoding = false;` to use the
+image's original codecs.
 
-A MediaRecorder test on this image produced a 32.67 fps H.264 file for a
-1080p60 request. The 4K60 request failed during capture-session setup before
-the app received a frame.
+With a live preview, an Android MediaRecorder test saved 1080p at 59.43 fps
+and 4K at 59.79 fps. The 4K test used the Performance power profile.
+Both MP4 files decoded in full. The image's software encoder previously
+delivered 32.67 fps for the same 1080p60 request.
 
 On the tested LineageOS 20 image, SystemUI sometimes repeatedly toggles the
 navigation-hint overlay during startup. This can relaunch the launcher and
@@ -141,3 +144,30 @@ Exercise an ordinary Android camera’s rear/front switching and verify that
 closing the client releases the native camera.
 
 No QR credentials or captured images belong in the evidence.
+
+## MediaRecorder qualification
+
+The same debug APK includes `.RecorderProbe`. Grant camera permission once,
+keep Android awake and start an eight-second Camera2 recording with these commands.
+
+```sh
+adb shell am start -n org.mobilelinux.cameraprobe/.RecorderProbe \
+  --es camera_id 142 --ei width 1920 --ei height 1080 --ei fps 60
+adb logcat -s RecorderProbe:I
+```
+
+The activity checks the ordinary surface encoder choice, records an AVC MP4
+and reads its video track. It reports SPS profile and level, dimensions,
+color tags, sample count, track duration, key frames, presentation timestamp
+cadence, wall-clock cadence and the longest frame gap. Both cadence
+measurements must reach 90% of the requested rate. Set the float extra
+`min_fps` to select a different acceptance threshold. During recording,
+`adb shell dumpsys media.resource_manager` identifies the allocated component.
+
+Use `--ez preview false` for recorder-only Camera2, or `--ez synthetic true`
+for timed EGL color bars drawn directly into MediaRecorder. Set
+`--ez keep_clip true` to retain synthetic input under the app's private
+cache. Camera2 retention also requires `--ez test_pattern true`, which
+declares that an external sensor test pattern is already active. The activity
+logs the relative path. Read it from a debug APK with
+`adb exec-out run-as org.mobilelinux.cameraprobe cat cache/<name>.mp4`.

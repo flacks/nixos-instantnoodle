@@ -20,7 +20,7 @@ only cached camera mount entries before each LXC start.
 +    make_entry("/dev/waydroid-camera/video43", "dev/video43", check=False)
 +    make_entry("/run/waydroid-camera-control", "dev/mobile-camera", check=False)
      for n in glob.glob("/dev/dma_heap/*"):
-@@ -400,2 +403,36 @@
+@@ -400,2 +403,40 @@
 +
 +def refresh_camera_nodes(args):
 +    # Existing installations retain config_nodes across package updates.
@@ -37,12 +37,16 @@ only cached camera mount entries before each LXC start.
 +                    re.fullmatch(r"/?dev/video[0-9]+", destination) or
 +                    source in ("/dev/waydroid-camera/video42", "/dev/waydroid-camera/video43",
 +                               "/run/waydroid-camera-control") or
-+                    destination in ("dev/mobile-camera", "/dev/mobile-camera")):
++                    destination in ("dev/mobile-camera", "/dev/mobile-camera") or
++                    source == "/dev/waydroid-camera/venus-encoder" or
++                    destination.lstrip("/") == "dev/venus-encoder"):
 +                continue
 +        kept.append(line)
 +    kept.append("lxc.mount.entry = /dev/waydroid-camera/video42 dev/video42 none bind,create=file 0 0")
 +    kept.append("lxc.mount.entry = /dev/waydroid-camera/video43 dev/video43 none bind,create=file 0 0")
 +    kept.append("lxc.mount.entry = /run/waydroid-camera-control dev/mobile-camera none bind,create=dir 0 0")
++    if Path("/dev/waydroid-camera/venus-encoder").is_char_device():
++        kept.append("lxc.mount.entry = /dev/waydroid-camera/venus-encoder dev/venus-encoder none bind,create=file,optional 0 0")
 +    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
 +        temporary = Path(stream.name)
 +        try:

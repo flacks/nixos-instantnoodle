@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 source = ast.parse(Path(sys.argv.pop(1)).read_text())
 functions = {node.name: node for node in source.body if isinstance(node, ast.FunctionDef)}
@@ -40,6 +41,23 @@ class NodeTests(unittest.TestCase):
             self.assertEqual(session.read_text(), 'preserve session')
             values['refresh_camera_nodes'](None)
             self.assertEqual(path.read_text(), result)
+
+    def test_encoder_mount_tracks_its_private_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "waydroid/config_nodes"
+            path.parent.mkdir()
+            path.write_text("")
+            values = {"Path": Path, "os": os, "re": re, "tempfile": tempfile,
+                      "tools": SimpleNamespace(config=SimpleNamespace(defaults={"lxc": directory}))}
+            module = ast.Module(body=[functions["refresh_camera_nodes"]], type_ignores=[])
+            exec(compile(ast.fix_missing_locations(module), "encoder-migration", "exec"), values)
+            for present in (True, True, False):
+                with patch.object(Path, "is_char_device", return_value=present):
+                    values["refresh_camera_nodes"](None)
+                mounts = [line for line in path.read_text().splitlines() if "venus-encoder" in line]
+                self.assertEqual(len(mounts), int(present))
+                if present:
+                    self.assertIn("/dev/waydroid-camera/venus-encoder dev/venus-encoder ", mounts[0])
 
     def test_every_lxc_start_runs_the_migration_first(self):
         first = functions['start'].body[0]

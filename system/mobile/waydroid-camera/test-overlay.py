@@ -76,6 +76,28 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.reconcile()
         self.assertEqual(upper.read_bytes(), b'user configuration')
 
+    def test_encoder_ownership_is_independent_of_camera(self):
+        self.reconcile()
+        for name in module.ENCODER_FILES:
+            path = self.package / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        module.reconcile(self.root, self.package, self.manifest, encoder=True)
+        for name in module.ENCODER_FILES:
+            self.assertTrue((self.root / "overlay/vendor" / name).is_file())
+        (self.root / "images/vendor.img").write_bytes(b"unqualified")
+        module.reconcile(self.root, self.package, self.manifest, encoder=True)
+        for name in module.ENCODER_FILES:
+            self.assertFalse((self.root / "overlay/vendor" / name).exists())
+        self.assertTrue((self.root / "overlay/vendor" / NAMES[0]).is_file())
+
+    def test_disabled_encoder_preserves_unmanaged_registry(self):
+        dest = self.root / "overlay/vendor/etc/media_codecs.xml"
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"existing customization")
+        module.reconcile(self.root, encoder=True)
+        self.assertEqual(dest.read_bytes(), b"existing customization")
+
     def test_disable_removes_only_owned_overlay(self):
         self.reconcile()
         module.reconcile(self.root)
