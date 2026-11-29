@@ -30,6 +30,7 @@ let
     "oneplus8-camera/default.nix"
     "oneplus8-camera/rear-probe.nix"
     "oneplus8-camera/rear-stream.nix"
+    "oneplus8-camera/ultrawide-stream.nix"
     "oneplus8-fingerprint-app-probe/default.nix"
     "oneplus8-fingerprint-lifecycle/default.nix"
     "oneplus8-fingerprint-lookup/default.nix"

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Stock Ofilm module, D-PHY four lanes, CSIPHY3. */
+/ {
+	fragment@0 {
+		target-path = "/soc@0/cci@ac50000/i2c-bus@1/camera@1a";
+		__overlay__ {
+			compatible = "oneplus,instantnoodle-imx481";
+			orientation = <1>;
+			rotation = <270>;
+
+			port {
+				uw_sensor_ep: endpoint {
+					bus-type = <4>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					link-frequencies = /bits/ 64 <659200000>;
+					remote-endpoint = <&uw_csiphy_ep>;
+				};
+			};
+		};
+	};
+	fragment@1 {
+		target-path = "/soc@0/camss@ac6a000/ports/port@3";
+		__overlay__ {
+			uw_csiphy_ep: endpoint {
+				bus-type = <4>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&uw_sensor_ep>;
+			};
+		};
+	};
+};
