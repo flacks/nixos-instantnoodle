@@ -1,6 +1,33 @@
 --- a/tools/actions/app_manager.py
 +++ b/tools/actions/app_manager.py
-@@ -75,7 +75,9 @@
+@@ -3,6 +3,7 @@
+ import logging
+ import os
+ import shutil
++import subprocess
+ import time
+ import tools.config
+ import tools.helpers.props
+@@ -71,12 +72,30 @@
+         logging.error("Starting waydroid session")
+         tools.actions.session_manager.start(args, launchNow, background=False)
+ 
++def focusSharedWindow():
++    # Launching a guest activity does not activate its existing host window.
++    # On a cold start the window may still be mapping.
++    if not os.environ.get("WAYLAND_DISPLAY"):
++        return
++    command = ["@wlrctl@", "toplevel"]
++    try:
++        for action in ("waitfor", "focus"):
++            result = subprocess.run(command + [action, "app_id:Waydroid"], timeout=2,
++                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++            if result.returncode:
++                break
++    except subprocess.TimeoutExpired:
++        logging.debug("Waydroid window unavailable for activation")
++
+ def launch(args):
      def justLaunch():
          platformService = IPlatform.get_service(args)
          if platformService:
@@ -9,15 +36,26 @@
 +            # focus can deadlock HWC against Android's window/display locks.
 +            platformService.setprop("waydroid.active_apps", "Waydroid")
              platformService.launchApp(args.PACKAGE)
++            focusSharedWindow()
              multiwin = platformService.getprop(
                  "persist.waydroid.multi_windows", "false")
-@@ -138,8 +140,7 @@
+             if multiwin == "false":
+@@ -127,6 +146,7 @@
+                 statusBarService.expand()
+                 time.sleep(0.5)
+                 statusBarService.collapse()
++            focusSharedWindow()
+         else:
+             logging.error("Failed to access IPlatform service")
+     maybeLaunchLater(args, justShow)
+@@ -138,8 +158,8 @@
              ret = platformService.launchIntent(args.ACTION, args.URI)
              if ret == "":
                  return
 -            pkg = ret if ret != "android" else "Waydroid"
 -            platformService.setprop("waydroid.active_apps", pkg)
 +            platformService.setprop("waydroid.active_apps", "Waydroid")
++            focusSharedWindow()
              multiwin = platformService.getprop(
                  "persist.waydroid.multi_windows", "false")
              if multiwin == "false":

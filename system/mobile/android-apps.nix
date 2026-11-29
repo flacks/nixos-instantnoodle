@@ -93,6 +93,8 @@ in
               ''}'
           ''
           + lib.optionalString config.mobile.androidApps.fullUi ''
+            substituteInPlace tools/actions/app_manager.py \
+              --replace-fail '@wlrctl@' '${lib.getExe pkgs.wlrctl}'
             ${pkgs.python3}/bin/python3 ${./tests/waydroid-full-ui.py} tools/actions/app_manager.py
           '';
       })
