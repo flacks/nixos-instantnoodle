@@ -64,5 +64,5 @@ done:
 }
 
 int main(void) {
-    return roundtrip(64) || roundtrip(2680914) || roundtrip(16588800);
+    return roundtrip(64) || roundtrip(2680914) || roundtrip(16588800) || roundtrip(23952000);
 }

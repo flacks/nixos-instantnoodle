@@ -1,0 +1,189 @@
+Subject: [PATCH] offer the rear binned source only for full-size JPEG sessions
+
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -623,11 +623,4 @@
+             continue;
+         }
+-        for (const auto& format : halFormats) {
+-            streamConfigurations.push_back(format);
+-            streamConfigurations.push_back(supportedFormat.width);
+-            streamConfigurations.push_back(supportedFormat.height);
+-            streamConfigurations.push_back(streamConfigTag);
+-        }
+-
+         int64_t minFrameDuration = std::numeric_limits<int64_t>::max();
+         for (const auto& fr : supportedFormat.frameRates) {
+@@ -642,14 +635,16 @@
+ 
+         for (const auto& format : halFormats) {
++            if (fourcc == V4L2_PIX_FMT_NV12 &&
++                    mobile_camera::rear_still_size(supportedFormat.width, supportedFormat.height) &&
++                    format != HAL_PIXEL_FORMAT_BLOB) continue;
++            streamConfigurations.push_back(format);
++            streamConfigurations.push_back(supportedFormat.width);
++            streamConfigurations.push_back(supportedFormat.height);
++            streamConfigurations.push_back(streamConfigTag);
+             minFrameDurations.push_back(format);
+             minFrameDurations.push_back(supportedFormat.width);
+             minFrameDurations.push_back(supportedFormat.height);
+             minFrameDurations.push_back(minFrameDuration);
+-        }
+-
+-        // The stall duration is 0 for non-jpeg formats. For JPEG format, stall
+-        // duration can be 0 if JPEG is small. Here we choose 1 sec for JPEG.
+-        // TODO: b/72261675. Maybe set this dynamically
+-        for (const auto& format : halFormats) {
++            // JPEG may stall capture; processed outputs have zero stall.
+             const int64_t NS_TO_SECOND = 1000000000;
+             int64_t stall_duration =
+@@ -659,4 +654,12 @@
+             stallDurations.push_back(supportedFormat.height);
+             stallDurations.push_back(stall_duration);
++            if (format == HAL_PIXEL_FORMAT_BLOB && fourcc == V4L2_PIX_FMT_NV12 &&
++                    mobile_camera::rear_still_size(supportedFormat.width, supportedFormat.height)) {
++                // CameraX classifies the native 3992x3000 outside its exact/mod16 4:3 group.
++                const int32_t w = mobile_camera::rear_still_width, h = mobile_camera::rear_four_three_height;
++                streamConfigurations.insert(streamConfigurations.end(), {format, w, h, streamConfigTag});
++                minFrameDurations.insert(minFrameDurations.end(), {format, w, h, minFrameDuration});
++                stallDurations.insert(stallDurations.end(), {format, w, h, stall_duration});
++            }
+         }
+     }
+@@ -723,4 +726,13 @@
+         ALOGE("%s: Init supported format list failed", __FUNCTION__);
+         return UNKNOWN_ERROR;
++    }
++
++    // The private still source can supply simultaneous JPEG and preview outputs.
++    // It must not change the crop direction used to negotiate movie sessions.
++    if (mDevicePath == "/dev/video42" && mSupportedFormats.front().fourcc == V4L2_PIX_FMT_NV12) {
++        SupportedV4L2Format still{.width = mobile_camera::rear_still_width,
++                .height = mobile_camera::rear_still_height, .fourcc = V4L2_PIX_FMT_NV12};
++        getFrameRateList(fd, 15.0, &still);
++        if (!still.frameRates.empty()) mSupportedFormats.push_back(still);
+     }
+ 
+@@ -960,4 +972,7 @@
+         fmtdesc.index++;
+     }
++    outFmts.erase(std::remove_if(outFmts.begin(), outFmts.end(), [](const auto& fmt) {
++        return fmt.fourcc == V4L2_PIX_FMT_NV12 && mobile_camera::rear_still_size(fmt.width, fmt.height);
++    }), outFmts.end());
+     trimSupportedFormats(cropType, &outFmts);
+     return outFmts;
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -1380,10 +1380,11 @@
+     const auto zoom = requestZoom(mCameraCharacteristics, setting);
+     IMapper::Rect jpegCrop{};
+-    if (zoom.cropped()) {
++    const bool crop = zoom.cropped() || mobile_camera::rear_still_size(mYu12Frame->mWidth, mYu12Frame->mHeight);
++    if (crop) {
+         jpegCrop = zoom.forStream({mYu12Frame->mWidth, mYu12Frame->mHeight}, jpegSize);
+     }
+     YCbCrLayout yu12Thumb;
+     if (outputThumbnail) {
+-        if (zoom.cropped() && thumbSize.width && thumbSize.height) {
++        if (crop && thumbSize.width && thumbSize.height) {
+             const auto thumb = mobile_camera::aspect_crop(
+                     {jpegCrop.left, jpegCrop.top, jpegCrop.width, jpegCrop.height},
+@@ -1402,5 +1403,5 @@
+ 
+     /* Scale and crop main jpeg */
+-    ret = zoom.cropped() ? scaleCroppedLocked(mYu12Frame, jpegCrop, jpegSize, &yu12Main)
++    ret = crop ? scaleCroppedLocked(mYu12Frame, jpegCrop, jpegSize, &yu12Main)
+                          : cropAndScaleLocked(mYu12Frame, jpegSize, &yu12Main);
+ 
+@@ -1689,5 +1690,5 @@
+                         uint8_t* scratch = nullptr;
+                         size_t scratchBytes = 0;
+-                        if (zoom.cropped()) {
++                        if (zoom.cropped() || mobile_camera::rear_still_size(src.width, src.height)) {
+                             crop = zoom.forStream(src, dst);
+                             ret = 0;
+@@ -1721,5 +1722,6 @@
+                 ATRACE_BEGIN("cropAndScaleLocked");
+                 const Size dst{halBuf.width, halBuf.height};
+-                int ret = zoom.cropped() ? scaleCroppedLocked(mYu12Frame,
++                const bool crop = zoom.cropped() || mobile_camera::rear_still_size(mYu12Frame->mWidth, mYu12Frame->mHeight);
++                int ret = crop ? scaleCroppedLocked(mYu12Frame,
+                         zoom.forStream({mYu12Frame->mWidth, mYu12Frame->mHeight}, dst),
+                         dst, &cropAndScaled) : cropAndScaleLocked(mYu12Frame, dst, &cropAndScaled);
+@@ -2041,5 +2043,7 @@
+     // in the futrue.
+     for (const auto& v4l2Fmt : supportedFormats) {
+-        if (width == v4l2Fmt.width && height == v4l2Fmt.height) {
++        if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 && mobile_camera::rear_still_size(v4l2Fmt.width, v4l2Fmt.height)) {
++            if (mobile_camera::rear_still_jpeg(width, height)) return fmt == PixelFormat::BLOB;
++        } else if (width == v4l2Fmt.width && height == v4l2Fmt.height) {
+             return true;
+         }
+@@ -2539,17 +2543,26 @@
+     }
+ 
++    const bool still = std::any_of(config.streams.begin(), config.streams.end(), [](const auto& stream) {
++        return stream.format == PixelFormat::BLOB && mobile_camera::rear_still_jpeg(stream.width, stream.height);
++    });
++    auto formats = mSupportedFormats;
++    formats.erase(std::remove_if(formats.begin(), formats.end(), [still](const auto& fmt) {
++        const bool binned = fmt.fourcc == V4L2_PIX_FMT_NV12 && mobile_camera::rear_still_size(fmt.width, fmt.height);
++        return binned != still;
++    }), formats.end());
++    const auto cropping = still ? VERTICAL : mCroppingType;
+     // Now select a V4L2 format to produce all output streams
+-    float desiredAr = (mCroppingType == VERTICAL) ? kMaxAspectRatio : kMinAspectRatio;
++    float desiredAr = (cropping == VERTICAL) ? kMaxAspectRatio : kMinAspectRatio;
+     uint32_t maxDim = 0;
+     for (const auto& stream : config.streams) {
+         float aspectRatio = ASPECT_RATIO(stream);
+         ALOGI("%s: request stream %dx%d", __FUNCTION__, stream.width, stream.height);
+-        if ((mCroppingType == VERTICAL && aspectRatio < desiredAr) ||
+-                (mCroppingType == HORIZONTAL && aspectRatio > desiredAr)) {
++        if ((cropping == VERTICAL && aspectRatio < desiredAr) ||
++                (cropping == HORIZONTAL && aspectRatio > desiredAr)) {
+             desiredAr = aspectRatio;
+         }
+ 
+         // The dimension that's not cropped
+-        uint32_t dim = (mCroppingType == VERTICAL) ? stream.width : stream.height;
++        uint32_t dim = (cropping == VERTICAL) ? stream.width : stream.height;
+         if (dim > maxDim) {
+             maxDim = dim;
+@@ -2558,11 +2571,11 @@
+     // Find the smallest format that matches the desired aspect ratio and is wide/high enough
+     SupportedV4L2Format v4l2Fmt {.width = 0, .height = 0};
+-    for (const auto& fmt : mSupportedFormats) {
+-        uint32_t dim = (mCroppingType == VERTICAL) ? fmt.width : fmt.height;
++    for (const auto& fmt : formats) {
++        uint32_t dim = (cropping == VERTICAL) ? fmt.width : fmt.height;
+         if (dim >= maxDim) {
+             float aspectRatio = ASPECT_RATIO(fmt);
+             if (isAspectRatioClose(aspectRatio, desiredAr)) {
+                 v4l2Fmt = fmt;
+-                // since mSupportedFormats is sorted by width then height, the first matching fmt
++                // since formats is sorted by width then height, the first matching fmt
+                 // will be the smallest one with matching aspect ratio
+                 break;
+@@ -2572,10 +2585,10 @@
+     if (v4l2Fmt.width == 0) {
+         // Cannot find exact good aspect ratio candidate, try to find a close one
+-        for (const auto& fmt : mSupportedFormats) {
+-            uint32_t dim = (mCroppingType == VERTICAL) ? fmt.width : fmt.height;
++        for (const auto& fmt : formats) {
++            uint32_t dim = (cropping == VERTICAL) ? fmt.width : fmt.height;
+             if (dim >= maxDim) {
+                 float aspectRatio = ASPECT_RATIO(fmt);
+-                if ((mCroppingType == VERTICAL && aspectRatio < desiredAr) ||
+-                        (mCroppingType == HORIZONTAL && aspectRatio > desiredAr)) {
++                if ((cropping == VERTICAL && aspectRatio < desiredAr) ||
++                        (cropping == HORIZONTAL && aspectRatio > desiredAr)) {
+                     v4l2Fmt = fmt;
+                     break;
+@@ -2587,5 +2600,5 @@
+     if (v4l2Fmt.width == 0) {
+         ALOGE("%s: unable to find a resolution matching (%s at least %d, aspect ratio %f)"
+-                , __FUNCTION__, (mCroppingType == VERTICAL) ? "width" : "height",
++                , __FUNCTION__, (cropping == VERTICAL) ? "width" : "height",
+                 maxDim, desiredAr);
+         return Status::ILLEGAL_ARGUMENT;

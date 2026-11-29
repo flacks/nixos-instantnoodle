@@ -62,6 +62,14 @@ class LifetimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions, [('rear',1920,1080,30), 'stop', ('rear',1920,1080,60),
                                    'stop', ('rear',3840,2160,60), 'stop'])
 
+    def test_rear_binned_still_uses_its_fixed_interval(self):
+        event = b'1 3992 3000 15\n'
+        self.assertEqual(module.parse_demand(event, planar=True), (3992, 3000, 15))
+        with self.assertRaises(ValueError):
+            module.parse_demand(b'1 3992 3000 60\n', planar=True)
+        with self.assertRaises(ValueError):
+            module.parse_demand(event, planar=True, side='front')
+
     async def test_front_modes_reopen_and_reject_rear_only_rates(self):
         modes = [(640, 480, 15), (1280, 960, 15), (1920, 1080, 30), (2320, 1748, 30)]
         actions = []

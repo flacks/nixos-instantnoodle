@@ -20,14 +20,14 @@ writable-layer overrides are preserved and reported.
 For a JPEG allocation check, the camera adapter’s `gralloc.probes` output
 contains `lib/blob-probe` (ARM32) and `lib64/blob-probe` (AArch64).
 Run both inside Android. Each writes, transfers and verifies a 64-byte buffer
-and the 2,680,914- and 16,588,800-byte camera buffers.
+and the 2,680,914-, 16,588,800- and 23,952,000-byte camera buffers.
 
-The exact-kernel loopback module must match its expected source identity. Its
+The exact-kernel loopback module must match its source version and ELF build ID. Its
 private relays are video42 (`AndroidRearCamera`) and video43
 (`AndroidFrontCamera`). Host nodes stay root:video 0660. Android receives separate
 cameraserver:camera aliases; physical camera nodes are never exposed. A warm
-upgrade from the previous single relay needs a controlled unload at reference
-count zero before the two-device preparation. Preparation never silently
+change of compiled relay modes needs a controlled unload at reference count
+zero before preparation. A reboot also loads the matching module. Preparation never silently
 replaces an unrelated loaded module.
 
 ## Capture and focus ownership
@@ -114,6 +114,20 @@ releases and reopens the producer when Android changes streams. By default the f
 captures 1280×960 MJPEG at 15 fps. The recording configuration also offers
 a scaled 640×480 output for Android apps that request standard definition.
 
+Set `mobile.oneplus8.waydroidCamera.rearStill` to enable a 3992×3000 JPEG
+on the GPU camera stack with at least one planar rear video mode enabled.
+Camera2 exposes the full 3992×3000 frame and an exact 4:3 JPEG at
+3992×2994. The stock Camera saved the latter on the test handset, up from
+1280×960. The 4:3 crop removes six rows. A full-size JPEG and companion
+preview share the binned rear sensor input at 15 fps. The existing 4:3 preview and the 1080p and 4K recording modes
+retain their own source selections. The rear sensor active array for Android
+becomes 3992×3000 and also supplies the zoom and focus coordinate system.
+At maximum pinch, the factory app reported 3.989×. Its test-pattern JPEG
+differed from the enlarged central quarter of the 1× photo by 0.057% mean
+absolute pixel error, compared with 14.63% against the full image.
+Returning to the stock video shutter produced a fully decoded 2160×3840
+portrait AVC clip at 56.41 fps with 4K60 selected on Performance.
+
 The opt-in `mobile.oneplus8.waydroidCamera.frontVideo` switches the private
 front relay to NV12. Its modes include full-field 640×480 and 1280×960 at
 15 fps, 1920×1080 at 30 fps and 2320×1748 at 30 fps. The front camcorder
@@ -195,7 +209,10 @@ closing the client releases the native camera.
 
 Start `.StillProbe --es lens_facing front` to enumerate JPEG sizes, capture
 the largest advertised size and decode it in memory. Its log reports the
-decoded dimensions and compressed byte count.
+decoded dimensions and compressed byte count. Add `--ei preview_width 1920
+--ei preview_height 1080` to require a simultaneous YUV companion. For
+the full-size rear JPEG use `--es lens_facing back --ez jpeg_only true`
+to check that the largest JPEG size is exclusive to still capture.
 
 No QR credentials or captured images belong in the evidence.
 

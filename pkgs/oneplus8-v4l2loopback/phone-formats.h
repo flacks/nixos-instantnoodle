@@ -8,6 +8,9 @@ static const struct phone_format phone_formats[] = {
 	{1280, 960, 15},
 	{1920, 1080, PHONE_FHD_FPS},
 	{3840, 2160, PHONE_UHD_FPS},
+#if PHONE_REAR_STILL
+	{3992, 3000, 15},
+#endif
 };
 
 static const struct phone_format front_formats[] = {

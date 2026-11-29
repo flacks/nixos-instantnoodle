@@ -1,4 +1,5 @@
 #include "planar-writer.h"
+#include <cstdio>
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <cassert>
@@ -62,6 +63,19 @@ int main() {
             check_layout(GST_VIDEO_FORMAT_NV12, GST_VIDEO_FORMAT_I420, padded, separate);
         }
     }
+    // The binned rear still must be one complete V4L2 write.
+    GstVideoInfo largeInfo;
+    gst_video_info_set_format(&largeInfo, GST_VIDEO_FORMAT_NV12, 3992, 3000);
+    GstBuffer* largeBuffer = gst_buffer_new_allocate(nullptr, largeInfo.size, nullptr);
+    GstVideoFrame largeFrame{};
+    assert(gst_video_frame_map(&largeFrame, &largeInfo, largeBuffer, GST_MAP_READ));
+    std::vector<uint8_t> intermediate;
+    FILE* output = tmpfile();
+    assert(output && write_planar_frame(fileno(output), largeFrame, 3992, 3000, intermediate, GST_VIDEO_FORMAT_NV12));
+    assert(lseek(fileno(output), 0, SEEK_END) == 17964000);
+    fclose(output);
+    gst_video_frame_unmap(&largeFrame);
+    gst_buffer_unref(largeBuffer);
     // A partial device write represents one damaged frame. Never append a second.
     int fd[2];
     const int capacity = sysconf(_SC_PAGESIZE);

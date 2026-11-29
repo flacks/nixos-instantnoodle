@@ -13,7 +13,7 @@ inline int copy_nv12(const uint8_t* input, size_t size, int width, int height,
                      void* y_plane, size_t y_stride, void* cb, void* cr,
                      size_t c_stride, size_t step) {
     if (!input || !y_plane || !cb || !cr || width <= 0 || height <= 0 ||
-        width > 3840 || height > 2160 || (width & 1) || (height & 1) ||
+        width > 3992 || height > 3000 || (width & 1) || (height & 1) ||
         y_stride < size_t(width) || y_stride > INT32_MAX || c_stride > INT32_MAX)
         return -1;
     const size_t pixels = size_t(width) * height;
@@ -46,7 +46,7 @@ template<class Crop, class Layout>
 inline int scale_nv12(const uint8_t* input, size_t size, int sw, int sh, const Crop& crop,
                       int w, int h, const Layout& out, void* scratch, size_t scratch_bytes) {
     if (!input || !out.y || !out.cb || !out.cr || sw <= 0 || sh <= 0 ||
-        sw > 3840 || sh > 2160 || w <= 0 || h <= 0 || w > 3840 || h > 2160 ||
+        sw > 3992 || sh > 3000 || w <= 0 || h <= 0 || w > 3992 || h > 3000 ||
         ((sw | sh | w | h | crop.left | crop.top | crop.width | crop.height) & 1) ||
         crop.left < 0 || crop.top < 0 || crop.width <= 0 || crop.height <= 0 ||
         crop.left > sw - crop.width || crop.top > sh - crop.height ||

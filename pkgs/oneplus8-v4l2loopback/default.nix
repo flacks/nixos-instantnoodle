@@ -4,6 +4,7 @@
   source,
   rearFhdFps ? 0,
   frontVideo ? false,
+  rearStill ? false,
   rearUhdFps ? 0,
 }:
 
@@ -28,15 +29,17 @@ kernel.overrideAttrs (old: {
     ${lib.optionalString (rearFhdFps != 0 || rearUhdFps != 0) ''
       for fhd in 0 30 60; do
         for uhd in 0 30 60; do
-          "$CC" -std=c11 -Wall -Wextra -Werror -I${./.} -DPHONE_FHD_FPS=$fhd -DPHONE_UHD_FPS=$uhd \
-            ${./phone-formats-test.c} -o phone-formats-test
-          ./phone-formats-test
+          for still in 0 1; do
+            "$CC" -DPHONE_REAR_STILL=$still -std=c11 -Wall -Wextra -Werror -I${./.} -DPHONE_FHD_FPS=$fhd -DPHONE_UHD_FPS=$uhd \
+              ${./phone-formats-test.c} -o phone-formats-test
+            ./phone-formats-test
+          done
         done
       done
       cp ${./phone-formats.h} loopback/phone-formats.h
-      sed -i '1i #define PHONE_FHD_FPS ${toString rearFhdFps}\n#define PHONE_UHD_FPS ${toString rearUhdFps}\n#define PHONE_FRONT_VIDEO ${
-        if frontVideo then "1" else "0"
-      }' loopback/phone-formats.h
+      sed -i '1i #define PHONE_FHD_FPS ${toString rearFhdFps}\n#define PHONE_UHD_FPS ${toString rearUhdFps}\n#define PHONE_REAR_STILL ${
+        if rearStill then "1" else "0"
+      }\n#define PHONE_FRONT_VIDEO ${if frontVideo then "1" else "0"}' loopback/phone-formats.h
       patch --fuzz=0 -d loopback -p1 < ${./phone-formats.patch}
     ''}
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \
