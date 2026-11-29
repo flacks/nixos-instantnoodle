@@ -3,15 +3,30 @@
   qcomteeProbe,
   lib,
   ultrawide ? false,
+  sensor ? (if ultrawide then "imx481" else "imx586"),
 }:
 
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 let
-  module = if ultrawide then "oneplus8-imx481-probe" else "oneplus8-imx586-probe";
-  source = if ultrawide then ./ultrawide-probe.c else ./rear-probe.c;
+  probes = {
+    imx586 = {
+      source = ./rear-probe.c;
+      name = "rear";
+    };
+    imx481 = {
+      source = ./ultrawide-probe.c;
+      name = "ultrawide";
+    };
+    gc2375 = {
+      source = ./macro-probe.c;
+      name = "macro";
+    };
+  };
+  inherit (probes.${sensor}) name source;
+  module = "oneplus8-${sensor}-probe";
 in
 kernel.overrideAttrs (old: {
-  pname = if ultrawide then "oneplus8-camera-ultrawide-probe" else "oneplus8-camera-rear-probe";
+  pname = "oneplus8-camera-${name}-probe";
   postConfigure = (old.postConfigure or "") + ''
     cmp "$buildRoot/.config" ${kernel}/build.config
     cmp "$buildRoot/.config" ${qcomteeProbe}/share/qcomtee-probe/baseline.config

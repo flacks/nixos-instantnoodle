@@ -46,6 +46,7 @@ def prepare_camera(
     rear_focus=False,
     rear_flash=False,
     ultrawide_probe=False,
+    macro_probe=False,
 ):
     require(
         not (rear_probe and rear_stream), "Rear probe and stream are mutually exclusive"
@@ -116,11 +117,29 @@ def prepare_camera(
             uw_pmic + "/camera-ultrawide-vana-state",
         )
 
-    if rear_probe or rear_stream:
+    if rear_probe or rear_stream or macro_probe:
         require(
             old.get((REAR_CCI, "status")) == b"disabled\0",
             "Rear CCI already enabled",
         )
+        replacements[(REAR_CCI, "status")] = b"okay\0"
+    if macro_probe:
+        bus = REAR_CCI + "/i2c-bus@1"
+        require(
+            old.get((bus, "reg")) == u32(1)
+            and old.get((bus, "#address-cells")) == u32(1)
+            and old.get((bus, "#size-cells")) == u32(0)
+            and not any(node.startswith(bus + "/") for node, _ in old),
+            "Unexpected macro CCI bus",
+        )
+        bob = SUPPLIES["BOB"][0]
+        require(
+            old.get((bob, "regulator-min-microvolt")) == u32(3008000)
+            and old.get((bob, "regulator-max-microvolt")) == u32(3960000),
+            "Unexpected macro analog supply voltage",
+        )
+        new_roots += (bus + "/camera@17", TLMM + "/camera-macro-default-state")
+    if rear_probe or rear_stream:
         require(
             not any(node.startswith(REAR_CCI + "/i2c-bus@0/") for node, _ in old),
             "Rear camera bus already has children",
@@ -131,7 +150,6 @@ def prepare_camera(
             new_roots += (CAMSS + "/ports/port@0/endpoint",)
         if rear_focus:
             new_roots += (REAR_LENS,)
-        replacements[(REAR_CCI, "status")] = b"okay\0"
         for token, low, high in (
             ("REAR_VANA", 1824000, 2040000),
             ("REAR_VDIG", 1104000, 1104000),
@@ -363,8 +381,10 @@ def prepare_camera(
                 check=True,
             )
             merged = flashed
-        if ultrawide_probe:
-            overlay = temp / "ultrawide.dtbo"
+        for name, enabled in (("ultrawide", ultrawide_probe), ("macro", macro_probe)):
+            if not enabled:
+                continue
+            overlay = temp / f"{name}.dtbo"
             subprocess.run(
                 [
                     "dtc",
@@ -375,11 +395,11 @@ def prepare_camera(
                     "dtb",
                     "-o",
                     str(overlay),
-                    str(Path(__file__).with_name("ultrawide-probe.dts")),
+                    str(Path(__file__).with_name(f"{name}-probe.dts")),
                 ],
                 check=True,
             )
-            probed = temp / "ultrawide.dtb"
+            probed = temp / f"{name}.dtb"
             subprocess.run(
                 ["fdtoverlay", "-i", str(merged), "-o", str(probed), str(overlay)],
                 check=True,
@@ -446,6 +466,7 @@ if __name__ == "__main__":
     parser.add_argument("--rear-focus", action="store_true")
     parser.add_argument("--rear-flash", action="store_true")
     parser.add_argument("--ultrawide-probe", action="store_true")
+    parser.add_argument("--macro-probe", action="store_true")
     args = parser.parse_args()
     prepare_camera(
         args.source,
@@ -455,4 +476,5 @@ if __name__ == "__main__":
         rear_focus=args.rear_focus,
         rear_flash=args.rear_flash,
         ultrawide_probe=args.ultrawide_probe,
+        macro_probe=args.macro_probe,
     )

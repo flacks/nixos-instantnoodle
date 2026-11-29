@@ -1,8 +1,28 @@
 # OnePlus 8 camera development
 
-The first target is the Truly IMX471 front module on `instantnoodle`, using
-CCI1 bus 0 at Linux I2C address `0x10` and CSIPHY2. This package does not enable
-the IMX586 rear, IMX481 ultrawide or GC2375 macro modules.
+The first bring-up targeted the Truly IMX471 front module on `instantnoodle`,
+using CCI1 bus 0 at Linux I2C address `0x10` and CSIPHY2. The current camera
+profile also supports the IMX586 main rear sensor.
+
+## Auxiliary sensor identification
+
+Two optional diagnostics read an auxiliary sensor ID once and release its
+power votes. Each requires its board DT and matching kernel module. Enable
+`mobile.oneplus8.camera.ultrawideProbe.enable` for the Ofilm IMX481 or
+`mobile.oneplus8.camera.macroProbe.enable` for the Shine GC2375.
+Both options default to off.
+
+| Module | Board connection | Expected ID |
+| --- | --- | --- |
+| IMX481 ultrawide | CCI1 bus 1, address `0x1a`, MCLK3 at 19.2 MHz | `0x0481` at `0x0016` |
+| GC2375 macro | CCI0 bus 1, address `0x17`, MCLK1 at 24 MHz | `0x2375` at `0xf0` |
+
+The GC2375 stock module overrides the board's 19.2 MHz clock default during
+power-up. Its single-lane RAW10 mode is 1600 × 1200. A successful diagnostic
+logs the chip ID followed by power release. Frame capture and camera selection
+for these two sensors require streaming drivers and media endpoints.
+
+## Initial front-camera bring-up
 
 The driver comes from upstream Linux commit
 `b272a1780e8515617fed2564edccb8da8431d707`, including the control-error fix after

@@ -100,6 +100,46 @@ class CameraTreeTests(unittest.TestCase):
                 tree[(CAMSS + f"/ports/port@{port}/endpoint", "phandle")],
             )
 
+    def test_macro_probe_with_front_and_main(self):
+        prepare_camera(self.source, self.output, rear_stream=True, macro_probe=True)
+        tree = fdt_properties(self.output.read_bytes())
+        sensor = REAR_CCI + "/i2c-bus@1/camera@17"
+        self.assertEqual(
+            tree[sensor, "compatible"], b"oneplus,instantnoodle-gc2375-probe\0"
+        )
+        self.assertEqual(tree[sensor, "reg"], u32(0x17))
+        self.assertEqual(tree[sensor, "assigned-clock-rates"], u32(24000000))
+        self.assertEqual(tree[sensor, "clocks"][-4:], u32(75))
+        tlmm = tree["/soc@0/pinctrl@f100000", "phandle"]
+        self.assertEqual(tree[sensor, "reset-gpios"], tlmm + u32(144) + u32(0))
+        self.assertEqual(tree[sensor, "vana-gpios"], tlmm + u32(139) + u32(0))
+        for name in ("BOB", "VIO"):
+            self.assertEqual(
+                tree[sensor, name.lower() + "-supply"],
+                tree[SUPPLIES[name][0], "phandle"],
+            )
+        self.assertFalse(any(node.startswith(sensor + "/port") for node, _ in tree))
+        for camera, port in ((SENSOR, 2), (REAR_SENSOR, 0)):
+            self.assertEqual(
+                tree[camera + "/port/endpoint", "remote-endpoint"],
+                tree[CAMSS + f"/ports/port@{port}/endpoint", "phandle"],
+            )
+
+    def test_macro_probe_checks_cci_bus(self):
+        self.change(REAR_CCI + "/i2c-bus@1", "reg", "i", "0")
+        with self.assertRaisesRegex(ValueError, "Unexpected macro CCI bus"):
+            prepare_camera(self.source, self.output, macro_probe=True)
+
+    def test_macro_probe_only_preserves_main_power_rail(self):
+        prepare_camera(self.source, self.output, macro_probe=True)
+        tree = fdt_properties(self.output.read_bytes())
+        self.assertEqual(tree[REAR_CCI, "status"], b"okay\0")
+        self.assertNotIn((REAR_SENSOR, "compatible"), tree)
+        self.assertEqual(
+            tree[REAR_SUPPLIES["REAR_VDIG2"][0], "regulator-min-microvolt"],
+            u32(1200000),
+        )
+
     def test_rear_probe_preserves_front_graph(self):
         front = self.root / "front.dtb"
         prepare_camera(self.source, front)
