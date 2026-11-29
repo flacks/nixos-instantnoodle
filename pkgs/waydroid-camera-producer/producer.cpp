@@ -334,10 +334,11 @@ int main(int argc, char** argv) {
                                            (front && out_width == 640 && out_height == 480));
         const bool wide = (out_width == 1920 && out_height == 1080) ||
                           (out_width == 3840 && out_height == 2160);
+        const bool still = out_width == 3992 && out_height == 3000 && fps == 15;
         const bool native_mode = front
             ? fps == 30 && ((out_width == 1920 && out_height == 1080) ||
                             (out_width == 2320 && out_height == 1748))
-            : wide && (fps == 30 || fps == 60);
+            : still || (wide && (fps == 30 || fps == 60));
         if (!preview && !(native_mode && width == out_width && height == out_height)) return 2;
     }
     const uint64_t serial = camera_serial(target.c_str());
@@ -366,7 +367,7 @@ int main(int argc, char** argv) {
     const char* colorimetry = planar ? "2:3:7:1" : "bt709";
     GstCaps* wanted = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "NV12",
         "width", G_TYPE_INT, width, "height", G_TYPE_INT, height,
-        "framerate", GST_TYPE_FRACTION, fps, 1, "colorimetry", G_TYPE_STRING, colorimetry, nullptr);
+        "framerate", GST_TYPE_FRACTION, source_fps, 1, "colorimetry", G_TYPE_STRING, colorimetry, nullptr);
     const bool direct = planar && width == out_width && height == out_height && out_width >= 1920 &&
                         advertises_nv12(serial, wanted);
     gchar* description;

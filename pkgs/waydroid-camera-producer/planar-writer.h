@@ -15,7 +15,7 @@ inline bool write_planar_frame(int fd, const GstVideoFrame& frame, int width, in
                                std::vector<uint8_t>& packed, GstVideoFormat output = GST_VIDEO_FORMAT_I420) {
     const auto input = GST_VIDEO_FRAME_FORMAT(&frame);
     const bool nv12 = input == GST_VIDEO_FORMAT_NV12;
-    if (width <= 0 || height <= 0 || width > 3840 || height > 2160 ||
+    if (width <= 0 || height <= 0 || width > 3992 || height > 3000 ||
         (width & 1) || (height & 1) ||
         (!nv12 && input != GST_VIDEO_FORMAT_I420) ||
         (output != input && !(nv12 && output == GST_VIDEO_FORMAT_I420)) ||

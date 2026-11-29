@@ -21,6 +21,14 @@ int main(void)
         assert(phone_fps(mode, 1) == (mode->max_fps == 60 ? 60 : 0));
         assert(!phone_fps(mode, 2));
     }
+#if PHONE_REAR_STILL
+    mode = phone_format_index(0, n++);
+    assert(mode && mode == phone_format_size(0, 3992, 3000));
+    assert(phone_fps(mode, 0) == 15 && !phone_fps(mode, 1));
+#else
+    assert(!phone_format_size(0, 3992, 3000));
+#endif
+    assert(!phone_format_size(1, 3992, 3000));
     assert(!phone_format_index(0, n) && !phone_format_size(0, 1080, 1920));
     const unsigned int front[][3] = {
         {640, 480, 15}, {1280, 960, 15}, {1920, 1080, 30}, {2320, 1748, 30}

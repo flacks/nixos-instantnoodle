@@ -9,6 +9,7 @@ import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--module', type=Path, required=True)
+parser.add_argument('--build-id', type=Path, required=True)
 parser.add_argument('--user', required=True)
 parser.add_argument('--insmod', required=True)
 parser.add_argument('--udevadm', required=True)
@@ -36,7 +37,10 @@ if not expected_version:
     raise RuntimeError('Camera relay has no verifiable source identity')
 loaded = Path('/sys/module/v4l2loopback')
 if loaded.exists():
-    if (loaded / 'srcversion').read_text().strip() != expected_version:
+    # Several private mode tables share a kernel srcversion while producing different binaries.
+    build_id = args.build_id.read_bytes()
+    if ((loaded / 'srcversion').read_text().strip() != expected_version or not build_id or
+            (loaded / 'notes/.note.gnu.build-id').read_bytes() != build_id):
         raise RuntimeError('Preserve unrelated preloaded loopback module')
 else:
     run(args.insmod, str(module_file),

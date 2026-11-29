@@ -30,12 +30,22 @@ let
   kernel = config.boot.kernelPackages.kernel;
   loopback = pkgs.callPackage ../../../pkgs/oneplus8-v4l2loopback {
     inherit kernel;
-    inherit (cfg) rearFhdFps rearUhdFps frontVideo;
+    inherit (cfg)
+      rearFhdFps
+      rearUhdFps
+      frontVideo
+      rearStill
+      ;
     source = pkgs.linuxPackages.v4l2loopback.src;
   };
+  moduleBuildId = pkgs.runCommand "waydroid-camera-module-build-id" { } ''
+    ${pkgs.binutils}/bin/objcopy --dump-section .note.gnu.build-id="$out" \
+      ${loopback}/lib/modules/*/extra/v4l2loopback.ko /dev/null
+    test -s "$out"
+  '';
   adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal {
     inherit rearVideo;
-    inherit (cfg) hardwareEncoding frontVideo;
+    inherit (cfg) hardwareEncoding frontVideo rearStill;
   };
   encoder = pkgs.callPackage ../../../pkgs/waydroid-venus-encoder {
     inherit (adapter) androidArm32;
@@ -100,6 +110,8 @@ let
   '';
 in
 {
+  options.mobile.oneplus8.waydroidCamera.rearStill =
+    lib.mkEnableOption "3992×3000 rear Android JPEG capture";
   options.mobile.oneplus8.waydroidCamera.frontVideo =
     lib.mkEnableOption "native front camera streams and a 1080p30 Android recording profile";
   options.mobile.oneplus8.waydroidCamera.hardwareEncoding = lib.mkOption {
@@ -118,6 +130,10 @@ in
     };
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = !cfg.rearStill || (rearVideo && camera.processing == "gpu");
+        message = "The full-field rear Android JPEG requires the GPU camera stack and a planar rear relay.";
+      }
       {
         assertion = !cfg.frontVideo || (rearVideo && cfg.hardwareEncoding && camera.processing == "gpu");
         message = "The front camera video profile requires the GPU camera stack, planar relay and Android hardware encoder.";
@@ -164,7 +180,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = [
-          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${planarFlags}"
+          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --build-id ${moduleBuildId} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${planarFlags}"
           "${overlay} --package ${adapter} --images ${images}"
           (
             if cfg.hardwareEncoding then

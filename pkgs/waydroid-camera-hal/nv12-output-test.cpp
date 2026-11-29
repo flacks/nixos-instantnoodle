@@ -55,6 +55,15 @@ static void testScaledCrop(const Crop crop, int w, int h) {
 }
 
 int main() {
+    const int fullW = 3992, fullH = 3000;
+    const size_t fullArea = size_t(fullW) * fullH;
+    std::vector<uint8_t> pattern(fullArea * 3 / 2, 0x43), planar(pattern.size());
+    pattern[fullArea] = 33;
+    pattern[fullArea + 1] = 188;
+    assert(mobile_camera::copy_nv12(pattern.data(), pattern.size(), fullW, fullH,
+            planar.data(), fullW, planar.data() + fullArea, planar.data() + fullArea * 5 / 4, fullW / 2, 1) == 0);
+    assert(planar[fullArea] == 33 && planar[fullArea * 5 / 4] == 188 && planar.back() == 0x43);
+
     testScaledCrop({4, 2, 24, 20}, 12, 10);
     testScaledCrop({4, 0, 24, 24}, 10, 10);
     // A full-resolution zoomed recorder still needs the scaler. Check each

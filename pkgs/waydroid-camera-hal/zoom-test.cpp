@@ -34,6 +34,21 @@ int main() {
     expect(mobile_camera::metering_intersection(zoom, focus), {960, 540, 160, 180});
     const int32_t outside[] = {20, 20, 420, 200, 1000};
     expect(mobile_camera::metering_intersection(zoom, outside), {0, 0, 0, 0});
+    // The binned rear active array includes the top and bottom cropped from video.
+    const Rect binned{0, 0, 3992, 3000};
+    expect(mobile_camera::stream_crop(binned, binned, 3992, 3000, 3992, 2994),
+           {0, 2, 3992, 2994});
+    const auto four = mobile_camera::center_zoom(binned, small);
+    expect(four, {1496, 1124, 998, 750});
+    expect(mobile_camera::stream_crop(binned, four, 3992, 3000, 3992, 3000), four);
+    expect(mobile_camera::stream_crop(binned, four, 3992, 3000, 1920, 1080),
+           {1496, 1220, 998, 560});
+    expect(mobile_camera::stream_crop(binned, four, 3840, 2160, 3840, 2160),
+           {1440, 810, 960, 540});
+    const auto sensor = mobile_camera::focus_region(binned.width, binned.height, four,
+            {8, 0, 7984, 6000}, 3992, 3000);
+    assert(sensor);
+    expect(*sensor, {3000, 2248, 1996, 1500});
     // The zoomed upper-left quadrant of the 4:3 output maps to the same
     // quarter of the physical zoom window through the host AF transport.
     const auto native = mobile_camera::focus_region(3840, 2160, {1200, 540, 720, 540},

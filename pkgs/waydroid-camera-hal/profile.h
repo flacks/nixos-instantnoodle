@@ -31,6 +31,15 @@ inline bool needs_front_sd_output(bool front, const Formats& formats) {
     }
     return source;
 }
+constexpr unsigned rear_still_width = 3992;
+constexpr unsigned rear_still_height = 3000;
+inline bool rear_still_size(unsigned width, unsigned height) {
+    return width == rear_still_width && height == rear_still_height;
+}
+constexpr unsigned rear_four_three_height = rear_still_width * 3 / 4;
+inline bool rear_still_jpeg(unsigned width, unsigned height) {
+    return rear_still_size(width, height) || (width == rear_still_width && height == rear_four_three_height);
+}
 struct Rect { int32_t x, y, width, height; };
 inline std::optional<Rect> focus_region(int32_t width, int32_t height, Rect region, Rect crop,
                                         int32_t stream_width, int32_t stream_height) {
