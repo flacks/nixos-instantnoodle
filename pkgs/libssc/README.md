@@ -1,6 +1,6 @@
 # OnePlus 8 SSC compatibility
 
-Upstream libssc 0.4.4 requests `ambient_light`. Chimera's stock
+Upstream libssc 0.4.4 requests `ambient_light`. The tested IN2017's stock
 STK33502 firmware instead publishes `wise_light`, with the standard
 `sns_ambient_light.proto` measurements. Prefer the standard sensor and fall
 back once only when discovery returns no sensor. Transport errors and
@@ -15,7 +15,6 @@ The synchronous wrappers dispatch task completion in the caller's GLib context.
 They preserve open and close errors and clear measurement handlers after a failed
 open so a retry can subscribe cleanly.
 
-Build the native ARM package with `phoneJobs.chimera-libssc`. To exercise the
-fallback on Chimera, run `ssccli --sensor light --timeout 1` and check for a lux
-measurement. Persistent initialization and desktop integration are tracked in
-the OnePlus 8 XWiki sensor page.
+Build the package from [default.nix](default.nix) with the target's native ARM
+package set. On a phone with that firmware, run `ssccli --sensor light --timeout 1`
+and check for a lux measurement.

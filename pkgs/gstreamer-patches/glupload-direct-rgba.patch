@@ -1,0 +1,23 @@
+Subject: [PATCH] glupload: require RGBA output for direct DMA imports
+
+Direct DMA import creates a single RGBA texture. After renegotiation the
+uploader can retry that method with planar output caps and deliver a
+one-texture buffer to a consumer that expects a texture for every plane.
+Reject that path so GLMemory NV12 can use the per-plane importer.
+
+diff --git a/gst-libs/gst/gl/gstglupload.c b/gst-libs/gst/gl/gstglupload.c
+--- a/gst-libs/gst/gl/gstglupload.c
++++ b/gst-libs/gst/gl/gstglupload.c
+@@ -1619,6 +1619,12 @@ _dma_buf_upload_accept (gpointer impl, GstBuffer * buffer, GstCaps * in_caps,
+     return FALSE;
+   }
+ 
++  /* Direct import produces a single RGBA texture. Use per-plane import
++   * when downstream negotiates a planar format. */
++  if (dmabuf->direct && GST_VIDEO_INFO_FORMAT (&dmabuf->upload->priv->out_info)
++      != GST_VIDEO_FORMAT_RGBA)
++    return FALSE;
++
+   if (!gst_gl_context_egl_supports_modifier (dmabuf->upload->context)) {
+     GST_DEBUG_OBJECT (dmabuf->upload, "no modifier support");
+     return FALSE;

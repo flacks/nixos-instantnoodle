@@ -11,6 +11,14 @@ set -euo pipefail
 : "${CAMERA_CONTROL_SOCKET:=/run/waydroid-camera-control/rear.sock}"
 export GST_GL_PLATFORM=egl
 
+if (( $# )); then
+    if (( $# != 3 )); then exit 2; fi
+    if [[ $1 == 1280 && $2 == 960 ]]; then
+        exec "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$CAMERA_WIDTH" "$CAMERA_HEIGHT" "$CAMERA_CONTROL_SOCKET" "$@"
+    fi
+    exec "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$1" "$2" "$CAMERA_CONTROL_SOCKET" "$@"
+fi
+
 # Small libcamera output sizes crop this sensor. Capture the full field before
 # GPU resize, preserving a square pixel aspect ratio for Android's rotation.
 "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$CAMERA_WIDTH" "$CAMERA_HEIGHT" "$CAMERA_CONTROL_SOCKET" |

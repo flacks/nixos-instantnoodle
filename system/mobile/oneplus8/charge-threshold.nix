@@ -6,7 +6,7 @@
 }:
 
 let
-  cfg = config.mobile.chimera.chargeThreshold;
+  cfg = config.mobile.oneplus8.chargeThreshold;
 
   chargeLimit = pkgs.writeShellApplication {
     name = "instantnoodle-charge-limit";
@@ -152,7 +152,7 @@ let
   };
 in
 {
-  options.mobile.chimera.chargeThreshold = {
+  options.mobile.oneplus8.chargeThreshold = {
     enable = lib.mkEnableOption "battery charge thresholds" // {
       default = true;
     };
@@ -174,7 +174,7 @@ in
     assertions = [
       {
         assertion = cfg.start <= cfg.end;
-        message = "mobile.chimera.chargeThreshold.start must not exceed end";
+        message = "mobile.oneplus8.chargeThreshold.start must not exceed end";
       }
     ];
 
@@ -182,7 +182,7 @@ in
 
     # UPower's stock battery hwdb rule keys charge-limit defaults by DMI.
     # Device-tree phones have no DMI modalias, so publish the same standard
-    # threshold metadata against Chimera's exact battery-supply identity.
+    # threshold metadata against the OnePlus 8 battery-supply identity.
     services.udev.extraHwdb = ''
       battery:bq27411-0::
        CHARGE_LIMIT=${toString cfg.start},${toString cfg.end}

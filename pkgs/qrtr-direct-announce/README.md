@@ -25,7 +25,7 @@ temporary QRTR TUN endpoint to verify wire types, source/destination
 addresses, rejection without CAP_NET_ADMIN, and absence from the local
 service table.
 
-On Crystal on October 4, 2026, an isolated relay of notifier instance 74
+On the test handset on October 4, 2026, an isolated relay of notifier instance 74
 caused modem node 3 to subscribe to `msm/adsp/audio_pd/avs/audio` and receive
 the real ADSP UP response. Two outgoing native VoLTE calls then reached
 conversation and remained active until the bounded caller hung up. The
@@ -37,7 +37,7 @@ This standalone module package is not enabled by any normal phone configuration.
 The optional OnePlus 8 voice-trial kernel now incorporates these same patches
 through `pkgs/oneplus8-voice-kernel`, avoiding live replacement of this shared
 core. A separately qualified continuous runtime subsequently passed two-way
-speech and desktop controls on Crystal. Automatic cold-boot activation and
+speech and desktop controls on the test handset. Automatic cold-boot activation and
 processor-restart recovery remain follow-up work.
 
 ## Optional service-addressed data diagnostic

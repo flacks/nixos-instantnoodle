@@ -2,7 +2,9 @@ package org.mobilelinux.cameraprobe;
 
 import android.app.Activity;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
 import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
@@ -14,6 +16,11 @@ import android.media.ImageReader;
 import android.os.Bundle;
 import android.os.Handler;
 import android.util.Log;
+import android.util.Range;
+import android.util.Size;
+import android.os.SystemClock;
+import java.util.Arrays;
+import java.util.Locale;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -29,14 +36,22 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
     private CameraCaptureSession session;
     private ImageReader reader;
     private SurfaceView preview;
-    private int frames;
+    private int frames, width, height, fps;
+    private long firstImageNs, lastImageNs, firstDeliveryNs, lastDeliveryNs;
+    private long maxIntervalNs;
+    private int timestampErrors;
+    private Range<Integer> targetRange;
+    private Rect activeArray;
     private boolean closing;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preview = new SurfaceView(this);
-        preview.getHolder().setFixedSize(1280, getIntent().getIntExtra("height", 720));
+        width = getIntent().getIntExtra("width", 1280);
+        height = getIntent().getIntExtra("height", 720);
+        fps = getIntent().getIntExtra("fps", 0);
+        preview.getHolder().setFixedSize(width, height);
         preview.getHolder().addCallback(this);
         setContentView(preview);
         handler.postDelayed(this::finish, 15000);
@@ -51,12 +66,51 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
             if (selected == null) selected = ids[0];
             if (!java.util.Arrays.asList(ids).contains(selected))
                 throw new IllegalStateException("requested camera missing");
-            reader = ImageReader.newInstance(1280, getIntent().getIntExtra("height", 720),
+            CameraCharacteristics chars = manager.getCameraCharacteristics(selected);
+            activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            android.hardware.camera2.params.StreamConfigurationMap streams =
+                    chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            Size size = new Size(width, height);
+            Log.i(TAG, "camera=" + selected + " yuv_sizes=" +
+                    Arrays.toString(streams.getOutputSizes(ImageFormat.YUV_420_888)) +
+                    " ae_ranges=" + Arrays.toString(ranges));
+            if (fps > 0) {
+                if (!Arrays.asList(streams.getOutputSizes(ImageFormat.YUV_420_888)).contains(size)) {
+                    Log.e(TAG, "requested_size_unavailable=" + size);
+                    finish();
+                    return;
+                }
+                long minNs = streams.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size);
+                for (Range<Integer> range : ranges) {
+                    if (range.getUpper() == fps && (targetRange == null || range.getLower() > targetRange.getLower()))
+                        targetRange = range;
+                }
+                Log.i(TAG, "requested=" + size + "@" + fps + " min_duration_ns=" + minNs +
+                        " selected_ae_range=" + targetRange);
+                if (targetRange == null || minNs == 0 || minNs > (1000000000L + fps - 1) / fps) {
+                    Log.e(TAG, "requested_fps_unavailable");
+                    finish();
+                    return;
+                }
+            }
+            reader = ImageReader.newInstance(width, height,
                     ImageFormat.YUV_420_888, 3);
             reader.setOnImageAvailableListener(source -> {
                 try (Image image = source.acquireLatestImage()) {
-                    if (image != null && ++frames % 30 == 0)
-                        Log.i(TAG, "analysis_frames=" + frames);
+                    if (image != null) {
+                        long stamp = image.getTimestamp(), delivery = SystemClock.elapsedRealtimeNanos();
+                        if (frames == 0) {
+                            firstImageNs = stamp;
+                            firstDeliveryNs = delivery;
+                        } else {
+                            if (stamp <= lastImageNs) ++timestampErrors;
+                            maxIntervalNs = Math.max(maxIntervalNs, stamp - lastImageNs);
+                        }
+                        lastImageNs = stamp;
+                        lastDeliveryNs = delivery;
+                        if (++frames % 30 == 0) Log.i(TAG, "analysis_frames=" + frames);
+                    }
                 }
             }, handler);
             manager.openCamera(selected, new CameraDevice.StateCallback() {
@@ -94,6 +148,7 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
                     try {
                         CaptureRequest.Builder request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
                         for (Surface output : outputs) request.addTarget(output);
+                        if (targetRange != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetRange);
                         CameraCaptureSession.CaptureCallback callback = new CameraCaptureSession.CaptureCallback() {
                             private Integer previous;
                             @Override public void onCaptureCompleted(CameraCaptureSession session,
@@ -108,8 +163,10 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
                         boolean focus = getIntent().getBooleanExtra("focus_probe", false);
                         if (focus) {
                             request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+                            int rw = activeArray.width() / 4, rh = activeArray.height() / 4;
                             request.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[] {
-                                new MeteringRectangle(480, 360, 320, 240, MeteringRectangle.METERING_WEIGHT_MAX) });
+                                new MeteringRectangle(activeArray.centerX() - rw / 2, activeArray.centerY() - rh / 2,
+                                        rw, rh, MeteringRectangle.METERING_WEIGHT_MAX) });
                             handler.postDelayed(() -> {
                                 if (closing || session == null) return;
                                 try {
@@ -148,7 +205,13 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
         session = null;
         camera = null;
         reader = null;
-        Log.i(TAG, "closed analysis_frames=" + frames);
+        double intervals = 1.0e9 * Math.max(0, frames - 1);
+        Log.i(TAG, String.format(Locale.ROOT,
+                "closed analysis_frames=%d size=%dx%d requested_fps=%d image_fps=%.2f delivered_fps=%.2f max_gap_ms=%.1f timestamp_errors=%d",
+                frames, width, height, fps,
+                lastImageNs > firstImageNs ? intervals / (lastImageNs - firstImageNs) : 0,
+                lastDeliveryNs > firstDeliveryNs ? intervals / (lastDeliveryNs - firstDeliveryNs) : 0,
+                maxIntervalNs / 1.0e6, timestampErrors));
         super.onPause();
         finish();
     }

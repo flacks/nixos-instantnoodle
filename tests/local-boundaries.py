@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="instantnoodle-boundary-") as temporary:
     public = local / ".worktrees/fixture"
     public.mkdir(parents=True)
     (public / "flake.lock").write_text('{"nodes": {}}')
-    (public / "bad.txt").write_text("/home/" + "jean")
+    (public / "bad.txt").write_text(".".join(["phone", "tailnet", "invalid"]))
     command = ["python3", str(root / "tests/source-boundaries.py"), str(public)]
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode != 0 and "bad.txt" in result.stderr, result
@@ -37,6 +37,18 @@ with tempfile.TemporaryDirectory(prefix="instantnoodle-boundary-") as temporary:
     (public / "__pycache__").mkdir()
     (public / "__pycache__/ignored.pyc").write_bytes(b"\xff")
     result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result
+
+    # Operators supply their own denylist; check paths and text independently.
+    private_scan = command + ["--forbid-name", "internal-test-name"]
+    directory = public / "Internal-TEST-Name"
+    directory.mkdir()
+    (public / "example.txt").write_text("internal-TEST-NAME profile")
+    result = subprocess.run(private_scan, capture_output=True, text=True)
+    assert result.returncode != 0 and "source path" in result.stderr and "source text" in result.stderr, result
+    directory.rmdir()
+    (public / "example.txt").unlink()
+    result = subprocess.run(private_scan, capture_output=True, text=True)
     assert result.returncode == 0, result
 
     bundle = local / "owner-bundle"

@@ -11,9 +11,11 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gcd.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -56,7 +58,6 @@
 #define IMX586_INCLK_RATE	19200000
 
 /* CSI2 HW configuration */
-#define IMX586_LINK_FREQ	421203125
 #define IMX586_NUM_DATA_LANES	3
 
 #define IMX586_REG_MIN		0x00
@@ -82,31 +83,21 @@ struct imx586_reg_list {
 	const struct imx586_reg *regs;
 };
 
-/**
- * struct imx586_mode - imx586 sensor mode structure
- * @width: Frame width
- * @height: Frame height
- * @code: Format code
- * @hblank: Horizontal blanking in pixels
- * @vblank: Vertical blanking in lines
- * @vblank_min: Minimum vertical blanking in lines
- * @vblank_max: Maximum vertical blanking in lines
- * @pclk: Sensor pixel clock
- * @link_freq_idx: Link frequency index
- * @reg_list: Register list for sensor mode
- */
+/* Timing is in array pixels and lines. Crop is in native-array coordinates. */
 struct imx586_mode {
 	u32 width;
 	u32 height;
-	u32 code;
-	u32 hblank;
-	u32 vblank;
-	u32 vblank_min;
-	u32 vblank_max;
-	u64 pclk;
+	struct v4l2_rect crop;
+	u32 line_length;
+	u32 frame_length;
+	u32 pclk;
 	u32 link_freq_idx;
+	u32 max_fps;
 	struct imx586_reg_list reg_list;
 };
+
+/* Stock output pixel rate * 10 bits * 7 / (32 * 3 C-PHY trios). */
+static const s64 link_freq[] = { 421203125, 711200000, 527996875 };
 
 enum imx586_supply {
 	REAR_VANA,
@@ -287,7 +278,8 @@ static int imx586_power_up(struct imx586_power *probe)
  * @vblank_ctrl: Pointer to vertical blanking control
  * @exp_ctrl: Pointer to exposure control
  * @again_ctrl: Pointer to analog gain control
- * @vblank: Vertical blanking in lines
+ * @modes: Modes supported by this endpoint
+ * @num_modes: Number of modes supported by this endpoint
  * @cur_mode: Pointer to current selected sensor mode
  * @streaming: Whether this client holds the active stream PM reference
  * @mutex: Mutex for serializing sensor controls
@@ -307,15 +299,12 @@ struct imx586 {
 		struct v4l2_ctrl *exp_ctrl;
 		struct v4l2_ctrl *again_ctrl;
 	};
-	u32 vblank;
+	struct imx586_mode *modes;
+	unsigned int num_modes;
 	const struct imx586_mode *cur_mode;
 	/* Serializes controls and stream ownership. */
 	struct mutex mutex;
 	bool streaming;
-};
-
-static const s64 link_freq[] = {
-	IMX586_LINK_FREQ,
 };
 
 /* Sensor mode registers */
@@ -2134,20 +2123,251 @@ static const struct imx586_reg mode_4000x3000_regs[] = {
 	{ 0xa678, 0x20 },
 };
 
-/* Supported sensor mode configurations */
-static const struct imx586_mode supported_mode = {
-	.width = 4000,
-	.height = 3000,
-	.hblank = 7872 - 4000,
-	.vblank = 3695 - 3000,
-	.vblank_min = 3695 - 3000,
-	.vblank_max = 65535 - 3000,
-	.pclk = 875520000,
-	.link_freq_idx = 0,
-	.code = MEDIA_BUS_FMT_SRGGB10_1X10,
-	.reg_list = {
-		.num_of_regs = ARRAY_SIZE(mode_4000x3000_regs),
-		.regs = mode_4000x3000_regs,
+/* Semco IMX586 register data, source module SHA-256
+ * 1517d6220b99be67de9e16ebd0355419bc75105c19ce8a1796ad0129c728fcd1.
+ * Mode 3 retains its full-array 2x2 readout and PLL. Center the post-bin
+ * digital crop vertically and set both output heights to leave ISP margins.
+ */
+static const struct imx586_reg mode_4000x2256_regs[] = {
+	{ 0x0112, 0x0a },
+	{ 0x0113, 0x0a },
+	{ 0x0114, 0x02 },
+	{ 0x0342, 0x1e },
+	{ 0x0343, 0xc0 },
+	{ 0x0340, 0x0c },
+	{ 0x0341, 0x00 },
+	{ 0x0344, 0x00 },
+	{ 0x0345, 0x00 },
+	{ 0x0346, 0x00 },
+	{ 0x0347, 0x00 },
+	{ 0x0348, 0x1f },
+	{ 0x0349, 0x3f },
+	{ 0x034a, 0x17 },
+	{ 0x034b, 0x6f },
+	{ 0x0220, 0x62 },
+	{ 0x0222, 0x01 },
+	{ 0x0900, 0x01 },
+	{ 0x0901, 0x22 },
+	{ 0x0902, 0x08 },
+	{ 0x3140, 0x00 },
+	{ 0x3246, 0x81 },
+	{ 0x3247, 0x81 },
+	{ 0x3f15, 0x00 },
+	{ 0x0401, 0x00 },
+	{ 0x0404, 0x00 },
+	{ 0x0405, 0x10 },
+	{ 0x0408, 0x00 },
+	{ 0x0409, 0x00 },
+	{ 0x040a, 0x01 },
+	{ 0x040b, 0x74 },
+	{ 0x040c, 0x0f },
+	{ 0x040d, 0xa0 },
+	{ 0x040e, 0x08 },
+	{ 0x040f, 0xd0 },
+	{ 0x034c, 0x0f },
+	{ 0x034d, 0xa0 },
+	{ 0x034e, 0x08 },
+	{ 0x034f, 0xd0 },
+	{ 0x0301, 0x05 },
+	{ 0x0303, 0x02 },
+	{ 0x0305, 0x02 },
+	{ 0x0306, 0x00 },
+	{ 0x0307, 0xbd },
+	{ 0x030b, 0x01 },
+	{ 0x030d, 0x0c },
+	{ 0x030e, 0x03 },
+	{ 0x030f, 0x79 },
+	{ 0x0310, 0x01 },
+	{ 0x3620, 0x00 },
+	{ 0x3621, 0x00 },
+	{ 0x3c11, 0x04 },
+	{ 0x3c12, 0x03 },
+	{ 0x3c13, 0x2d },
+	{ 0x3f0c, 0x01 },
+	{ 0x3f14, 0x00 },
+	{ 0x3f80, 0x01 },
+	{ 0x3f81, 0x90 },
+	{ 0x3f8c, 0x00 },
+	{ 0x3f8d, 0x14 },
+	{ 0x3ff8, 0x01 },
+	{ 0x3ff9, 0x2a },
+	{ 0x3ffe, 0x00 },
+	{ 0x3fff, 0x6c },
+	{ 0x0202, 0x0b },
+	{ 0x0203, 0xd0 },
+	{ 0x0224, 0x01 },
+	{ 0x0225, 0xf4 },
+	{ 0x3fe0, 0x01 },
+	{ 0x3fe1, 0xf4 },
+	{ 0x0204, 0x00 },
+	{ 0x0205, 0x70 },
+	{ 0x0216, 0x00 },
+	{ 0x0217, 0x70 },
+	{ 0x0218, 0x01 },
+	{ 0x0219, 0x00 },
+	{ 0x020e, 0x01 },
+	{ 0x020f, 0x00 },
+	{ 0x0210, 0x01 },
+	{ 0x0211, 0x00 },
+	{ 0x0212, 0x01 },
+	{ 0x0213, 0x00 },
+	{ 0x0214, 0x01 },
+	{ 0x0215, 0x00 },
+	{ 0x3fe2, 0x00 },
+	{ 0x3fe3, 0x70 },
+	{ 0x3fe4, 0x01 },
+	{ 0x3fe5, 0x00 },
+	{ 0x3e20, 0x02 },
+	{ 0x3e3b, 0x01 },
+	{ 0x4434, 0x01 },
+	{ 0x4435, 0xf0 },
+	{ 0xa56b, 0x13 },
+	{ 0xa56a, 0x13 },
+	{ 0xa569, 0x06 },
+	{ 0xa67c, 0x01 },
+	{ 0xa67a, 0x01 },
+	{ 0xa678, 0x20 },
+};
+
+/* Stock mode 4: 4x4 binning with a centered 8000x4512 analogue crop. */
+static const struct imx586_reg mode_2000x1128_regs[] = {
+	{ 0x0112, 0x0a },
+	{ 0x0113, 0x0a },
+	{ 0x0114, 0x02 },
+	{ 0x0342, 0x15 },
+	{ 0x0343, 0x00 },
+	{ 0x0340, 0x04 },
+	{ 0x0341, 0xa6 },
+	{ 0x0344, 0x00 },
+	{ 0x0345, 0x00 },
+	{ 0x0346, 0x02 },
+	{ 0x0347, 0xe8 },
+	{ 0x0348, 0x1f },
+	{ 0x0349, 0x3f },
+	{ 0x034a, 0x14 },
+	{ 0x034b, 0x87 },
+	{ 0x0220, 0x62 },
+	{ 0x0222, 0x01 },
+	{ 0x0900, 0x01 },
+	{ 0x0901, 0x44 },
+	{ 0x0902, 0x08 },
+	{ 0x3140, 0x00 },
+	{ 0x3246, 0x89 },
+	{ 0x3247, 0x89 },
+	{ 0x3f15, 0x00 },
+	{ 0x0401, 0x00 },
+	{ 0x0404, 0x00 },
+	{ 0x0405, 0x10 },
+	{ 0x0408, 0x00 },
+	{ 0x0409, 0x00 },
+	{ 0x040a, 0x00 },
+	{ 0x040b, 0x00 },
+	{ 0x040c, 0x07 },
+	{ 0x040d, 0xd0 },
+	{ 0x040e, 0x04 },
+	{ 0x040f, 0x68 },
+	{ 0x034c, 0x07 },
+	{ 0x034d, 0xd0 },
+	{ 0x034e, 0x04 },
+	{ 0x034f, 0x68 },
+	{ 0x0301, 0x05 },
+	{ 0x0303, 0x02 },
+	{ 0x0305, 0x02 },
+	{ 0x0306, 0x00 },
+	{ 0x0307, 0xc8 },
+	{ 0x030b, 0x01 },
+	{ 0x030d, 0x0c },
+	{ 0x030e, 0x02 },
+	{ 0x030f, 0x94 },
+	{ 0x0310, 0x01 },
+	{ 0x3620, 0x00 },
+	{ 0x3621, 0x00 },
+	{ 0x3c11, 0x0c },
+	{ 0x3c12, 0x05 },
+	{ 0x3c13, 0x2c },
+	{ 0x3f0c, 0x00 },
+	{ 0x3f14, 0x00 },
+	{ 0x3f80, 0x02 },
+	{ 0x3f81, 0x67 },
+	{ 0x3f8c, 0x02 },
+	{ 0x3f8d, 0x44 },
+	{ 0x3ff8, 0x00 },
+	{ 0x3ff9, 0x00 },
+	{ 0x3ffe, 0x01 },
+	{ 0x3fff, 0x90 },
+	{ 0x0202, 0x04 },
+	{ 0x0203, 0x76 },
+	{ 0x0224, 0x01 },
+	{ 0x0225, 0xf4 },
+	{ 0x3fe0, 0x01 },
+	{ 0x3fe1, 0xf4 },
+	{ 0x0204, 0x00 },
+	{ 0x0205, 0x70 },
+	{ 0x0216, 0x00 },
+	{ 0x0217, 0x70 },
+	{ 0x0218, 0x01 },
+	{ 0x0219, 0x00 },
+	{ 0x020e, 0x01 },
+	{ 0x020f, 0x00 },
+	{ 0x0210, 0x01 },
+	{ 0x0211, 0x00 },
+	{ 0x0212, 0x01 },
+	{ 0x0213, 0x00 },
+	{ 0x0214, 0x01 },
+	{ 0x0215, 0x00 },
+	{ 0x3fe2, 0x00 },
+	{ 0x3fe3, 0x70 },
+	{ 0x3fe4, 0x01 },
+	{ 0x3fe5, 0x00 },
+	{ 0x3e37, 0x00 },
+	{ 0x3e20, 0x01 },
+	{ 0x3e3b, 0x00 },
+	{ 0x4434, 0x00 },
+	{ 0x4435, 0xf8 },
+	{ 0xa56b, 0x13 },
+	{ 0xa56a, 0x13 },
+	{ 0xa569, 0x06 },
+	{ 0xa67c, 0x01 },
+	{ 0xa67a, 0x01 },
+	{ 0xa678, 0x20 },
+};
+
+/* The legacy still mode is the default. For 4x4 video, cap the stock
+ * 240 fps readout at 60 fps with vertical blanking before stream-on.
+ */
+static const struct imx586_mode supported_modes[] = {
+	{
+		.width = 4000,
+		.height = 3000,
+		.crop = { 0, 0, 8000, 6000 },
+		.line_length = 7872,
+		.frame_length = 3695,
+		.pclk = 875520000,
+		.link_freq_idx = 0,
+		.max_fps = 30,
+		.reg_list = { ARRAY_SIZE(mode_4000x3000_regs), mode_4000x3000_regs },
+	},
+	{
+		.width = 4000,
+		.height = 2256,
+		.crop = { 0, 744, 8000, 4512 },
+		.line_length = 7872,
+		.frame_length = 3072,
+		.pclk = 1451520000,
+		.link_freq_idx = 1,
+		.max_fps = 60,
+		.reg_list = { ARRAY_SIZE(mode_4000x2256_regs), mode_4000x2256_regs },
+	},
+	{
+		.width = 2000,
+		.height = 1128,
+		.crop = { 0, 744, 8000, 4512 },
+		.line_length = 5376,
+		.frame_length = 4761,
+		.pclk = 1536000000,
+		.link_freq_idx = 2,
+		.max_fps = 60,
+		.reg_list = { ARRAY_SIZE(mode_2000x1128_regs), mode_2000x1128_regs },
 	},
 };
 
@@ -2253,29 +2473,43 @@ static int imx586_write_regs(struct imx586 *imx586,
 	return 0;
 }
 
-/**
- * imx586_update_controls() - Update control ranges based on streaming mode
- * @imx586: pointer to imx586 device
- * @mode: pointer to imx586_mode sensor mode
- *
- * Return: 0 if successful, error code otherwise.
- */
-static int imx586_update_controls(struct imx586 *imx586,
-				  const struct imx586_mode *mode)
+static int imx586_update_exposure_range(struct imx586 *imx586)
 {
+	u32 max = imx586->cur_mode->height + imx586->vblank_ctrl->val -
+		  IMX586_EXPOSURE_OFFSET;
+
+	return __v4l2_ctrl_modify_range(imx586->exp_ctrl, IMX586_EXPOSURE_MIN,
+					max, IMX586_EXPOSURE_STEP,
+					min_t(u32, max, IMX586_EXPOSURE_DEFAULT));
+}
+
+static int imx586_update_controls(struct imx586 *imx586)
+{
+	const struct imx586_mode *mode = imx586->cur_mode;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
 	int ret;
 
 	ret = __v4l2_ctrl_s_ctrl(imx586->link_freq_ctrl, mode->link_freq_idx);
 	if (ret)
 		return ret;
-
-	ret = __v4l2_ctrl_modify_range(imx586->hblank_ctrl, mode->hblank,
-				       mode->hblank, 1, mode->hblank);
+	ret = __v4l2_ctrl_modify_range(imx586->pclk_ctrl, mode->pclk,
+				       mode->pclk, 1, mode->pclk);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_modify_range(imx586->hblank_ctrl, hblank, hblank, 1, hblank);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_modify_range(imx586->vblank_ctrl, vblank,
+				       U16_MAX - mode->height, 1, vblank);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_s_ctrl(imx586->vblank_ctrl, vblank);
 	if (ret)
 		return ret;
 
-	return __v4l2_ctrl_modify_range(imx586->vblank_ctrl, mode->vblank_min,
-					mode->vblank_max, 1, mode->vblank);
+	/* VBLANK's value may have stayed in range across the format change. */
+	return imx586_update_exposure_range(imx586);
 }
 
 /**
@@ -2291,7 +2525,7 @@ static int imx586_update_exp_gain(struct imx586 *imx586, u32 exposure, u32 gain)
 	u32 lpfr;
 	int ret;
 
-	lpfr = imx586->vblank + imx586->cur_mode->height;
+	lpfr = imx586->vblank_ctrl->val + imx586->cur_mode->height;
 
 	dev_dbg(imx586->dev, "Set exp %u, analog gain %u, lpfr %u\n",
 		exposure, gain, lpfr);
@@ -2311,7 +2545,8 @@ static int imx586_update_exp_gain(struct imx586 *imx586, u32 exposure, u32 gain)
 	ret = imx586_write_reg(imx586, IMX586_REG_AGAIN, 2, gain);
 
 error_release_group_hold:
-	imx586_write_reg(imx586, IMX586_REG_HOLD, 1, 0);
+	if (imx586_write_reg(imx586, IMX586_REG_HOLD, 1, 0) && !ret)
+		ret = -EIO;
 
 	return ret;
 }
@@ -2332,55 +2567,26 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx586 *imx586 =
 		container_of(ctrl->handler, struct imx586, ctrl_handler);
-	u32 analog_gain;
-	u32 exposure;
 	int ret;
 
 	switch (ctrl->id) {
 	case V4L2_CID_VBLANK:
-		imx586->vblank = imx586->vblank_ctrl->val;
-
-		dev_dbg(imx586->dev, "Received vblank %u, new lpfr %u\n",
-			imx586->vblank,
-			imx586->vblank + imx586->cur_mode->height);
-
-		ret = __v4l2_ctrl_modify_range(imx586->exp_ctrl,
-					       IMX586_EXPOSURE_MIN,
-					       imx586->vblank +
-					       imx586->cur_mode->height -
-					       IMX586_EXPOSURE_OFFSET,
-					       1, IMX586_EXPOSURE_DEFAULT);
-		break;
-	case V4L2_CID_TEST_PATTERN:
-		ret = pm_runtime_get_if_in_use(imx586->dev);
-		if (ret <= 0)
+		ret = imx586_update_exposure_range(imx586);
+		if (ret)
 			return ret;
-		ret = imx586_write_reg(imx586, 0x0600, 2, ctrl->val ? 2 : 0);
-		pm_runtime_put(imx586->dev);
-		break;
+		fallthrough;
 	case V4L2_CID_EXPOSURE:
-		/* Set controls only if sensor is in power on state */
-		ret = pm_runtime_get_if_in_use(imx586->dev);
-		if (ret <= 0)
-			return ret;
-
-		exposure = ctrl->val;
-		analog_gain = imx586->again_ctrl->val;
-
-		dev_dbg(imx586->dev, "Received exp %u, analog gain %u\n",
-			exposure, analog_gain);
-
-		ret = imx586_update_exp_gain(imx586, exposure, analog_gain);
-
-		pm_runtime_put(imx586->dev);
-
-		break;
+		if (!imx586->streaming)
+			return 0;
+		return imx586_update_exp_gain(imx586, imx586->exp_ctrl->val,
+					     imx586->again_ctrl->val);
+	case V4L2_CID_TEST_PATTERN:
+		if (!imx586->streaming)
+			return 0;
+		return imx586_write_reg(imx586, 0x0600, 2, ctrl->val ? 2 : 0);
 	default:
-		dev_err(imx586->dev, "Invalid control %d\n", ctrl->id);
-		ret = -EINVAL;
+		return -EINVAL;
 	}
-
-	return ret;
 }
 
 /* V4l2 subdevice control ops*/
@@ -2403,7 +2609,7 @@ static int imx586_enum_mbus_code(struct v4l2_subdev *sd,
 	if (code->index > 0)
 		return -EINVAL;
 
-	code->code = supported_mode.code;
+	code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
 
 	return 0;
 }
@@ -2420,18 +2626,103 @@ static int imx586_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fsize)
 {
-	if (fsize->index > 0)
+	struct imx586 *imx586 = to_imx586(sd);
+	const struct imx586_mode *mode;
+
+	if (fsize->index >= imx586->num_modes || fsize->code != MEDIA_BUS_FMT_SRGGB10_1X10)
 		return -EINVAL;
 
-	if (fsize->code != supported_mode.code)
-		return -EINVAL;
-
-	fsize->min_width = supported_mode.width;
-	fsize->max_width = fsize->min_width;
-	fsize->min_height = supported_mode.height;
-	fsize->max_height = fsize->min_height;
-
+	mode = &imx586->modes[fsize->index];
+	fsize->min_width = fsize->max_width = mode->width;
+	fsize->min_height = fsize->max_height = mode->height;
 	return 0;
+}
+
+static const struct imx586_mode *imx586_find_mode(struct imx586 *imx586, u32 width, u32 height)
+{
+	return v4l2_find_nearest_size(imx586->modes, imx586->num_modes, width, height,
+				      width, height);
+}
+
+static int imx586_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	static const u32 fps[] = { 60, 30, 25, 24, 15 };
+	const struct imx586_mode *mode;
+	unsigned int first;
+
+	mode = imx586_find_mode(to_imx586(sd), fie->width, fie->height);
+	first = mode->max_fps == 30 ? 1 : 0;
+	if (fie->code != MEDIA_BUS_FMT_SRGGB10_1X10 || fie->width != mode->width ||
+	    fie->height != mode->height || fie->index >= ARRAY_SIZE(fps) - first)
+		return -EINVAL;
+
+	fie->interval.numerator = 1;
+	fie->interval.denominator = fps[first + fie->index];
+	return 0;
+}
+
+static struct v4l2_fract imx586_interval(const struct imx586_mode *mode, u32 lines)
+{
+	u32 clocks = mode->line_length * lines;
+	u32 divisor = gcd(clocks, mode->pclk);
+
+	return (struct v4l2_fract) { clocks / divisor, mode->pclk / divisor };
+}
+
+static u32 imx586_frame_length(const struct imx586_mode *mode, struct v4l2_fract interval)
+{
+	u64 clocks = (u64)mode->pclk * interval.numerator;
+	u64 divisor = (u64)mode->line_length * interval.denominator;
+
+	return clamp_t(u64, DIV64_U64_ROUND_CLOSEST(clocks, divisor),
+		       mode->frame_length, U16_MAX);
+}
+
+static int imx586_get_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx586 *imx586 = to_imx586(sd);
+
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY) {
+		fi->interval = *v4l2_subdev_state_get_interval(state, fi->pad);
+	} else {
+		mutex_lock(&imx586->mutex);
+		fi->interval = imx586_interval(imx586->cur_mode, imx586->cur_mode->height +
+					       imx586->vblank_ctrl->val);
+		mutex_unlock(&imx586->mutex);
+	}
+	return 0;
+}
+
+static int imx586_set_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx586 *imx586 = to_imx586(sd);
+	const struct imx586_mode *mode;
+	u32 lines;
+	int ret = 0;
+
+	if (!fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
+
+	mutex_lock(&imx586->mutex);
+	if (fi->which == V4L2_SUBDEV_FORMAT_TRY) {
+		const struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, fi->pad);
+
+		mode = imx586_find_mode(imx586, fmt->width, fmt->height);
+		lines = imx586_frame_length(mode, fi->interval);
+		fi->interval = imx586_interval(mode, lines);
+		*v4l2_subdev_state_get_interval(state, fi->pad) = fi->interval;
+	} else {
+		mode = imx586->cur_mode;
+		lines = imx586_frame_length(mode, fi->interval);
+		ret = __v4l2_ctrl_s_ctrl(imx586->vblank_ctrl, lines - mode->height);
+		fi->interval = imx586_interval(mode, mode->height + imx586->vblank_ctrl->val);
+	}
+	mutex_unlock(&imx586->mutex);
+	return ret;
 }
 
 /**
@@ -2447,7 +2738,7 @@ static void imx586_fill_pad_format(struct imx586 *imx586,
 {
 	fmt->format.width = mode->width;
 	fmt->format.height = mode->height;
-	fmt->format.code = mode->code;
+	fmt->format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	fmt->format.field = V4L2_FIELD_NONE;
 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
 	fmt->format.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -2503,7 +2794,7 @@ static int imx586_set_pad_format(struct v4l2_subdev *sd,
 
 	mutex_lock(&imx586->mutex);
 
-	mode = &supported_mode;
+	mode = imx586_find_mode(imx586, fmt->format.width, fmt->format.height);
 	imx586_fill_pad_format(imx586, mode, fmt);
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
@@ -2511,10 +2802,13 @@ static int imx586_set_pad_format(struct v4l2_subdev *sd,
 
 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
 		*framefmt = fmt->format;
-	} else {
-		ret = imx586_update_controls(imx586, mode);
-		if (!ret)
-			imx586->cur_mode = mode;
+		*v4l2_subdev_state_get_interval(sd_state, fmt->pad) =
+			imx586_interval(mode, mode->frame_length);
+	} else if (imx586->streaming && mode != imx586->cur_mode) {
+		ret = -EBUSY;
+	} else if (mode != imx586->cur_mode) {
+		imx586->cur_mode = mode;
+		ret = imx586_update_controls(imx586);
 	}
 
 	mutex_unlock(&imx586->mutex);
@@ -2526,16 +2820,24 @@ static int imx586_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
-	if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
-		return -EINVAL;
+	struct imx586 *imx586 = to_imx586(sd);
+	const struct v4l2_mbus_framefmt *fmt;
 
 	switch (sel->target) {
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-	case V4L2_SEL_TGT_CROP:
-		/* The 4000x3000 mode bins the complete 8000x6000 array 2x2. */
 		sel->r = (struct v4l2_rect) { 0, 0, 8000, 6000 };
+		return 0;
+	case V4L2_SEL_TGT_CROP:
+		if (sel->which == V4L2_SUBDEV_FORMAT_TRY) {
+			fmt = v4l2_subdev_state_get_format(sd_state, sel->pad);
+			sel->r = imx586_find_mode(imx586, fmt->width, fmt->height)->crop;
+		} else {
+			mutex_lock(&imx586->mutex);
+			sel->r = imx586->cur_mode->crop;
+			mutex_unlock(&imx586->mutex);
+		}
 		return 0;
 	default:
 		return -EINVAL;
@@ -2556,7 +2858,7 @@ static int imx586_init_state(struct v4l2_subdev *sd,
 	struct v4l2_subdev_format fmt = { 0 };
 
 	fmt.which = sd_state ? V4L2_SUBDEV_FORMAT_TRY : V4L2_SUBDEV_FORMAT_ACTIVE;
-	imx586_fill_pad_format(imx586, &supported_mode, &fmt);
+	imx586_fill_pad_format(imx586, &imx586->modes[0], &fmt);
 
 	return imx586_set_pad_format(sd, sd_state, &fmt);
 }
@@ -2603,7 +2905,8 @@ static int imx586_start_streaming(struct imx586 *imx586)
 		return ret;
 	}
 
-	dev_dbg(imx586->dev, "streaming 4000x3000 RAW10 over three-trio C-PHY\n");
+	dev_dbg(imx586->dev, "streaming %ux%u RAW10 over three-trio C-PHY\n",
+		imx586->cur_mode->width, imx586->cur_mode->height);
 
 	return 0;
 }
@@ -2653,8 +2956,11 @@ static int imx586_set_stream(struct v4l2_subdev *sd, int enable)
 		ret = pm_runtime_resume_and_get(imx586->dev);
 		if (ret < 0)
 			goto unlock;
+		/* Control setup can now write under the stream PM reference. */
+		imx586->streaming = true;
 		ret = imx586_start_streaming(imx586);
 		if (ret) {
+			imx586->streaming = false;
 			imx586_stop_streaming(imx586);
 			pm_runtime_put_sync(imx586->dev);
 			goto unlock;
@@ -2707,7 +3013,7 @@ static int imx586_parse_hw_config(struct imx586 *imx586)
 		.bus_type = V4L2_MBUS_CSI2_CPHY
 	};
 	struct fwnode_handle *ep;
-	unsigned long rate;
+	unsigned long rate, available;
 	unsigned int i;
 	int ret;
 
@@ -2763,17 +3069,21 @@ static int imx586_parse_hw_config(struct imx586 *imx586)
 		goto done_endpoint_free;
 	}
 
-	if (!bus_cfg.nr_of_link_frequencies) {
-		dev_err(imx586->dev, "no link frequencies defined\n");
-		ret = -EINVAL;
+	ret = v4l2_link_freq_to_bitmap(imx586->dev, bus_cfg.link_frequencies,
+				       bus_cfg.nr_of_link_frequencies, link_freq,
+				       ARRAY_SIZE(link_freq), &available);
+	if (ret)
+		goto done_endpoint_free;
+
+	imx586->modes = devm_kcalloc(imx586->dev, ARRAY_SIZE(supported_modes),
+				     sizeof(*imx586->modes), GFP_KERNEL);
+	if (!imx586->modes) {
+		ret = -ENOMEM;
 		goto done_endpoint_free;
 	}
-
-	for (i = 0; i < bus_cfg.nr_of_link_frequencies; i++)
-		if (bus_cfg.link_frequencies[i] == IMX586_LINK_FREQ)
-			goto done_endpoint_free;
-
-	ret = -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(supported_modes); ++i)
+		if (available & BIT(supported_modes[i].link_freq_idx))
+			imx586->modes[imx586->num_modes++] = supported_modes[i];
 
 done_endpoint_free:
 	v4l2_fwnode_endpoint_free(&bus_cfg);
@@ -2789,6 +3099,9 @@ static const struct v4l2_subdev_video_ops imx586_video_ops = {
 static const struct v4l2_subdev_pad_ops imx586_pad_ops = {
 	.enum_mbus_code = imx586_enum_mbus_code,
 	.enum_frame_size = imx586_enum_frame_size,
+	.enum_frame_interval = imx586_enum_frame_interval,
+	.get_frame_interval = imx586_get_frame_interval,
+	.set_frame_interval = imx586_set_frame_interval,
 	.get_fmt = imx586_get_pad_format,
 	.set_fmt = imx586_set_pad_format,
 	.get_selection = imx586_get_selection,
@@ -2839,7 +3152,8 @@ static int imx586_init_controls(struct imx586 *imx586)
 	const struct imx586_mode *mode = imx586->cur_mode;
 	struct v4l2_fwnode_device_properties props;
 	static const char * const patterns[] = { "Disabled", "Color bars" };
-	u32 lpfr;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
 	int ret;
 
 	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 9);
@@ -2850,12 +3164,11 @@ static int imx586_init_controls(struct imx586 *imx586)
 	ctrl_hdlr->lock = &imx586->mutex;
 
 	/* Initialize exposure and gain */
-	lpfr = mode->vblank + mode->height;
 	imx586->exp_ctrl = v4l2_ctrl_new_std(ctrl_hdlr,
 					     &imx586_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     IMX586_EXPOSURE_MIN,
-					     lpfr - IMX586_EXPOSURE_OFFSET,
+					     mode->frame_length - IMX586_EXPOSURE_OFFSET,
 					     IMX586_EXPOSURE_STEP,
 					     IMX586_EXPOSURE_DEFAULT);
 
@@ -2872,19 +3185,19 @@ static int imx586_init_controls(struct imx586 *imx586)
 	imx586->vblank_ctrl = v4l2_ctrl_new_std(ctrl_hdlr,
 						&imx586_ctrl_ops,
 						V4L2_CID_VBLANK,
-						mode->vblank_min,
-						mode->vblank_max,
-						1, mode->vblank);
+						vblank,
+						U16_MAX - mode->height,
+						1, vblank);
 
 	/* Read only controls */
 	imx586->pclk_ctrl = v4l2_ctrl_new_std(ctrl_hdlr,
-					      &imx586_ctrl_ops,
+					      NULL,
 					      V4L2_CID_PIXEL_RATE,
 					      mode->pclk, mode->pclk,
 					      1, mode->pclk);
 
 	imx586->link_freq_ctrl = v4l2_ctrl_new_int_menu(ctrl_hdlr,
-							&imx586_ctrl_ops,
+							NULL,
 							V4L2_CID_LINK_FREQ,
 							ARRAY_SIZE(link_freq) -
 							1,
@@ -2894,11 +3207,11 @@ static int imx586_init_controls(struct imx586 *imx586)
 		imx586->link_freq_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	imx586->hblank_ctrl = v4l2_ctrl_new_std(ctrl_hdlr,
-						&imx586_ctrl_ops,
+						NULL,
 						V4L2_CID_HBLANK,
-						mode->hblank,
-						mode->hblank,
-						1, mode->hblank);
+						hblank,
+						hblank,
+						1, hblank);
 	if (imx586->hblank_ctrl)
 		imx586->hblank_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
@@ -2979,8 +3292,7 @@ static int imx586_probe(struct i2c_client *client)
 	}
 
 	/* Set default mode to max resolution */
-	imx586->cur_mode = &supported_mode;
-	imx586->vblank = imx586->cur_mode->vblank;
+	imx586->cur_mode = &imx586->modes[0];
 
 	ret = imx586_init_controls(imx586);
 	if (ret) {

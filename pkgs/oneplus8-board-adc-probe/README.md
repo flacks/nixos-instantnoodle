@@ -5,7 +5,7 @@ legacy project information. It does not modify boot firmware, GPIO configuration
 device identity, security fuses, storage or Keymaster. It is not included in either
 phone's production closure.
 
-Build `hydraJobs.crystal-board-adc-probe` on a native ARM builder. The package uses
+Build [default.nix](default.nix) on native ARM with the target kernel. The package uses
 the production kernel's configuration, compiler and complete `Module.symvers`.
 The private ADC layout is extracted only from a SHA-256-pinned source file; a
 source change requires review and requalification. This diagnostic is not an

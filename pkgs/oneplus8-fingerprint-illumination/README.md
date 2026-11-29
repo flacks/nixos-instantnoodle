@@ -1,7 +1,7 @@
 # OnePlus 8 fingerprint illumination
 
 This diagnostic extends the already enabled Samsung AMB655UV01 panel driver.
-It is enabled only in Chimera's fingerprint development kernel. It adds
+It is enabled only in the test handset's fingerprint development kernel. It adds
 `/sys/kernel/debug/ae94000.dsi.0/fingerprint_hbm` on `oneplus,instantnoodle`.
 This debugfs control is temporary and is not a stable API for fprintd.
 
@@ -13,12 +13,10 @@ Blanking and panel reset also end illumination. No automatic request occurs
 at boot, probe, resume or module loading.
 
 The installed Android B DTB and bootloader selection identify the 19101
-AMB655UV01 panel on Chimera. Its fingerprint sequence is control `53 e0`,
+AMB655UV01 panel on the test handset. Its fingerprint sequence is control `53 e0`,
 brightness `51 0f 60`, then a 34 ms settling interval. Release restores the
 latest ordinary brightness request before control `53 20` and a 16 ms wait.
 Other products using the AMB655UV01 name have different command tables.
-The firmware attribution is recorded in the fingerprint notebook and
-`oneplus8-fingerprint-stock-panel.json` in the shared artifacts directory.
 
 All panel commands, brightness changes and work callbacks share the existing
 DSI mutex. During illumination ordinary positive brightness changes are
@@ -60,7 +58,7 @@ The current preview uses a 127-pixel radius to match the installed G5 mask.
 The packet's `84.0` field is the sensor angle in degrees, not the radius.
 The initial hardware tests below used the earlier 84-pixel preview radius.
 
-On September 24, 2026, Chimera completed one illuminated internal frame read
+On September 24, 2026, the test handset completed one illuminated internal frame read
 on the retained generation 43 kernel. All seven G5 commands and cleanup
 returned zero. Illumination remained active throughout the 805 ms client
 service, then explicit release restored ordinary brightness. The user
@@ -73,8 +71,3 @@ brightness were both 561 before and after. The preview stopped, the power
 module remained unloaded, and the TEE frontend reported no recovery need.
 This validates normal timeout behavior; transfer and scheduling failures
 retain the limitations described above.
-
-Evidence is in the flat project artifacts directory under
-`oneplus8-fingerprint-illumination-`: `capture.json`, `timeout.json`,
-`build.json`, `image-audit.json`, `boot.json`, and `postboot.json`.
-The diagnostic generation is retained for subsequent userspace development.

@@ -1,9 +1,12 @@
 # OnePlus 8 builds and boot installation
 
-`nixosConfigurations.chimera` and `nixosConfigurations.crystal` share this module.
-Device identity, root backing UUID, fingerprint availability and development
-utilities belong in their machine modules. Optional everyday applications are
-shared by both phones; they are separate from the hardware base.
+Import this module through `lib.mkBase` for Phosh and the device hardware.
+Use `lib.mkPhone` to compose the camera, fingerprint, native voice and modem
+stack for an already provisioned device. Keep device identity, root backing
+UUID, login credentials and per-unit calibration in your consuming flake.
+See the [configuration example](../../../README.md#compose-a-configuration).
+
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
 
 The optional daily applications include Calls and Chatty (shown as Chats)
 for ordinary calling and SMS qualification. Installing these interfaces does
@@ -98,8 +101,7 @@ with present and absent SIM objects.
 
 ## Native voice audio
 
-`nixosConfigurations.chimera` and `crystal`, including their `-encrypted-root`
-aliases, include the Q6 MVM/CVS/CVP services, hostless `VoiceMMode1` PCM, IMS
+The full `lib.mkPhone` configuration includes the Q6 MVM/CVS/CVP services, hostless `VoiceMMode1` PCM, IMS
 service and continuous call-audio runtime. Voice is enabled before the captured
 kernel wrappers are constructed. Preparation validates the matching kernel,
 firmware interfaces and AudioPD instance at each boot before starting audio.
@@ -107,14 +109,12 @@ The drivers still require upstream review and further reset qualification.
 Carrier activation, subscription entitlements and emergency calling remain
 separate requirements.
 
-The `chimera-voice-trial` and `crystal-voice-trial` outputs retain the same voice
-kernel with automatic voice/IMS startup disabled, for isolated diagnostics.
-Use the ordinary outputs for deployments that must retain calling support.
+For isolated voice diagnostics, `lib.mkOnePlus8VoiceTrial` constructs the
+voice kernel without the automatic voice/IMS startup of the full phone stack.
 
 Ordinary phone outputs include the qualified modem PCM card, privileged route
-executor and PipeWire call selector, including Bluetooth headset routing. The
-`chimera-host-pcm-trial` and `crystal-host-pcm-trial` outputs retain the same PCM
-kernel for direct diagnostics without the permanent route executor. The loading
+executor and PipeWire call selector, including Bluetooth headset routing. For direct PCM diagnostics, the voice trial constructor accepts `hostPCM = true`
+without adding the full profile's route executor. The loading
 service checks the matching boot and all shared voice module identities, and
 WirePlumber automatic probing is disabled for this call-only card. Shared voice
 ABI changes require a complete matching kernel and reboot; do not replace those
@@ -146,7 +146,7 @@ and mixer-route ownership with mocked DSP commands. New driver objects also
 compile with warnings treated as errors before the full native kernel build.
 
 The qualified diagnostic route supports two-way loudspeaker speech, transmitted
-microphone gain and DSP microphone mute on Crystal. `TX_DEC0 Volume` controls
+microphone gain and DSP microphone mute on unit B. `TX_DEC0 Volume` controls
 microphone gain; `VoiceMMode1 Capture Switch` controls transmitted-speech mute.
 `VoiceMMode1 Playback Volume` exposes calibrated receive attenuation, with zero
 muting received speech independently of the microphone. The experimental Voice Call UCM profile exposes these controls through
@@ -154,7 +154,7 @@ PipeWire and callaudiod. Physical calls passed two-way speech, rocker volume,
 microphone gain and mute. The original bounded recorder stopped all helpers,
 explaining silence on later calls. A continuous qualified-boot service now
 keeps audio support available independently of recorders. Automatic boot
-preparation has passed on Crystal; remote-processor recovery remains open.
+preparation has passed on unit B; remote-processor recovery remains open.
 
 The internal microphone defaults to 75% in the shared WirePlumber policy.
 Saved user levels take precedence. Both HiFi and the experimental call
@@ -208,7 +208,7 @@ No firmware enters the Nix store and the runtime service mounts no Android
 partition. Before every start, it checks the files, device family, ADSP state,
 reserved heap and VMID configuration. The service follows the FastRPC device
 lifetime and restarts on failure with a rate limit. Start, manual restart and
-automatic recovery after a killed helper have passed on Crystal with the real
+automatic recovery after a killed helper have passed on unit B with the real
 audio protection domain reporting UP;
 remote-processor recovery remains unqualified. Service
 activation alone is not a readiness signal for the modem transport.
@@ -224,7 +224,7 @@ python3 -B system/mobile/oneplus8/tests/audio-pd.py
 
 The provider now permits repeated balanced sessions without an artificial
 call-count limit, and q6voiced owns a renewable wake lease only during calls.
-The mailbox still has a one-boot/reset-invalidated lifetime. Crystal's normal
+The mailbox still has a one-boot/reset-invalidated lifetime. Unit B's normal
 boot is qualified; remote-reset recovery remains unfinished.
 Android selects the upper amplifier (`TFA_CHIP_SELECTOR=1`) and its `receiver`
 profile for earpiece calls. The voice kernel now exposes guarded TFA9874 controls:
@@ -232,7 +232,7 @@ UCM disables both amplifiers, applies the complete receiver recipe to the upper
 one, and leaves the lower one disabled. Speaker and HiFi restore the qualified
 Linux media recipe. Field writes require confirmed power-down; uncertain writes
 require a complete recipe before enabling again. The desktop selects separate
-earpiece and speaker call profiles through callaudiod. Crystal's physical
+earpiece and speaker call profiles through callaudiod. Unit B's physical
 route switching and deliberate near/far proximity checks passed. An earlier
 report of intermittent unexpected blanking remains unresolved.
 
@@ -257,8 +257,8 @@ The shared battery gate admits boot at 5% and at least 3.6 V. After a low or
 unknown reading, both conditions must remain satisfied for ten seconds before
 boot continues; it no longer waits for 10%. While waiting, the charging display
 turns off after ten seconds and Power or either volume button wakes it briefly.
-Both Chimera and Crystal enable this shared gate and use schedutil during early
-charging and normal operation.
+Both tested installations used this gate with `schedutil` during early charging
+and normal operation.
 
 These are startup policy limits, not a guarantee against voltage sag on an aged
 battery. The policy and early-boot runtime tests cover the 5% boundary; a physical
@@ -267,32 +267,26 @@ remain independent, as does the installer's 30% minimum for writing boot images.
 
 ## Build and deploy
 
-Build the system on a native ARM builder (Ideal or Pyrocene). Before realizing a
-new kernel, inspect the exact derivation and confirm that `CC` uses the persistent
-ccache wrapper. The repository's configured builders support this workflow:
+Run the build from the consuming flake with your firmware configured. Use its
+NixOS configuration name and the SSH destination for the provisioned handset.
+The following example assumes the template's `phone` output, a native ARM builder
+in `/etc/nix/machines` and a signing key whose public key the phone trusts.
 
 ```sh
-nix build .#nixosConfigurations.chimera.config.system.build.toplevel \
+PHONE_CONFIG=phone
+SYSTEM=$(nix build --impure ".#nixosConfigurations.${PHONE_CONFIG}.config.system.build.toplevel" \
   --max-jobs 0 --builders @/etc/nix/machines \
-  --option extra-platforms i686-linux --no-link
+  --option extra-platforms i686-linux --no-link --print-out-paths)
 ```
 
-The explicit builder file avoids a user-level empty `builders` setting. Excluding
-ARM from the controller's extra platforms prevents emulated local builds; both
-configured ARM builders execute natively.
-
-Sign the realized closure with the existing Hydra authority on the controller:
-
-```sh
-sudo nix store sign --recursive --key-file /run/secrets/hydra/cache-key SYSTEM
-```
-
-`SYSTEM` denotes the exact immutable store path from the build. The phones trust
-that authority's public key and retain normal Nix signature checks. They do not
-receive its secret key. With the installer enabled and boot state initialized:
+Before building a new kernel, check that its derivation selects the persistent
+ccache wrapper. To deploy, set `SIGNING_KEY` to the signing key path on the
+controller and `PHONE_SSH` to your SSH destination. With the phone's installer
+enabled and boot state initialized, sign and install the next generation:
 
 ```sh
-nixos-rebuild boot --store-path SYSTEM --target-host chimera \
+sudo nix store sign --recursive --key-file "$SIGNING_KEY" "$SYSTEM"
+nixos-rebuild boot --store-path "$SYSTEM" --target-host "$PHONE_SSH" \
   --elevate sudo --no-reexec
 ```
 
@@ -309,8 +303,8 @@ For an existing manual installation, copy the candidate closure first, then run
 the candidate's helper **before changing the system profile**:
 
 ```sh
-sudo SYSTEM/sw/bin/mobile-android-boot \
-  --policy SYSTEM/etc/mobile-nixos/boot-policy.json \
+sudo "$SYSTEM/sw/bin/mobile-android-boot" \
+  --policy "$SYSTEM/etc/mobile-nixos/boot-policy.json" \
   bootstrap /run/current-system
 ```
 
@@ -324,8 +318,8 @@ after booting the trusted-key configuration, refresh those public signatures:
 
 ```sh
 nix store copy-sigs \
-  --store 'ssh-ng://chimera?remote-store=daemon&max-connections=1' \
-  --substituter daemon --option http-connections 1 --recursive SYSTEM
+  --store "ssh-ng://${PHONE_SSH}?remote-store=daemon&max-connections=1" \
+  --substituter daemon --option http-connections 1 --recursive "$SYSTEM"
 ```
 
 This transfers public signatures only. Subsequent signed closure copies use the
@@ -466,9 +460,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_euicc_download.py
 
 ## Automatic modem startup recovery
 
-The shared `chimera` and `crystal` configurations enable one modem-only
-RC2 power cycle when the real Sahara loader reports a validated debug-mode
-HELLO. On October 7, Chimera's separately admitted command-mode test produced
+The boot-transfer recovery policy permits one modem-only RC2 power cycle when the real Sahara loader reports a validated debug-mode
+HELLO. On October 7, a command-mode test on one handset produced
 that actual HELLO, one reset, a fresh complete firmware transfer, Mission
 channels and all six runtime ELF acknowledgements (603,100 bytes), followed
 by modem registration. No memory table or dump was requested. This proves the
@@ -491,7 +484,7 @@ Cellular-Off boot check are recorded separately from the controlled test.
 
 ## Modem controller lifecycle diagnostic
 
-`chimera-modem-controller-trial` enables
+The awake controller-removal experiment enables
 `mobile.development.pcieControllerRebind` for an awake PCIe controller
 removal/reprobe test. Ordinary phone outputs leave this disabled.
 
@@ -502,7 +495,7 @@ teardown still accesses. Resolve that boundary before enabling this in shared
 automatic recovery. A successful PMIC reset write or recreated PCI device alone
 does not demonstrate recovery; require a fresh complete firmware transfer,
 Mission channels, modem registration and working data and IMS where applicable.
-The `chimera-modem-handoff-trial` output adds a bounded modem-state recorder
+The `system/mobile/modem-handoff-diagnostic.nix` module adds a bounded modem-state recorder
 before firmware loading, using the same diagnostic controller kernel. It keeps
 voice preparation, runtime, PCM and route services gated by the absent
 `/run/sdx55-handoff-allow-voice` file so the reference boot publishes no audio
@@ -513,7 +506,7 @@ modem resets or establish successful recovery. After a qualified modem startup,
 creating the admission file and starting the voice owners restores normal call
 audio on the same boot; do not release it after an unresolved transport failure.
 
-`chimera-modem-sequence-trial` additionally enables
+The reset-sequence experiment additionally enables
 `mobile.development.sdx55ResetSequence`. Its kernel exposes a root-only,
 single-use `warm_reset_once` request in the lifecycle GPIO owner. With RC2
 already removed, writing `1` validates the modem PMIC, lowers host STATUS,
@@ -528,11 +521,11 @@ reset attribute. The coordinator must obtain acknowledged SSCTL shutdown
 before a healthy transport teardown. These comparisons do not establish
 automatic modem recovery or qualify controller removal after failed resume.
 
-`chimera-modem-d3hot-trial` keeps the same inhibited reset comparison and
+The PCI D3hot experiment keeps the same inhibited reset comparison and
 adds `mobile.development.sdx55D3hotShutdown`. It requests PCI D3hot after
 MHI controller teardown and before parent link removal, matching stock
 `mhi_arch_link_off()`. The request is restricted to the embedded SDX55
-profile, and logs both the resulting state and error. On Chimera, one
+profile, and logs both the resulting state and error. On unit A, one
 inhibited, acknowledged-shutdown comparison preserved the clean modem
 failure reason and restored home 5G registration and cellular IPv4/IPv6.
 This qualifies the reproduced controlled-teardown boundary. Ordinary phone
@@ -552,7 +545,7 @@ A held mode-0 HELLO is not an actual abnormal memory-debug boot. Automatic
 recovery, Cellular-Off behavior across boot, failed-resume removal and fresh
 voice mailbox ownership still require qualification before production integration.
 
-`chimera-modem-boot-trial` integrates that sequence with the boot-transfer
+The boot-transfer experiment integrated that sequence with the boot-transfer
 owner. Only the manifest loader's validated debug-HELLO status admits one
 RC2 recovery per boot. The supervisor verifies idle runtime owners and
 Cellular intent, requires acknowledged D3hot teardown, executes the fixed
@@ -574,14 +567,14 @@ The diagnostic keeps voice held and refuses controller removal after any
 suspend attempt. Both ordinary phone outputs keep automatic reset disabled;
 this output is for boot-owned qualification, not a production recovery claim.
 
-The initial supervisor passed 41 host and native Ideal tests. One installed diagnostic
-boot on Chimera supplied normal HELLO modes 0/1 and performed no reset. Its
+The initial supervisor passed 41 host and native ARM tests. One installed diagnostic
+boot on unit A supplied normal HELLO modes 0/1 and performed no reset. Its
 complete manifest transfer, prompt runtime loading and ordinary readiness
 path restored home 5G and actual cellular IPv4/IPv6 with no failed services.
 This verified normal boot integration without exercising the RC2 branch.
 The separate hardware qualification below exercises that owner directly.
 
-`chimera-modem-boot-qualification` supplies a separate test entry point for
+The held-startup qualification module supplies a separate test entry point for
 that boundary. A private, single-use admission names the next system/kernel
 and excludes the current boot. The helper consumes admission durably, observes
 one held mode-0 HELLO without responding, labels the reset receipt as controlled
@@ -592,7 +585,7 @@ boots selects ordinary diagnostic startup, rather than repeating the test.
 No debug loader result is fabricated, and this configuration does not qualify
 an actual abnormal debug-mode recovery.
 
-`chimera-modem-debug-qualification` adds a separately admitted startup test.
+The forced-debug qualification adds a separately admitted startup test.
 After validating a held mode-0 HELLO, it enters command mode, validates
 `CMD_READY`, and sends one Sahara `CMD_SWITCH_MODE` request for mode 2.
 It keeps the WWAN channel open until the unchanged manifest loader joins,
@@ -606,8 +599,7 @@ startup test. Without admission, later boots use the ordinary supervisor.
 A successful controlled request would qualify this protocol branch, while
 remaining distinct from a spontaneous firmware crash.
 
-
-The held-startup test passed on Chimera using the unchanged diagnostic kernel:
+The held-startup test passed on unit A using the unchanged diagnostic kernel:
 one admitted RC2 transaction, D3hot result 0, a fresh manifest transfer, all six
 runtime ELF acknowledgments, home 5G and actual cellular IPv4/IPv6. Runtime
 advertising followed Mission by 0.381 seconds. The clean failure-reason digest
@@ -625,7 +617,6 @@ final mode verification. The deterministic shell regression also runs in
 the `oneplus8-online-readiness` flake check on x86 and ARM Linux.
 Actual abnormal debug boot, failed-resume removal and post-recovery voice/GNSS
 remain unqualified; ordinary phone outputs still exclude automatic reset.
-
 
 After the controlled recovery, first voice preparation on fresh `mhi1` also
 passed on the same boot: mailbox configuration returned 0, the native PCM and

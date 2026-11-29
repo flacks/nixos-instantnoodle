@@ -1,0 +1,186 @@
+diff --git a/include/libcamera/camera.h b/include/libcamera/camera.h
+index 443116b..5b4b596 100644
+--- a/include/libcamera/camera.h
++++ b/include/libcamera/camera.h
+@@ -57,6 +57,12 @@ public:
+ 	bool isValid() const;
+ };
+ 
++/* A nominal number of sensor frames per second. */
++struct SensorFrameRate {
++	uint32_t numerator;
++	uint32_t denominator;
++};
++
+ class CameraConfiguration
+ {
+ public:
+@@ -74,6 +80,10 @@ public:
+ 	void addConfiguration(const StreamConfiguration &cfg);
+ 	virtual Status validate() = 0;
+ 
++	/* Often the sensor rate depends on the mode selected by validate(). */
++	virtual std::vector<SensorFrameRate> sensorFrameRates() const { return {}; }
++	virtual bool setSensorFrameRate(std::optional<SensorFrameRate> rate) { return !rate; }
++
+ 	StreamConfiguration &at(unsigned int index);
+ 	const StreamConfiguration &at(unsigned int index) const;
+ 	StreamConfiguration &operator[](unsigned int index)
+diff --git a/include/libcamera/internal/v4l2_subdevice.h b/include/libcamera/internal/v4l2_subdevice.h
+index c37a82a..b2b50d2 100644
+--- a/include/libcamera/internal/v4l2_subdevice.h
++++ b/include/libcamera/internal/v4l2_subdevice.h
+@@ -135,6 +135,10 @@ public:
+ 		return setSelection({ pad, 0 }, target, rect);
+ 	}
+ 
++	std::vector<v4l2_fract> frameIntervals(unsigned int pad, unsigned int code,
++					       const Size &size);
++	int setFrameInterval(unsigned int pad, const v4l2_fract &interval);
++
+ 	Formats formats(const Stream &stream);
+ 	Formats formats(unsigned int pad)
+ 	{
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e8e6785..de907fa 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -327,6 +327,7 @@ public:
+ 	struct Configuration {
+ 		uint32_t code;
+ 		Size sensorSize;
++		std::vector<SensorFrameRate> frameRates;
+ 		PixelFormat captureFormat;
+ 		Size captureSize;
+ 		std::vector<PixelFormat> outputFormats;
+@@ -382,6 +383,21 @@ public:
+ 
+ 	Status validate() override;
+ 
++	std::vector<SensorFrameRate> sensorFrameRates() const override
++	{
++		return pipeConfig_ ? pipeConfig_->frameRates : std::vector<SensorFrameRate>{};
++	}
++
++	bool setSensorFrameRate(std::optional<SensorFrameRate> rate) override
++	{
++		if (rate && (!pipeConfig_ || !supportsRate(*rate)))
++			return false;
++		frameRate_ = rate;
++		return true;
++	}
++
++	const std::optional<SensorFrameRate> &frameRate() const { return frameRate_; }
++
+ 	const SimpleCameraData::Configuration *pipeConfig() const
+ 	{
+ 		return pipeConfig_;
+@@ -402,6 +418,17 @@ private:
+ 	std::shared_ptr<Camera> camera_;
+ 	SimpleCameraData *data_;
+ 
++	bool supportsRate(const SensorFrameRate &rate) const
++	{
++		return rate.numerator && rate.denominator &&
++		       std::any_of(pipeConfig_->frameRates.begin(), pipeConfig_->frameRates.end(),
++				   [&](const SensorFrameRate &mode) {
++					   return uint64_t(mode.numerator) * rate.denominator ==
++						  uint64_t(rate.numerator) * mode.denominator;
++				   });
++	}
++
++	std::optional<SensorFrameRate> frameRate_;
+ 	const SimpleCameraData::Configuration *pipeConfig_;
+ 	bool needConversion_;
+ 	Transform combinedTransform_;
+@@ -723,6 +750,11 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 			       })
+ 		<< " ]";
+ 
++	std::vector<SensorFrameRate> rates;
++	for (const v4l2_fract &interval : sensor_->device()->frameIntervals(
++		     entities_.front().source->index(), code, size))
++		rates.push_back({ interval.denominator, interval.numerator });
++
+ 	for (const auto &videoFormat : videoFormats) {
+ 		PixelFormat pixelFormat = videoFormat.first.toPixelFormat(false);
+ 		if (!pixelFormat) {
+@@ -736,6 +768,7 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 		Configuration config;
+ 		config.code = code;
+ 		config.sensorSize = size;
++		config.frameRates = rates;
+ 		config.captureFormat = pixelFormat;
+ 		config.captureSize = format.size;
+ 
+@@ -1270,6 +1303,9 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 	if (!pipeConfig_)
+ 		pipeConfig_ = maxPipeConfig;
+ 
++	if (frameRate_ && !supportsRate(*frameRate_))
++		return Invalid;
++
+ 	LOG(SimplePipeline, Debug)
+ 		<< "Picked "
+ 		<< V4L2SubdeviceFormat{ pipeConfig_->code, pipeConfig_->sensorSize, {} }
+@@ -1553,6 +1589,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* Apply timing before the IPA reads the sensor's exposure limits. */
++	if (const auto &rate = config->frameRate()) {
++		ret = data->sensor_->device()->setFrameInterval(
++			data->entities_.front().source->index(), { rate->denominator, rate->numerator });
++		if (ret < 0)
++			return ret;
++	}
++
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+ 	if (format.code == pipeConfig->code) {
+diff --git a/src/libcamera/v4l2_subdevice.cpp b/src/libcamera/v4l2_subdevice.cpp
+index a69de15..1ad8010 100644
+--- a/src/libcamera/v4l2_subdevice.cpp
++++ b/src/libcamera/v4l2_subdevice.cpp
+@@ -1345,6 +1345,41 @@ std::optional<ColorSpace> V4L2Subdevice::toColorSpace(const v4l2_mbus_framefmt &
+ 	return V4L2Device::toColorSpace(format, colourEncoding);
+ }
+ 
++/* Enumerating a mode is read-only, including when another camera is active. */
++std::vector<v4l2_fract> V4L2Subdevice::frameIntervals(unsigned int pad,
++						      unsigned int code,
++						      const Size &size)
++{
++	std::vector<v4l2_fract> intervals;
++	struct v4l2_subdev_frame_interval_enum entry = {};
++	entry.pad = pad;
++	entry.code = code;
++	entry.width = size.width;
++	entry.height = size.height;
++	entry.which = V4L2_SUBDEV_FORMAT_ACTIVE;
++	while (ioctl(VIDIOC_SUBDEV_ENUM_FRAME_INTERVAL, &entry) == 0) {
++		if (entry.interval.numerator && entry.interval.denominator)
++			intervals.push_back(entry.interval);
++		++entry.index;
++	}
++	return intervals;
++}
++
++int V4L2Subdevice::setFrameInterval(unsigned int pad, const v4l2_fract &interval)
++{
++	struct v4l2_subdev_frame_interval frame = {};
++	frame.pad = pad;
++	frame.which = V4L2_SUBDEV_FORMAT_ACTIVE;
++	frame.interval = interval;
++	int ret = ioctl(VIDIOC_SUBDEV_S_FRAME_INTERVAL, &frame);
++	if (ret < 0)
++		return ret;
++
++	/* The sensor may have changed vertical blanking and exposure limits. */
++	updateControlInfo();
++	return 0;
++}
++
+ /**
+  * \brief Retrieve the image format set on one of the V4L2 subdevice streams
+  * \param[in] stream The stream the format is to be retrieved from

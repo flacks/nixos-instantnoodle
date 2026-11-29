@@ -22,7 +22,7 @@ in
   systemd.user.services.pipewire.environment.ALSA_CONFIG_UCM2 = "${ucm}/share/alsa/ucm2";
   systemd.user.services.pipewire-pulse.environment.ALSA_CONFIG_UCM2 = "${ucm}/share/alsa/ucm2";
 
-  services.pipewire.wireplumber.extraConfig."51-chimera-capture" = {
+  services.pipewire.wireplumber.extraConfig."51-oneplus8-capture" = {
     "monitor.alsa.rules" = [
       {
         matches = [ { "device.name" = "alsa_card.platform-sound"; } ];
@@ -61,7 +61,7 @@ in
   # either va_macro or LPASS pinctrl unbound without a scheduled reprobe.
   # The VA codec alone can bind while pinctrl still blocks the sound card.
   # Never unbind a working device or restart ADSP, which also serves the modem.
-  systemd.services.chimera-audio-probe = {
+  systemd.services.oneplus8-audio-probe = {
     description = "Retry the OnePlus 8 audio codec startup probe";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-udev-trigger.service" ];

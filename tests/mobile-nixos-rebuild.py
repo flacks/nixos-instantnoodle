@@ -55,7 +55,7 @@ class RebuildBoundaryTests(unittest.TestCase):
             patch.object(module, "capture", self.capture),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            return module.main(["boot", "crystal", "--flake", str(self.root), *extra])
+            return module.main(["boot", "test-phone", "--flake", str(self.root), *extra])
 
     def test_unpublished_source_and_non_ccache_kernel_never_reach_rebuild(self):
         for field, bad in [
@@ -93,7 +93,7 @@ class RebuildBoundaryTests(unittest.TestCase):
         self.assertIn("?rev=" + self.revision, source)
         evaluated = next(call for call in self.calls if call[0:2] == ("nix", "eval"))
         self.assertIn(
-            source.replace("#crystal", "#nixosConfigurations.crystal.config"), evaluated
+            source.replace("#test-phone", "#nixosConfigurations.test-phone.config"), evaluated
         )
         self.assertEqual(command[command.index("--max-jobs") + 1], "0")
         self.assertEqual(command[command.index("--builders") + 1], "@/etc/nix/machines")
@@ -107,7 +107,7 @@ class RebuildBoundaryTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(
-                module.main(["switch", "crystal", "--flake", str(self.root)]), 17
+                module.main(["switch", "test-phone", "--flake", str(self.root)]), 17
             )
             activation.assert_called_once()
 

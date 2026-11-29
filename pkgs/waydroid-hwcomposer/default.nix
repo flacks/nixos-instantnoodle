@@ -115,6 +115,7 @@ stdenv.mkDerivation {
     cp -r ${sources.hardware} source
     chmod -R u+w source
     patch -d source -p1 < ${./configure-size-change.patch}
+    patch --fuzz=0 -d source -p1 < ${./calibrate-before-dispatch.patch}
     mkdir prereqs dependency-sources
     ${lib.concatStringsSep "\n" (
       lib.mapAttrsToList (
@@ -171,6 +172,7 @@ stdenv.mkDerivation {
   checkPhase = ''
     runHook preCheck
     python3 ${./test-configure.py} source/hwcomposer/wayland-hwc.cpp
+    python3 ${./test-calibration.py} source/hwcomposer
     runHook postCheck
   '';
   installPhase = ''

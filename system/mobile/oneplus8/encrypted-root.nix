@@ -51,7 +51,7 @@ in
         # Special mounts precede the installed root and avoid a dependency cycle
         # through /mnt. Standalone recovery must not mount this backing partition.
         boot.specialFileSystems.${backing} = {
-          device = "/dev/disk/by-uuid/${config.mobile.chimera.rootfs.partitionID}";
+          device = "/dev/disk/by-uuid/${config.mobile.oneplus8.rootfs.partitionID}";
           fsType = "ext4";
           options = [
             "rw"

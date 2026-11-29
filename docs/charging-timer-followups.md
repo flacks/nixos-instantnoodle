@@ -2,7 +2,7 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-The Chimera charging-suspend trial made one higher request and one real sleep,
+A handset charging-suspend trial made one higher request and one real sleep,
 then restored the lower rate. Its independent cleanup service completed twice.
 The retained next-deadline property moved back by almost the measured 20.472235 s
 sleep interval after the first completion. The original 590 s downgrade still ran
@@ -30,9 +30,7 @@ change, boot/startup timers and the deadline boundary. It is source arithmetic
 coverage; it does not replace a real PID 1 suspend test.
 
 No charging limit, threshold, thermal guard, power profile, radio or idle setting
-changes. No new kernel is required. Native ARM compilation uses only Ideal or
-Pyrocene with local jobs disabled. No phone deployment, restart, sleep or current
-request is authorized by this source preparation.
+changes. No new kernel is required. The test can run independently of a phone deployment.
 
 A separate preconnect observer rejected a frame without saving it. Its old cause
 cannot be reconstructed. Future observation must durably save the raw returned

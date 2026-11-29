@@ -47,6 +47,29 @@ class LifetimeTests(unittest.IsolatedAsyncioTestCase):
         await module.follow_camera_demand(events(),start,stop)
         self.assertEqual(actions,[('start','rear'),('stop','rear'),('start','front'),('stop','front')])
 
+    async def test_rear_mode_change_releases_old_writer_even_without_zero_event(self):
+        actions = []
+        async def events():
+            for line in [b'0\n', b'1 1920 1080 30\n', b'1 1920 1080 30\n',
+                         b'1 1920 1080 60\n', b'1 3840 2160 60\n', b'0\n']:
+                yield 'rear', module.parse_demand(line, planar=True)
+        async def start(side, *mode):
+            actions.append((side, *mode))
+        async def stop():
+            await asyncio.sleep(0)
+            actions.append('stop')
+        await module.follow_camera_demand(events(), start, stop)
+        self.assertEqual(actions, [('rear',1920,1080,30), 'stop', ('rear',1920,1080,60),
+                                   'stop', ('rear',3840,2160,60), 'stop'])
+
+    def test_planar_mode_events_are_distinct_from_legacy_demand(self):
+        self.assertEqual(module.parse_demand(b'1\n'), 1)
+        self.assertEqual(module.parse_demand(b'1 1280 960 15\n', planar=True), (1280,960,15))
+        for line, planar in [(b'1\n', True), (b'1 1920 1080 60\n', False),
+                             (b'1 1280 960 60\n', True), (b'1 3840 2160 600\n', True)]:
+            with self.subTest(line=line, planar=planar), self.assertRaises(ValueError):
+                module.parse_demand(line, planar)
+
     async def exercise(self, counts, fail=False):
         actions = []
         async def events():

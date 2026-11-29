@@ -33,7 +33,7 @@ Protocol references:
 * Stock `libQSEEComAPI.so`, SHA-256
   `f5274283690c77730166d928ba55507d171e8c6f40af6195ce2500f43423e27c`,
   `__QSEECom_load_image` at ELF offset `0x561c`: corroborates file order and
-  total length for that OTA version. This is not Chimera's installed library hash.
+  total length for that OTA version. This is not the test handset's installed library hash.
 
 The kernel SCM layer currently exports app lookup/send but no app load/unload
 interface. A live loader needs serialized completion, callback handling, and

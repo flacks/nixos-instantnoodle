@@ -4,7 +4,7 @@ The shared OnePlus 8 configurations enable the native Pulse lifecycle,
 exclusive phone profiles, source mute and route owner. The owner connects
 `route-controller.c`, `route-client.c` and the modem watcher to actual CallAudio
 requests. Bluetooth discovery, profile leases and paired endpoint preparation
-feed the same D-Bus selector in Calls and Phosh's locked call view. Crystal has
+feed the same D-Bus selector in Calls and Phosh's locked call view. The test handset has
 physically passed two-way speech on earpiece, speaker and AirPods, including
 route changes, mute, volume and consecutive calls. Other headsets and abnormal
 hardware recovery still need qualification.
@@ -36,7 +36,7 @@ checks also cover delayed replies during removal and disposal. The standalone
 The root executor has a supervised service, exact boot/module and real-call
 binding, paired cleanup, and a call-length bridge lifetime. Its read-only
 qualification, desktop-user socket/invalid-call checks and normal phone/headset
-handoffs passed on Crystal. Unknown cleanup remains unavailable; a healthy
+handoffs passed on the test handset. Unknown cleanup remains unavailable; a healthy
 connection alone cannot qualify a replacement DSP or prove old PCM closed.
 
 CallAudio owns requested route and mute. A privileged executor owns paired modem
@@ -92,7 +92,7 @@ removal and generation changes reject late success. This observer does not
 select Bluetooth profiles, transfer audio or own mute intent.
 
 The separately built `nativeReadyProbe` passthru performs read-only observation
-of a given Pulse card. It is not in the phone application closure. Crystal's
+of a given Pulse card. It is not in the phone application closure. The test handset's
 actual HiFi card passed with source and sink identities confirmed and no control
 changes. This does not qualify a live native/Bluetooth handoff.
 
@@ -161,7 +161,7 @@ explicit MuteMic control in that interval.
 Owner and actual-manager D-Bus tests exercise the early request and delayed
 publication boundary, muted startup snapshots, consecutive calls, and identity
 replacement. The private-bus watcher test covers ringing, held, terminated and
-reused paths separately from ACTIVE eligibility. These source-level checks complement Crystal's physical acceptance of the
+reused paths separately from ACTIVE eligibility. These source-level checks complement the test handset's physical acceptance of the
 new-call unmuted policy and intentional mute preservation during route changes.
 
 **Not yet physically qualified:** ongoing-call recovery after an audio-server

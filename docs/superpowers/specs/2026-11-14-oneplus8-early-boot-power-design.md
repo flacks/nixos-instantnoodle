@@ -32,7 +32,7 @@ The first approach is the builder's recommendation, not an owner-selected implem
 - Keep the initial hardware input inhibit and normal source/thermal qualification. The property selects intent, never a raw register override. Weak or absent sources, failed readings, temperature limits and faults still produce lower current or inhibit.
 - Higher mode selects this boot intent. Standard mode selects the normal request. Generic defaults remain disabled. User-selected standard mode is not promoted to higher mode during boot.
 - Stage 2 retains its module-bound policy and driver-registration lifecycle. A repeated same-mode startup request remains idempotent through the existing driver state machine; this must be verified explicitly.
-- Use DTS/boot configuration rather than another kernel argument. Crystal's existing image already uses the full 511-byte OEM command budget.
+- Use DTS/boot configuration rather than another kernel argument. One tested image already uses the full 511-byte OEM command budget.
 
 ## Boot admission
 
@@ -74,9 +74,9 @@ Test RED→GREEN on reconstructed C for absent/valid/invalid boot intent, missin
 
 Exercise Ruby policy/readers with real temporary sysfs fixtures: normal 5% admission, below-5% strong-source admission, advertised-only/low-AICL rejection, sag/disconnect/fault/staleness reset, unknown percentage versus missing power data, signed current, timing boundaries and standard mode. Run the actual MRuby/runtime task tests, not only host-Ruby syntax tests.
 
-Evaluate early/late higher and higher→standard constructor transitions, both phone profiles and older-source refusal. Verify generated early intent, unchanged command budget and packed configuration. Every kernel realization requires the exact production persistent-ccache gate; compile ARM only on Ideal/Pyrocene with local jobs disabled.
+Evaluate early/late higher and higher→standard constructor transitions, both phone profiles and older-source refusal. Verify generated early intent, unchanged command budget and packed configuration. Every kernel realization requires the exact production persistent-ccache gate; compile on native ARM with local jobs disabled.
 
-Physical qualification starts on Chimera at a healthy charge level. A separately approved test image can raise only the soft capacity threshold to exercise the external-power branch on real hardware, then restore the normal 5% next-boot image/profile without another reboot. This avoids deliberately emptying the phone. Preserve the existing boot-confirmed normal fallback throughout: the elevated-threshold test generation must not become the confirmed fallback. Select a normal 5% next-boot image/profile after the check, retaining the previously confirmed normal generation until the new normal image is itself confirmed. It proves branch wiring and early power availability; actual near-empty reserve behavior remains a separate, explicitly disclosed physical boundary. Crystal follows after its standard-rate skin-sensor validation. Test packets must name all boot/profile writes and conditional restoration; no prior grant is reused.
+Start physical qualification on a test handset at a healthy charge level. A separately approved test image can raise only the soft capacity threshold to exercise the external-power branch on real hardware, then restore the normal 5% next-boot image/profile without another reboot. This avoids deliberately emptying the phone. Preserve the existing boot-confirmed normal fallback throughout: the elevated-threshold test generation must not become the confirmed fallback. Select a normal 5% next-boot image/profile after the check, retaining the previously confirmed normal generation until the new normal image is itself confirmed. It proves branch wiring and early power availability; actual near-empty reserve behavior remains a separate, explicitly disclosed physical boundary. Validate the skin sensor at the standard rate before repeating the trial on another handset.
 
 ## Open builder calls
 

@@ -1,0 +1,224 @@
+Subject: [PATCH] software_isp: Apply exposure compensation at sensor limits
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index b9f30dd..c8a5eb1 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -93,6 +93,11 @@ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &co
+ 	state.exposureAutomatic = true;
+ 	state.gainAutomatic = true;
+ 	state.exposureValue = 0.0f;
++	state.appliedEv = 0.0f;
++	state.digitalGain = 1.0f;
++	state.settlingFrames = 0;
++	state.wasAutomatic = false;
++	state.valid = false;
+ 	state.manualExposure = 0;
+ 	state.manualGain = 0.0;
+ 	updateControlInfo(context);
+@@ -136,7 +141,40 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 		state.manualGain = std::clamp(double(*gain), config.againMin, config.againMax);
+ 
+ 	frameContext.agc = { exposureAutomatic, gainAutomatic, state.exposureValue,
+-			     state.manualExposure, state.manualGain };
++			     state.manualExposure, state.manualGain, state.digitalGain };
++}
++
++/* Allocate a total exposure in line × gain units. Offset the attainable
++ * neutral range by the selected EV so compensation still works when a dim
++ * scene already uses maximum exposure. Use digital gain only for the part
++ * the sensor cannot deliver.
++ */
++static bool setCompensatedExposure(IPAContext &context, IPAFrameContext &frame,
++				   double total)
++{
++	const auto &limits = context.configuration.agc;
++	auto &state = context.activeState.agc;
++	const double minimum = limits.exposureMin * limits.againMin;
++	const double maximum = limits.exposureMax * limits.againMax;
++	const double ev = std::exp2(frame.agc.exposureValue);
++	total = std::clamp(total, minimum * ev, maximum * ev);
++	const double sensor = std::clamp(total, minimum, maximum);
++
++	/* Preserve shutter time when darkening and gain when brightening. */
++	double lines = sensor < frame.sensor.exposure * frame.sensor.gain
++			       ? std::min<double>(frame.sensor.exposure, sensor / limits.againMin)
++			       : sensor / frame.sensor.gain;
++	frame.sensor.exposure = std::clamp(static_cast<int32_t>(std::lround(lines)),
++					   limits.exposureMin, limits.exposureMax);
++	frame.sensor.gain = std::clamp(sensor / frame.sensor.exposure,
++				       limits.againMin, limits.againMax);
++	const float digitalGain = total / sensor;
++	const bool changed = state.exposure != frame.sensor.exposure ||
++			     state.again != frame.sensor.gain || state.digitalGain != digitalGain;
++	state.exposure = frame.sensor.exposure;
++	state.again = frame.sensor.gain;
++	state.digitalGain = digitalGain;
++	return changed;
+ }
+ 
+ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
+@@ -160,6 +198,11 @@ bool Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 				-kExpMaxStep, kExpMaxStep);
+ 	float factor = 1.0f + step;
+ 
++	if (frameContext.agc.exposureAutomatic && frameContext.agc.gainAutomatic &&
++	    frameContext.agc.exposureValue != 0.0f)
++		return setCompensatedExposure(context, frameContext,
++					      exposure * again * frameContext.agc.digitalGain * factor);
++
+ 	if (factor > 1.0f) {
+ 		/* Scene too dark: increase exposure first, then gain. */
+ 		if (frameContext.agc.exposureAutomatic &&
+@@ -223,6 +266,7 @@ void Agc::process(IPAContext &context,
+ 							 ? controls::AnalogueGainModeAuto
+ 							 : controls::AnalogueGainModeManual);
+ 	metadata.set(controls::ExposureValue, frameContext.agc.exposureValue);
++	metadata.set(controls::DigitalGain, frameContext.agc.digitalGain);
+ 
+ 	if (!context.activeState.agc.valid) {
+ 		/*
+@@ -235,6 +279,35 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
++	auto &state = context.activeState.agc;
++	const bool wasAutomatic = state.wasAutomatic;
++	state.wasAutomatic = frameContext.agc.exposureAutomatic && frameContext.agc.gainAutomatic;
++	if (state.wasAutomatic) {
++		if (frameContext.agc.exposureValue != state.appliedEv) {
++			/* Apply each EV change once to the last commanded exposure.
++			 * The sensor can still report the preceding setting for three
++			 * frames. This also handles a second drag during that delay.
++			 */
++			const double factor = std::exp2(frameContext.agc.exposureValue - state.appliedEv);
++			if (wasAutomatic)
++				frameContext.sensor = { state.exposure, state.again };
++			setCompensatedExposure(context, frameContext,
++					       frameContext.sensor.exposure * frameContext.sensor.gain *
++						       state.digitalGain * factor);
++			state.appliedEv = frameContext.agc.exposureValue;
++			state.settlingFrames = 3;
++			state.stableSamples = 0;
++			return;
++		}
++		if (state.settlingFrames) {
++			--state.settlingFrames;
++			frameContext.sensor = { state.exposure, state.again };
++			return;
++		}
++	} else {
++		state.settlingFrames = 0;
++	}
++
+ 	if (!frameContext.agc.exposureAutomatic)
+ 		frameContext.sensor.exposure = frameContext.agc.manualExposure
+ 						       ? frameContext.agc.manualExposure
+@@ -284,11 +357,12 @@ void Agc::process(IPAContext &context,
+ 		return;
+ 	}
+ 
++	const double meterScale = frameContext.agc.digitalGain * std::exp2(-frameContext.agc.exposureValue);
+ 	for (unsigned int i = 0; i < histogramSize; i++) {
+ 		/* Evaluate luminance against the EV-adjusted target. Zero EV retains
+ 		 * the existing histogram mapping exactly. */
+-		unsigned int scaled = std::min<unsigned int>(
+-			i * std::exp2(-frameContext.agc.exposureValue), histogramSize - 1);
++		unsigned int scaled = i == histogramSize - 1 ? i :
++				      std::min<unsigned int>(i * meterScale, histogramSize - 1);
+ 		unsigned int idx = (scaled - (scaled / yHistValsPerBinMod)) / yHistValsPerBin;
+ 		exposureBins[idx] += histogram[blackLevelHistIdx + i];
+ 	}
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index bac5647..9380a2b 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -47,6 +47,10 @@ struct IPAActiveState {
+ 		double again;
+ 		unsigned int stableSamples;
+ 		bool valid;
++		float appliedEv;
++		float digitalGain;
++		uint32_t settlingFrames;
++		bool wasAutomatic;
+ 		bool exposureAutomatic;
+ 		bool gainAutomatic;
+ 		float exposureValue;
+@@ -92,6 +96,7 @@ struct IPAFrameContext : public FrameContext {
+ 		float exposureValue;
+ 		int32_t manualExposure;
+ 		double manualGain;
++		float digitalGain;
+ 	} agc;
+ 
+ 	Matrix<float, 3, 3> ccm;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 9c33f7e..744d8a3 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -294,11 +294,14 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
+ void IPASoftSimple::computeParams(const uint32_t frame)
+ {
+ 	context_.activeState.combinedMatrix = Matrix<float, 3, 3>::identity();
++	params_->gains = RGB<float>({ 1.0f, 1.0f, 1.0f });
+ 
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+ 	for (const auto &algo : algorithms())
+ 		algo->prepare(context_, frame, frameContext, params_);
+ 	params_->combinedMatrix = context_.activeState.combinedMatrix;
++	frameContext.agc.digitalGain = context_.activeState.agc.digitalGain;
++	params_->gains = params_->gains * frameContext.agc.digitalGain;
+ 
+ 	setIspParams.emit();
+ }
+diff --git a/test/ipa/simple-exposure.cpp b/test/ipa/simple-exposure.cpp
+index 75a180a..cb80bb8 100644
+--- a/test/ipa/simple-exposure.cpp
++++ b/test/ipa/simple-exposure.cpp
+@@ -129,6 +129,46 @@ protected:
+ 		agc.process(context, 8, frame, &stats, metadata);
+ 		CHECK(metadata.get(controls::ExposureValue) == -1.0f);
+ 		CHECK(std::isfinite(frame.sensor.gain));
++		/* Simulate the sensor at its ceiling in an indoor scene. */
++		CHECK(agc.configure(context, IPAConfigInfo{}) == 0);
++		request.clear();
++		stats.yHistogram.fill(0);
++		stats.yHistogram[4] = 1000;
++		auto drive = [&](unsigned int seq, float ev) {
++			frame.sensor = { 1000, 8.0 };
++			request.set(controls::ExposureValue, ev);
++			agc.queueRequest(context, seq, frame, request);
++			agc.process(context, seq, frame, &stats, metadata);
++		};
++		drive(10, 0.0f);
++		drive(11, -2.0f);
++		CHECK(frame.sensor.exposure * frame.sensor.gain == 2000.0);
++		/* Several slider events can arrive before sensor readback catches up. */
++		drive(12, 2.0f);
++		CHECK(frame.sensor.exposure == 1000 && frame.sensor.gain == 8.0);
++		drive(13, 2.0f);
++		CHECK(metadata.get(controls::DigitalGain) == 4.0f);
++		drive(14, 0.0f);
++		drive(15, 0.0f);
++		CHECK(metadata.get(controls::DigitalGain) == 1.0f);
++		drive(16, -2.0f);
++		for (unsigned int seq = 17; seq <= 30; ++seq) {
++			/* Simulate feedback from the previous hardware command. */
++			agc.queueRequest(context, seq, frame, request);
++			agc.process(context, seq, frame, &stats, metadata);
++			CHECK(frame.sensor.exposure * frame.sensor.gain <= 2000.0);
++			CHECK(metadata.get(controls::DigitalGain) == 1.0f);
++		}
++
++		/* With sensor headroom, use sensor exposure for a positive EV. */
++		CHECK(agc.configure(context, IPAConfigInfo{}) == 0);
++		frame.sensor = { 100, 2.0 };
++		request.set(controls::ExposureValue, 1.0f);
++		agc.queueRequest(context, 31, frame, request);
++		agc.process(context, 31, frame, &stats, metadata);
++		CHECK(frame.sensor.exposure * frame.sensor.gain == 400.0);
++		CHECK(metadata.get(controls::DigitalGain) == 1.0f);
++
+ 		/* Limits use the same integer microsecond representation as metadata. */
+ 		config.lineDuration = std::chrono::duration<double, std::micro>(10.5);
+ 		CHECK(agc.configure(context, IPAConfigInfo{}) == 0);

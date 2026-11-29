@@ -6,18 +6,16 @@
 }:
 
 let
-  networkRootfsScript = pkgs.writeText "chimera-network-rootfs.sh" (
+  networkRootfsScript = pkgs.writeText "oneplus8-network-rootfs.sh" (
     builtins.replaceStrings [ "@ROOTFS_LABEL@" ] [ config.mobile.generatedFilesystems.rootfs.label ] (
-      builtins.readFile ../../chimera-stage2/network-rootfs.sh
+      builtins.readFile ../../oneplus8-stage2/network-rootfs.sh
     )
   );
 in
 {
   imports = [ ./charge-threshold.nix ];
 
-  # Keep the established option namespace while sharing its implementation;
-  # existing boot/recovery profiles and external tooling still consume it.
-  options.mobile.chimera = {
+  options.mobile.oneplus8 = {
     networkRootfs.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -55,12 +53,16 @@ in
       builtins.elem (lib.getName pkg) [
         "oneplus-instantnoodle-firmware"
         "oneplus-instantnoodle-firmware-zstd"
-        "chimera-sdx55-firmware.tar.zst"
-        "chimera-sdx55-firmware-zstd"
-        "chimera-sdx55-firmware"
-        "chimera-sdx55-stage1-firmware"
+        "oneplus8-owner-modem-firmware"
+        "oneplus8-owner-runtime-firmware"
+        "oneplus8-owner-sensor-firmware"
+        "oneplus8-sdx55-firmware.tar.zst"
+        "oneplus8-sdx55-firmware-zstd"
+        "oneplus8-sdx55-firmware"
+        "oneplus8-sdx55-stage1-firmware"
         "sdx55-runtime"
         "oneplus8-voice-calibration-v1.tar.xz"
+        "oneplus8-voice-calibration-v2.tar.xz"
         "oneplus8-voice-modules"
         # Build-only tools for the small Waydroid media helper. The bridge
         # output rejects all runtime references to these SDK components.
@@ -83,11 +85,11 @@ in
     boot.growPartition = lib.mkForce false;
 
     mobile.boot.stage-1 = {
-      tasks = lib.optional config.mobile.chimera.networkRootfs.enable ../../chimera-stage2/network-rootfs-task.rb;
-      contents = lib.optionals config.mobile.chimera.networkRootfs.enable [
+      tasks = lib.optional config.mobile.oneplus8.networkRootfs.enable ../../oneplus8-stage2/network-rootfs-task.rb;
+      contents = lib.optionals config.mobile.oneplus8.networkRootfs.enable [
         {
           object = networkRootfsScript;
-          symlink = "/chimera-network-rootfs.sh";
+          symlink = "/oneplus8-network-rootfs.sh";
         }
       ];
 

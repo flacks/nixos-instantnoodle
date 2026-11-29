@@ -5,7 +5,7 @@ shutdown operations, plus a checked modified-command transport, through the
 existing SCM implementation and mutex. It has no boot-time caller, firmware
 image or userspace device. Listener providers are registered explicitly through
 the checked kernel API described below.
-Stable Chimera and Crystal configurations do not select this kernel.
+Stable both test handsets configurations do not select this kernel.
 
 The OnePlus stock driver uses QSEE OS owner 50, application-manager service 1,
 command 1 with three value arguments (MDT length, packed length, physical image
@@ -90,7 +90,7 @@ Mutations that free an unresolved registration, release a failed withdrawal,
 or acknowledge a failed provider as successful must fail. These are host checks;
 neither registration nor calibration delivery is yet proved on the phone.
 
-The first Chimera G5 load trial on 2026-09-23 returned transport `-EINVAL`,
+The first handset G5 load trial on 2026-09-23 returned transport `-EINVAL`,
 response `0xffffffffffffffd1`, and zero response type/data. No app ID was
 established. This was not a recognized listener request. The caller retained
 its allocation, sensor state
@@ -109,7 +109,7 @@ driver also passes the complete packed length, so changing that field would
 depart from the stock contract. This patch instead reserves the full extent
 and checks its endpoint before SCM.
 
-A corrected Chimera trial on 2026-09-23 then completed both load and owned
+A corrected handset trial on 2026-09-23 then completed both load and owned
 shutdown: transport and result were zero, the load returned response type
 `0xee01` with app ID 4, and no quarantine was needed. The caller restored its
 board state, released the complete allocation and unloaded normally. The signed

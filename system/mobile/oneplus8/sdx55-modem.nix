@@ -14,10 +14,10 @@ let
     config.hardware.embeddedSdx55.bootTransfer.recoverDebugMode
     && config.hardware.embeddedSdx55.bootTransfer.recoveryMethod == "rc2-power-cycle";
   firmware =
-    pkgs.runCommand "chimera-sdx55-firmware"
+    pkgs.runCommand "oneplus8-sdx55-firmware"
       {
         meta = {
-          description = "Owner-extracted, non-EFS SDX55 firmware for Chimera";
+          description = "Owner-extracted, non-EFS SDX55 firmware for OnePlus 8";
           license = lib.licenses.unfree;
           sourceProvenance = [ lib.sourceTypes.binaryFirmware ];
         };
@@ -25,8 +25,8 @@ let
       ''
         mkdir -p "$out/lib/firmware"
         cp -a ${firmwarePackage}/lib/firmware/qcom "$out/lib/firmware/"
-        install -m0444 ${firmwarePackage}/lib/firmware/.chimera-sdx55-set-id \
-          "$out/lib/firmware/.chimera-sdx55-set-id"
+        install -m0444 ${firmwarePackage}/lib/firmware/${lib.escapeShellArg config.mobile.oneplus8.firmware.modemSetIdFile} \
+          "$out/lib/firmware/.oneplus8-sdx55-set-id"
 
         test -f "$out/lib/firmware/qcom/sdx55m/sbl1.mbn"
         test -f "$out/lib/firmware/qcom/sdx55m/qdsp6sw.mbn"
@@ -89,6 +89,13 @@ in
     ../../machine/shared/embedded-sdx55-loader.nix
     ./gnss.nix
     ./operational-modem.nix
+    {
+      options.mobile.oneplus8.firmware.modemSetIdFile = lib.mkOption {
+        type = lib.types.strMatching "[.]?[A-Za-z0-9][A-Za-z0-9._-]*";
+        default = ".oneplus8-sdx55-set-id";
+        description = "Set ID filename under lib/firmware in the owner-supplied modem package.";
+      };
+    }
   ];
   hardware.embeddedSdx55.bootTransfer = {
     enable = true;
@@ -107,7 +114,7 @@ in
   };
 
   environment.etc."embedded-sdx55/firmware".source = "${firmware}/lib/firmware/qcom/sdx55m";
-  environment.etc."chimera-sdx55-firmware".source = "${firmware}/lib/firmware";
+  environment.etc."oneplus8-sdx55-firmware".source = "${firmware}/lib/firmware";
   hardware.firmware = [ firmware ];
 
   networking.modemmanager = {
@@ -290,16 +297,16 @@ in
   # hardware data path with it; the direct MHI QMI/MBIM control channels do
   # not complete protocol setup on this embedded SDX55.
   services.udev.extraRules = ''
-    ACTION!="add|change|move|bind", GOTO="mm_chimera_sdx55_end"
+    ACTION!="add|change|move|bind", GOTO="mm_oneplus8_sdx55_end"
     # Permit this embedded endpoint to arm PME; Cellular intent still belongs
     # to NetworkManager and this does not enable automatic system suspend.
     SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x0306", ATTR{subsystem_vendor}=="0x17cb", ATTR{subsystem_device}=="0x010c", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
     # RMNET links are virtual; match their lower MHI device before the PCI ancestry filter.
     SUBSYSTEM=="net", KERNEL=="qmapmux*", TEST=="lower_mhi_hwip0", ENV{ID_MM_CANDIDATE}="1", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc"
-    SUBSYSTEMS=="pci", ATTRS{vendor}=="0x17cb", ATTRS{device}=="0x0306", ATTRS{subsystem_vendor}=="0x17cb", ATTRS{subsystem_device}=="0x010c", GOTO="mm_chimera_sdx55"
-    GOTO="mm_chimera_sdx55_end"
+    SUBSYSTEMS=="pci", ATTRS{vendor}=="0x17cb", ATTRS{device}=="0x0306", ATTRS{subsystem_vendor}=="0x17cb", ATTRS{subsystem_device}=="0x010c", GOTO="mm_oneplus8_sdx55"
+    GOTO="mm_oneplus8_sdx55_end"
 
-    LABEL="mm_chimera_sdx55"
+    LABEL="mm_oneplus8_sdx55"
     ACTION=="add", SUBSYSTEM=="misc", KERNEL=="mhi_efs", SYMLINK+="embedded-sdx55-efs", TAG+="systemd"${
       lib.optionalString (!operational) ", ENV{SYSTEMD_WANTS}+=\"embedded-sdx55-efs-service.service\""
     }
@@ -307,7 +314,7 @@ in
     SUBSYSTEM=="net", KERNEL=="mhi_swip0", DRIVERS=="mhi_net", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_PORT_IGNORE}="1"
     SUBSYSTEM=="wwan", KERNEL=="wwan0*", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_PORT_IGNORE}="1"
 
-    LABEL="mm_chimera_sdx55_end"
+    LABEL="mm_oneplus8_sdx55_end"
   '';
 
   environment.systemPackages = [

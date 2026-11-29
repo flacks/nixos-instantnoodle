@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     mobile-nixos-oneplus8 = {
-      url = "git+ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git?ref=refs/heads/master";
+      url = "git+https://git.4ray.co/jean/mobile-nixos.git?ref=refs/heads/master";
       flake = false;
     };
     home-manager = {

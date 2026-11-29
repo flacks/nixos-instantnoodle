@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Evaluate GNSS opt-in through both real phone configurations; build no kernel."""
 import configparser
-import json
-from pathlib import Path
-import subprocess
 
-repo = Path(__file__).resolve().parents[4]
+from operator_flake import evaluate, parser_for
+
+parser = parser_for(__doc__)
+parser.add_argument("--legacy", required=True, metavar="CONFIG", help="Baseline output with GNSS disabled")
+parser.add_argument("phones", nargs=2, metavar="CONFIG", help="Two phone outputs with GNSS enabled")
+args = parser.parse_args()
+
 expression = r'''system: let
   inspect = c: {
     enabled = c.mobile.oneplus8.gnss.enable;
@@ -30,7 +33,11 @@ expression = r'''system: let
   disabled = system.extendModules { modules = [ ({ lib, ... }: {
     mobile.oneplus8.gnss.enable = lib.mkForce false;
   }) ]; };
-  enabled = system.extendModules { modules = [ { mobile.oneplus8.gnss.enable = true; } ]; };
+  # Exercise satellite-only policy even when the operator enables Wi-Fi positioning.
+  enabled = system.extendModules { modules = [ ({ lib, ... }: {
+    mobile.oneplus8.gnss.enable = true;
+    mobile.oneplus8.gnss.wifiPositioning = lib.mkForce false;
+  }) ]; };
 in {
   deployed = system.config.mobile.oneplus8.gnss.enable;
   baseline = inspect disabled.config;
@@ -38,11 +45,8 @@ in {
 }'''
 
 results = {}
-for host in ("chimera", "crystal"):
-    result = json.loads(subprocess.check_output(
-        ["nix", "eval", "--json", f".#nixosConfigurations.{host}",
-         "--no-update-lock-file", "--apply", expression], cwd=repo, text=True,
-    ))
+for host in args.phones:
+    result = evaluate(args, host, expression, system=True)
     assert result.pop("deployed")
     baseline, candidate = result["baseline"], result["candidate"]
     assert not baseline["enabled"] and not baseline["geoclue"]
@@ -69,22 +73,35 @@ for host in ("chimera", "crystal"):
     assert config.getboolean("modem-gps", "enable")
     for section in ("network-nmea", "3g", "cdma", "wifi", "static-source"):
         assert not config.getboolean(section, "enable")
-    # User applications must reach the desktop agent; no diagnostic or browser
-    # allowlist is carried over from the root-only hardware probe.
+    # The Waydroid bridge enforces Android app permissions. All other user
+    # applications must reach the desktop agent.
+    bridge = "org.mobilelinux.waydroid-location"
+    assert config.getboolean(bridge, "allowed") and config.getboolean(bridge, "system")
     assert set(config.sections()) == {
-        "agent", "modem-gps", "network-nmea", "3g", "cdma", "wifi", "static-source"}
+        "agent", "modem-gps", "network-nmea", "3g", "cdma", "wifi", "static-source", bridge}
     # The phones have other, intentionally different D-Bus/systemd packages.
     # Their GeoClue membership was verified above; compare only GNSS settings.
     for config_result in result.values():
         del config_result["dbusPackages"], config_result["systemdPackages"]
     results[host] = result
 
-assert results["chimera"] == results["crystal"], "Shared GNSS configuration drifted"
-legacy = json.loads(subprocess.check_output(
-    ["nix", "eval", "--json", ".#nixosConfigurations.chimera-stage2.config",
-     "--no-update-lock-file", "--apply",
-     "c: { enabled = c.mobile.oneplus8.gnss.enable; mm = c.networking.modemmanager.package.outPath; }"],
-    cwd=repo, text=True,
-))
-assert not legacy["enabled"] and legacy["mm"] == results["chimera"]["baseline"]["mm"]
+first, second = args.phones
+assert first != second and results[first] == results[second], "Shared GNSS configuration drifted"
+# A legacy configuration can use a different Nixpkgs revision. Compare
+# its package to its own GNSS-disabled evaluation and check the device patches.
+legacy = evaluate(args, args.legacy, r'''system: let
+  inspect = c: {
+    enabled = c.mobile.oneplus8.gnss.enable;
+    mm = c.networking.modemmanager.package.outPath;
+    patches = map builtins.baseNameOf c.networking.modemmanager.package.patches;
+  };
+  disabled = (system.extendModules or system.eval.extendModules) { modules = [
+    ({ lib, ... }: { mobile.oneplus8.gnss.enable = lib.mkForce false; })
+  ]; };
+in { deployed = inspect system.config; baseline = inspect disabled.config; }''', system=True)
+assert not legacy["deployed"]["enabled"] and legacy["deployed"] == legacy["baseline"]
+device_patches = {p for p in results[first]["baseline"]["patches"] if p.startswith("modemmanager-")}
+assert device_patches and device_patches <= set(legacy["deployed"]["patches"])
+gnss_patches = set(results[first]["candidate"]["patches"]) - set(results[first]["baseline"]["patches"])
+assert gnss_patches.isdisjoint(legacy["deployed"]["patches"])
 print("PASS: both phones enable GNSS; shared opt-in and disabled baselines retain the expected package, agent and satellite-only policy")

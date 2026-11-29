@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Diagnostic: one normalized Crystal ODM single-microphone TX definition, registered in-band. */
+/* Diagnostic: one normalized OnePlus 8 ODM single-microphone TX definition, registered in-band. */
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/of.h>

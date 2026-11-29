@@ -26,6 +26,11 @@ in
   options.mobile.oneplus8.voiceRuntime = {
     enable = lib.mkEnableOption "continuous call audio for a qualified OnePlus 8 boot";
     prepareAtBoot = lib.mkEnableOption "automatic preparation on the matching voice kernel";
+    calibrationArchiveVersion = lib.mkOption {
+      type = lib.types.enum [ 1 2 ];
+      default = 1;
+      description = "Version of the locally supplied OnePlus 8 voice calibration header archive.";
+    };
     qualificationFile = lib.mkOption {
       type = lib.types.str;
       default = "/run/oneplus8-voice-qualification.json";

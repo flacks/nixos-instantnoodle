@@ -1,7 +1,7 @@
 # LPASS idle hardware votes
 
 Status: after two rejected startup canaries, the corrected cleanup candidate
-passed its first Chimera boot, RTC suspend/resume and Earpiece/two-way speech
+passed its first hardware boot, RTC suspend/resume and Earpiece/two-way speech
 before and after sleep, with post-call idle clock release. A subsequent
 ten-minute sleep measurement completed normally but showed only a small power
 change. Repeated-boot reliability and a sustained battery benefit remain
@@ -13,7 +13,7 @@ The shared option `mobile.development.lpassIdleVotes` defaults to false.
 
 ## Observation
 
-After the UFS clock fix, Chimera measured about 0.98 W awake with its screen
+After the UFS clock fix, the test handset measured about 0.98 W awake with its screen
 off and 0.56 W in a ten-minute RTC sleep. C52 then captured a complete,
 non-overflowing trace: selected USB/UFS/display clocks switched off, while
 `LPASS_HW_MACRO` and `LPASS_HW_DCODEC` each retained four prepare/enable references.
@@ -82,16 +82,16 @@ clock vote. The original local candidate passed 24 scenarios: repeated cycles,
 independent owners, optional VA NPL, each partial-enable failure, regcache error,
 active/idle teardown, and pinctrl MMIO suppression on clock errors.
 
-The native kernel build on Ideal passed both harnesses and compiled changed
+The native ARM kernel build passed both harnesses and compiled changed
 SM8250 objects with warnings as errors. Kernel module metadata and ELF64 AArch64
 architecture were checked, and checkpatch reported no errors or warnings.
 Its source/config, existing patch stack, unchanged
 ModemManager, and persistent ccache compiler are checked against the running
-kernel before realization. ARM builds use Ideal/Pyrocene only.
+kernel before realization. Native ARM builders compiled the kernel.
 
 This is a shared codec/clock-provider change, not a safe live leaf-module swap.
 Do not decrement debugfs clocks, unload the shared audio stack, or unbind LPASS
-devices to simulate the fix. Qualification needs a rebooted Chimera candidate:
+devices to simulate the fix. Qualification needs a rebooted test handset:
 
 1. Idle with all streams closed for at least 15 seconds (allowing the chained
    autosuspend timers): both DSP votes must reach zero without RPC,
@@ -111,7 +111,7 @@ numbers, SIM identifiers, message contents or audio.
 
 ## First hardware canary — 2026-10-22
 
-The exact candidate booted on Chimera with the expected kernel and module build
+The exact candidate booted on the test handset with the expected kernel and module build
 identities, but no ALSA sound card registered. RX/TX probes failed while applying
 pinctrl settings; LPASS pinctrl entered runtime-PM error state. AudioPD remained
 running and the cellular stack was up, but voice preparation could not complete.
@@ -188,7 +188,7 @@ is enabled, and `q6afe.o` is compiled with warnings treated as errors.
 
 ### Protocol-only acceptance and combined retry
 
-Chimera booted the protocol-only correction, initialized both sound cards and
+The test handset booted the protocol-only correction, initialized both sound cards and
 voice/data services, and passed the user's Earpiece/two-way speech check. The
 captured boot logged no Q6AFE clock-vote errors. With streams closed, both DSP
 hardware votes still retained four references, as expected without the idle
@@ -258,7 +258,7 @@ response from a locally latched PM failure before considering power savings.
 
 ### Cleanup candidate: first boot and call acceptance
 
-The corrected image booted on Chimera with both sound cards and the modem,
+The corrected image booted on the test handset with both sound cards and the modem,
 data, IMS and voice services ready. With all PCM streams closed, both
 `LPASS_HW_MACRO` and `LPASS_HW_DCODEC` reached zero prepare/enable counts.
 RX/TX/VA and pinctrl were runtime-suspended with usage zero.
@@ -276,11 +276,11 @@ These are not claimed fixed. This boot had no Q6AFE vote rejection, so it
 does not demonstrate recovery from the earlier firmware error or explain
 `0x16`. The next check is one bounded RTC suspend/resume with audio verification,
 followed by a comparable power measurement if it passes. Automatic suspend
-remains inhibited; Crystal has not received this candidate.
+remains inhibited; testing on a second handset remained open.
 
 ### First RTC resume and post-resume call
 
-Chimera completed one 119-second machine-suspend interval with all eight CPU
+The test handset completed one 119-second machine-suspend interval with all eight CPU
 deep-idle counters increasing, one PM success and no new PM failure. The trace
 was complete and both LPASS hardware votes were zero before and after, with no
 LPASS clock activity recorded. The kernel's wake IRQ identified the RTC. Its

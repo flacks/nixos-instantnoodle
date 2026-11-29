@@ -16,7 +16,7 @@ The Samsung firmware's `0x39` gesture enable and `0xe4` low-power mode follow
 OnePlus's published S6SY761 driver. Firmware event ID 2 carries gesture ID 0 for
 double tap and 14 for single tap. A dedicated input device reports `MSC_GESTURE`
 values 1 (single) or 2 (double), without a Power key or touchscreen coordinates.
-Crystal's tested firmware reports single taps reliably, but no double-tap event
+The firmware on the tested handset reports single taps reliably, but no double-tap event
 was observed with the original Double tap setting. The session service therefore
 uses firmware single-tap mode for either setting and recognizes a double tap as
 two events 60–500 ms apart. Kernel monotonic timestamps preserve that interval

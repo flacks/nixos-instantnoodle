@@ -16,13 +16,13 @@ in
 {
   imports = [ ../phosh-resume.nix ];
 
-  mobile.rootfs.useSquashfs = lib.mkForce config.mobile.chimera.rootfs.useSquashfs;
+  mobile.rootfs.useSquashfs = lib.mkForce config.mobile.oneplus8.rootfs.useSquashfs;
   mobile.generatedFilesystems.rootfs = lib.mkDefault {
-    label = lib.mkForce config.mobile.chimera.rootfs.label;
-    ext4.partitionID = lib.mkForce config.mobile.chimera.rootfs.partitionID;
+    label = lib.mkForce config.mobile.oneplus8.rootfs.label;
+    ext4.partitionID = lib.mkForce config.mobile.oneplus8.rootfs.partitionID;
   };
 
-  fileSystems = lib.mkIf config.mobile.chimera.volatileState.enable {
+  fileSystems = lib.mkIf config.mobile.oneplus8.volatileState.enable {
     "/tmp" = tmpfs;
     "/var/log" = tmpfs;
     "/home" = tmpfs;

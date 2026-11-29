@@ -1,38 +1,38 @@
 # OnePlus 8 Venus investigation
 
-The restart correction has passed repeated hardware recordings on Chimera,
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
+The restart correction has passed repeated hardware recordings on unit A,
 including normal-app rear/front capture and playback. Both phones now have
-the shared persistent hardware Camera profile. Crystal's consecutive-recording
+the shared persistent hardware Camera profile. Unit B's consecutive-recording
 regression and normal-app visual/audio checks pass. GPU image processing is
 independent of the Venus video engine.
 Hardware decoding remains disabled in Camera.
 
 `mobile.oneplus8.camera.hardwareEncoding.enable` adds the qualified Venus and
 GPU NV12 launcher flags, defaults Hardware Video Encoding on, and allows the
-user to select software encoding. The `chimera-camera-hardware-*` and
-`crystal-camera-hardware-*` Hydra outputs pair that setting with the corrected
+user to select software encoding. The two qualified configurations paired that setting with the corrected
 kernel. Enabling the option alone does not supply the required kernel fixes.
 Profiles without it retain the disabled, locked hardware preference.
 
 Both hardware profiles reuse the tested application binary and the restart
 candidate's exact kernel and boot image. Their build audit checks the actual
 dconf defaults and writability, desktop activation wrapper, camera providers,
-fingerprint services and boot policy. Chimera was activated without restarting
-Phosh or rebooting; Crystal required one kernel reboot.
+fingerprint services and boot policy. Unit A was activated without restarting
+Phosh or rebooting; unit B required one kernel reboot.
 
-Crystal decodes all 280 and 283 frames from two consecutive 30 fps clips,
+Unit B decodes all 280 and 283 frames from two consecutive 30 fps clips,
 without a kernel codec fault or reset. Camera releases and the encoder returns
 to runtime suspend. Its production kernel lacks kprobes, so qualification uses
 the kernel journal and runtime state. The existing synthetic capture fixture
-also passes on Chimera with GPU NV12 and software encoding, covering zoom,
+also passes on unit A with GPU NV12 and software encoding, covering zoom,
 stills, selected video modes and saved H.264/VP8 decoding.
 
-The owner also confirms Crystal's normal rear/front recordings, playback and
+The owner also confirms unit B's normal rear/front recordings, playback and
 photo capture. All four saved clips decode completely: 2,003 video frames and
 microphone audio, without a new codec fault or reset. Their largest timestamp
 gap is about 565 ms; source pacing and the sluggish front recording preview
 remain performance work. A preview-only scheduling comparison is open on
-Chimera: its sink's normal 5 ms lateness deadline can discard arriving frames.
+unit A: its sink's normal 5 ms lateness deadline can discard arriving frames.
 The temporary comparison disables that sink's clock synchronization while
 preserving recording timestamps and the installed profile. Its visual result
 is pending; no corresponding production change has been made.
@@ -57,17 +57,17 @@ window. Its presence alone does not prove a conflict with this reservation.
 
 ## Build and verification
 
-- `hydraJobs.oneplus8-venus-iova-tests` compiles the actual patched reservation
+- [test.nix](test.nix) compiles the actual patched reservation
   functions with fault-injecting DMA stubs. Its 504 cases cover 4/16/64 KiB
   pages, successful coverage, every allocation failure, unexpected address or
   size, exact cleanup, and restoration of the previous DMA limit. ASan and
   UBSan are enabled. This does not test the real IOMMU allocator or firmware.
-- `hydraJobs.chimera-venus-iova-modules` builds all three Venus modules against
+- [default.nix](default.nix) builds all three Venus modules against
   the exact camera kernel. It requires ccache, unchanged kernel configuration
   and real kernel exports. Unchanged V4L2 dependencies are rebuilt for modpost
   exports and compared with the originals; they are not installed.
-- `hydraJobs.oneplus8-venus-encoder-host` and
-  `hydraJobs.chimera-venus-encoder-smoke` build the same bounded synthetic test.
+- [encoder-smoke.nix](encoder-smoke.nix) builds the bounded synthetic test
+  for the selected architecture.
   `--software` excludes V4L2 even from registry scanning. `--hardware
   /dev/videoN` explicitly uses the selected Venus device. Both request 720p30
   at level 3.1 by default, decode all 30 frames in software, check
@@ -81,10 +81,8 @@ window. Its presence alone does not prove a conflict with this reservation.
   `--high-profile` requests hardware High profile with explicit CABAC. The
   caller must also impose a process deadline around driver shutdown.
 
-The native modules built on Ideal using
-`CC=/nix/store/ka9hvds01ylkwsyis9mv8xbdfisv0880-ccache-links-wrapper-4.13.6/bin/cc`
-with `/var/cache/ccache`. Modpost passed; vermagic and dependencies match the
-running kernel. The synthetic software control passed on the host and Chimera.
+The native ARM module build used a persistent ccache wrapper. Modpost passed; vermagic and dependencies match the
+running kernel. The synthetic software control passed on the host and unit A.
 
 ## Live replacement result, 2026-09-29
 
@@ -94,15 +92,13 @@ counts were zero. Removing the original core nevertheless hit its
 The encoder test was not started.
 
 Original modules restored the codec nodes, but reinitialization also produced
-an SMMU fault at IOVA zero, a reset failure and runtime PM underflows. Chimera
+an SMMU fault at IOVA zero, a reset failure and runtime PM underflows. Unit A
 was rebooted into its unchanged accepted image. SSH, Phosh and the codec nodes
 returned with no failed services or corresponding fresh startup faults.
 
 This rules out live replacement as the current qualification path. It does
-not establish whether the reservation itself works on this handset. Use the
-isolated `chimera-venus-iova-{kernel,system,boot}` outputs for a fresh driver
-start. They inherit the accepted GPU camera configuration and leave the normal
-Chimera/Crystal outputs unchanged. A USB recovery connection and boot-image
+not establish whether the reservation itself works on this handset. Build a separate system and boot image with `lib.mkOnePlus8VenusIova` for a
+fresh driver start using the working GPU camera configuration. A USB recovery connection and boot-image
 audit precede deployment; no hardware-encoding preference is enabled by them.
 
 The ADB implementation in use can return host status zero even when its shell
@@ -111,9 +107,8 @@ do not treat ADB transport success as module-probe success. The original core
 can also autoload its children: verify loaded identities before an explicit
 child load, rather than treating `EEXIST` as an absent device.
 
-Evidence is flat under `<artifact-directory>`, using
-`oneplus8-camera-venus-*` and `oneplus8-venus-iova-upstream-v2.*`. No fingerprint
-records, modem preferences or Crystal system state were changed.
+No fingerprint
+records, modem preferences or unit B system state were changed.
 
 Checkpatch finds no errors in the upstream patch. Its warnings are an unknown
 historical Fixes commit in the partial source tree and a false cast-spacing
@@ -168,18 +163,18 @@ OPPs retain 720/1014/1098/1332 MHz. Two merged upstream fixes are absent:
   is divided by three relative to the source clock used by the old table.
 
 Both patches are retained byte-for-byte from upstream, including authorship,
-review and sign-off. `hydraJobs.oneplus8-venus-power-tests` applies them with
+review and sign-off. [power-test.nix](power-test.nix) applies them with
 zero fuzz, preprocesses and compiles the SM8250 tree, and checks both power
 domains and every performance vote in the resulting DTB. It passes. Checkpatch
 reports no patch errors; the existing historical Fixes reference and missing
 Closes trailer produce warnings in this standalone checkout.
 
-The isolated `chimera-venus-power-{kernel,system,boot}` outputs build the exact
-candidate with these DTS fixes, using native persistent ccache. The image audit
+The qualification image used `lib.mkOnePlus8VenusPower` with these DTS fixes
+and a persistent ccache on native ARM. The image audit
 passed: all non-Venus DT properties, kernel configuration, encrypted-root
 policy and Camera are preserved. The decompressed kernel differs only in its
 embedded Nix output path and two GNU build IDs. Boot-partition direct readback
-passed, and Chimera retains this image. Crystal is unchanged.
+passed, and unit A retains this image. Unit B is unchanged.
 
 ## Power candidate results, 2026-09-29
 
@@ -208,8 +203,7 @@ The wider matrix exposed separate limits:
 In total, eleven passing sessions decode 990 synthetic frames. The failing
 15 fps and portrait sessions are separate evidence, not included in that
 count. The extended client passes nine host mode/invalid-request checks and
-builds natively on Ideal. Evidence uses `oneplus8-camera-venus-power-*` and
-`oneplus8-camera-venus-modes-*` in the flat artifact directory.
+builds on native ARM.
 
 A late rfkill startup timeout stopped one preflight before any codec access.
 Restarting that service succeeded with Bluetooth blocked and Wi-Fi unblocked,
@@ -247,9 +241,7 @@ errors. The independent strict FFmpeg decode of the High 15 fps file passes;
 SPS/PPS inspection confirms High, level 4, and CABAC. This resolves the tested
 profile failure; it does not yet qualify the complete camera application.
 
-Evidence: `oneplus8-camera-venus-bitstream-*`, `*-openh264-diagnostic.log`,
-`*-high-1080p15*`, `*-high-rear1080p15*`, and `*-high-1080p30*`. These files
-contain generated pixels only. Raw H.264 demuxer frame-rate guesses are not
+The test used generated pixels only. Raw H.264 demuxer frame-rate guesses are not
 an MP4 timestamp check; actual application recording remains a separate test.
 
 Primary references:
@@ -325,9 +317,8 @@ candidate shares the source color policy with recording caps and checks both
 encoder input and saved MP4 color metadata. Full-frame decoding succeeds,
 but the Discoverer probe also logs an OpenH264 downstream-negotiation error;
 retain that distinction rather than describing the test as warning-free.
-Evidence: `oneplus8-camera-venus-app-high-only.*`. No camera or microphone was
+No camera or microphone was
 opened, and the normal Camera package/preferences were not changed.
-
 
 ### Encoder color boundary and test geometry
 
@@ -351,7 +342,6 @@ codec returns to runtime suspend on the same boot. Evidence:
 `*-app-restriction-probe.*`, `*-app-restriction-repeat.*`, `*-app-pacing.*`,
 and `*-app-restriction.*`. These recordings use generated video/audio only.
 
-
 The corrected 1080p-working-size fixture builds natively (35 Aperture and
 three UI tests pass) and fully decodes 145 frames at 15 fps, preserving input
 and saved-MP4 color metadata. At 30 fps it decodes 229 frames before failing
@@ -366,7 +356,6 @@ the failed 30 fps receipt into a pass. Direct GPU NV12 and the actual-camera
 picture/audio/capture checks remain the next milestones; normal hardware
 encoding defaults are still locked off on both handsets.
 
-
 ## First physical hardware-encoding acceptance
 
 The owner confirms rear and front video, zoom, playback, colors, sound and
@@ -380,9 +369,9 @@ acceptance at the requested 15 fps setting, not a measured frame-rate or
 V4L2 probing/pool warnings, audio source skipped-segment warnings, two
 pending preview-frame warnings and source-reconfiguration negotiation
 warnings remain in the retained log. Do not describe the run as warning-free.
-Evidence: `oneplus8-camera-venus-app-uat.{json,log}` and `*-uat-kernel.log`.
+
 The accepted trial remains open with private settings; no generation switch,
-reboot, Crystal change or storage resize was made. Keep the normal hardware
+reboot, unit B change or storage resize was made. Keep the normal hardware
 preference locked off until wider performance and both-handset qualification.
 
 ## GPU NV12 boundary prototype
@@ -397,9 +386,7 @@ frames match the independent CPU color oracle within two channel levels;
 all 192 frames pass, held output remains unchanged and all eight source
 buffers return. GL synchronization and input-lifetime checks also pass,
 without warning/error diagnostics. Fourteen cached/uncached negative cases
-also reject undersized NV12 chroma strides. Evidence: `*-nv12-bounds-*`,
-`oneplus8-camera-nv12-red-*`,
-`*-nv12-allocation-*` and `*-nv12-pixels-*`.
+also reject undersized NV12 chroma strides.
 
 The app integration is separately opt-in through `APERTURE_GL_NV12=1` along
 with the existing GPU YUV flag. It keeps NV12 through the recording filter
@@ -415,7 +402,6 @@ Discoverer negotiation diagnostics remain. No performance gain or physical
 NV12 camera acceptance is claimed; normal defaults remain unchanged. Venus
 may still copy NV12 into its own buffers, so this is GPU color-layout
 conversion, not a demonstrated zero-copy path.
-
 
 ### Generated-source timing isolation
 
@@ -448,7 +434,6 @@ service and an unchanged boot. Evidence: `*-app-moving-build.json` and
 `*-app-moving.json`. This qualifies the generated 1080p GPU-to-Venus path;
 actual front/rear capture with NV12 at 30 fps still needs owner acceptance.
 
-
 ### NV12 preview import failure
 
 The owner rejected the first 30 fps real-camera NV12 trial: the rear scene
@@ -470,9 +455,6 @@ then converting to RGBA with glcolorconvert, removes the large errors at
 1400 × 1050 and 1440 × 1080. Both formats finish 24 generated frames per size,
 with stable held buffers and all source buffers returned. The experiment
 retains two eglDestroyImage cleanup warnings; it is not warning-free.
-Evidence: `oneplus8-camera-venus-nv12-physical-failure.*`,
-`*-nv12-preview-diagnostic.log`, `oneplus8-camera-nv12-display-import-result.json`
-and `*-nv12-display-split-result.json` in the flat artifact directory.
 
 The app correction applies this GPU conversion only to its opt-in NV12
 preview when a GL display context is available. The recording branch keeps
@@ -480,9 +462,8 @@ NV12. The `nv12_preview_colors` device regression exercises the production
 preview bin with all seven SMPTE color bars at three padded frame sizes.
 Physical front/rear preview and recording acceptance are still required.
 
-
 The exact package passes 35 ordinary Aperture tests and three UI tests.
-On Chimera, `nv12_preview_colors` passes at 1400 × 1050, 1440 × 1080 and
+On unit A, `nv12_preview_colors` passes at 1400 × 1050, 1440 × 1080 and
 2320 × 1748 with maximum channel error 1. The full software capture/focus
 fixture also passes with the GL renderer selected. Existing negotiation and
 Discoverer warnings remain; neither run is presented as warning-free.
@@ -497,18 +478,16 @@ the encoding test. The original receipt is preserved beside
 `oneplus8-camera-venus-nv12-preview-verified.json`. Build and color/capture
 regressions use `oneplus8-camera-nv12-preview-*` artifacts.
 
-
 ## Real-camera recording reset — September 29, 2026
 
 The owner confirms the corrected NV12 preview no longer has the strong
 green/pink corruption. A slight green tint predates this trial and remains a
-separate quality issue. Rear recording plus zoom then resets Chimera. This
-fails physical 30 fps acceptance; the hardware path remains opt-in and Crystal
+separate quality issue. Rear recording plus zoom then resets unit A. This
+fails physical 30 fps acceptance; the hardware path remains opt-in and unit B
 has not received it.
 
 The previous journal ends just after Venus starts streaming at 18:09:41 UTC.
-Boot identity changes from `<runtime-boot-id>` to
-`<runtime-boot-id>`. The archived console has no new panic
+The boot ID changed. The archived console has no new panic
 or GPU/IOMMU/codec fault at the reset. Its two Venus firmware assertions are
 from earlier experiments on that boot, not this event. The separate dmesg
 pstore still contains the old init panic at 87 seconds. Reset cause remains
@@ -517,8 +496,7 @@ is saved flat under `oneplus8-camera-nv12-recording-reset-*`.
 
 SDX55 subsequently enters Sahara memory-debug mode (HELLO mode 2); three
 modem services fail. One normal reboot of the unchanged system restores the
-modem, no failed services, and cellular IPv4/IPv6 HTTP 204. Recovered boot:
-`<runtime-boot-id>`. No image, generation, partitions or
+modem, no failed services, and cellular IPv4/IPv6 HTTP 204. No image, generation, partitions or
 modem configuration were changed. Battery is 80%, about 33 C.
 
 The synthetic encoding fixture had replaced the visible preview with an
@@ -532,7 +510,6 @@ the existing frame-count, timestamp and full-decode assertions. This is a
 coverage correction under development, not a claimed crash fix. Full-size
 sensor processing and automatic renderer selection still require isolation.
 
-
 ## H.264 control validation
 
 The earlier Baseline/CABAC firmware assertion has a separate, seven-line
@@ -543,16 +520,14 @@ set profile and entropy in either order. Non-H.264 codecs remain unaffected.
 The standard's Baseline restriction is documented in
 [ITU-T H.264](https://www.itu.int/rec/T-REC-H.264-202408-I/en).
 
-`hydraJobs.oneplus8-venus-controls-tests` compiles the actual control setter
+[controls-test.nix](controls-test.nix) compiles the actual control setter
 cases and the property-entry path, stopping at a sentinel for the first
 firmware operation. The original source fails the invalid-combination
 assertion. The patched source passes 72 codec/profile/entropy/order cases,
 including repair and retry after rejection, with address/undefined-behavior
 sanitizers. Linux checkpatch reports no errors, warnings or strict checks.
-Evidence: `oneplus8-venus-controls-{red,green,build}*` in artifacts.
 
-The native Kbuild check now passes through
-`hydraJobs.chimera-venus-controls-modules` on Pyrocene with persistent
+The native ARM Kbuild check passes with persistent
 `/var/cache/ccache`. It compiles the three Venus modules with `-Werror`, checks
 modpost and dependency exports, and verifies the final configuration against
 the existing build baseline. Host inspection confirms AArch64 relocatable
@@ -567,7 +542,6 @@ the camera kernel baseline, not the currently booted power-domain candidate;
 an integrated kernel build and controlled boot remain required. Live Venus
 replacement remains unsuitable. It does not explain the latest reset, whose
 app already selected High/CABAC.
-
 
 ## Displayed encoder isolation
 
@@ -595,7 +569,6 @@ canonical derivation matches the staged app. These generated-source checks
 still omit the physical sensor and libcamera ISP; full-sized CPU color-bar
 production is not equivalent to the sensor's processing cost.
 
-
 ### Production widget and diagnostic negotiation
 
 The real Viewfinder fixture reaches 146 decoded frames at 15 fps, but its
@@ -618,14 +591,12 @@ transient during the earlier real-camera reset. Receipts use
 oneplus8-camera-venus-widget-nv12-{auto,checkpoints,no-offload}; an aggregate
 is saved as oneplus8-camera-venus-display-isolation-summary.json.
 
-
 Repeating the earlier GtkPicture control under the same conditions also fails
 30 fps (video 8.233 seconds, audio 9.474 seconds), while 15 fps passes with
 148 frames. The earlier Vulkan pass is not consistently reproducible. Do not
 attribute the slowdown to Viewfinder or graphics offload from these results.
 See oneplus8-camera-venus-picture-nv12-control.json. The corrected fixture
 waits for both encoder input and output caps; rustfmt accepts the full file.
-
 
 ### Completed generated-source checks
 
@@ -642,8 +613,7 @@ time. Source pushes consume 6.996 seconds cumulatively, including 4.706
 seconds pushing downstream from the linear DMA adapter. These are nested
 synchronous durations, not independent GPU execution measurements. They show
 that CPU pattern generation alone does not explain the shortfall; they do
-not yet identify the blocking component. See oneplus8-camera-venus-widget-nv12-negotiated.json and
-oneplus8-camera-venus-widget-pacing-summary.json in the artifact directory.
+not yet identify the blocking component.
 
 The 3992 x 3000 generated source also completes without a reset. It passes
 15 fps with 147 decoded frames, then fails the 30 fps minimum frame-count
@@ -653,15 +623,13 @@ omits the physical sensor, libcamera ISP and normal application lifecycle.
 Its outcome cannot establish the cause of the real-camera reset. Evidence:
 oneplus8-camera-venus-widget-nv12-native.json and its kernel/power/trace logs.
 
-All nine generated runs retain boot
-<runtime-boot-id> without new codec/IOMMU errors or failed
+All nine generated runs completed on the same boot without new codec/IOMMU errors or failed
 services. Diagnostic services and probes are removed, idle inhibition is
 stopped, and Venus returns to runtime suspension. Battery remains 80%, at
 32.4 C in the final readback; the cellular interface remains up. No new
-reboot, kernel replacement, system switch or Crystal update occurred.
+reboot, kernel replacement, system switch or unit B update occurred.
 The next reset investigation must include the real sensor/ISP workload and
 host-streamed crash evidence; keep hardware encoding opt-in meanwhile.
-
 
 ## Real sensor and ISP isolation
 
@@ -715,9 +683,8 @@ they do not establish a clock-conversion bug or explain the physical reset.
 Evidence prefixes in artifacts: oneplus8-camera-venus-sensor-selection,
 *-sensor-build, *-sensor-nv12-15-offscreen, *-sensor-nv12-30-offscreen and
 *-sensor-nv12-30-qos, *-sensor-nv12-15-rounded, *-sensor-nv12-30-pts and
-*-sensor-nv12-30-raw-local. These captures retain boot
-<runtime-boot-id> with no failed services, inactive camera
-and suspended encoder afterward. Normal Camera defaults and Crystal remain
+*-sensor-nv12-30-raw-local. These captures retain the same boot with no failed services, inactive camera
+and suspended encoder afterward. Normal Camera defaults and unit B remain
 unchanged.
 
 Source for the MP4 frame-rate estimate:
@@ -760,11 +727,11 @@ to the diagnostic. See `*-sensor-nv12-{15,30}-decoded` and
 Next: qualify the simultaneous real camera, displayed preview and encoder,
 then investigate frame-pool lifetime and bitrate with measured boundaries.
 The phone remains on the same boot; camera cleanup and encoder suspension
-pass. Hardware encoding is still opt-in, and Crystal is unchanged.
+pass. Hardware encoding is still opt-in, and unit B is unchanged.
 
 ## Displayed real rear-camera qualification
 
-After the owner unlocks Chimera, both real-camera tests pass with the actual
+After the owner unlocks unit A, both real-camera tests pass with the actual
 Viewfinder, GskVulkanRenderer, GPU NV12 preview conversion and High/CABAC
 Venus encoding active together. At 15 fps, all 141 encoded frames decode over
 9.497 seconds; at 30 fps, all 274 frames decode over 9.632 seconds. Both
@@ -784,7 +751,7 @@ Receipts: `oneplus8-camera-venus-sensor-nv12-{15,30}-displayed.json`, matching
 kernel/power/provider/trace logs and compact `-summary.json` files. Temporary
 media is deleted; camera and encoder are inactive/suspended afterward. Idle
 inhibition is explicitly stopped. The boot and installed system are
-unchanged; Crystal and normal software-encoding defaults are unchanged.
+unchanged; unit B and normal software-encoding defaults are unchanged.
 
 ## Encoder bitrate and frame identifiers
 
@@ -803,7 +770,7 @@ The existing driver packetizer implements this property but encoder setup
 does not send it. This is a concrete timing mismatch, with its compression
 impact still awaiting the corrected-kernel comparison.
 
-The isolated `chimera-venus-rate-{kernel,system,boot}` candidate enables the
+The `lib.mkOnePlus8VenusRate` candidate enables the
 property, preserves timestamps for frame association, and retains the
 previously tested Baseline/CABAC guard. Its 60 actual-source host cases cover
 three codecs, five frame rates and every early property failure; the test
@@ -817,9 +784,7 @@ The first-word property trace also reports a 2 Mbit/s peak request, but HFI
 ENOTSUPP, which the caller treats as success without sending it. Do not
 mistake that trace for a firmware-applied bitrate ceiling.
 
-Evidence: `oneplus8-camera-venus-bitrate-summary.json`, the corresponding
-`sensor-nv12-30-{vbr-bytes,cbr-bytes,vbr-headers,cbr-headers,firmware-time}`
-receipts, and `oneplus8-venus-rate-{red,green,host-build}*`. The original
+The original
 physical recording reset and stale PipeWire source frames remain separate,
 unresolved findings. This candidate has not yet passed on-device testing.
 
@@ -830,13 +795,12 @@ References:
 - [V4L2 encoder buffer association](https://docs.kernel.org/userspace-api/media/v4l/dev-encoder.html#encoding).
 - [Qualcomm downstream timestamp control](https://android.googlesource.com/kernel/msm.git/+/494fd11726717faabf58dbf2d7f56e58baafdda1/drivers/media/platform/msm/vidc/msm_venc.c).
 
-## Configured-rate fix verified on Chimera
+## Configured-rate fix verified on unit A
 
-Chimera now boots the rate-control candidate on boot
-`<runtime-boot-id>`. The image audit and direct boot-partition
+Unit A now boots the rate-control candidate on a fresh boot. The image audit and direct boot-partition
 readback passed. Only `venus-enc.ko` changed among 726 in-tree modules; the
 kernel configuration, device tree and encrypted-root policy are preserved.
-The native kernel build used persistent ccache on Ideal.
+The native ARM kernel build used persistent ccache.
 
 The corrected real rear-camera GPU NV12 tests request 6 Mbit/s and produce:
 
@@ -857,11 +821,9 @@ timestamps in this run, but still skips sequences, including two roughly
 299 ms gaps after startup. These tests use generated audio and a hidden
 preview; they do not establish normal-app stability or explain the earlier
 whole-device reset. Hardware encoding remains opt-in pending full-app checks,
-and Crystal is unchanged.
+and unit B is unchanged.
 
-Evidence: `oneplus8-camera-venus-sensor-nv12-{15,30}-rate-fixed.json`, their
-`-summary.json` receipts, and `oneplus8-camera-venus-rate-{audit,runtime}.json`
-in the flat artifact directory. Temporary recordings are deleted after
+Temporary recordings are deleted after
 validation. Normal cellular IPv4 and IPv6 checks and failed-service checks
 also pass after this boot.
 
@@ -890,12 +852,10 @@ instead of constructing a fresh pipeline for each clip. Its result is below.
 The startup gallery error is separate: an empty clip from the earlier
 14:09:41 local-time reset is still present. Both empty files are preserved;
 no user photos or recordings are deleted or copied off the phone.
-Evidence uses `oneplus8-camera-venus-rate-app-*` and
-`oneplus8-camera-gpu-app-venus-rate-app-validated-recordings.json`.
 
-The Venus candidate configuration now has shared helpers for Chimera and
-Crystal. Evaluation proves Chimera's three output paths are unchanged.
-Crystal's candidate built natively with persistent ccache, but is not
+The Venus candidate configuration now has shared helpers for unit A and
+unit B. Evaluation proves unit A's three output paths are unchanged.
+Unit B's candidate built natively with persistent ccache, but is not
 deployed while this application failure remains unresolved.
 
 ## Reproduced restart failure and candidate correction
@@ -923,19 +883,15 @@ firmware stubs. It fails on the original driver because queued buffers are
 lost after a drained stream, then passes 48 combinations of encoder state,
 queue stop order and teardown failure with the patch. ASan/UBSan are enabled.
 This establishes the host state defect, not hardware success. Checkpatch
-reports zero errors, warnings or checks. A native ccache build of
-`chimera-venus-restart-{kernel,system,boot}` is in progress; device validation
-will reuse the unchanged two-recording fixture.
+reports zero errors, warnings or checks. `lib.mkOnePlus8VenusRestart` adds the correction to the candidate kernel.
+The device test uses the same two-recording fixture.
 
-Evidence: `oneplus8-camera-venus-sensor-nv12-30-repeat-red*`,
-`oneplus8-camera-venus-restart-host-{red,green}.log`, and
-`oneplus8-camera-venus-restart-test-build.json` in the flat artifact directory.
 Camera is closed, no phone reboot was needed for this diagnostic, and the
 hardware-encoding default remains disabled.
 
 [encoder-api]: https://cdn.kernel.org/doc/html/latest/userspace-api/media/v4l/dev-encoder.html
 
-## Restart correction on Chimera
+## Restart correction on unit A
 
 The assembled restart image passed its audit and direct boot-partition
 readback, then booted normally. Its only changed kernel module is
@@ -956,9 +912,9 @@ start normally and play with video and microphone audio. All five saved clips
 from that run decode completely: 1,071 video frames, increasing timestamps
 and no new codec fault or reset. Four rear clips have maximum frame gaps of
 66 ms; the other clip has one 299 ms gap. Startup still reports the known empty
-old gallery clip; no user media is removed. Crystal's restart candidate uses
+old gallery clip; no user media is removed. Unit B's restart candidate uses
 the same shared configuration helper, and evaluation confirms that extracting
-that helper leaves Chimera's three built output paths unchanged.
+that helper leaves unit A's three built output paths unchanged.
 
 The subsequent front-camera check passes video, sound and photo capture. Its
 saved clip decodes all 212 frames. The owner reports good playback but a
@@ -967,20 +923,16 @@ file also has a maximum timestamp gap of 465 ms, so successful playback does
 not establish perfectly even frame delivery. Preview scheduling and source
 pacing remain separate performance work; the restart regression is resolved.
 
-Evidence: `oneplus8-camera-venus-sensor-nv12-{15,30}-repeat-green.json` and
-`-summary.json`, `oneplus8-camera-venus-restart-{audit,runtime}.json`, and
-`oneplus8-camera-venus-restart-app-*` in the flat artifact directory.
-
 ## Persistent hardware encoding and preview scheduling
 
-Both phones now retain the shared hardware Camera profiles. Crystal also
+Both phones now retain the shared hardware Camera profiles. Unit B also
 passes repeated rear recording, front recording, playback with microphone
 audio and photo capture. All four saved clips decode completely, totaling
 2,003 video frames. The normal desktop launcher supplies the NV12 and Venus
 flags, and Hardware Video Encoding defaults on while remaining editable.
 Software playback remains selected; hardware decoding is separate work.
 
-Chimera's front recording preview improved when its live sink stopped
+Unit A's front recording preview improved when its live sink stopped
 scheduling frames against the pipeline clock. Its normal 5 ms lateness budget
 was dropping useful preview frames. The shared `live-preview-scheduling.patch`
 sets only that sink's `sync` property to false. Existing bounded preview queues
@@ -995,13 +947,8 @@ coordinated with exposure and capture timing. Those controls need supported
 current/thermal limits and cleanup on cancellation, exit or background camera
 suspension. They are planned, not enabled by the encoding profiles.
 
-Evidence: `oneplus8-camera-hardware-crystal-validation-summary.json`,
-`oneplus8-camera-gpu-app-venus-preview-latest-validated-recordings.json`,
-`oneplus8-camera-preview-latest-journal.log` and
-`oneplus8-camera-live-preview-*` in the flat artifact directory.
-
 The source fix is retained on both devices. The native build passes 38 tests,
-with four explicit hardware fixtures skipped during the build. Chimera's
+with four explicit hardware fixtures skipped during the build. Unit A's
 on-device GPU NV12 capture regression also passes stills, zoom, video and
 software playback. Both normal desktop launchers use the new binary and
 persistent encoding flags without a diagnostic hook. Neither activation
@@ -1010,9 +957,7 @@ configuration remain unchanged. Residual source pacing and the other camera
 features above remain follow-ups to this completed encoding milestone.
 
 The exact retained binary then passed two consecutive 30 fps real rear-camera
-hardware encodes per phone: 264 + 272 decoded frames on Chimera and 284 + 281
-on Crystal. Both cameras released and encoders returned to runtime suspend,
+hardware encodes per phone: 264 + 272 decoded frames on unit A and 284 + 281
+on unit B. Both cameras released and encoders returned to runtime suspend,
 with no reset or new codec/IOMMU fault. Live settings confirm GPU soft ISP
-mode and enabled hardware encoding. See
-`oneplus8-camera-acceleration-completion-audit.json` and
-`oneplus8-camera-venus-live-preview-final-{chimera,crystal}-summary.json`.
+mode and enabled hardware encoding.

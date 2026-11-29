@@ -1,0 +1,943 @@
+diff --git a/aperture/src/camera.rs b/aperture/src/camera.rs
+index 357ef94..853b864 100644
+--- a/aperture/src/camera.rs
++++ b/aperture/src/camera.rs
+@@ -151,6 +151,16 @@ impl Camera {
+         Ok(element)
+     }
+ 
++    pub(crate) fn recording_caps(&self) -> Option<gst::Caps> {
++        let supported = crate::SUPPORTED_ENCODINGS
++            .iter()
++            .map(|enc| gst::Caps::builder(*enc).build())
++            .collect::<gst::Caps>();
++        self.device()
++            .caps()
++            .map(|caps| caps.intersect_with_mode(&supported, gst::CapsIntersectMode::First))
++    }
++
+     pub(crate) fn source_caps(&self) -> gst::Caps {
+         let caps = self
+             .caps()
+diff --git a/aperture/src/utils.rs b/aperture/src/utils.rs
+index 205ffc1..695ac62 100644
+--- a/aperture/src/utils.rs
++++ b/aperture/src/utils.rs
+@@ -166,9 +166,8 @@ pub(crate) mod caps {
+             .cloned()
+     }
+ 
+-    /// Encoder-friendly output sizes with the same field of view as the source.
+-    /// Scaling happens in the recording branch, without changing the sensor mode.
+-    pub(crate) fn video_modes(caps: &gst::Caps) -> Vec<Size> {
++    // The original automatic and smaller full-field recording sizes.
++    fn full_field_video_modes(caps: &gst::Caps) -> Vec<Size> {
+         let Some(native) = largest_mode(&source_caps(caps)) else {
+             return Vec::new();
+         };
+@@ -188,49 +187,184 @@ pub(crate) mod caps {
+         sizes
+     }
+ 
++    const WIDE_SIZES: [(i32, i32); 2] = [(3840, 2160), (1920, 1080)];
++
++    fn raw_at_size(caps: &gst::Caps, size: &Size) -> gst::Caps {
++        let fixed = gst::Caps::builder("video/x-raw")
++            .field("width", size.width)
++            .field("height", size.height)
++            .build();
++        // A generic width/height range is not evidence of a sensor mode.
++        caps.iter_with_features()
++            .filter(|(s, _)| {
++                s.get::<i32>("width").ok() == Some(size.width)
++                    && s.get::<i32>("height").ok() == Some(size.height)
++            })
++            .map(|(s, f)| (s.to_owned(), f.to_owned()))
++            .collect::<gst::Caps>()
++            .intersect(&fixed)
++    }
++
++    pub(crate) fn video_modes(caps: &gst::Caps) -> Vec<Size> {
++        let mut sizes = full_field_video_modes(caps);
++        if is_raw_only(caps) {
++            for (width, height) in WIDE_SIZES {
++                let size = Size { width, height };
++                if !raw_at_size(caps, &size).is_empty() {
++                    sizes.push(size);
++                }
++            }
++        }
++        sizes.sort_by_key(|s| std::cmp::Reverse(i64::from(s.width) * i64::from(s.height)));
++        sizes.dedup();
++        sizes
++    }
++
+     pub(crate) fn video_mode(caps: &gst::Caps, requested: &str) -> Option<Size> {
+         video_modes(caps)
+             .into_iter()
+             .find(|size| format!("{}x{}", size.width, size.height) == requested)
+-            // Preserve the existing automatic choice and the saved preference
+-            // when switching to a camera with a different aspect ratio.
+-            .or_else(|| best_mode(caps).filter(|size| size.width <= 1920 && size.height <= 1080))
+-            .or_else(|| video_modes(caps).into_iter().next())
+-    }
+-
+-    /// Selectable recording rates, limited by the selected source's maximum.
+-    /// Unknown/variable source rates remain subject to the app's global limit.
+-    pub(crate) fn video_frame_rates(caps: &gst::Caps) -> Vec<u32> {
+-        fn maximum(value: &glib::SendValue) -> Option<gst::Fraction> {
+-            value
+-                .get::<gst::Fraction>()
+-                .ok()
+-                .or_else(|| {
+-                    value
+-                        .get::<gst::FractionRange>()
+-                        .ok()
+-                        .map(|range| range.max())
+-                })
+-                .or_else(|| {
+-                    value
+-                        .get::<gst::List>()
+-                        .ok()
+-                        .and_then(|list| list.iter().filter_map(maximum).max())
+-                })
++            .or_else(|| best_mode(&limit_fps(caps)).filter(|s| s.width <= 1920 && s.height <= 1080))
++            .or_else(|| full_field_video_modes(caps).into_iter().next())
++    }
++
++    fn maximum_rate(value: &glib::SendValue) -> Option<gst::Fraction> {
++        value
++            .get::<gst::Fraction>()
++            .ok()
++            .or_else(|| {
++                value
++                    .get::<gst::FractionRange>()
++                    .ok()
++                    .map(|range| range.max())
++            })
++            .or_else(|| {
++                value
++                    .get::<gst::List>()
++                    .ok()
++                    .and_then(|list| list.iter().filter_map(maximum_rate).max())
++            })
++    }
++
++    fn bounded_60_fps(caps: &gst::Caps) -> gst::Caps {
++        let fixed = gst::Caps::builder("video/x-raw")
++            .field("framerate", gst::Fraction::new(60, 1))
++            .build();
++        caps.iter_with_features()
++            .filter(|(s, _)| {
++                s.value("framerate")
++                    .ok()
++                    .and_then(maximum_rate)
++                    .is_some_and(|max| max < gst::Fraction::new(i32::MAX, 1))
++            })
++            .map(|(s, f)| (s.to_owned(), f.to_owned()))
++            .collect::<gst::Caps>()
++            .intersect(&fixed)
++    }
++
++    pub(crate) struct RecordingMode {
++        pub source: gst::Caps,
++        pub output: Option<Size>,
++        pub rate: Option<u32>,
++    }
++
++    pub(crate) fn recording_mode(caps: &gst::Caps, requested: &str, rate: u32) -> RecordingMode {
++        let mut output = video_mode(caps, requested);
++        let default = source_caps(&limit_fps(caps));
++        // Small full-field choices retain the still sensor's field of view.
++        // Full HD and UHD explicitly select their advertised widescreen source.
++        let explicit = output
++            .as_ref()
++            .is_some_and(|s| requested == format!("{}x{}", s.width, s.height));
++        let wide = output
++            .as_ref()
++            .filter(|s| explicit && is_raw_only(caps) && WIDE_SIZES.contains(&(s.width, s.height)));
++        let mut source = wide
++            .map(|s| raw_at_size(caps, s))
++            .filter(|c| !c.is_empty())
++            .unwrap_or_else(|| {
++                largest_mode(&default)
++                    .filter(|_| is_raw_only(caps))
++                    .map(|s| raw_at_size(caps, &s))
++                    .unwrap_or_else(|| default.clone())
++            });
++
++        if rate == 60 {
++            let mut fast = bounded_60_fps(&source);
++            // In Automatic, prefer full field, then Full HD before UHD. A saved
++            // explicit resolution never switches to a different one to reach 60.
++            if fast.is_empty() && !explicit && is_raw_only(caps) {
++                for (width, height) in WIDE_SIZES.into_iter().rev() {
++                    let size = Size { width, height };
++                    fast = bounded_60_fps(&raw_at_size(caps, &size));
++                    if !fast.is_empty() {
++                        output = Some(size);
++                        break;
++                    }
++                }
++            }
++            if !fast.is_empty() {
++                return RecordingMode {
++                    source: sort_caps_for_preferred_formats(fast),
++                    output,
++                    rate: Some(60),
++                };
++            }
++        }
++
++        let limited = limit_fps(&source);
++        let mut supported = false;
++        if [15, 24, 25, 30].contains(&rate) {
++            let target = gst::Fraction::new(rate as i32, 1);
++            // Prefer native timing. When the camera only exposes discrete
++            // rates, retain a source fast enough for drop-only conversion.
++            for maximum in [rate as i32, crate::MAXIMUM_RATE, 60] {
++                let timing = crate::SUPPORTED_ENCODINGS
++                    .iter()
++                    .map(|enc| {
++                        let caps = gst::Caps::builder(*enc);
++                        if maximum == rate as i32 {
++                            caps.field("framerate", target).build()
++                        } else {
++                            caps.field(
++                                "framerate",
++                                gst::FractionRange::new(target, gst::Fraction::new(maximum, 1)),
++                            )
++                            .build()
++                        }
++                    })
++                    .collect::<gst::Caps>();
++                let available = source.intersect_with_mode(&timing, gst::CapsIntersectMode::First);
++                if !available.is_empty() {
++                    source = available;
++                    supported = true;
++                    break;
++                }
++            }
++            // Zero describes a variable-rate source. Keep its timestamps.
++            if !supported {
++                supported = source.iter().any(|s| {
++                    s.get::<gst::Fraction>("framerate").ok() == Some(gst::Fraction::new(0, 1))
++                });
++            }
+         }
+-        let source = source_caps(caps);
+-        if source.is_empty() || source.is_any() {
++        if !supported && !limited.is_empty() {
++            source = limited;
++        }
++        RecordingMode {
++            source: sort_caps_for_preferred_formats(source),
++            output,
++            rate: supported.then_some(rate),
++        }
++    }
++
++    pub(crate) fn video_frame_rates(caps: &gst::Caps, requested: &str) -> Vec<u32> {
++        if caps.is_empty() || caps.is_any() {
+             return Vec::new();
+         }
+-        let max_rate = source
+-            .iter()
+-            .filter_map(|cap| cap.value("framerate").ok().and_then(maximum))
+-            .filter(|rate| *rate > gst::Fraction::new(0, 1))
+-            .max()
+-            .unwrap_or_else(|| gst::Fraction::new(crate::MAXIMUM_RATE, 1));
+-        [15, 24, 25, 30]
++        [15, 24, 25, 30, 60]
+             .into_iter()
+-            .filter(|rate| gst::Fraction::new(*rate as i32, 1) <= max_rate)
++            .filter(|&rate| recording_mode(caps, requested, rate).rate.is_some())
+             .collect()
+     }
+ 
+@@ -405,7 +539,7 @@ mod tests {
+                 .build();
+             for size in caps::video_modes(&caps) {
+                 assert!(size.width <= width && size.height <= height);
+-                assert!(size.width <= 1920 && size.height <= 1080);
++                assert!(size.width <= 3840 && size.height <= 2160);
+                 assert_eq!((size.width % 2, size.height % 2), (0, 0));
+                 let ratio_error = (f64::from(size.width) / f64::from(size.height))
+                     / (f64::from(width) / f64::from(height))
+@@ -431,11 +565,89 @@ mod tests {
+                 format!("video/x-raw,width=640,height=480,framerate=(fraction){rate}")
+                     .parse()
+                     .unwrap();
+-            assert_eq!(caps::video_frame_rates(&caps), expected);
++            assert_eq!(caps::video_frame_rates(&caps, "auto"), expected);
+         }
+         let caps: gst::Caps = "video/x-raw,width=640,height=480,framerate=30/1;video/x-raw,width=4000,height=3000,framerate=15/1".parse().unwrap();
+-        assert_eq!(caps::video_frame_rates(&caps), vec![15]);
+-        assert!(caps::video_frame_rates(&gst::Caps::new_empty()).is_empty());
++        assert_eq!(caps::video_frame_rates(&caps, "auto"), vec![15]);
++        let discrete = "video/x-raw,width=640,height=480,framerate=(fraction){15/1,60/1}"
++            .parse()
++            .unwrap();
++        let selected = caps::recording_mode(&discrete, "auto", 30);
++        assert_eq!(selected.rate, Some(30));
++        assert_eq!(
++            selected
++                .source
++                .structure(0)
++                .unwrap()
++                .get::<gst::Fraction>("framerate")
++                .unwrap(),
++            gst::Fraction::new(60, 1)
++        );
++        assert!(caps::video_frame_rates(&gst::Caps::new_empty(), "auto").is_empty());
++    }
++
++    #[test]
++    fn widescreen_recording_uses_the_advertised_size_format_and_rate() {
++        gst::init().unwrap();
++        let caps: gst::Caps = "video/x-raw,format=BGRx,width=3992,height=3000,framerate=30/1;            video/x-raw,format=RGBA,width=1920,height=1080,framerate=(fraction){30/1,60/1};            video/x-raw,format=BGRx,width=1920,height=1080,framerate=30/1;            video/x-raw,format=RGBA,width=3840,height=2160,framerate=(fraction)[15/1,30/1]"
++            .parse().unwrap();
++        let default = caps::recording_mode(&caps, "auto", 0);
++        assert_eq!(
++            caps::largest_mode(&default.source),
++            Some(Size {
++                width: 3992,
++                height: 3000
++            })
++        );
++        for resolution in ["1920x1080", "auto"] {
++            let mode = caps::recording_mode(&caps, resolution, 60);
++            let size = Some(Size {
++                width: 1920,
++                height: 1080,
++            });
++            assert_eq!(mode.output, size);
++            assert_eq!(caps::largest_mode(&mode.source), size);
++            assert_eq!(mode.source.size(), 1);
++            let s = mode.source.structure(0).unwrap();
++            assert_eq!(s.get::<&str>("format").unwrap(), "RGBA");
++            assert_eq!(
++                s.get::<gst::Fraction>("framerate").unwrap(),
++                gst::Fraction::new(60, 1)
++            );
++        }
++        assert!(!caps::video_frame_rates(&caps, "3840x2160").contains(&60));
++        let slow = caps::recording_mode(&caps, "3840x2160", 60);
++        assert_eq!(
++            slow.output,
++            Some(Size {
++                width: 3840,
++                height: 2160
++            })
++        );
++        assert_eq!(slow.rate, None);
++        let uhd = "video/x-raw,format=RGBA,width=3840,height=2160,framerate=(fraction)[15/1,60/1]"
++            .parse()
++            .unwrap();
++        let mode = caps::recording_mode(&uhd, "3840x2160", 60);
++        assert_eq!(mode.rate, Some(60));
++        assert_eq!(
++            mode.output,
++            Some(Size {
++                width: 3840,
++                height: 2160
++            })
++        );
++        assert_eq!(caps::largest_mode(&mode.source), mode.output);
++        for field in [
++            "",
++            ",framerate=0/1",
++            ",framerate=(fraction)[0/1,2147483647/1]",
++        ] {
++            let generic = format!("video/x-raw,width=1920,height=1080{field}")
++                .parse()
++                .unwrap();
++            assert!(!caps::video_frame_rates(&generic, "1920x1080").contains(&60));
++        }
+     }
+ 
+     #[test]
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index c7167f5..2a79c75 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -95,11 +95,14 @@ mod imp {
+         #[property(get, set, construct, default = "auto")]
+         photo_resolution: RefCell<String>,
+ 
+-        /// Recording output choices are applied only at the next recording.
++        /// Select recording geometry before the shutter, when previewing video.
+         #[property(get, set, construct, default = "auto")]
+         video_resolution: RefCell<String>,
+-        #[property(get, set, maximum = 30)]
++        #[property(get, set, maximum = 60)]
+         video_frame_rate: Cell<u32>,
++        #[property(get, set)]
++        video_preview: Cell<bool>,
++        pub video_mode_pending: Cell<bool>,
+ 
+         /// Applied compositor rotation, in counter-clockwise quarter turns.
+         #[property(get, set = Self::set_display_rotation, explicit_notify, maximum = 3)]
+@@ -581,6 +584,17 @@ mod imp {
+                 }
+             ));
+ 
++            obj.connect_video_preview_notify(|view| view.refresh_video_preview());
++            obj.connect_video_resolution_notify(|view| {
++                if view.video_preview() {
++                    view.refresh_video_preview();
++                }
++            });
++            obj.connect_video_frame_rate_notify(|view| {
++                if view.video_preview() {
++                    view.refresh_video_preview();
++                }
++            });
+             obj.setup_recording();
+         }
+ 
+@@ -1115,6 +1129,12 @@ impl Viewfinder {
+         if imp.is_recording_video.borrow().is_some() {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
++        if self.video_preview() {
++            self.set_video_preview(false);
++            if self.state() != ViewfinderState::Ready {
++                return Err(crate::CaptureError::NotReady);
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -1352,7 +1372,17 @@ impl Viewfinder {
+             return Err(crate::CaptureError::RecordingInProgress);
+         }
+ 
+-        self.configure_video_capture(self.camera().and_then(|camera| camera.caps()).as_ref());
++        if self.camera().is_some() && !self.video_preview() {
++            self.set_video_preview(true);
++            if self.state() != ViewfinderState::Ready {
++                return Err(crate::CaptureError::NotReady);
++            }
++        }
++        self.configure_video_capture(
++            self.camera()
++                .and_then(|camera| camera.recording_caps())
++                .as_ref(),
++        );
+ 
+         // Set after we cannot fail anymore.
+         if imp
+@@ -1373,7 +1403,9 @@ impl Viewfinder {
+                 .as_ref()
+                 .and_then(|source| source.static_pad("src"))
+                 .and_then(|pad| pad.current_caps())
+-                .filter(|caps| caps.is_fixed())
++                .filter(|caps| {
++                    caps.is_fixed() && caps.is_subset(&capsfilter.property::<gst::Caps>("caps"))
++                })
+         {
+             log::debug!("Recording with negotiated camera caps: {caps}");
+             capsfilter.set_property("caps", caps);
+@@ -1576,6 +1608,9 @@ impl Viewfinder {
+             .is_none_or(|capture| capture.gate.captured());
+         self.imp().is_taking_picture.set(false);
+         self.apply_pending_encoding();
++        if self.imp().video_mode_pending.replace(false) {
++            self.refresh_video_preview();
++        }
+ 
+         if illuminated {
+             self.emit_picture_done(Some(file));
+@@ -1593,6 +1628,9 @@ impl Viewfinder {
+ 
+         let path = self.imp().is_recording_video.take();
+         self.apply_pending_encoding();
++        if self.imp().video_mode_pending.replace(false) {
++            self.refresh_video_preview();
++        }
+         if let Some(path) = path {
+             self.notify_is_recording();
+             let file = gio::File::for_path(path);
+@@ -1868,11 +1906,15 @@ impl Viewfinder {
+                 // V4L2 can fixate Baseline despite a preferred High entry, and
+                 // Baseline with CABAC is invalid. Disabling hardware recording
+                 // (or an absent factory) retains the software profile below.
+-                // Level 4 covers the bounded output modes through 1080p30.
+                 let video_caps = if venus {
+-                    "video/x-h264,profile=(string)high,level=(string)4"
+-                        .parse::<gst::Caps>()
+-                        .unwrap()
++                    let capture = self
++                        .imp()
++                        .camerabin()
++                        .property::<gst::Caps>("video-capture-caps");
++                    gst::Caps::builder("video/x-h264")
++                        .field("profile", "high")
++                        .field("level", venus_level(&capture))
++                        .build()
+                 } else {
+                     gst::Caps::builder("video/x-h264").build()
+                 };
+@@ -1886,6 +1928,9 @@ impl Viewfinder {
+                 let mut profile = gst_pbutils::EncodingVideoProfile::builder(&video_caps)
+                     .variable_framerate(true)
+                     .element_properties(video_properties_map);
++                if venus {
++                    profile = profile.preset_name("v4l2h264enc");
++                }
+                 if let Some(restriction) = restriction.as_ref() {
+                     profile = profile.restriction(restriction);
+                 }
+@@ -2169,28 +2214,75 @@ impl Viewfinder {
+             imp.camera_is_raw.set(raw_only);
+         }
+ 
+-        if let Some(capsfilter) = imp.capsfilter.borrow().as_ref() {
+-            capsfilter.set_property("caps", camera.source_caps());
+-        }
++        self.configure_camera_modes(camera);
++        self.configure_photo_capture(caps.as_ref());
+ 
+-        // Preview/video have an independent working size. The raw source
+-        // retains its largest frame and videoscale preserves its field of view.
+-        let mut preview_caps = gst::Caps::builder("video/x-raw");
+-        if let Some(size) = caps.as_ref().and_then(crate::utils::caps::best_mode) {
+-            preview_caps = preview_caps
++        let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
++        imp.is_front_camera.set(is_front_camera);
++
++        Ok(())
++    }
++
++    fn configure_camera_modes(&self, camera: &crate::Camera) {
++        let imp = self.imp();
++        let caps = camera.recording_caps();
++        let mode = caps.as_ref().filter(|_| self.video_preview()).map(|caps| {
++            crate::utils::caps::recording_mode(
++                caps,
++                &self.video_resolution(),
++                self.video_frame_rate(),
++            )
++        });
++        if let Some(filter) = imp.capsfilter.borrow().as_ref() {
++            let source = mode
++                .as_ref()
++                .map(|m| m.source.clone())
++                .unwrap_or_else(|| camera.source_caps());
++            filter.set_property("caps", source);
++        }
++        // The native GPU source scales before camerabin tees off recording.
++        // Give it the recording size so UHD is never enlarged from preview.
++        let size = mode.and_then(|m| m.output).or_else(|| {
++            camera
++                .caps()
++                .as_ref()
++                .and_then(crate::utils::caps::best_mode)
++        });
++        let mut preview = gst::Caps::builder("video/x-raw");
++        if let Some(size) = size {
++            preview = preview
+                 .field("width", size.width)
+                 .field("height", size.height);
+         }
+         imp.camerabin()
+-            .set_property("viewfinder-caps", preview_caps.build());
+-
++            .set_property("viewfinder-caps", preview.build());
+         self.configure_video_capture(caps.as_ref());
+-        self.configure_photo_capture(caps.as_ref());
+-
+-        let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
+-        imp.is_front_camera.set(is_front_camera);
++        self.setup_recording();
++    }
+ 
+-        Ok(())
++    fn refresh_video_preview(&self) {
++        let imp = self.imp();
++        let Some(camera) = self.camera() else { return };
++        if self.is_recording() || imp.is_taking_picture.get() {
++            imp.video_mode_pending.set(true);
++            return;
++        }
++        // PipeWire's camera format and encodebin's profile must be switched
++        // before preview restarts. They cannot be replaced mid-recording.
++        let running =
++            self.is_realized() && !self.stream_paused() && self.state() == ViewfinderState::Ready;
++        if running {
++            self.stop_stream();
++            if self.state() != ViewfinderState::Ready {
++                return;
++            }
++        }
++        self.configure_camera_modes(&camera);
++        if running {
++            // The source is now NULL. Issue PLAYING before returning so an
++            // immediate shutter action sees the newly constructed camera bin.
++            self.set_camerabin_state(gst::State::Playing);
++        }
+     }
+ 
+     /// Available full-field photo sizes for the active camera, largest first.
+@@ -2206,10 +2298,10 @@ impl Viewfinder {
+             .unwrap_or_default()
+     }
+ 
+-    /// Recording output sizes preserve the active source's field of view.
++    /// Available recording sizes for the active camera.
+     pub fn video_resolutions(&self) -> Vec<(i32, i32)> {
+         self.camera()
+-            .and_then(|camera| camera.caps())
++            .and_then(|camera| camera.recording_caps())
+             .map(|caps| {
+                 crate::utils::caps::video_modes(&caps)
+                     .into_iter()
+@@ -2222,8 +2314,8 @@ impl Viewfinder {
+     /// Recording rates supported by the selected source and frame converter.
+     pub fn video_frame_rates(&self) -> Vec<u32> {
+         self.camera()
+-            .and_then(|camera| camera.caps())
+-            .map(|caps| crate::utils::caps::video_frame_rates(&caps))
++            .and_then(|camera| camera.recording_caps())
++            .map(|caps| crate::utils::caps::video_frame_rates(&caps, &self.video_resolution()))
+             .unwrap_or_default()
+     }
+ 
+@@ -2244,15 +2336,24 @@ impl Viewfinder {
+                 video_caps = video_caps.format(gst_video::VideoFormat::Nv12);
+             }
+         }
+-        if let Some(size) =
+-            caps.and_then(|caps| crate::utils::caps::video_mode(caps, &self.video_resolution()))
+-        {
++        let mode = caps.map(|c| {
++            crate::utils::caps::recording_mode(c, &self.video_resolution(), self.video_frame_rate())
++        });
++        if let Some(size) = mode.as_ref().and_then(|m| m.output.as_ref()) {
+             video_caps = video_caps.width(size.width).height(size.height);
+         }
+-        let rate = self.video_frame_rate();
+-        if caps.is_some_and(|caps| crate::utils::caps::video_frame_rates(caps).contains(&rate)) {
++        let rate = mode.and_then(|m| m.rate);
++        if let Some(rate) = rate {
+             video_caps = video_caps.framerate(gst::Fraction::new(rate as i32, 1));
+         }
++        let filter = self.imp().camerabin().property::<gst::Bin>("video-filter");
++        filter
++            .by_name("aperture-recording-rate")
++            .unwrap()
++            .set_property(
++                "max-rate",
++                rate.unwrap_or(crate::MAXIMUM_RATE as u32) as i32,
++            );
+         self.imp()
+             .camerabin()
+             .set_property("video-capture-caps", video_caps.build());
+@@ -2307,6 +2408,28 @@ impl Viewfinder {
+     }
+ }
+ 
++fn venus_level(caps: &gst::Caps) -> &'static str {
++    // H.264 Annex A limits both macroblocks per frame and macroblocks/second.
++    let Some(s) = caps.structure(0) else {
++        return "4";
++    };
++    let blocks = |dimension| i64::from((s.get::<i32>(dimension).unwrap_or(0) + 15) / 16);
++    let frame = blocks("width") * blocks("height");
++    let rate = s
++        .get::<gst::Fraction>("framerate")
++        .unwrap_or(gst::Fraction::new(30, 1));
++    let load = frame * i64::from(rate.numer()) / i64::from(rate.denom());
++    if frame <= 8192 && load <= 245_760 {
++        "4"
++    } else if frame <= 8704 && load <= 522_240 {
++        "4.2"
++    } else if load <= 983_040 {
++        "5.1"
++    } else {
++        "5.2"
++    }
++}
++
+ fn create_recording_filter() -> gst::Bin {
+     let bin = gst::Bin::new();
+     let convert = gst::ElementFactory::make("videoconvert")
+@@ -2317,6 +2440,7 @@ fn create_recording_filter() -> gst::Bin {
+         .build()
+         .expect("Missing GStreamer Base Plug-ins");
+     let rate = gst::ElementFactory::make("videorate")
++        .name("aperture-recording-rate")
+         .property("drop-only", true)
+         .property("max-rate", crate::MAXIMUM_RATE)
+         .build()
+@@ -3057,14 +3181,17 @@ mod tests {
+         // Match the rear camera's 1436x1080 recording and 1400x1050 preview.
+         // Use a smaller generated source to isolate the display/encoder boundary
+         // from the separate cost of producing full-resolution sensor frames.
+-        let (width, height, preview_width, preview_height) = if display || camera_serial.is_some() {
+-            (1436, 1080, 1400, 1050)
+-        } else {
+-            (1920, 1080, 1920, 1080)
++        let requested_size = std::env::var("SNAPSHOT_TEST_RECORDING_SIZE").ok();
++        let (width, height, preview_width, preview_height) = match requested_size.as_deref() {
++            Some("3840x2160") => (3840, 2160, 3840, 2160),
++            Some("1920x1080") => (1920, 1080, 1920, 1080),
++            Some(other) => panic!("Unsupported test size {other}"),
++            None if display || camera_serial.is_some() => (1436, 1080, 1400, 1050),
++            None => (1920, 1080, 1920, 1080),
+         };
+         let native_geometry = camera_serial.is_some()
+             || (display && std::env::var("SNAPSHOT_TEST_NATIVE_GEOMETRY").as_deref() == Ok("1"));
+-        let (source_width, source_height) = if native_geometry {
++        let (source_width, source_height) = if native_geometry && requested_size.is_none() {
+             (3992, 3000)
+         } else {
+             (width, height)
+@@ -3081,12 +3208,12 @@ mod tests {
+                 }
+             }
+         }
+-        let rates = if camera_serial.is_some() {
++        let rates = if camera_serial.is_some() || requested_size.is_some() {
+             let rate = std::env::var("SNAPSHOT_TEST_RECORDING_RATE")
+                 .unwrap()
+                 .parse::<u32>()
+                 .unwrap();
+-            assert!([15, 30].contains(&rate));
++            assert!([15, 30].contains(&rate) || (rate == 60 && requested_size.is_some()));
+             vec![rate]
+         } else {
+             vec![15, 30]
+@@ -3101,6 +3228,9 @@ mod tests {
+             view.set_enable_hw_encoding(true);
+             view.set_disable_audio_recording(false);
+             view.set_video_format(VideoFormat::H264Mp4);
++            if let Some(size) = &requested_size {
++                view.set_video_resolution(size.as_str());
++            }
+             view.set_video_frame_rate(rate);
+             let source = if let Some(serial) = &camera_serial {
+                 gst::ElementFactory::make("pipewiresrc")
+@@ -3122,10 +3252,22 @@ mod tests {
+             let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
+             // Match the real application's full-rate camera input, even when
+             // the recording filter selects 15 fps. Do not retime sensor frames.
+-            let source_rate = if camera_serial.is_some() { 30 } else { rate };
+-            let caps = format!(
+-                "video/x-raw,format=BGRx,width={source_width},height={source_height},framerate={source_rate}/1,colorimetry=sRGB,interlace-mode=progressive"
+-            ).parse::<gst::Caps>().unwrap();
++            let source_rate = if camera_serial.is_some() && requested_size.is_none() {
++                30
++            } else {
++                rate
++            };
++            let mut caps = gst::Caps::builder("video/x-raw")
++                .field("width", source_width as i32)
++                .field("height", source_height as i32)
++                .field("framerate", gst::Fraction::new(source_rate as i32, 1));
++            if requested_size.is_none() || camera_serial.is_none() {
++                caps = caps
++                    .field("format", "BGRx")
++                    .field("colorimetry", "sRGB")
++                    .field("interlace-mode", "progressive");
++            }
++            let caps = caps.build();
+             filter.set_property("caps", &caps);
+             let sink = gst::ElementFactory::make("appsink")
+                 .property("max-buffers", 1_u32)
+@@ -3237,7 +3379,13 @@ mod tests {
+                 };
+                 let encoded = encoded_caps.structure(0).unwrap();
+                 assert_eq!(encoded.get::<&str>("profile").unwrap(), "high");
+-                assert_eq!(encoded.get::<&str>("level").unwrap(), "4");
++                let expected_level = match (width, rate) {
++                    (3840, 60) => "5.2",
++                    (3840, _) => "5.1",
++                    (1920, 60) => "4.2",
++                    _ => "4",
++                };
++                assert_eq!(encoded.get::<&str>("level").unwrap(), expected_level);
+                 assert_eq!(
+                     input_caps
+                         .structure(0)
+@@ -3247,7 +3395,16 @@ mod tests {
+                     "NV12"
+                 );
+                 let input_info = gst_video::VideoInfo::from_caps(&input_caps).unwrap();
++                assert_eq!((input_info.width(), input_info.height()), (width, height));
+                 assert_eq!(input_info.fps(), gst::Fraction::new(rate as i32, 1));
++                let camera_caps = source.static_pad("src").unwrap().current_caps().unwrap();
++                let sensor = gst_video::VideoInfo::from_caps(&camera_caps).unwrap();
++                assert_eq!(
++                    (sensor.width(), sensor.height()),
++                    (source_width, source_height)
++                );
++                assert_eq!(sensor.fps(), gst::Fraction::new(source_rate as i32, 1));
++                eprintln!("VENUS camera={camera_caps}");
+                 let raw_source = wrapper.property::<gst::Element>("video-source");
+                 let source_caps = raw_source
+                     .static_pad("src")
+@@ -3326,6 +3483,7 @@ mod tests {
+                     });
+                 decode.set_state(gst::State::Playing).unwrap();
+                 let mut count = 0;
++                let mut first = None;
+                 let mut previous: Option<gst::ClockTime> = None;
+                 let mut largest_gap = 0;
+                 while let Some(frame) = decoded.emit_by_name::<Option<gst::Sample>>(
+@@ -3335,6 +3493,7 @@ mod tests {
+                     let buffer = frame.buffer().unwrap();
+                     assert!(!buffer.flags().contains(gst::BufferFlags::CORRUPTED));
+                     let pts = buffer.pts().unwrap();
++                    first.get_or_insert(pts);
+                     assert!(previous.is_none_or(|last| pts > last));
+                     if let Some(last) = previous {
+                         largest_gap = largest_gap.max((pts - last).nseconds());
+@@ -3356,6 +3515,18 @@ mod tests {
+                     matches!(message.view(), gst::MessageView::Eos(_)),
+                     "{message:?}"
+                 );
++                assert!(count > 1, "Only {count} decoded frames");
++                let span = (previous.unwrap() - first.unwrap()).nseconds();
++                let delivered = f64::from(count - 1) * 1e9 / span as f64;
++                eprintln!(
++                    "VENUS decoded={count} measured-fps={delivered:.3} largest-gap-ns={largest_gap}"
++                );
++                if rate == 60 {
++                    assert!(
++                        (59.5..=60.5).contains(&delivered),
++                        "60 fps recording delivered {delivered:.3} fps"
++                    );
++                }
+                 assert!(count >= rate * 8, "Only {count} frames at {rate} fps");
+                 // A live source that falls behind can stamp nominal-rate video
+                 // shorter than its real-time audio. Require the streams to finish
+@@ -3376,7 +3547,11 @@ mod tests {
+                     info.duration(),
+                     std::fs::metadata(&output).unwrap().len()
+                 );
+-                std::fs::remove_file(output).unwrap();
++                // Keep explicitly requested modes for independent stream, PTS
++                // and decoded-image inspection in the caller's scratch folder.
++                if requested_size.is_none() {
++                    std::fs::remove_file(output).unwrap();
++                }
+             }
+             bin.set_state(gst::State::Null).unwrap();
+             let (result, current, _) = bin.state(gst::ClockTime::from_seconds(5));
+@@ -3404,6 +3579,30 @@ mod tests {
+         }
+         assert!(controls.find_property("video-resolution").is_some());
+         assert!(controls.find_property("video-frame-rate").is_some());
++        for (size, rate, level) in [
++            ("1920x1080", 30, "4"),
++            ("1920x1080", 60, "4.2"),
++            ("3840x2160", 30, "5.1"),
++            ("3840x2160", 60, "5.2"),
++        ] {
++            let (w, h) = size.split_once('x').unwrap();
++            let caps =
++                format!("video/x-raw,width={w},height={h},framerate=(fraction){{30/1,60/1}}")
++                    .parse()
++                    .unwrap();
++            controls.set_video_resolution(size);
++            controls.set_video_frame_rate(rate);
++            controls.configure_video_capture(Some(&caps));
++            let bin = controls.imp().camerabin();
++            let configured = bin.property::<gst::Caps>("video-capture-caps");
++            assert_eq!(venus_level(&configured), level);
++            let converter = bin
++                .property::<gst::Bin>("video-filter")
++                .by_name("aperture-recording-rate")
++                .unwrap();
++            assert_eq!(converter.property::<i32>("max-rate"), rate as i32);
++            assert!(converter.property::<bool>("drop-only"));
++        }
+         recording_filter_scales_and_limits_real_frames();
+         zoom_retains_native_detail();
+         focus_feedback_must_not_reset_the_lens();
+diff --git a/data/org.gnome.Snapshot.gschema.xml.in b/data/org.gnome.Snapshot.gschema.xml.in
+index 3246b6c..016e90a 100644
+--- a/data/org.gnome.Snapshot.gschema.xml.in
++++ b/data/org.gnome.Snapshot.gschema.xml.in
+@@ -110,7 +110,7 @@
+     </key>
+     <key name="video-frame-rate" type="u">
+       <default>0</default>
+-      <range min="0" max="30"/>
++      <range min="0" max="60"/>
+       <summary>Video frame rate</summary>
+       <description>Requested recording frames per second, or zero for automatic. Unavailable rates fall back to automatic.</description>
+     </key>
+diff --git a/data/resources/ui/preferences_window.ui b/data/resources/ui/preferences_window.ui
+index 969bb79..ff53125 100644
+--- a/data/resources/ui/preferences_window.ui
++++ b/data/resources/ui/preferences_window.ui
+@@ -54,7 +54,7 @@
+             <child>
+               <object class="AdwComboRow" id="video_resolution">
+                 <property name="title" translatable="yes">Video Resolution</property>
+-                <property name="subtitle" translatable="yes">Smaller videos retain the full view and take less processing.</property>
++                <property name="subtitle" translatable="yes">Full HD and 4K UHD use the camera’s widescreen modes when available.</property>
+               </object>
+             </child>
+             <child>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index f93e74f..878a52f 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -123,6 +123,8 @@ mod imp {
+     impl Camera {
+         fn set_capture_mode(&self, capture_mode: crate::CaptureMode) {
+             if capture_mode != self.capture_mode.replace(capture_mode) {
++                self.viewfinder
++                    .set_video_preview(matches!(capture_mode, CaptureMode::Video));
+                 match capture_mode {
+                     CaptureMode::Picture => {
+                         self.obj().set_shutter_mode(crate::ShutterMode::Picture);
+@@ -1420,6 +1422,11 @@ mod tests {
+         preferences.imp().video_quality.set_selected(2);
+         assert_eq!(imp.viewfinder.photo_quality(), 0);
+         assert_eq!(imp.viewfinder.video_quality(), 2);
++        preferences.update_video_modes(&[(3840, 2160), (1920, 1080)], &[30, 60]);
++        preferences.imp().video_resolution.set_selected(1);
++        preferences.imp().video_frame_rate.set_selected(2);
++        assert_eq!(imp.settings().string("video-resolution"), "3840x2160");
++        assert_eq!(imp.settings().uint("video-frame-rate"), 60);
+         preferences.update_video_modes(&[(1440, 1080), (960, 720)], &[15, 24, 25, 30]);
+         preferences.imp().video_resolution.set_selected(2);
+         preferences.imp().video_frame_rate.set_selected(1);
+diff --git a/src/widgets/preferences_window.rs b/src/widgets/preferences_window.rs
+index 7227664..b59f4d1 100644
+--- a/src/widgets/preferences_window.rs
++++ b/src/widgets/preferences_window.rs
+@@ -171,7 +171,13 @@ mod imp {
+                 .connect_video_resolution_notify(glib::clone!(
+                     #[weak(rename_to = obj)]
+                     self.obj(),
+-                    move |_| obj.select_video_modes()
++                    move |view| {
++                        if view.camera().is_some() {
++                            obj.refresh_video_modes();
++                        } else {
++                            obj.select_video_modes();
++                        }
++                    }
+                 ));
+             self.viewfinder
+                 .get()
+@@ -267,7 +273,12 @@ impl PreferencesWindow {
+         let resolutions = gtk::StringList::new(&[&gettextrs::gettext("Automatic")]);
+         let mut ids = vec!["auto".to_owned()];
+         for (width, height) in sizes {
+-            resolutions.append(&format!("{width} × {height}"));
++            let label = match (*width, *height) {
++                (1920, 1080) => format!("{} (1920 × 1080)", gettextrs::gettext("Full HD")),
++                (3840, 2160) => format!("{} (3840 × 2160)", gettextrs::gettext("4K UHD")),
++                _ => format!("{width} × {height}"),
++            };
++            resolutions.append(&label);
+             ids.push(format!("{width}x{height}"));
+         }
+         imp.video_resolution_ids.replace(ids);

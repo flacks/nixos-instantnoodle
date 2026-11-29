@@ -6,12 +6,14 @@ service owns the relays and q6voiced, depending on AudioPD, independently of
 any recorder. It has no call-count or runtime deadline and never dials,
 answers or records audio. GNOME Calls, callaudiod and UCM own gain, mute and routing.
 
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
+
 Enable `mobile.oneplus8.voiceRuntime` only after qualifying the current
 kernel, mailbox, topology registrations, calibration and desktop audio
 stack. Root-owned qualification JSON binds the boot ID, kernel path,
 nine loaded module identities and the calibration leaf's bytes/build ID.
 Current-boot QRTR wire and real-notifier proofs are still required.
-Ordinary Chimera and Crystal configurations enable boot preparation and the
+Ordinary both test handsets configurations enable boot preparation and the
 continuous runtime. A reboot invalidates the qualification; boot preparation
 must qualify the new boot before the runtime starts.
 
@@ -28,7 +30,7 @@ Seven synthetic boundary tests cover the successful setup/reuse path, a partial
 registration failure, kernel/module mismatch, processor/process restart and
 pre-existing helper ownership and delayed MHI/PCM discovery. These tests do not establish cold-boot timing or
 hardware acceptance. Both phones have passed actual cold boot preparation;
-Crystal has also passed native carrier calls. Chimera currently has a data-only
+unit B has also passed native carrier calls. Unit A currently has a data-only
 SIM, so its local DSP and route checks do not qualify carrier speech.
 
 Startup checks the real AudioPD UP reply and modem APR greeting. q6voiced
@@ -71,13 +73,13 @@ fix passed both transition orderings on hardware: HiFi before PCM close,
 and PCM preparation before selecting the call profile. Idle selectors do not
 hold an open PCM or modem wake vote. Shutdown restores them after DSP release.
 
-On Crystal, twelve consecutive local DSP sessions passed desktop mute,
+On unit B, twelve consecutive local DSP sessions passed desktop mute,
 microphone gain and receive-volume changes, with every calibration released.
 The owner subsequently confirmed two-way speech, input gain and mute throughout
 a call using the continuous runtime. The earlier two-call listening and
 speaker-aware proximity checks passed on the same boot. The later route/gain
 update has also passed two successive incoming calls with desktop controls.
-Crystal's earpiece/Speaker calls and deliberate proximity behavior are accepted.
+Unit B's earpiece/Speaker calls and deliberate proximity behavior are accepted.
 The controlled unobstructed call stayed awake in both modes, but an earlier
 intermittent unexpected blank remains unexplained. Both phones now retain the
 same voice userspace. Processor-reset recovery, Bluetooth speech and
@@ -85,7 +87,7 @@ suspend-call wake remain unfinished.
 
 ## Bluetooth speech transport
 
-The connected headset on Crystal exposes mSBC duplex audio through PipeWire.
+The connected headset on unit B exposes mSBC duplex audio through PipeWire.
 That proves a headset profile, not a connection to modem speech: VoiceMMode1
 remains a hostless DSP path and must not be opened as an ordinary clocked
 PipeWire PCM.
@@ -139,13 +141,13 @@ Shared APR modules must not be replaced live; integration requires a complete
 kernel image and reboot.
 
 The canonical Mobile `oneplus8` branch now includes all five patches. Ordinary
-phone outputs keep their selection and the endpoint disabled. The opt-in
-`chimera-host-pcm-trial` and `crystal-host-pcm-trial` NixOS configurations select
+phone outputs keep their selection and the endpoint disabled. The tested configurations built with
+`lib.mkOnePlus8VoiceTrial` and `hostPCM = true` select
 the complete kernel, preload the DMA owner, check shared module identities and
 load the leaf endpoint after voice preparation. WirePlumber excludes Modem
 Voice from ACP probing; paired PipeWire routing remains separate.
 
-Crystal booted and confirmed the complete canary on October 5, 2026. The initial
+Unit B booted and confirmed the complete canary on October 5, 2026. The initial
 factory chains accepted mapping, start, stop and unmap but delivered no PCM
 notifications. Adding device host-PCM modules under separate topology IDs
 restored notifications: a connected call delivered 15,936 RX and 15,872 TX

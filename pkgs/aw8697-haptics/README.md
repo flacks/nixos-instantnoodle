@@ -7,7 +7,7 @@ contains a manually loaded wiring fixture and a bounded pulse tool.
 The OnePlus 8 integration uses I2C11 at address `0x5a`, reset GPIO 72 active low,
 and the stock actuator's nominal 170 Hz frequency. Both drive ceilings use the
 stock OnePlus 8 value of 54. Mobile Settings → Feedback → Haptic strength limits
-effects within this ceiling. The shared default is 60%, selected by the owner on Crystal after confirming
+effects within this ceiling. The shared default is 60%, selected in a handset trial after confirming
 that Mobile Settings adjusts strength correctly. This is an
 unlocked user preference; 100% permits the stock ceiling. Pulse timing comes from
 the device feedback theme. Per-device resonance calibration and sustained
@@ -27,4 +27,3 @@ no RAM waveform firmware, interrupt handling, or factory calibration support.
 
 Core register fault tests run during native builds. `test_dtb.py` exercises the
 DT transformation using the diagnostic fixture; the Nix DT derivation runs it.
-Hardware acceptance is tracked separately in the OnePlus 8 XWiki pages.

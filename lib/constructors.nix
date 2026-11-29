@@ -172,6 +172,9 @@ let
             mobile.development.voiceAudio = true;
             mobile.development.voiceHostPCM = hostPCM;
             mobile.oneplus8.voicePCM.enable = hostPCM;
+            # libcamera 0.7.2's GPU debayer repeats stale frames on SM8250.
+            # Snapshot's GPU preview and NV12 recording conversion still run.
+            systemd.user.services.wireplumber.environment.LIBCAMERA_SOFTISP_MODE = "cpu";
           }
         ];
       };
@@ -233,6 +236,7 @@ let
             system.build.oneplus8VoiceModules = pkgs.callPackage ../pkgs/oneplus8-voice-calibration {
               kernel = config.mobile.boot.stage-1.kernel.package;
               operationalModem = operational;
+              inherit (config.mobile.oneplus8.voiceRuntime) calibrationArchiveVersion;
             };
           }
         )

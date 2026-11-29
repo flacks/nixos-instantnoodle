@@ -16,6 +16,8 @@
   bison,
   openssl,
   jsoncpp,
+  libyuv,
+  rearVideo ? false,
 }:
 let
   specs =
@@ -103,6 +105,8 @@ stdenv.mkDerivation {
     cp -r ${sources.aosp_hardware_interfaces}/camera source/
     chmod -R u+w source
     patch -d source -p1 < ${./front-camera.patch}
+    ${lib.optionalString rearVideo "patch --fuzz=0 -d source -p1 < ${./planar-rear.patch}"}
+    ${lib.optionalString rearVideo "cp ${./nv12-output.h} source/camera/device/3.4/default/nv12-output.h"}
     cp ${./profile.h} source/camera/device/3.4/default/profile.h
     cp ${./control.h} source/camera/device/3.4/default/control.h
     cp ${./focus-client.h} source/camera/device/3.4/default/focus-client.h
@@ -132,6 +136,11 @@ stdenv.mkDerivation {
     ./control-test
     $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} ${./client-test.cpp} -o client-test
     ./client-test
+    ${lib.optionalString rearVideo ''
+      $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} -I${lib.getDev libyuv}/include \
+        ${./nv12-output-test.cpp} -L${lib.getLib libyuv}/lib -lyuv -o nv12-output-test
+      ./nv12-output-test
+    ''}
     python3 - <<'PY'
     from pathlib import Path
     data = Path('build/camera.device@3.4-external-impl.so').read_bytes()

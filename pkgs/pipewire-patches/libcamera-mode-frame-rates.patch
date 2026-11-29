@@ -1,0 +1,164 @@
+diff --git a/spa/plugins/libcamera/libcamera-source.cpp b/spa/plugins/libcamera/libcamera-source.cpp
+index 4018d18..ca9fa40 100644
+--- a/spa/plugins/libcamera/libcamera-source.cpp
++++ b/spa/plugins/libcamera/libcamera-source.cpp
+@@ -156,6 +156,7 @@ struct impl {
+ 	std::shared_ptr<CameraManager> manager;
+ 	std::shared_ptr<Camera> camera;
+ 	const std::unique_ptr<CameraConfiguration> config;
++	std::unique_ptr<CameraConfiguration> enumeration_config;
+ 
+ 	FrameBufferAllocator allocator;
+ 	std::vector<std::unique_ptr<libcamera::Request>> requestPool;
+@@ -554,6 +555,27 @@ color_space_to_colorimetry(const libcamera::ColorSpace& colorspace)
+ 	return res;
+ }
+ 
++static void append_color_space(spa_pod_builder *builder, const std::optional<ColorSpace> &colorSpace)
++{
++	if (!colorSpace)
++		return;
++
++	const auto color = color_space_to_colorimetry(*colorSpace);
++	spa_pod_builder_add(builder,
++			SPA_FORMAT_VIDEO_colorRange, SPA_POD_Id(color.range),
++			SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_Id(color.matrix),
++			SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(color.transfer),
++			SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(color.primaries), 0);
++}
++
++static SensorFrameRate default_camera_rate(const std::vector<SensorFrameRate> &rates)
++{
++	for (const auto &rate : rates)
++		if (rate.numerator == uint64_t(30) * rate.denominator)
++			return rate;
++	return rates.front();
++}
++
+ int
+ spa_libcamera_enum_format(struct impl *impl, struct port *port, int seq,
+ 		     uint32_t start, uint32_t num, const struct spa_pod *filter)
+@@ -664,20 +686,39 @@ next_fmt:
+ 		spa_pod_builder_rectangle(&b, frameSize.width, frameSize.height);
+ 	}
+ 
+-	if (streamConfig.colorSpace) {
+-		auto colorimetry = color_space_to_colorimetry(*streamConfig.colorSpace);
+-
+-		spa_pod_builder_add(&b,
+-				SPA_FORMAT_VIDEO_colorRange,
+-				SPA_POD_Id(colorimetry.range),
+-				SPA_FORMAT_VIDEO_colorMatrix,
+-				SPA_POD_Id(colorimetry.matrix),
+-				SPA_FORMAT_VIDEO_transferFunction,
+-				SPA_POD_Id(colorimetry.transfer),
+-				SPA_FORMAT_VIDEO_colorPrimaries,
+-				SPA_POD_Id(colorimetry.primaries), 0);
++	const bool configuredFormat = format == streamConfig.pixelFormat && frameSize == streamConfig.size;
++	auto colorSpace = configuredFormat ? streamConfig.colorSpace : std::nullopt;
++	/* Query the sensor mode belonging to this exact size. Keep enumeration
++	 * independent of the live configuration when another client is probing. */
++	if (info->media_subtype == SPA_MEDIA_SUBTYPE_raw && frameSize.width && frameSize.height) {
++		if (!impl->enumeration_config)
++			impl->enumeration_config = impl->camera->generateConfiguration({ StreamRole::Viewfinder });
++		if (impl->enumeration_config) {
++			auto &probe = *impl->enumeration_config;
++			auto &cfg = probe.at(0);
++			cfg.pixelFormat = format;
++			cfg.size = frameSize;
++			cfg.colorSpace.reset();
++			if (probe.validate() == CameraConfiguration::Invalid ||
++			    cfg.size != frameSize || cfg.pixelFormat != format)
++				goto next;
++
++			colorSpace = cfg.colorSpace;
++			auto rates = probe.sensorFrameRates();
++			if (!rates.empty()) {
++				const auto preferred = default_camera_rate(rates);
++				spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_framerate, 0);
++				spa_pod_builder_push_choice(&b, &f[1], SPA_CHOICE_Enum, 0);
++				spa_pod_builder_fraction(&b, preferred.numerator, preferred.denominator);
++				for (const auto &rate : rates)
++					spa_pod_builder_fraction(&b, rate.numerator, rate.denominator);
++				spa_pod_builder_pop(&b, &f[1]);
++			}
++		}
+ 	}
+ 
++	append_color_space(&b, colorSpace);
++
+ 	const auto *fmt = reinterpret_cast<spa_pod *>(spa_pod_builder_pop(&b, &f[0]));
+ 	if (spa_pod_filter(&b, &result.param, fmt, filter) < 0)
+ 		goto next;
+@@ -728,14 +769,30 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
+ 	StreamConfiguration& streamConfig = impl->config->at(0);
+ 
+ 	streamConfig.pixelFormat = info->pix;
++	streamConfig.colorSpace.reset();
+ 	streamConfig.size.width = size->width;
+ 	streamConfig.size.height = size->height;
+ 	streamConfig.bufferCount = 8;
+ 
++	impl->config->setSensorFrameRate(std::nullopt);
+ 	validation = impl->config->validate();
+ 	if (validation == CameraConfiguration::Invalid)
+ 		return -EINVAL;
+ 
++	if (format->media_subtype == SPA_MEDIA_SUBTYPE_raw) {
++		auto &fps = format->info.raw.framerate;
++		auto rates = impl->config->sensorFrameRates();
++		if (!rates.empty()) {
++			if (streamConfig.size != Size(size->width, size->height) || streamConfig.pixelFormat != info->pix)
++				return -EINVAL;
++			SensorFrameRate rate = fps.num && fps.denom
++				? SensorFrameRate{ fps.num, fps.denom } : default_camera_rate(rates);
++			if (!impl->config->setSensorFrameRate(rate))
++				return -EINVAL;
++			fps = SPA_FRACTION(rate.numerator, rate.denominator);
++		}
++	}
++
+ 	if (try_only)
+ 		return 0;
+ 
+@@ -756,7 +813,11 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
+ 		SPA_PORT_FLAG_LIVE |
+ 		SPA_PORT_FLAG_PHYSICAL |
+ 		SPA_PORT_FLAG_TERMINAL;
+-	port->info.rate = SPA_FRACTION(port->rate.num, port->rate.denom);
++	if (format->media_subtype == SPA_MEDIA_SUBTYPE_raw && format->info.raw.framerate.num)
++		port->rate = SPA_FRACTION(format->info.raw.framerate.denom, format->info.raw.framerate.num);
++	else
++		port->rate = SPA_FRACTION(0, 1);
++	port->info.rate = port->rate;
+ 
+ 	return 0;
+ error:
+@@ -1078,10 +1139,11 @@ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
+ 					d[j].chunk->size = planes[j].length;
+ 				} else {
+ 					d[j].chunk->offset = planes[j].offset;
+-					for (uint8_t k = j; k < numPlanes; k++) {
+-						d[j].maxsize += planes[k].length;
+-						d[j].chunk->size += planes[k].length;
+-					}
++					uint32_t size = 0;
++					for (size_t k = j; k < numPlanes; k++)
++						size += planes[k].length;
++					d[j].maxsize = size;
++					d[j].chunk->size = size;
+ 				}
+ 			} else if (buffers[i]->n_datas == numPlanes) {
+ 				d[j].maxsize = planes[j].length;
+@@ -1235,6 +1297,11 @@ int port_get_format(struct impl *impl, struct port *port,
+ 			SPA_FORMAT_VIDEO_format,    SPA_POD_Id(port->current_format->info.raw.format),
+ 			SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&port->current_format->info.raw.size),
+ 			0);
++		append_color_space(builder, port->streamConfig.colorSpace);
++		if (port->current_format->info.raw.framerate.num)
++			spa_pod_builder_add(builder,
++					SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&port->current_format->info.raw.framerate),
++					0);
+ 		break;
+ 	case SPA_MEDIA_SUBTYPE_mjpg:
+ 	case SPA_MEDIA_SUBTYPE_jpeg:

@@ -13,6 +13,7 @@ parser.add_argument('--user', required=True)
 parser.add_argument('--insmod', required=True)
 parser.add_argument('--udevadm', required=True)
 parser.add_argument('--v4l', required=True)
+parser.add_argument('--planar-rear', action='store_true')
 args = parser.parse_args()
 control = Path('/run/waydroid-camera-control')
 if control.is_symlink():
@@ -56,7 +57,10 @@ directory = Path('/dev/waydroid-camera')
 directory.mkdir(mode=0o755, exist_ok=True)
 for device, _ in devices:
     run(args.v4l, '-d', str(device), '--set-ctrl=keep_format=0')
-    run(args.v4l, '-d', str(device), '--set-fmt-video-out=width=1280,height=960,pixelformat=MJPG')
+    fourcc = 'NV12' if args.planar_rear and device.name == 'video42' else 'MJPG'
+    run(args.v4l, '-d', str(device), f'--set-fmt-video-out=width=1280,height=960,pixelformat={fourcc}')
+    if fourcc == 'NV12':
+        run(args.v4l, '-d', str(device), '--set-ctrl=sustain_framerate=0')
     run(args.v4l, '-d', str(device), '--set-output-parm=15')
     run(args.v4l, '-d', str(device), '--set-ctrl=keep_format=1')
     os.chown(device, 0, grp.getgrnam('video').gr_gid)

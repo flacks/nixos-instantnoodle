@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Diagnostic: one preserved Crystal ODM RX definition, registered in-band. */
+/* Diagnostic: one preserved OnePlus 8 ODM RX definition, registered in-band. */
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/of.h>

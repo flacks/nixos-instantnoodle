@@ -1,9 +1,8 @@
 # OnePlus 8 Android camera bridge
 
-The shared OnePlus 8 module follows `mobile.androidApps.enable`, with an explicit
-camera override available. Crystal has Android enabled; Chimera currently does
-not. Enabling Android on another shared OnePlus configuration includes the same
-camera implementation rather than requiring a host-specific camera setting.
+The shared OnePlus 8 module includes the Android camera bridge when
+`mobile.androidApps.enable` is enabled. The camera option can override
+that default for an individual configuration.
 
 ## Image and device boundaries
 
@@ -59,7 +58,8 @@ candidate exposes front and rear cameras and forwards focus controls. Both nativ
 relays passed 45-frame tests with usage events 0 → 1 → 0 and no saved pixels.
 The native focus transport acknowledged continuous mode, a regional scan and
 cancellation; that test scene returned a real failure rather than simulated
-success. Crystal accepted upright front/rear switching and repeated Signal scanner opens.
+success. On the test handset, front/rear switching kept both previews upright and the
+Signal scanner opened repeatedly.
 Android Camera2 delivered 192 front frames with fixed-focus state and, against
 owner-positioned lit text, 195 rear frames with scanning followed by a real
 focused-and-locked result. The owner also confirmed Signal regular-camera taps sharpen the selected text
@@ -76,6 +76,50 @@ Further qualification includes native/Android camera coexistence, rotation,
 Signal video calls, suspend/resume and idle power. This work does not qualify all
 Android camera applications or replace native Camera.
 
+## Rear video modes
+
+The OnePlus 8 rear streaming camera with GPU processing and factory lens
+shading advertises 1920×1080 and 3840×2160 at 30 and 60 fps by default.
+Other camera profiles default to disabling these two modes. Set
+`mobile.oneplus8.waydroidCamera.rearFhdFps` and `rearUhdFps` independently
+to 0 (disabled), 30, or 60 (both rates). Changing the enabled modes changes
+the exact-kernel loopback module. Replace it while the container is stopped
+and the relays are idle.
+
+With a video mode enabled, Camera2 enumerates discrete sizes and intervals from
+the rear loopback. Its 1280×960 preview still requests full-field capture at 15
+fps. For a 16:9 stream the producer requests the negotiated size and cadence
+from PipeWire. When that camera advertises the exact native NV12 mode with
+limited BT.709 matrix and primaries and sRGB transfer, the producer writes its
+visible Y and UV planes to the NV12 loopback. It honors padded strides and uses
+one write per frame. An RGB-only source takes the GL conversion path. Android
+copies full-sized video directly into the client's YUV layout. JPEG, resized
+outputs and privacy patterns use the existing intermediate buffer. The rear
+client usage event includes dimensions and rate so the demand supervisor
+releases and reopens the producer when Android changes streams. The front relay
+uses its original MJPEG path.
+
+Handset tests used a Camera2 preview surface and a YUV analysis reader together.
+At 1920×1080, the reader received 60.03 fps on Power Saver. At 3840×2160,
+it received 60.23 fps on Performance. In one uninterrupted 3840×2160 session,
+switching the requested rate from 30 to 60 and back delivered 30.00, 60.08
+and 30.01 fps, with increasing image timestamps throughout.
+
+An Android app that records a movie also needs an Android encoder for its
+requested resolution and frame rate. The qualified Android 13 image provides
+software H.264 encoding. A Camera2 preview or analysis stream can deliver
+60 fps even when the Android encoder cannot save a movie at that rate. The
+native Camera app uses the phone's Venus hardware encoder.
+
+A MediaRecorder test on this image produced a 32.67 fps H.264 file for a
+1080p60 request. The 4K60 request failed during capture-session setup before
+the app received a frame.
+
+On the tested LineageOS 20 image, SystemUI sometimes repeatedly toggles the
+navigation-hint overlay during startup. This can relaunch the launcher and
+camera activities before the first frame arrives. Reopening Camera after the
+launcher settled restored capture in handset tests.
+
 ## Bounded Camera2 probe
 
 `probe/CameraProbe.java` opens Camera2 for 15 seconds with a SurfaceView and YUV
@@ -87,5 +131,13 @@ feed, `camera_id=142/143` selects rear/front, and `focus_probe=true` triggers on
 central rear focus request and logs actual Android AF states. The APK has only
 CAMERA permission and no account or network access.
 
-Evidence: `<artifact-directory>`.
+For a video test, pass integer extras `width`, `height` and `fps`. The probe
+checks the advertised YUV size, minimum frame duration and AE target range
+before submitting the capture request. Run each enabled resolution at 30 and
+60, then repeat with `analysis_only=false` for preview. The final log reports
+frame count, image-timestamp FPS, wall-clock delivery FPS, longest image gap and
+non-increasing timestamps. Compare both cadences with the requested rate.
+Exercise an ordinary Android camera’s rear/front switching and verify that
+closing the client releases the native camera.
+
 No QR credentials or captured images belong in the evidence.

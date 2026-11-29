@@ -1,0 +1,60 @@
+Subject: [PATCH] test: check draws to alternating cached EGL output buffers
+
+Exercise the real debayer with two rotating destination buffers. Record the
+framebuffer selected at draw time across initial imports and cache hits.
+
+---
+--- a/test/egl-resources.cpp
++++ b/test/egl-resources.cpp
+@@ -27,4 +27,6 @@
+ unsigned int createdImages;
+ unsigned int destroyedImages;
++GLuint boundFramebuffer;
++GLuint drawnFramebuffer;
+ unsigned int draws;
+ unsigned int finishes;
+@@ -156,6 +158,16 @@
+ 	return GL_FRAMEBUFFER_COMPLETE;
+ }
++void glGenFramebuffers(GLsizei count, GLuint *ids)
++{
++	for (GLsizei i = 0; i < count; ++i)
++		ids[i] = nextHandle++;
++}
++void glBindFramebuffer(GLenum, GLuint id)
++{
++	boundFramebuffer = id;
++}
+ void glDrawArrays(GLenum, GLint, GLsizei)
+ {
++	drawnFramebuffer = boundFramebuffer;
+ 	events.push_back("draw");
+ 	++draws;
+@@ -211,5 +223,5 @@
+ 			debayer.strideAndFrameSize(output.pixelFormat, output.size);
+ 		input.bufferCount = 1;
+-		output.bufferCount = 1;
++		output.bufferCount = 2;
+ 		CHECK(debayer.configure(input, { output }, false) == 0);
+ 		SharedFD inputFd(MemFd::create("egl-test-input", 64 * 32));
+@@ -276,4 +288,20 @@
+ 		CHECK(contexts.empty() && !badDestroy);
+ 		std::cout << "EGL images released across frames, restarts and drawing errors" << std::endl;
++		/* Two cached outputs must receive alternating draws, even on reuse. */
++		SharedFD secondFd(MemFd::create("egl-test-output-2", output.frameSize));
++		CHECK(secondFd.isValid());
++		const std::array<FrameBuffer::Plane, 1> secondPlanes = { { { secondFd, 0, output.frameSize } } };
++		FrameBuffer second(secondPlanes);
++		failImport = false;
++		CHECK(debayer.start() == 0);
++		GLuint targets[4]{};
++		for (unsigned int i = 0; i < 4; ++i) {
++			drawnFramebuffer = 0;
++			debayer.process(i, &in, i % 2 ? &second : &out, {});
++			targets[i] = drawnFramebuffer;
++		}
++		debayer.stop();
++		CHECK(targets[0] && targets[1] && targets[0] != targets[1]);
++		CHECK(targets[2] == targets[0] && targets[3] == targets[1]);
+ 		return TestPass;
+ 	}

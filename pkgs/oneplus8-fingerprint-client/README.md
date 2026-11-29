@@ -6,26 +6,25 @@ from the kernel probe to the standard TEE interface. It loads the signed
 session, and drops the loader reference before issuing commands. The final
 client close shuts down the owned application.
 
+The hardware trials used two OnePlus 8 handsets, labeled unit A and unit B.
+
 Build `packages.aarch64-linux.oneplus8-fingerprint-client` natively. The client
 requires the matching checked TEE module, including exact request/response
 alias support, the power module, and the filesystem daemon with private factory
 calibration copies. Firmware must be available as `gfp9608.mdt` and its segments.
 No service, PAM rule or normal phone profile is enabled by these packages.
 
-The diagnostic kernel, boot image, system and matching modules are available
-under `hydraJobs.<host>-fingerprint-transport-{kernel,bootimg,system}`,
-`hydraJobs.<host>-fingerprint-power` and `hydraJobs.<host>-qseecom-tee-module`,
-where `<host>` is `chimera` or `crystal`. Each uses that handset's normal kernel
-baseline and encrypted-root configuration. Provision calibration from the
+Use `lib.mkOnePlus8FingerprintTransport` with your handset's matching
+kernel baseline and encrypted-root configuration. Provision calibration from the
 handset being tested; credentials and private sensor state are not transferable.
 
-Chimera previously supported fingerprint enrollment in Android, but the owner
-reports shattered glass over its sensor. Crystal's intact display makes it the
-current capture and enrollment development target. Crystal's quality scores were
+Unit A previously supported fingerprint enrollment in Android, but the owner
+reports shattered glass over its sensor. Unit B's intact display makes it the
+current capture and enrollment development target. Unit B's quality scores were
 87 with a finger and 13 uncovered; valid area was 100 in both cases. These
 factory metrics support further testing but do not establish matching or liveness.
 
-Crystal completed enrollment and saved one fingerprint after correcting the
+Unit B completed enrollment and saved one fingerprint after correcting the
 GPFS transfer limit. The firmware requests 515,824 bytes, while the protocol
 transfers at most 500 KiB per reply. Version 0.2.2 caps the transfer and reports
 its actual count, matching
@@ -37,14 +36,14 @@ The corrected hardware run accepted 17 samples and saved the 547,414-byte
 primary template and firmware backup. It also saved 600,679 bytes of automatic
 calibration state. A fresh trusted-app session loaded the stored fingerprint
 and returned the same finger ID with clean cleanup. Private development state
-was copied and verified entirely on Crystal's encrypted root at
+was copied and verified entirely on unit B's encrypted root at
 `/var/lib/oneplus8-fingerprint-development`. The live NixOS-generated provider
 now uses that encrypted state, and its template inventory and existing
 Gatekeeper credential verification passed. Client 0.11.1 subsequently matched that saved fingerprint in a fresh
 app session, rejected a different finger with status 1008, and rejected an
 uncovered circle with image-quality status 1014. Token identity and request
 fields passed; cryptographic HMAC verification was not performed. Automatic provider startup, saved-template reload and existing credential
-verification subsequently passed across a Crystal reboot. Later desktop work
+verification subsequently passed across a unit B reboot. Later desktop work
 added placement-driven enrollment, matching, deletion and Phosh unlock. No
 private image, template or credential contents were exported.
 
@@ -103,13 +102,13 @@ Commands:
 - `authorize-enrollment USER_ID SECRET_FILE HANDLE_FILE`: relay the signing key,
   select the isolated Linux group, obtain G5's challenge, verify the existing
   Linux Gatekeeper credential, and submit its token to G5. Clear the challenge
-  and release resources afterward. This authorization chain passed on Chimera
+  and release resources afterward. This authorization chain passed on unit A
   with the firmware's authentication requirement enabled.
 - `enrollment-sample USER_ID SECRET_FILE HANDLE_FILE`: authorize as above, then
   capture one illuminated frame and process one enrollment sample. Requires
   the preview and finger placement. Report the returned finger ID and remaining
   count only after successful processing and cleanup. Host tests and the first
-  physical sample on Chimera passed. It closes the app
+  physical sample on unit A passed. It closes the app
   afterward and does not retain a session for further samples or explicitly
   save a fingerprint template.
 - `enrollment-session USER_ID SECRET_FILE HANDLE_FILE`: authorize once and keep
@@ -126,8 +125,8 @@ Commands:
   hardware session accepted three samples before a duplicate-area rejection
   cancelled it. The revised client retained progress through duplicate-area
   replies on hardware. An uncovered-circle control also returned that status,
-  so those Chimera readings do not establish useful fingerprint discrimination.
-  Crystal subsequently completed enrollment and template storage with the
+  so those unit A readings do not establish useful fingerprint discrimination.
+  unit B subsequently completed enrollment and template storage with the
   corrected GPFS listener.
   Template files use the provider’s configured private state directory.
 - `inventory USER_ID`: initialize G5, relay its signing key, select the isolated
@@ -137,7 +136,6 @@ Commands:
   restoration from backup. The client rejects oversized counts, wrong groups,
   duplicate or unwritten IDs, and a missing authenticator ID for a nonempty
   inventory. It reports only the count and finger IDs after successful cleanup.
-
 
 - `delete-template USER_ID FINGER_ID`: remove one template from the isolated
   Linux group. Requires no finger, illumination or enrollment credential. The
@@ -150,7 +148,7 @@ Commands:
   must also succeed before the client reports deletion. A failure after the
   removal command can mean that deletion occurred but could not be confirmed;
   retrying the same identity is safe. Exact firmware analysis shows primary and
-  backup template removal. Crystal passed fresh-app inventory, rejection of the
+  backup template removal. Unit B passed fresh-app inventory, rejection of the
   deleted finger and continued unlocking with retained thumbs. This is not a
   guarantee of forensic overwrite of flash storage.
 
@@ -177,8 +175,8 @@ Native builds run it with UBSan. Hardware tests passed calibrated initialization
 internal capture, explicit panel illumination, factory quality processing and
 clean app and power release. The first quality capture returned image quality
 45 and valid area 100. The first enrollment sample was accepted with 30 samples
-remaining. Crystal later completed enrollment, template save and fresh-app inventory.
-Crystal has passed native GNOME enrollment, both-thumb Phosh unlock, wrong-finger
+remaining. Unit B later completed enrollment, template save and fresh-app inventory.
+Unit B has passed native GNOME enrollment, both-thumb Phosh unlock, wrong-finger
 rejection and explicit single-template removal through Settings. See [PROTOCOL.md](PROTOCOL.md)
 for the metric interpretation and next protocol boundaries.
 
@@ -245,20 +243,20 @@ daemon's range. Inputs must be private regular files owned by the caller.
 Outputs are reserved exclusively before sending a command. Empty or partial
 files remain on failure for inspection; no credential operation or positive
 retry-delay reply is retried automatically. A working RPMB listener is required
-for Chimera's storage path. No boot-state setter or delete-all command is used.
+for unit A's storage path. No boot-state setter or delete-all command is used.
 
-Chimera's generated test credential at ID 2001000 enrolled and verified through
+Unit A's generated test credential enrolled and verified through
 RPMB. The combined G5 authorization then passed all ten commands and cleanup.
-Crystal has its own credential at ID 2002000, with the same authorization chain
-qualified. Crystal’s active state and own credentials are retained on its encrypted root
-under `/var/lib/oneplus8-fingerprint-development/{state,gatekeeper}`. Chimera’s
+Unit B has a separately provisioned credential, with the same authorization chain
+qualified. Unit B’s active state and own credentials are retained on its encrypted root
+under `/var/lib/oneplus8-fingerprint-development/{state,gatekeeper}`. Unit A’s
 development fixture remains in RAM. These handset-local credentials are
-development provisioning, separate from the Linux login password. Crystal has
+development provisioning, separate from the Linux login password. Unit B has
 subsequently passed persistent startup and the Phosh/PAM checks below.
 
 ## Desktop integration boundary
 
-Chimera currently runs Phosh 0.54.0, with the two existing resume patches.
+Unit A currently runs Phosh 0.54.0, with the two existing resume patches.
 The running executable matches the phone configuration's evaluated package;
 the separate `phosh` flake input is not its source. This version starts its
 PAM authentication only after a nonempty PIN submission and has no dedicated
@@ -269,18 +267,18 @@ fingerprint unlock experience.
 The phone configuration pins fprintd 1.94.5 and libfprint 1.94.10. The opt-in
 [Goodix adapter](../libfprint-goodixtee/README.md) extends udev discovery to the
 actual misc power device and exposes trusted-app operations through fprintd.
-Crystal's existing left-thumb enrollment now matches through that service.
+Unit B's existing left-thumb enrollment now matches through that service.
 The opt-in [Phosh integration](../phosh-fingerprint/README.md) now provides a
-cancellable sensor target and PAM authentication. On Crystal, enrolled thumbs
+cancellable sensor target and PAM authentication. On unit B, enrolled thumbs
 unlock, an unenrolled finger stays rejected, and PIN fallback works. Keymaster
 authenticates each matching token against a fresh operation before the backend
 reports success. Native GNOME enrollment and single-finger removal also passed.
-These results do not qualify Chimera's damaged display. Account checks and PIN
+These results do not qualify unit A's damaged display. Account checks and PIN
 fallback remain mandatory; no unconditional session-unlock API is used.
 
 ## Persistent development startup
 
-`hydraJobs.crystal-fingerprint-runtime-{system,bootimg,kernel}` adds declarative
+`lib.mkOnePlus8FingerprintRuntime` adds declarative
 startup to the retained transport kernel. The opt-in shared module loads the
 checked TEE frontend with the resident Keymaster interface, validates the
 handset’s private calibration and known signed firmware, and starts the
@@ -302,9 +300,9 @@ profile was updated. This validates service/state restoration, not lock-screen
 authentication. A subsequent physical match through fprintd passed on the same
 boot using the restored state.
 
-`hydraJobs.crystal-fingerprint-backend-{system,bootimg,kernel}` additionally loads
+`lib.mkOnePlus8FingerprintBackend` additionally loads
 the reusable power helper, maps existing handset-local user credentials and
-installs the standard fprintd service. Crystal retained this system without a
+installs the standard fprintd service. Unit B retained this system without a
 reboot or boot-image change. All existing PAM files remained unchanged. The
 left-thumb match used a privileged diagnostic front end; an independent
 unprivileged desktop-user check passed Claim and Release without requesting a

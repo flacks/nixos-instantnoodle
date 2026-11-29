@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Shared, owner-scoped OnePlus 8 board sequence. The caller supplies NAME.
- * GPIOs and delays are those already exercised on Chimera. Before use, verify
+ * GPIOs and delays are those already exercised on a OnePlus 8 test handset. Before use, verify
  * all four lines are unclaimed GPIO input / pull-down / 2 mA in debugfs.
  */
 #include <linux/atomic.h>

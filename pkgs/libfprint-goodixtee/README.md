@@ -13,11 +13,12 @@ validated finger identity, a matching terminal result and successful process
 exit. A firmware rejection or image-quality retry cannot become a match.
 
 The root-owned `/etc/oneplus8-fingerprint/users.conf` maps Linux usernames to
-their existing, handset-local development credentials. For example:
+their existing, handset-local development credentials. The example uses the login `mobile` and an illustrative group ID. Each installation
+must use the ID associated with its provisioned Gatekeeper credential.
 
 ```ini
-[jean]
-Group=2002000
+[mobile]
+Group=1001
 Handle=/var/lib/oneplus8-fingerprint-development/gatekeeper/linux-test-handle.bin
 Secret=/var/lib/oneplus8-fingerprint-development/gatekeeper/linux-test-secret.bin
 ```
@@ -41,7 +42,7 @@ general template listing and delete-all are not exposed by the adapter.
 Current fprintd removes its host reference even if device deletion fails, then
 returns `PrintsNotDeletedFromDevice`. Such an error must not be presented as
 successful template erasure: the trusted template may remain, although the
-removed host reference can no longer authorize matching. On September 25, 2026, Crystal passed deletion of a disposable right index
+removed host reference can no longer authorize matching. On September 25, 2026, the test handset passed deletion of a disposable right index
 finger: fresh-app inventory omitted that identity, the deleted finger could not
 unlock, and both retained thumbs still unlocked. The explicit native Settings
 Remove action completed without error. This verifies trusted-app deletion, not
@@ -63,7 +64,7 @@ contact is only a placement signal.
 
 The desktop must show the white optical target before requesting a scan. The
 shared Phosh/PAM integration has passed left-thumb unlock, wrong-finger rejection
-and PIN fallback on Crystal. Native GNOME enrollment has saved the right thumb
+and PIN fallback on the test handset. Native GNOME enrollment has saved the right thumb
 with placement-driven scanning and duplicate-placement retries; both thumb
 labels persist in fprintd and the new identity has matched through the adapter.
 The helper checks the returned token fields and requires independent HMAC
@@ -85,7 +86,7 @@ contact and a subsequent placement within the same enrollment. The input-state
 tests cover complete frames, slot reuse, multiple contacts, geometry and lost
 synchronization. Physical checks remain necessary for the complete paths.
 
-On Crystal, an unprivileged process in the active desktop user's manager also
+On the test handset, an unprivileged process in the active desktop user's manager also
 passed Claim and Release under the unchanged Polkit policy, without requesting
 a scan. Native enrollment subsequently used that ordinary authorization path.
 After a recoverable operation error, retry completed in the same Settings
@@ -118,7 +119,7 @@ This validates immediate usability; it cannot guarantee recognition under every
 future placement, light condition or change to damaged cover glass.
 
 Enrollment capacity errors use fprintd's normal `enroll-data-full` result.
-Crystal's trusted app rejected another enrollment with status 1007 after five
+The test handset's trusted app rejected another enrollment with status 1007 after five
 fingers were saved. Its installed error table names this
 `GF_ERROR_REACH_FINGERS_UPLIMIT`; `algo_enroll_start` returns it when the stored
 finger count reaches its configured limit. The client preserves this specific

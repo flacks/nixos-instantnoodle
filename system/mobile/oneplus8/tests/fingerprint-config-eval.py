@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """Check fingerprint services with both unlock methods on the operator flake."""
 
-import argparse
 import json
-import subprocess
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--flake", default=".", help="Flake exporting chimera and crystal")
-parser.add_argument("--override-input", nargs=2, action="append", default=[], metavar=("INPUT", "REF"))
+from operator_flake import evaluate, parser_for
+
+parser = parser_for(__doc__)
+parser.add_argument("phones", metavar="CONFIG", nargs="+", help="Phone output with fingerprint unlock enabled")
 args = parser.parse_args()
 
-expression = r'''cs: let
-  inspect = host: automatic: let
-    c = (cs.${host}.extendModules {
+expression = r'''system: let
+  inspect = automatic: let
+    c = (system.extendModules {
       modules = [{ mobile.oneplus8.encryptedRoot.automaticUnlock = automatic; }];
     }).config;
     boot = c.mobile.boot.stage-1.bootConfig;
   in {
-    inherit host automatic;
+    inherit automatic;
     enabled = c.module.services.oneplus8-fingerprint-development.enable;
     backend = c.module.services.oneplus8-fingerprint-development.backend.enable;
     lockscreen = c.mobile.phosh.fingerprint.enable;
@@ -35,12 +34,12 @@ expression = r'''cs: let
     kernelDrv = c.mobile.boot.stage-1.kernel.package.drvPath;
     failedAssertions = map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
   };
-in builtins.concatMap (host: map (inspect host) [ true false ]) [ "chimera" "crystal" ]'''
-command = ["nix", "eval", "--impure", "--json", "--no-update-lock-file"]
-for name, ref in args.override_input:
-    command += ["--override-input", name, ref]
-command += [args.flake + "#nixosConfigurations", "--apply", expression]
-cases = json.loads(subprocess.check_output(command, text=True))
+in map inspect [ true false ]'''
+cases = [
+    {"host": host, **case}
+    for host in args.phones
+    for case in evaluate(args, host, expression, system=True, extra_flags=["--impure"])
+]
 for case in cases:
     assert not case["failedAssertions"], case
     assert case["enabled"] and case["backend"] and case["lockscreen"], case

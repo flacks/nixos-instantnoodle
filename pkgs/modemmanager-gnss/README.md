@@ -15,7 +15,7 @@ up that session before acquiring permission and starting again.
 Location.Setup requests take the existing modem operation lock for their entire
 asynchronous lifetime. Authorization and error paths release that lock.
 
-Chimera's initial API trial rejected GPS startup at permission readback. A raw
+The test handset's initial API trial rejected GPS startup at permission readback. A raw
 comparison confirmed that the modern mask write was acknowledged while a later
 query still reported AFW blocked; the equivalent legacy write changed the mask
 from 3 to 2. The transaction helper therefore uses the legacy encoding when it
@@ -88,7 +88,7 @@ it cannot guarantee restoration after physical transport loss, SIGKILL,
 or the daemon's forced shutdown deadline. A successful protocol transaction is
 also not an atomic compare-and-swap against independent external policy writers.
 
-Chimera's active-GPS service-stop test exposed a separate lifecycle issue:
+The test handset's active-GPS service-stop test exposed a separate lifecycle issue:
 systemd's default group-wide stop killed `qmi-proxy` before the daemon could
 restore policy. The shared OnePlus 8 service uses `KillMode=mixed` so the proxy
 survives the initial signal. A bounded hardware test then observed mask 3 after
@@ -109,9 +109,9 @@ it must match the part in flight; an absent optional number remains supported.
 The predicted-orbits to XTRA fallback
 retires the old watches before restarting. Host tests reproduce the old lost
 indication race; the observed hardware timeout alone does not prove that race
-occurred on Chimera.
+occurred on the test handset.
 
-An assisted open-window observation on Chimera now delivers genuine positions
+An assisted open-window observation on the test handset now delivers genuine positions
 through the standard GPS RAW/NMEA API, with advancing GPS timestamps and valid
 GGA fixes. The first fix arrived about 14 seconds after that trial started;
 previous sessions and cached assistance make this a reacquisition observation,
@@ -130,8 +130,7 @@ GeoClue's final release cleared the previously enabled 3GPP/CDMA sources and
 left assisted mode enabled in the public source mask. The independent guard
 restored the full source mask, refresh rate, signal setting, operation mode,
 firmware lock mask, original daemon and D-Bus policy. Both cellular IP families
-worked afterward. Persistent deployment remains unqualified. The XWiki record
-links the coordinate-free measurements and full test and recovery outcome.
+worked afterward. Persistent deployment remains unqualified.
 
 The opt-in shared module supplies the standard NixOS GeoClue service, D-Bus
 policy and service user. It selects Phosh's existing location agent, removes
@@ -141,10 +140,13 @@ apps. A scoped GeoClue patch also asks the agent for native applications:
 upstream 2.7.2 skips that step for clients without a trusted XDG identity,
 even without application exceptions. Native desktop IDs remain self-reported;
 the prompt provides user consent, not sandbox isolation. Phosh 0.54 does not
-remember these decisions. Evaluate both phone variants without building a kernel with:
+remember these decisions. To evaluate without building a kernel, set `OPERATOR_FLAKE` to the consuming
+flake reference, `PHONE_CONFIG` and `SECOND_PHONE_CONFIG` to its two full phone
+configuration names, and `LEGACY_CONFIG` to its legacy diagnostic configuration.
 
 ```sh
-python3 system/mobile/oneplus8/tests/gnss-config-eval.py
+python3 system/mobile/oneplus8/tests/gnss-config-eval.py \
+  --flake "$OPERATOR_FLAKE" --legacy "$LEGACY_CONFIG" "$PHONE_CONFIG" "$SECOND_PHONE_CONFIG"
 ```
 
 The consent calls have explicit human-response deadlines: five minutes for the
@@ -155,9 +157,6 @@ own lifetime must also allow time for both consent and a location fix.
 Applications linked to another libgeoclue build, or using D-Bus directly, keep
 their own client deadlines. These changes do not add remote prompt cancellation.
 
-See the [GNSS goal](https://wiki.tailnet.4ray.co/wiki/research/view/Devices/OnePlus8/GNSS/)
-for on-device acceptance, GeoClue integration and eventual Crystal promotion.
-
 ## Production work still required
 
 - Qualify the durable lease and initialization reconciliation on hardware.
@@ -167,7 +166,7 @@ for on-device acceptance, GeoClue integration and eventual Crystal promotion.
 - Qualify the bounded fresh-client retry on hardware. Host tests cover failed
   allocation, failed recovery, late original replies, subsequent sessions and
   shutdown while allocation is pending. No whole-modem reset is used.
-- The bounded after-exit trial passed on Chimera: a direct SIGKILL of the
+- The bounded after-exit trial passed on the test handset: a direct SIGKILL of the
   owning daemon was followed by successful ExecStopPost reconciliation, lock
   mask 3, no pending lease, an empty service cgroup and an independent engine
   OFF indication, before the fallback guard ran. Normal release also passed;
@@ -179,6 +178,6 @@ for on-device acceptance, GeoClue integration and eventual Crystal promotion.
   or forced exit while cleanup is pending. Do not claim suspend qualification from
   these host tests.
 - Qualify Phosh's interactive location permissions and application failure
-  recovery on Chimera before persistent deployment. The bounded GeoClue backend
+  recovery on the test handset before persistent deployment. The bounded GeoClue backend
   check covers satellite-only delivery, explicit denial and last-client release;
   it does not cover desktop consent or loss of the client/service transport.

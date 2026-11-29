@@ -154,7 +154,7 @@ int main(void)
 		int transport;
 		u64 result, type, data;
 	} unresolved[] = {
-		/* Chimera's first G5 load: remapped transport error and an
+		/* First G5 load on the test handset: remapped transport error and an
 		 * undocumented signed response. Preserve it; do not infer that
 		 * secure-world ownership ended from an errno alone.
 		 */

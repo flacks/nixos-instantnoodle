@@ -3,20 +3,31 @@
   qcomteeProbe,
   lib,
   validateControls ? false,
+  h264Level52 ? false,
 }:
 
-# Diagnostic modules only: this does not replace the boot kernel or enable
-# hardware encoding in Camera. All Venus modules share the changed core layout.
+# The level extension uses the fully patched camera kernel. The earlier
+# diagnostic variants apply their IOVA and control patches to a base kernel.
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
-  pname = if validateControls then "oneplus8-venus-controls" else "oneplus8-venus-iova";
+  pname =
+    if h264Level52 then
+      "oneplus8-venus-h264-level52"
+    else if validateControls then
+      "oneplus8-venus-controls"
+    else
+      "oneplus8-venus-iova";
   postPatch =
     (old.postPatch or "")
-    + ''
+    + lib.optionalString (!h264Level52) ''
       patch -p1 --fuzz=0 < ${./reserve-low-iova.patch}
     ''
-    + lib.optionalString validateControls ''
+    + lib.optionalString (validateControls && !h264Level52) ''
       patch -p1 --fuzz=0 < ${./reject-baseline-cabac.patch}
+    ''
+    + lib.optionalString h264Level52 ''
+      patch -p1 --fuzz=0 < ${./h264-level-52.patch}
+      patch -p1 --fuzz=0 < ${./sm8250-encoder-work-route.patch}
     '';
   postConfigure = (old.postConfigure or "") + ''
     cmp "$buildRoot/.config" ${kernel}/build.config
@@ -57,12 +68,21 @@ kernel.overrideAttrs (old: {
     cp "$buildRoot/venus/Module.symvers" "$out/share/oneplus8-venus/Module.symvers"
     cp "$buildRoot/Module.symvers" "$out/share/oneplus8-venus/kernel.symvers"
     printf '%s\n' '${kernel}' > "$out/share/oneplus8-venus/baseline-kernel"
+  ''
+  + lib.optionalString h264Level52 ''
+    mkdir -p "$out/etc/depmod.d"
+    for module in venus-core venus-enc venus-dec; do
+      echo "override $module * extra"
+    done > "$out/etc/depmod.d/oneplus8-venus.conf"
   '';
   dontPatchELF = true;
   meta = (old.meta or { }) // {
     description =
-      "Exact-kernel Venus modules with the upstream low-IOVA reservation candidate"
-      + lib.optionalString validateControls " and H.264 control validation";
+      if h264Level52 then
+        "Exact-kernel Venus modules with capability-based H.264 Level 5.2"
+      else
+        "Exact-kernel Venus modules with the upstream low-IOVA reservation candidate"
+        + lib.optionalString validateControls " and H.264 control validation";
     license = lib.licenses.gpl2Only;
   };
 })

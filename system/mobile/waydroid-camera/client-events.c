@@ -16,7 +16,8 @@
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    int planar = argc == 3 && strcmp(argv[2], "--planar") == 0;
+    if (argc != 2 && !planar) return 2;
     int fd = open(argv[1], O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { perror("camera event open"); return 1; }
     struct v4l2_event_subscription subscription = {
@@ -40,7 +41,13 @@ int main(int argc, char **argv)
             uint32_t count;
             memcpy(&count, value.u.data, sizeof(count));
             if (count > 1) break;
-            printf("%u\n", count);
+            if (planar && count) {
+                uint32_t mode[3];
+                memcpy(mode, value.u.data + sizeof(count), sizeof(mode));
+                printf("1 %u %u %u\n", mode[0], mode[1], mode[2]);
+            } else {
+                printf("%u\n", count);
+            }
             if (fflush(stdout) == EOF) break;
         }
     }

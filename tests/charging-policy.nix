@@ -24,8 +24,9 @@ let
   standard = (configure { mobile.oneplus8.charging.mode = "standard"; }).config;
   threeAmp = (configure { mobile.oneplus8.charging.maximumInputCurrent = 3000000; }).config;
   unrelated = (configure { networking.domain = "charging-test.invalid"; }).config;
-  chimera = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "chimera"; })).config;
-  crystal = (configure ({ lib, ... }: { networking.hostName = lib.mkOverride 40 "crystal"; })).config;
+  renamedHost = (configure ({ lib, ... }: {
+    networking.hostName = lib.mkOverride 40 "${base.config.networking.hostName}-renamed";
+  })).config;
   changedKernel =
     (configure (
       { lib, ... }: {
@@ -265,7 +266,7 @@ in
       assert failed higher == [ ];
       assert builtins.length (failed unprotected) >= 3;
       assert text higher == text unrelated;
-      assert text chimera == text crystal;
+      assert text higher == text renamedHost;
       assert text higher != text standard;
       assert text higher != text changedKernel;
       assert

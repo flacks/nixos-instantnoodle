@@ -1,0 +1,51 @@
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1462,9 +1462,15 @@
+ 
+     // It is not needed to call this for gst::State::Null.
+     async fn change_state_inner(&self, state: gst::State) {
+-        let (sender, receiver) = futures_channel::oneshot::channel();
+-
+         let camerabin = self.imp().camerabin();
++        // Realization and camera selection can both start the same stream. The
++        // GTK thread must keep dispatching while the sink waits for preroll.
++        let (result, _, pending) = camerabin.state(gst::ClockTime::ZERO);
++        if matches!(result, Ok(gst::StateChangeSuccess::Async)) && pending == state {
++            return;
++        }
++
++        let (sender, receiver) = futures_channel::oneshot::channel();
+         std::thread::spawn(glib::clone!(#[weak] camerabin, move || {
+             let timeout = gst::format::ClockTime::from_seconds(2);
+             let (res, current_state, pending_state) = camerabin.state(Some(timeout));
+@@ -3504,11 +3510,30 @@
+             context.iteration(false);
+         }
+         assert_eq!(bin.current_state(), gst::State::Null);
++        // Hold the first frame so the second start is guaranteed to arrive
++        // during preroll. An outstanding PLAYING request must survive that call.
++        let pad = source.static_pad("src").unwrap();
++        let held = pad
++            .add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, |_, _| {
++                gst::PadProbeReturn::Ok
++            })
++            .unwrap();
+         view.set_property("stream-paused", false);
++        // The fixture has no window to start the viewfinder on resume.
++        view.start_stream();
++        while context.pending() {
++            context.iteration(false);
++        }
++        let pending = bin.pending_state();
++        let started = Instant::now();
+         view.start_stream();
+         while context.pending() {
+             context.iteration(false);
+         }
++        let elapsed = started.elapsed();
++        pad.remove_probe(held);
++        assert_eq!(pending, gst::State::Playing);
++        assert!(elapsed < Duration::from_secs(1), "Duplicate start blocked GTK for {elapsed:?}");
+         assert_eq!(pixels(&sample(&sink)).len(), original.len());
+         let mut tags = gst::TagList::new();
+         tags.get_mut()

@@ -43,13 +43,13 @@ template deletion and mandatory Keymaster authentication are implemented by
 the backend, documented in `../libfprint-goodixtee/README.md`. Keep existing
 enrollments when testing this interface.
 
-On September 25, 2026, Crystal completed right-thumb enrollment through this
+On September 25, 2026, the test handset completed right-thumb enrollment through this
 native dialog, preserving its existing left thumb. The target appeared and
 captured on placement. Eighteen accepted samples and two duplicate-placement
 retries ended in a successful save and clean shutdown. Both thumb labels are
 listed by fprintd. The same Settings process recovered from an earlier operation
 error without being closed; that earlier error's exact cause was not captured.
-The owner then confirmed that the new right thumb unlocks Crystal and an
+The owner then confirmed that the new right thumb unlocks the test handset and an
 unenrolled finger is rejected. Existing left-thumb unlock was also confirmed.
 Enrollment and the subsequently refined lock-screen target are accepted.
 
@@ -70,11 +70,11 @@ progress, instructions and Cancel remain visible and interactive. Cancellation
 retains the overlay until the existing EnrollStop acknowledgement, then removes
 it; completion and failure use the same cleanup boundary.
 
-Crystal's display-only comparison reproduced two flashes with contact-lifetime
+The test handset's display-only comparison reproduced two flashes with contact-lifetime
 dimming and one flash with steady dimming, while the text stayed readable.
 The helper sends one HBM pulse for an ordinary scan. Holding compensation steady
 removes the extra software dim/undim transition without adding scan delays or
-pretending that userspace and panel commands are atomic. Crystal subsequently
+pretending that userspace and panel commands are atomic. The test handset subsequently
 passed native enrollment with one flash per capture, readable progress and
 working Cancel with normal brightness restoration. A completed enrollment
 produced a usable right-index fingerprint; unlocking with it also restored
@@ -84,7 +84,7 @@ Rendering checks cover steady compensation before, during and after contacts,
 unchanged white sensor pixels, retained cancellation masking, interpolation,
 invalid tables and brightness-read failure during preparation. Unconfigured
 readers retain transparent behavior. Lock-screen circle-only lighting and
-normal restoration were physically accepted on Crystal with normal rendering
+normal restoration were physically accepted on the test handset with normal rendering
 on September 25, 2026.
 
 Reference: [OnePlus optical fingerprint dimming](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/kernel/msm-4.19/techpack/display/oplus/oplus_onscreenfingerprint.c).
@@ -100,7 +100,7 @@ lock screen still completing its own Release. Pending Claim and Release calls
 are drained even if the modal closes. The session callback tests cover idle and
 active enrollment, quick lock/unlock, late replies and reader contention.
 
-Crystal physically passed the modal handoff check on September 25, 2026: an
+The test handset physically passed the modal handoff check on September 25, 2026: an
 enrolled thumb unlocks while Fingerprint Login remains open, and the same modal
 is usable afterward. Status traces show successful matching before logind
 reports unlocking, with illumination and sensor ownership released afterward.

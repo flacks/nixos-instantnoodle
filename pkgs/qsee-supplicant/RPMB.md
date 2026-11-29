@@ -40,7 +40,7 @@ all signed frames, grouped into authenticated batches, each followed by a
 result request and response. All input is checked and copied before the
 overlapping response buffer is changed. Signed frame bytes are never edited.
 
-Chimera reports 65,536 data blocks and 64 frames per hardware transfer: 32,768
+The test handset reports 65,536 data blocks and 64 frames per hardware transfer: 32,768
 sectors in the listener ABI. Buffer bounds further limit each callback.
 Security Protocol Out/In uses protocol `0xec`, specific value 1, as in
 [SanDisk's UFS utility](https://github.com/SanDisk-Open-Source/ufs-utils/blob/dev/scsi_bsg_util.c).

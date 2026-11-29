@@ -1,0 +1,168 @@
+Subject: [PATCH] calibrate the first surface before starting Wayland dispatch
+
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -762,6 +762,8 @@
+     }
+     if (!pdev->display) {
+         ALOGE("failed to open wayland connection");
++        close(pdev->timeline_fd);
++        delete pdev;
+         return -ENODEV;
+     }
+     ALOGE("wayland display %p", pdev->display);
+@@ -784,12 +786,12 @@
+         pdev->display->cursor_handler.reset(new subsurface_cursor_handler());
+     }
+ 
+-    auto first_window = window::create(pdev->display, pdev->should_compose, "Waydroid", "0", {0, 0, 0, 255});
+-    if (!property_get_bool("waydroid.background_start", true)) {
+-        pdev->display->windows.add("Waydroid", std::move(first_window));
+-        property_set("waydroid.active_apps", "Waydroid");
+-    } else {
+-        first_window.reset();
++    ret = calibrate_display(pdev);
++    if (ret != 0) {
++        destroy_display(pdev->display);
++        close(pdev->timeline_fd);
++        delete pdev;
++        return ret;
+     }
+ 
+     pdev->vsync_callback_enabled = true;
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -546,7 +546,11 @@
+     wl_surface_commit(window->surface);
+     // Wait for first configure event
+     do {
+-        wl_display_roundtrip(display->display);
++        if (wl_display_roundtrip(display->display) < 0 && calibrating) {
++            wl_shm_pool_destroy(pool);
++            munmap(shm_data, 4);
++            return nullptr;
++        }
+     } while (!window->configured);
+ 
+     if (calibrating) {
+@@ -567,10 +571,17 @@
+         if (window->viewport && display->req_width && display->req_height)
+             wp_viewport_set_destination(window->viewport, display->req_width, display->req_height);
+         wl_surface_commit(window->surface);
+-        wl_display_roundtrip(display->display);
++        const int roundtrip = wl_display_roundtrip(display->display);
++        wl_buffer_destroy(buf);
+ 
+         if (fs) {
+             wp_fractional_scale_v1_destroy(fs);
++        }
++
++        if (roundtrip < 0) {
++            wl_shm_pool_destroy(pool);
++            munmap(shm_data, 4);
++            return nullptr;
+         }
+ 
+         // If after all of this we still did not receive a proper configure event,
+@@ -2101,7 +2112,8 @@
+     ALOGI("XDG_RUNTIME_DIR: %s", getenv("XDG_RUNTIME_DIR"));
+     if (!display->display) {
+         ALOGE("Couldn't open Wayland display.");
+-        return NULL;
++        delete display;
++        return nullptr;
+     }
+     sem_init(&display->egl_go, 0, 0);
+     sem_init(&display->egl_done, 0, 0);
+@@ -2113,25 +2125,56 @@
+     display->registry = wl_display_get_registry(display->display);
+     wl_registry_add_listener(display->registry,
+                  &registry_listener, display);
+-    wl_display_roundtrip(display->display);
+-
+-    if (pthread_create(&display->wayland_thread, nullptr, hwc_wayland_thread, display->display) != 0) {
+-        ALOGE("Couldn't create wayland thread");
+-        wl_display_disconnect(display->display);
++    if (wl_display_roundtrip(display->display) < 0 || !display->compositor ||
++        !display->shm || (!display->wm_base && !display->shell)) {
++        ALOGE("Couldn't initialize Wayland globals");
++        destroy_display(display);
++        return nullptr;
++    }
++
++    display->task = IWaydroidTask::getService();
++    return display;
++}
++
++int calibrate_display(waydroid_hwc_composer_device_1 *pdev)
++{
++    auto *display = pdev->display;
++    // The initial XDG configure and both sync callbacks share the default
++    // Wayland queue. Keep one reader until these roundtrips have returned.
++    auto first_window = window::create(display, pdev->should_compose, "Waydroid", "0", {0, 0, 0, 255});
++    if (!first_window)
++        return -ENODEV;
++
++    const bool background = property_get_bool("waydroid.background_start", true);
++    if (background)
++        first_window.reset();
++
++    pthread_t thread;
++    int ret = pthread_create(&thread, nullptr, hwc_wayland_thread, display->display);
++    if (ret != 0) {
++        ALOGE("Couldn't create wayland thread: %s", strerror(ret));
++        return -ret;
++    }
++    display->wayland_thread = thread;
++
++    if (!background) {
++        display->windows.add("Waydroid", std::move(first_window));
++        property_set("waydroid.active_apps", "Waydroid");
++    }
++    return 0;
++}
++
++void
++destroy_display(struct display *display)
++{
++    if (display->wayland_thread) {
++        pthread_kill(display->wayland_thread, SIGTERM);
++        pthread_join(display->wayland_thread, nullptr);
++    } else {
++        // Calibration failed before the EGL worker was started.
+         sem_destroy(&display->egl_go);
+         sem_destroy(&display->egl_done);
+-        return nullptr;
+-    }
+-
+-    display->task = IWaydroidTask::getService();
+-    return display;
+-}
+-
+-void
+-destroy_display(struct display *display)
+-{
+-    pthread_kill(display->wayland_thread, SIGTERM);
+-    pthread_join(display->wayland_thread, nullptr);
++    }
+ 
+     if (display->wm_base)
+         xdg_wm_base_destroy(display->wm_base);
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -300,7 +300,7 @@
+ };
+ 
+ struct display {
+-    pthread_t wayland_thread; // constant after init
++    pthread_t wayland_thread{}; // assigned after the initial window is configured
+ 
+     struct wl_display *display;
+     struct wl_registry *registry;
+@@ -399,5 +399,6 @@
+ 
+ struct display *
+ create_display(const char* gralloc);
++int calibrate_display(waydroid_hwc_composer_device_1 *pdev);
+ void
+ destroy_display(struct display *display);

@@ -33,6 +33,6 @@ waits 30 ms, verifies low levels, and restores input directions and biases.
 If restoration fails, the module pins itself and keeps ownership; recover with
 a normal reboot instead of releasing uncertain GPIO state.
 
-Build `hydraJobs.chimera-fingerprint-lifecycle` natively on the ARM builder. The
+Build [default.nix](default.nix) against the target kernel on native ARM. The
 derivation requires the production ccache wrapper, exact config, and actual
 full-build symbol table, and rejects unresolved or unexpected secure/MMIO imports.

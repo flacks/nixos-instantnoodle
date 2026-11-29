@@ -1,0 +1,225 @@
+Subject: [PATCH] consume negotiated private rear NV12 streams
+
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -43,2 +43,2 @@
+-const std::array<uint32_t, /*size*/ 2> kSupportedFourCCs{
+-    {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_Z16}};  // double braces required in C++11
++const std::array<uint32_t, /*size*/ 3> kSupportedFourCCs{
++    {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_Z16, V4L2_PIX_FMT_NV12}};  // double braces required in C++11
+@@ -277,0 +278 @@
++            case V4L2_PIX_FMT_NV12:
+@@ -691,0 +693,5 @@
++        if (mDevicePath == "/dev/video42" && !mSupportedFormats.empty() &&
++                mSupportedFormats.front().fourcc == V4L2_PIX_FMT_NV12) {
++            fpsRanges.push_back(framerate);
++            fpsRanges.push_back(framerate);
++        }
+@@ -713 +719 @@
+-    bool hasColor = false;
++    uint32_t colorFourcc = 0;
+@@ -727 +733,2 @@
+-                hasColor = true;
++            case V4L2_PIX_FMT_NV12:
++                colorFourcc = supportedFormat.fourcc;
+@@ -743,2 +750,2 @@
+-    if (hasColor) {
+-        initOutputCharskeysByFormat(metadata, V4L2_PIX_FMT_MJPEG, halFormats,
++    if (colorFourcc) {
++        initOutputCharskeysByFormat(metadata, colorFourcc, halFormats,
+@@ -758,0 +766,6 @@
++    }
++    if (maximumFormat.fourcc == V4L2_PIX_FMT_NV12) {
++        // Bound JPEG still capture for this rear profile independently of the front sensor.
++        const int32_t jpegMaxSize = std::max<int32_t>(mCfg.maxJpegBufSize,
++                int32_t(maximumFormat.width * maximumFormat.height * 2));
++        UPDATE(ANDROID_JPEG_MAX_SIZE, &jpegMaxSize, 1);
+@@ -943,0 +957,12 @@
++    if (format.fourcc == V4L2_PIX_FMT_NV12) {
++        // The private rear driver enumerates only explicitly enabled modes,
++        // independently of the USB camera limits in the vendor XML.
++        v4l2_capability cap{};
++        if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCAP, &cap)) == 0 &&
++                !strcmp(reinterpret_cast<const char*>(cap.driver), "v4l2 loopback") &&
++                !strcmp(reinterpret_cast<const char*>(cap.card), "AndroidRearCamera")) {
++            getFrameRateList(fd, 60.0, &format);
++            if (!format.frameRates.empty()) outFmts.push_back(format);
++        }
++        return;
++    }
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -21,0 +22,2 @@
++#include <poll.h>
++#include <algorithm>
+@@ -32,0 +35 @@
++#include "nv12-output.h"
+@@ -612 +615 @@
+-    if (!mV4l2Streaming) {
++    if (!mV4l2Streaming && !mPrivateStreamPrepared) {
+@@ -689,3 +692,10 @@
+-        }
+-
+-        if (requestFpsMax != mV4l2StreamingFps) {
++            if (mV4l2StreamingFmt.fourcc == V4L2_PIX_FMT_NV12) {
++                int32_t fallback[] = {int32_t(closestFps), int32_t(closestFps)};
++                mLatestReqSetting.update(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fallback, 2);
++            }
++        }
++
++        if (mPrivateStreamPrepared) {
++            if (requestFpsMax != mV4l2StreamingFps && setV4l2FpsLocked(requestFpsMax) != 0)
++                return Status::INTERNAL_ERROR;
++        } else if (requestFpsMax != mV4l2StreamingFps) {
+@@ -703,3 +713,7 @@
+-            configureV4l2StreamLocked(mV4l2StreamingFmt, requestFpsMax);
+-        }
+-    }
++            if (configureV4l2StreamLocked(mV4l2StreamingFmt, requestFpsMax) != 0)
++                return Status::INTERNAL_ERROR;
++        }
++    }
++
++    if (mPrivateStreamPrepared && startV4l2StreamLocked(mV4l2StreamingFmt, mV4l2StreamingFps) != OK)
++        return Status::INTERNAL_ERROR;
+@@ -1443 +1457,2 @@
+-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
++    const bool planar = req->frameIn->mFourcc == V4L2_PIX_FMT_NV12;
++    if (!planar && req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+@@ -1490,0 +1506,8 @@
++    // Full-size Android video outputs can receive the mapped capture frame
++    // directly. JPEG, rotated/scaled buffers and privacy use the normal path.
++    const bool directNv12 = planar && !mCameraMuted &&
++            std::all_of(req->buffers.begin(), req->buffers.end(), [&](const auto& b) {
++                return (b.format == PixelFormat::YCBCR_420_888 || b.format == PixelFormat::YV12) &&
++                        b.width == mYu12Frame->mWidth && b.height == mYu12Frame->mHeight;
++            });
++
+@@ -1492,2 +1515,2 @@
+-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
+-        ATRACE_BEGIN("MJPGtoI420");
++    if (planar || req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
++        ATRACE_BEGIN("ExternalCameraToI420");
+@@ -1502,0 +1526,10 @@
++        } else if (planar) {
++            const int w = mYu12Frame->mWidth, h = mYu12Frame->mHeight;
++            const size_t pixels = size_t(w) * h;
++            if (inDataSize != pixels + pixels / 2) {
++                res = -EINVAL;
++            } else if (!directNv12) {
++                res = mobile_camera::copy_nv12(inData, inDataSize, w, h,
++                        mYu12FrameLayout.y, mYu12FrameLayout.yStride, mYu12FrameLayout.cb,
++                        mYu12FrameLayout.cr, mYu12FrameLayout.cStride, 1);
++            }
+@@ -1587,0 +1621,16 @@
++                if (directNv12) {
++                    if (!outLayout.y) {
++                        lk.unlock();
++                        return onDeviceError("%s: could not lock Android YUV output", __FUNCTION__);
++                    }
++                    int ret = mobile_camera::copy_nv12(inData, inDataSize, halBuf.width,
++                            halBuf.height, outLayout.y, outLayout.yStride, outLayout.cb,
++                            outLayout.cr, outLayout.cStride, outLayout.chromaStep);
++                    int relFence = sHandleImporter.unlock(*(halBuf.bufPtr));
++                    if (relFence >= 0) halBuf.acquireFence = relFence;
++                    if (ret != 0) {
++                        lk.unlock();
++                        return onDeviceError("%s: unsupported Android YUV layout", __FUNCTION__);
++                    }
++                    break;
++                }
+@@ -1928 +1977 @@
+-    if (!mV4l2Streaming) {
++    if (!mV4l2Streaming && !mPrivateStreamPrepared) {
+@@ -1944 +1993 @@
+-    if (TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_STREAMOFF, &capture_type)) < 0) {
++    if (mV4l2Streaming && TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_STREAMOFF, &capture_type)) < 0) {
+@@ -1959,0 +2009 @@
++    mPrivateStreamPrepared = false;
+@@ -2000,0 +2051,14 @@
++// A rejected host mode must release the demand lease even when no frame will
++// ever arrive. Only one capture FD can dequeue from the private raw relay.
++static bool planarFrameReady(int fd) {
++    const nsecs_t deadline = systemTime(SYSTEM_TIME_MONOTONIC) + 5000000000LL;
++    pollfd event{fd, POLLIN, 0};
++    for (;;) {
++        const nsecs_t remaining = deadline - systemTime(SYSTEM_TIME_MONOTONIC);
++        if (remaining <= 0) return false;
++        int ready = poll(&event, 1, (remaining + 999999) / 1000000);
++        if (ready < 0 && errno == EINTR) continue;
++        return ready > 0 && (event.revents & POLLIN) && !(event.revents & (POLLHUP | POLLERR | POLLNVAL));
++    }
++}
++
+@@ -2011 +2075 @@
+-    v4l2_format fmt;
++    v4l2_format fmt{};
+@@ -2023 +2087 @@
+-            if (numAttempt == MAX_RETRY) {
++            if (numAttempt == (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 ? 150 : MAX_RETRY)) {
+@@ -2049,0 +2114,6 @@
++    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 &&
++            (fmt.fmt.pix.bytesperline != v4l2Fmt.width ||
++             bufferSize != size_t(v4l2Fmt.width) * v4l2Fmt.height * 3 / 2)) {
++        ALOGE("Unexpected planar camera buffer layout");
++        return -EINVAL;
++    }
+@@ -2081 +2151 @@
+-    if (fpsRet != 0 && fpsRet != -EINVAL) {
++    if (fpsRet != 0 && (fpsRet != -EINVAL || v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12)) {
+@@ -2097,0 +2168,3 @@
++    // Track the buffer reservation independently of the streaming demand.
++    mPrivateStreamPrepared = v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12;
++
+@@ -2122,0 +2196,12 @@
++    // Camera2 supplies the AE target in the first request. Report the actual
++    // allocated buffer count during configuration without starting a throwaway
++    // 30 Hz ISP producer that the request may immediately tear down.
++    if (mPrivateStreamPrepared && requestFps == 0.0) {
++        mV4l2StreamingFmt = v4l2Fmt;
++        return OK;
++    }
++    return startV4l2StreamLocked(v4l2Fmt, fps);
++}
++
++int ExternalCameraDeviceSession::startV4l2StreamLocked(const SupportedV4L2Format& v4l2Fmt, double fps) {
++    int ret;
+@@ -2138,3 +2223,13 @@
+-            ALOGE("%s: VIDIOC_STREAMON ioctl failed: %s", __FUNCTION__, strerror(errno));
+-            return -errno;
+-        }
++            int err = errno;
++            ALOGE("%s: VIDIOC_STREAMON ioctl failed: %s", __FUNCTION__, strerror(err));
++            if (mPrivateStreamPrepared) v4l2StreamOffLocked();
++            return -err;
++        }
++    }
++
++    mPrivateStreamPrepared = false;
++    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12 && !planarFrameReady(mV4l2Fd.get())) {
++        ALOGE("Private rear camera did not deliver a startup frame");
++        mV4l2Streaming = true;  // STREAMON succeeded. Release the buffers and notify the watcher.
++        v4l2StreamOffLocked();
++        return -ETIMEDOUT;
+@@ -2144 +2239,2 @@
+-    for (int i = 0; i < kBadFramesAfterStreamOn; i++) {
++    // The private ISP supplies complete raw frames, including its first frame.
++    for (int i = 0; v4l2Fmt.fourcc != V4L2_PIX_FMT_NV12 && i < kBadFramesAfterStreamOn; i++) {
+@@ -2184,0 +2281,4 @@
++    if (mV4l2StreamingFmt.fourcc == V4L2_PIX_FMT_NV12 && !planarFrameReady(mV4l2Fd.get())) {
++        ALOGE("Private rear camera stopped delivering frames");
++        return nullptr;
++    }
+@@ -2459,0 +2560,6 @@
++                if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV12) {
++                    // The ISP and the RGB fallback both produce this YUV color space.
++                    out->streams[i].overrideDataSpace = static_cast<int32_t>(Dataspace::STANDARD_BT709) |
++                            static_cast<int32_t>(Dataspace::TRANSFER_SRGB) |
++                            static_cast<int32_t>(Dataspace::RANGE_LIMITED);
++                }
+--- a/camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h
++++ b/camera/device/3.4/default/include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h
+@@ -268,0 +269 @@
++    int startV4l2StreamLocked(const SupportedV4L2Format& fmt, double fps);
+@@ -343,0 +345 @@
++    bool mPrivateStreamPrepared = false; // REQBUFS and QBUF succeeded, STREAMON is pending.

@@ -1,6 +1,6 @@
 # OnePlus 8 board strap diagnostic
 
-An optional, short-lived diagnostic for the exact deployed Crystal kernel. It
+An optional, short-lived diagnostic for the exact deployed the test handset kernel. It
 does not enter a phone system closure or modify any boot firmware.
 
 Default mode claims SID 4 GPIO 3 and SID 2 GPIO 2 with `GPIOD_ASIS`, validates

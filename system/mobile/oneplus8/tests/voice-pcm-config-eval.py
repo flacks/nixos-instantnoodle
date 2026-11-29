@@ -1,10 +1,12 @@
 """Keep accepted PipeWire call endpoints in ordinary phone configurations."""
 
-import json
-import subprocess
-from pathlib import Path
+from operator_flake import evaluate, parser_for
 
-repo = Path(__file__).resolve().parents[4]
+parser = parser_for(__doc__)
+parser.add_argument("--profile", metavar=("CONFIG", "PCM_TRIAL"), nargs=2, action="append", required=True,
+                    help="Normal phone output and its PCM trial (repeat for other phones)")
+args = parser.parse_args()
+
 expression = """c: {
   enabled = c.mobile.oneplus8.voicePCM.enable;
   hostPCM = c.mobile.development.voiceHostPCM;
@@ -25,24 +27,10 @@ expression = """c: {
   toplevel = c.system.build.toplevel.drvPath;
 }"""
 
-results = {}
-for host in ("chimera", "crystal"):
-    for trial in (False, True):
-        name = host + ("-host-pcm-trial" if trial else "")
-        output = subprocess.check_output(
-            [
-                "nix",
-                "eval",
-                "--json",
-                f".#nixosConfigurations.{name}.config",
-                "--no-update-lock-file",
-                "--apply",
-                expression,
-            ],
-            cwd=repo,
-            text=True,
-        )
-        c = results[name] = json.loads(output)
+for ordinary, trial_config in args.profile:
+    results = {}
+    for name, trial in ((ordinary, False), (trial_config, True)):
+        c = results[name] = evaluate(args, name, expression)
         assert c["enabled"] and c["hostPCM"], name
         assert c["selector"] == (not trial), name
         assert c["runtime"] and c["prepare"], name
@@ -58,7 +46,7 @@ for host in ("chimera", "crystal"):
             assert rule["actions"]["update-props"]["device.disabled"] is True, name
         else:
             assert "oneplus8-voice-pcm.service" not in c["runtimeRequires"], name
-    assert results[host]["kernel"] == results[host + "-host-pcm-trial"]["kernel"], host
+    assert results[ordinary]["kernel"] == results[trial_config]["kernel"], ordinary
 
 print(
     "PASS: ordinary and explicit PCM outputs retain matching kernels and exclude automatic probing; ordinary outputs retain the selector"

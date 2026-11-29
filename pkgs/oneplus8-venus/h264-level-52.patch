@@ -1,0 +1,68 @@
+Subject: [PATCH] media: venus: expose H.264 level 5.2 on capable encoders
+
+The level table aliases HFI level 5.2 to V4L2 level 5.1 in both lookup
+directions. Correct the mapping and allow userspace to select 5.2 when
+the H.264 encoder advertises it. Validate the final profile before
+sending the level to firmware, since supported levels are per profile.
+
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -566,6 +566,22 @@
+ 	return NULL;
+ }
+ 
++static inline bool venus_enc_h264_level_52(struct venus_core *core, u32 profiles)
++{
++	const struct hfi_plat_caps *caps;
++	unsigned int i;
++
++	caps = venus_caps_by_codec(core, HFI_VIDEO_CODEC_H264, VIDC_SESSION_TYPE_ENC);
++	if (!caps)
++		return false;
++
++	for (i = 0; i < caps->num_pl; i++)
++		if ((caps->pl[i].profile & profiles) && (caps->pl[i].level & HFI_H264_LEVEL_52))
++			return true;
++
++	return false;
++}
++
+ static inline bool
+ is_fw_rev_or_newer(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
+ {
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -766,7 +766,7 @@
+ 	{ HFI_H264_LEVEL_42, V4L2_MPEG_VIDEO_H264_LEVEL_4_2 },
+ 	{ HFI_H264_LEVEL_5, V4L2_MPEG_VIDEO_H264_LEVEL_5_0 },
+ 	{ HFI_H264_LEVEL_51, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
+-	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
++	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_2 },
+ };
+ 
+ static const struct id_mapping hevc_profiles[] = {
+@@ -937,6 +937,9 @@
+ 	struct hfi_profile_level pl;
+ 
+ 	hfi_id_profile_level(inst->hfi_codec, profile, level, &pl);
++	if (inst->hfi_codec == HFI_VIDEO_CODEC_H264 && pl.level == HFI_H264_LEVEL_52 &&
++	    !venus_enc_h264_level_52(inst->core, pl.profile))
++		return -EINVAL;
+ 
+ 	return hfi_session_set_property(inst, ptype, &pl);
+ }
+diff --git a/drivers/media/platform/qcom/venus/venc_ctrls.c b/drivers/media/platform/qcom/venus/venc_ctrls.c
+--- a/drivers/media/platform/qcom/venus/venc_ctrls.c
++++ b/drivers/media/platform/qcom/venus/venc_ctrls.c
+@@ -491,7 +491,8 @@
+ 
+ 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
+ 		V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+-		V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
++		venus_enc_h264_level_52(inst->core, U32_MAX) ?
++			V4L2_MPEG_VIDEO_H264_LEVEL_5_2 : V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+ 		0, V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
+ 
+ 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,

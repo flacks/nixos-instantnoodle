@@ -1,6 +1,8 @@
 # OnePlus 8 camera acceleration
 
-Updated: 2026-09-29. Scope: Chimera and Crystal, OnePlus 8 / SM8250.
+Updated: 2026-09-29. Scope: both test handsets, OnePlus 8 / SM8250.
+
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
 
 The owner wants camera work offloaded wherever it provides a measured benefit.
 Compare frame delivery, long frame gaps, CPU time, memory traffic, temperature
@@ -27,14 +29,14 @@ Keep CPU fallbacks for unsupported devices and preserve image quality.
   Venus test produced a firmware exception and reboot; the UI must not imply
   this path is qualified. It is separate from GPU image processing.
 - The [Venus power candidate](../oneplus8-venus/README.md) is retained on
-  Chimera. Its upstream MMCX and clock-table fixes allow repeated 720p30 and
+  unit A. Its upstream MMCX and clock-table fixes allow repeated 720p30 and
   landscape 1080p30 encoding with automatic runtime suspension, including
   reuse after four minutes idle. Eleven passing sessions decode 990 generated
   frames. The 15 fps failure is now traced to invalid Baseline CAVLC output;
   explicit High/CABAC passes five more sessions and 1,050 generated frames.
   Raw portrait dimensions still trigger a recoverable firmware assertion.
   Real app integration and prolonged operation remain open. Hardware encoding stays
-  disabled in Camera; Crystal retains its accepted kernel.
+  disabled in Camera; unit B retains its accepted kernel.
 
 ## Crop and scale experiment
 
@@ -69,8 +71,7 @@ import path for further work, not zero copies end to end or the cost of
 crop, resize, encoder download and presentation. Evidence is
 `oneplus8-camera-gl-{renderer,import}.log`.
 
-Evidence: flat artifacts `oneplus8-camera-zoom-pacing-*`, including the C
-probe, native Nix build, logs and timing summary. No system, kernel, camera
+No system, kernel, camera
 provider or app package was changed by these measurements.
 
 ## DSP and neural accelerator follow-up
@@ -81,7 +82,7 @@ current QAIRT supported-device table identifies SM8250 as Hexagon V66 with an
 that this phone supports the same runtime or that an Android binary runs in
 NixOS.
 
-A read-only check on Chimera finds the CDSP, ADSP and SLPI running, plus
+A read-only check on unit A finds the CDSP, ADSP and SLPI running, plus
 `/dev/fastrpc-cdsp` and `/dev/fastrpc-cdsp-secure`. These root-only device nodes
 establish an RPC interface, not successful application execution, tensor
 access or inference. No permissions, firmware or DSP services were changed.
@@ -115,10 +116,9 @@ The current Venus driver defaults to H.264 level 1.0. The earlier 720p30 test
 selected that invalid level. Explicit level 3.1 at 1280 × 720 and level 4 at
 1436 × 1080 pass host encodebin/OpenH264 tests with 30 frames fully decoded.
 This validates profile construction, not hardware encoding or a reboot fix.
-Evidence: `oneplus8-camera-encoder-level-host-*` and `*-host.json`.
 
 A Qualcomm-authored August 7 patch proposes reserving the lowest 600 MiB of
-Venus IOVA on SM8250. Chimera currently reports only the MSI reserved region.
+Venus IOVA on SM8250. Unit A currently reports only the MSI reserved region.
 The patch concerns virtual DMA addresses, not a physical 600 MiB allocation.
 It is an investigation lead, not a proven cause or verified upstream merge.
 No kernel changes or hardware encoder trials were made during the zoom audit.
@@ -160,14 +160,14 @@ H.264 parsing and MP4 muxing with this faulty input. All 32 Aperture and
 three UI tests pass on both the host and the native ARM build. Existing
 headless X/Mesa and synthetic decoder-negotiation warnings remain recorded;
 the new timestamp and MP4 regressions pass. Both system closures are built
-and match clean canonical master. Chimera has retained the correction as
+and match clean canonical master. Unit A has retained the correction as
 system `rg297qijx08x68h9l9fq2vmnjvpxc7wg`, app
-`a7j1mnnmpyikky0d8zdblz13irmkb0hm`. Crystal's candidate
+`a7j1mnnmpyikky0d8zdblz13irmkb0hm`. Unit B's candidate
 `r9diy9ilihn42k91v79yx2213dqg88pi` is built and rooted locally but is not
 selected; it retains the accepted GPU-overlap release.
 
 The switch preserves boot, firmware, fingerprints, root policy, calibration,
-audio and other apps. Chimera's boot ID, Phosh PID 1138 and WirePlumber
+audio and other apps. Unit A's boot ID, Phosh PID 1138 and WirePlumber
 PID 73769 are unchanged, and neither system nor user services have failed.
 The owner completed the guard's physical check: two recordings finalized
 without the previous MP4 timestamp failure, but preview pauses and visible
@@ -183,12 +183,6 @@ full-app acceptance. The first process abort generated a system coredump;
 it was not copied out and has now been removed. Core dumps were disabled
 for the second diagnostic and the correction check.
 No extra camera photos or videos were captured by the tracer.
-
-Evidence: `oneplus8-camera-pinch-trace-chimera.log`,
-`oneplus8-camera-pinch-timestamps-chimera.log`,
-`oneplus8-camera-stale-frames-red.log`,
-`oneplus8-camera-stale-frames-green.log` and
-`oneplus8-camera-stale-frames-build.*` in the flat artifacts directory.
 
 ## Preview feedback discards recording frames — 2026-09-28
 
@@ -228,19 +222,16 @@ on both the host and ARM. Existing headless display and synthetic decoder
 warnings are retained. Nix commit `a6b85fef` is merged and pushed to master;
 canonical master and the development checkout resolve identical outputs.
 
-Chimera retains system `9c38vm9sngi6nidwq131ssk7jhyazqr4`, app
+Unit A retains system `9c38vm9sngi6nidwq131ssk7jhyazqr4`, app
 `q6bdzi43s88awpljr98n45wkk71zrqpc`. Boot, Phosh and WirePlumber did not
 restart, and no system or user services failed. Kernel, camera provider,
-calibration, fingerprint and root policy audits pass. Crystal's candidate
+calibration, fingerprint and root policy audits pass. Unit B's candidate
 `nq7gq0p3618z7j8nkccgazw8xy15dhcd` is built and rooted locally but not
 deployed. The owner now reports brief pauses without visible corruption in
-the actual recording/playback check described below. Crystal promotion
+the actual recording/playback check described below. Unit B promotion
 remains held while recording smoothness is investigated.
 
-Evidence: `oneplus8-camera-frame-delivery-{chimera.log,summary.json,qos.json}`,
-`oneplus8-camera-stale-frames-recordings.json`, and
-`oneplus8-camera-preview-isolation-{red,focused,green}.log` in the flat
-artifacts directory. The completed verbose trace app was closed cleanly;
+The completed verbose trace app was closed cleanly;
 its successor restricts QoS logging to the relevant boundary while recording.
 
 References: [GStreamer QoS design](https://gstreamer.freedesktop.org/documentation/additional/design/qos.html)
@@ -301,10 +292,7 @@ against GPU acceleration generally. Neither alternative is deployed. A
 useful next acceleration experiment must avoid those readback costs and
 preserve buffer lifetime, layout and synchronization through the consumer.
 
-Evidence: `oneplus8-camera-preview-isolation-repeat-{chimera.log,recordings.json,summary.json}`,
-`oneplus8-camera-source-controls.json`, and
-`oneplus8-camera-zoom-pacing-packed-rgba-native.json` in the flat artifacts
-directory. The summary now separates all three recordings. Kernel and
+The summary now separates all three recordings. Kernel and
 WirePlumber logs for the reproduction are retained alongside it. No system
 switch, reboot or desktop/provider restart was needed for these controls.
 
@@ -339,10 +327,10 @@ A standalone Nix regression package is available at
 `pkgs/gstreamer-patches/glfilter-sync-check.nix`. It builds the patched library
 and runs with its own plugin path, without changing the system packages.
 Call it using the same pinned `gst_all_1` as the mobile image; the current
-mobile pin is GStreamer 1.28.4. On Chimera, the headless test uses
+mobile pin is GStreamer 1.28.4. On unit A, the headless test uses
 `GST_GL_PLATFORM=egl GST_GL_WINDOW=surfaceless GST_GL_API=gles2`.
 
-The repository's wrapped regression passes on Chimera with the corrected
+The repository's wrapped regression passes on unit A with the corrected
 library. The subsequent synthetic run reports completion metadata on all
 180 frames, zero missing metadata, no forced `glFinish()`, and all four
 retained buffers unchanged. Both native camera comparisons complete all
@@ -363,14 +351,11 @@ consumer overlap as well as timing. The app-specific source replay remains
 a separate unresolved observation.
 
 The patch is retained for upstream work, but no system GStreamer package or
-Camera app is changed by the standalone test. Crystal promotion remains
-held. Evidence: `oneplus8-camera-gl-sync-{red,green}.log`, the standalone
-package build manifest, and `oneplus8-camera-shared-gpu-synced-native.json`
-with its per-case logs. Prototype C/Nix sources and the runner remain in the
-flat artifacts directory; current test closures have flat GC-root links.
+Camera app is changed by the standalone test. Unit B promotion remains
+held.
 
 Post-test checks retain the same boot, compositor, Phosh and WirePlumber
-processes, with no failed services and no active video source. Chimera is at
+processes, with no failed services and no active video source. Unit A is at
 79%, not charging. Kernel logs record existing Venus encoder/decoder
 runtime-PM usage-count underflows at probe startup. The pipeline explicitly
 uses OpenH264 software encoding; these separate warnings remain recorded in
@@ -438,21 +423,13 @@ in encoding. This does not establish a sustained 30 fps improvement. The live
 scene and encoder work are not controlled across these separate runs, and
 the earlier 33.61 ms result must not be promised as application performance.
 
-No Camera package or system generation changed. Chimera retains the same
+No Camera package or system generation changed. Unit A retains the same
 boot, compositor, Phosh and WirePlumber processes; both video sources are
-suspended, Camera is closed, and no system or user services failed. Crystal
+suspended, Camera is closed, and no system or user services failed. Unit B
 remains unchanged. The prototype is retained for the next integration step:
 negotiate preview/video/full-still sizes in one session, expose the applied
 geometry to focus mapping, preserve the CPU fallback, and validate the actual
 app before promoting it. The app's old-frame replay remains unresolved.
-
-Flat artifacts retain the C/Nix source and exact build manifests. Relevant
-prefixes are `oneplus8-camera-shared-gpu-{profile,cpu-profile,overlap,copy-fixed}`,
-`oneplus8-camera-shared-gpu-pool-{red,green}`, and
-`oneplus8-camera-shared-gpu-geometry-{red,green}`. The final timing and cleanup
-receipts are `oneplus8-camera-shared-gpu-geometry-native.json` and
-`oneplus8-camera-shared-gpu-geometry-postcheck.json`. The single
-`oneplus8-camera-shared-gpu-current` GC root points to the corrected probe.
 
 ## GPU source-bin negotiation — 2026-09-28
 
@@ -468,7 +445,7 @@ metadata correction.
 The isolated regression fails before the change and passes afterward for
 AB24/RGBA and AR24/BGRA; both unknown and tiled negative cases pass. The
 repository's standalone check now runs both boundary regressions. Both pass
-on the host and Chimera, with fatal GLib criticals enabled. A six-frame native
+on the host and unit A, with fatal GLib criticals enabled. A six-frame native
 smoke also completes RGB upload, GPU resize, linear DMA output and CPU RGB
 conversion, then reaches EOS and NULL without warnings. It uses generated
 frames and saves no pixels.
@@ -485,7 +462,7 @@ implemented.
 The native candidate builds with all 34 Aperture and three UI tests passing
 on the default CPU path. Its synthetic runner is retained in the package.
 The host GPU fixture fails to link the camera wrapper with GLX/llvmpipe;
-the trace identifies that software renderer explicitly. On Chimera, the GPU
+the trace identifies that software renderer explicitly. On unit A, the GPU
 fixture links and runs, but fails the pixel comparison after a smaller-input
 restart. No actual camera or gallery image is involved.
 
@@ -504,19 +481,17 @@ it now crosses the processing queue. The fixture now waits with a deadline
 for the observed orientation. Both corrections are in the source candidate;
 the subsequent native build and fixture results are recorded below.
 
-Neither phone's selected Camera or system generation has changed. Chimera
+Neither phone's selected Camera or system generation has changed. Unit A
 retains its boot, compositor, Phosh and WirePlumber processes, with no failed
 services and 79% battery. The experimental app is staged for synthetic tests,
 not selected as the desktop Camera. No performance gain or full application
 acceptance is claimed from these controls.
 
-Evidence in the flat artifacts directory: `oneplus8-camera-gldownload-caps`
-red/green logs, `oneplus8-camera-gl-boundary-check` host/native builds and
-logs, and `oneplus8-camera-gpu-plugin-native.log`. App evidence uses the
+App evidence uses the
 `oneplus8-camera-gpu-app` prefix: CPU regression, native build, package audit,
 native test/state trace and native PAR control. The bounded state tracer is
 `oneplus8-camera-gpu-state-trace.{c,nix}` and is for synthetic fixtures only.
-Native ARM packages build on Ideal; plain local ARM builds otherwise run
+Native ARM packages build on native ARM; plain local ARM builds otherwise run
 through emulation. The first native build passed its tests but failed while
 locating the test executable for packaging; that path is corrected, and its
 failure log is retained separately.
@@ -540,7 +515,7 @@ measurement.
 
 The first native controls accidentally selected `v4l2h264enc` during the
 fixture's H.264 portion. Allocation failed on the unqualified Venus encoder,
-and the kernel logged additional runtime-PM usage-count underflows. Chimera
+and the kernel logged additional runtime-PM usage-count underflows. Unit A
 did not reboot, its desktop processes stayed unchanged and no services
 failed. These attempts are not hardware-encoder acceptance. Rank/creation
 interposition did not reliably prevent factory selection, so it was replaced
@@ -549,22 +524,18 @@ hardware factories are absent and the required software codecs are present
 before running. The fixture also explicitly disables hardware encoding.
 This restriction applies to the synthetic test wrapper, not desktop Camera.
 
-The queue-free control passes the full existing fixture on Chimera. Its log
+The queue-free control passes the full existing fixture on unit A. Its log
 still contains transient negotiation and metadata-discovery decoder warnings;
 passing assertions do not make that a warning-free run. The source fixture
 now additionally decodes both completed H.264 files through an explicit
 software decoder to EOS, failing on error or timeout. The updated CPU
 fixture passes. The rebuilt ARM package passes all 34 Aperture and three UI
-tests. Its unmodified packaged fixture then passes on Chimera with GPU crop
+tests. Its unmodified packaged fixture then passes on unit A with GPU crop
 enabled, software factories verified, fatal GLib criticals and no diagnostic
 interposition. Both H.264 files decode fully to EOS. The metadata-discovery
 warning remains; the explicit complete decode checks are distinct from it.
 
-Flat evidence: `oneplus8-camera-gpu-app-native-par-test.log`,
-`oneplus8-camera-gpu-app-native-queue-{control,software-control,whitelist-control,red}.log`,
-`oneplus8-camera-gpu-app-queue-cpu-test.log`,
-`oneplus8-camera-gpu-app-native-queue-green.log`, and the
-`oneplus8-camera-gpu-app-native-queue-build` manifest and log. No real image
+No real image
 was captured by these generated-frame tests. No system generation, Camera
 selection, desktop process or phone firmware changed.
 
@@ -573,13 +544,13 @@ It is retained by the single `oneplus8-camera-gpu-app-current` local GC root.
 The wrapper audit confirms the same configured camera providers and confines
 the synthetic codec restriction to `camera-gpu-tests`.
 
-A separate real Camera process opened on Chimera at 21:46:56 UTC as
+A separate real Camera process opened on unit A at 21:46:56 UTC as
 `oneplus8-camera-gpu-app-preview.service`, PID 94883. Its GL context reports
 freedreno / FD650 / OpenGL ES 3.2, and its mapped PipeWire plugin is the
 configured `bja8iizsvlfs74924flf2hpgbvi3sl4s` provider. Recording setup reports
 software H.264. The owner subsequently accepted the smoother zoom, working video and photo
 capture, with recording pauses still present (details below). This is not a system-generation deployment;
-Crystal remains unchanged. `oneplus8-camera-gpu-app-open.json` and
+unit B remains unchanged. `oneplus8-camera-gpu-app-open.json` and
 `oneplus8-camera-gpu-app-preview.log` retain the launch identity and status.
 
 The live run subsequently reports late preview buffers and repeated
@@ -619,7 +590,6 @@ before changing metadata ownership. Do not remove references speculatively;
 the repeated dequeue of an unrecycled buffer still needs explanation at
 the PipeWire producer/consumer boundary.
 
-
 ## Completed GPU output retaining camera inputs — 2026-09-28
 
 A generated-frame control reproduces excess input retention without opening a
@@ -641,12 +611,12 @@ output. It does so only when the downloader has waited on a GL completion sync;
 without that evidence, the references remain. Metadata already on the output
 allocation is preserved. `gl-input-lifetime-check` keeps this regression with the
 existing GL synchronization and caps checks. Both the patched diagnostic and the
-permanent regression pass on Chimera: eight of eight inputs return, no input
+permanent regression pass on unit A: eight of eight inputs return, no input
 parents remain on the output, and its original pixel values and full-image hash
 survive source reuse. The GL synchronization and context-free caps checks also
 pass (two checks, no failures). All three logs have no GStreamer warnings or
 critical messages. The rebuilt application passes all 34 Aperture and three UI
-tests on Ideal. Its packaged GPU capture fixture passes on Chimera, including
+tests on native ARM. Its packaged GPU capture fixture passes on unit A, including
 size transitions, focus/zoom, still captures, recording modes and complete H.264
 decode checks. Hardware codec factories are verified absent from that fixture.
 The existing transient negotiation and metadata-discovery decoder warnings
@@ -658,14 +628,8 @@ generation, desktop, firmware or cellular settings changed. The ownership defect
 is proven; its contribution to the roughly 332 ms live gaps or repeated PipeWire
 dequeues is not yet established.
 
-Flat evidence: `oneplus8-camera-gpu-input-lifetime-{retain,release}.log` and
-`oneplus8-camera-gpu-input-lifetime-results.json`; the diagnostic C source, Nix
-expression and runner share that prefix. They use generated pixels only. The
-permanent regression does not remove references itself. Patched evidence:
-`oneplus8-camera-gpu-input-lifetime-green-{retain.log,results.json}`, plus
-`oneplus8-camera-input-release-{glfilter-sync-check,gl-input-lifetime-check}.log`
-and `oneplus8-camera-input-release-check-results.json`. The checks use native
-ARM builds on Ideal and Chimera's Freedreno renderer.
+The fixture uses generated pixels and leaves reference release to the production
+code. The native ARM tests ran with the Freedreno renderer on unit A.
 
 The new app is `/nix/store/gh719gjxibglrp5c866mj0hdbiyj4kjp-snapshot-50.0`, using
 `hpxf7f21sl0l97i4avz4lfca3nakllxi-gst-plugins-base-1.28.4` and the corresponding
@@ -673,13 +637,13 @@ linear DMA adapter. It replaces the single local candidate GC root. Native build
 and fixture evidence uses `oneplus8-camera-gpu-app-input-release-build` and
 `oneplus8-camera-gpu-app-input-release-native.log`.
 
-The candidate opened on Chimera at 22:22:40 UTC as the same separate preview unit,
+The candidate opened on unit A at 22:22:40 UTC as the same separate preview unit,
 PID 96652. The revised library is mapped; the system generation and boot remain
 unchanged, and no system or user services failed. The initial preview still logs
 lateness, so no sustained-throughput claim is made. Live recording UAT is pending:
 compare gentle movement without zoom against long pinches at the largest size
 and 30 fps, then check playback and one photo. No user media is recorded by the
-diagnostic runner. Crystal remains on its accepted application.
+diagnostic runner. Unit B remains on its accepted application.
 
 During the pending user comparison, the first completed 31.619-second clip has
 736 video packets with increasing timestamps, a 33.33 ms median interval and
@@ -699,7 +663,6 @@ proof that a saved recording is corrupt. The live app is left open while owner
 feedback is pending. Timing evidence is
 `oneplus8-camera-gpu-app-input-release-recordings.json`; status and playback
 errors are in the matching preview log. No clip pixels or audio were exported.
-
 
 ## Camera gallery playback fallback — 2026-09-28
 
@@ -729,16 +692,14 @@ needed for this packaging change.
 The wrapped GPU candidate is
 `/nix/store/gxzbqqvr13bk6mxmhba3bdc56rv5fnz2-snapshot-50.0-software-playback`,
 retaining the tested `gh719gjxibglrp5c866mj0hdbiyj4kjp` executable. It reopened on
-Chimera at 22:34:04 UTC as PID 97553. Its environment confirms the decoder override,
+unit A at 22:34:04 UTC as PID 97553. Its environment confirms the decoder override,
 and its revised GStreamer library is mapped. The prior candidate closed cleanly
 with zero source-recycling errors over the whole run, although recording gaps
 remain. No reboot, system switch or desktop/provider restart occurred, and no
 services failed. The owner confirms that the existing recording now displays its duration, moving
-video and sound. Crystal has not received this candidate.
+video and sound. Unit B has not received this candidate.
 
-Evidence: `oneplus8-camera-gpu-app-input-release-decode.json`,
-`oneplus8-camera-playback-software-control.log`, and
-`oneplus8-camera-gpu-app-software-playback-build.{json,log}`. The control checks
+The control checks
 software decode and metadata only; gallery duration, moving video and sound are now owner-confirmed. The separate
 recording pauses remain unresolved. Hardware H.264 decode and encode remain separate enablement
 work, alongside the unresolved recording throughput gaps.
@@ -748,7 +709,7 @@ work, alongside the unresolved recording throughput gaps.
 The gallery playback fix is owner-confirmed. Camera was closed gracefully for
 bounded timing controls, then reopened on the same accepted candidate. No
 encoder or conversion tuning was promoted, and neither system generation,
-desktop, camera provider nor boot changed. Crystal remains unchanged.
+desktop, camera provider nor boot changed. Unit B remains unchanged.
 
 A native probe re-encodes the same existing 736-frame test clip to a discard
 sink with Camera's actual OpenH264 settings: medium complexity, 12 Mbps,
@@ -807,13 +768,7 @@ Keep the accepted app until a candidate passes synthetic pixel/layout checks,
 recording finalization, actual-app timing and physical capture/playback checks.
 Hardware video encoding remains a separate qualification task.
 
-Flat evidence: `oneplus8-camera-encode-throughput-*`,
-`oneplus8-camera-live-throughput-*`, and
-`oneplus8-camera-throughput-comparison.json`. C sources, native Ideal build
-manifests and bounded runners are retained beside the timing logs. The first
-live probe is `5acvpqfj026m109gaxqggxzpj6bl2ks0`; its otherwise identical
-thread-count control is `f9qqcbdcxalq98ik6jylnr1cpw1skjz8`. No user image,
-audio or encoded output was saved or exported by these probes.
+No user image, audio or encoded output was saved or exported by these probes.
 
 ## GPU I420 output: correct, but not faster yet — 2026-09-28
 
@@ -839,7 +794,7 @@ eight source buffers can be reacquired and overwritten while the retained
 output's pixels and hash stay unchanged. The initial implementation reproduced
 a negotiation failure and then alignment warnings; the final native package
 passes without warnings. The packaged RGBA lifetime check and both existing GL
-sync/caps tests also pass on Chimera's FD650 renderer. Native compilation uses
+sync/caps tests also pass on unit A's FD650 renderer. Native compilation uses
 `-Wall -Wextra -Werror` for the custom checks; C and Nix formatting checks pass.
 
 Live controls compare 180 rear frames at the same source/output dimensions and
@@ -865,14 +820,12 @@ latest CPU baseline also differs from earlier controls in explicit colorimetry.
 Keep GPU I420 out of Camera for now. The next useful diagnostic should separate
 calling-thread CPU work from waiting at the conversion/download/encoder boundary
 before choosing another memory handoff. Hardware encoding remains separate work.
-The accepted software-playback/GPU-crop app reopened on Chimera at 23:38:45 UTC
+The accepted software-playback/GPU-crop app reopened on unit A at 23:38:45 UTC
 as PID 101403. No system switch, reboot or desktop/provider restart occurred;
-Crystal was unchanged. No camera pixels, audio or encoded output were saved by
+unit B was unchanged. No camera pixels, audio or encoded output were saved by
 the live probes; synthetic pixel checks never opened a camera.
 
-Evidence: `oneplus8-camera-yuv-*`,
-`oneplus8-camera-live-throughput-yuv-{cpu-control,gpu,gpu-copy}.{json,log}` and
-`oneplus8-camera-yuv-packaged-results.json`. The native regression package is
+The native regression package is
 `/nix/store/pnl9skkycsbjga70hv0q42a9grsg60ri-glfilter-sync-check-1.28.4`.
 
 ## Cached coherent GPU output — 2026-09-28 Eastern
@@ -905,7 +858,7 @@ support. Reference implementation inspected locally: Mesa 26.1.4
 `msm_device.c:msm_device_new`. The allocation flag is defined in the
 [Linux MSM UAPI](https://github.com/torvalds/linux/blob/master/include/uapi/drm/msm_drm.h).
 
-Chimera accepts these allocations. Both cached and default RGBA lifetime checks
+Unit A accepts these allocations. Both cached and default RGBA lifetime checks
 pass, as do the cached/default I420 pixel-oracle checks at both sizes and the two
 existing sync/caps checks. Each retained image survives complete source-pool
 reuse. All five packaged invocations finish without warnings on FD650, using
@@ -942,7 +895,7 @@ and full-resolution still capture are qualified. Evidence is in
 app candidate and physical recording comparison complete the next integration
 step for this cache option.
 
-The native application build passes 34 Aperture and three UI tests. On Chimera,
+The native application build passes 34 Aperture and three UI tests. On unit A,
 its packaged capture fixture also passes with cached buffers enabled and hardware
 codec factories verified absent. It exercises zoom/focus geometry, source-size
 changes, photos, recording finalization and complete software decoding of both
@@ -952,7 +905,7 @@ The same diagnostic messages occur in the earlier accepted
 fixture: transient negotiation and metadata-discovery decoder errors remain,
 with no critical messages. Do not describe this broader fixture as warning-free.
 
-The opt-in app opened on Chimera at 2026-09-29 00:10:38 UTC, PID 103731, using
+The opt-in app opened on unit A at 2026-09-29 00:10:38 UTC, PID 103731, using
 `/nix/store/zhkkbqxlaps0ldfbm9kn1lkx7qdwl472-snapshot-50.0-software-playback`
 and executable `vnxyjm3m88m3kd8c4f1cc0vhdkc998i1`. The process maps the new
 `zmcshn3n45nqkqw50v6ncrnxnmy0qnkg` allocator, has the cache option enabled,
@@ -966,7 +919,7 @@ small-frame fixtures and fixed-size throughput controls.
 
 The same package reopened at 00:19:19 UTC as PID 104128 with cached allocation
 disabled. GPU crop/zoom and software playback remain enabled; no reboot or
-system-generation change occurred. Crystal is unchanged. Cancel the cached
+system-generation change occurred. Unit B is unchanged. Cancel the cached
 performance comparison until allocation is corrected and qualified. The
 owner's earlier duration/video/sound confirmation applies to the playback fix,
 not this cache optimization. Recording pauses and the roadmap remain open.
@@ -982,7 +935,6 @@ and add odd-height/full-resolution generated-frame import and teardown coverage
 before another live cached trial. Do not hardcode a guessed padding amount.
 Additional receipts: `oneplus8-camera-gpu-app-cached-*`,
 `oneplus8-camera-cached-health.json` and `oneplus8-camera-gpu-app-open.json`.
-
 
 ## Cached allocation import regression — 2026-09-28 Eastern
 
@@ -1018,7 +970,7 @@ The direct before/after runs consumed about 150–190 ms of CPU each. These are
 allocation/import checks, not frame-rendering or capture tests. The fixed
 application still needs its build and full camera transition checks before
 another cached performance comparison. The current non-cached app remains
-open; Crystal is unchanged.
+open; unit B is unchanged.
 
 Receipts: `oneplus8-camera-allocation-before.json`, `allocation-after.json`,
 `allocation-packaged-results.json` and their per-mode logs (all filenames carry
@@ -1042,7 +994,7 @@ also observe five seconds of startup diagnostics and explicitly mark capture
 as unverified, rather than treating loaded libraries as preview readiness.
 
 The corrected native Camera build passes all 34 Aperture and three UI tests.
-Its actual Chimera capture fixture passes with cached allocation enabled,
+Its actual unit A capture fixture passes with cached allocation enabled,
 software-only codec factories, photo/recording transitions and full decoding of
 its generated H.264 outputs. It retains 10 previously observed diagnostic
 messages and adds none; three transient error messages from the earlier fixture
@@ -1058,7 +1010,7 @@ are retained. No startup errors or failed services; boot and system generation
 are unchanged. The GPU adapter is not yet mapped while the app is idle/in its
 gallery, so live allocator activation remains to be verified when preview
 starts. The owner's rear recording/playback and photo check is pending, without
-a timed window. Crystal remains unchanged. Receipts:
+a timed window. Unit B remains unchanged. Receipts:
 `oneplus8-camera-allocation-health.json`, `allocation-fixture-warnings.json`,
 `gpu-app-allocation-fixed-native.log`, `gpu-app-open.json` and the build logs.
 
@@ -1124,7 +1076,7 @@ uses the real photo-configuration method and asserts those caps. Full saved
 JPEG and decoded-video comparisons remain enabled.
 
 The final native build passes 34 Aperture and three UI tests. Its actual
-Chimera capture fixture passes with cached GPU I420 enabled, and the RGBA
+unit A capture fixture passes with cached GPU I420 enabled, and the RGBA
 fallback passes as well. These synthetic fixtures verify zoom, focus geometry,
 source-size changes, still sizes, decoded JPEG comparisons and full generated
 H.264 decoding with hardware codec factories explicitly absent.
@@ -1137,13 +1089,11 @@ are `oneplus8-camera-gpu-yuv-still-native.log`,
 `oneplus8-camera-gpu-yuv-rgba-fallback-native.log` and
 `oneplus8-camera-gpu-yuv-fixture-warnings.json`.
 The idle Camera exited gracefully before synthetic testing; no real camera
-frames were captured by those fixtures. Neither system generation nor Crystal
-was changed. Evidence uses the `oneplus8-camera-gpu-yuv-` prefix in the flat
-artifacts directory; `oneplus8-camera-yuv-reference.json` and
-`oneplus8-camera-yuv-jpeg-reference.json` retain the independent color controls.
+frames were captured by those fixtures. Neither system generation nor unit B
+was changed.
 Physical pacing and color acceptance remain open.
 
-The candidate opened on Chimera at 07:27:47 UTC, PID 113797: wrapper
+The candidate opened on unit A at 07:27:47 UTC, PID 113797: wrapper
 `vfp8cwyrdxk1p6x26plhsdmshjljjcxa`, executable
 `1wmwvnx7ldz9rbn1m809sx6pbf7h90mv`, base
 `xk6rfn5rhbnq48v7yx9j225xd5cpvi6l`, cached allocator
@@ -1151,15 +1101,14 @@ The candidate opened on Chimera at 07:27:47 UTC, PID 113797: wrapper
 are enabled; software playback remains selected. Startup is clean, with the
 same boot and system generation. The owner recording/playback/photo check is
 pending without a timed window; improved pacing and physical color quality
-are not yet claimed. Crystal remains unchanged. See
+are not yet claimed. Unit B remains unchanged. See
 `oneplus8-camera-gpu-yuv-health.json` and `gpu-yuv-progress.json` in artifacts.
 
-
-## GPU I420 accepted on Chimera — 2026-09-29
+## GPU I420 accepted on unit A — 2026-09-29
 
 The owner completed the rear-camera recording, long-pinch, playback and photo
 check and reported: “Smoother; colors and captures work.” This accepts the
-physical result on Chimera; Crystal still needs the shared update and its own
+physical result on unit A; unit B still needs the shared update and its own
 check.
 
 Metadata from the two longer recordings supports the improvement. At
@@ -1168,8 +1117,7 @@ clip has 516: both average about 30 fps, with maximum frame gaps of 66.334 ms
 and no gaps over 100 ms. Two shorter recordings still include gaps up to
 299 ms. Audio packet timing is continuous in all four. This is a meaningful
 pacing improvement, not a claim that every pause is resolved. Only stream and
-packet metadata was read; no images or audio were exported. See
-`oneplus8-camera-gpu-yuv-owner-clips.json` in the flat artifacts directory.
+packet metadata was read; no images or audio were exported.
 
 The shared GPU configuration now selects this same tested Camera executable,
 GStreamer base and cached DMA allocator, with GPU crop/resize and BT709 I420
@@ -1181,26 +1129,21 @@ playback workaround remains; this does not enable hardware video encoding.
 The import-error cleanup fault-injection work and remaining frame pacing are
 separate open reliability tasks. The camera roadmap is not complete.
 
-
 Shared rollout completed on 2026-09-29 at about 07:47 UTC. Commit `bf772185`
 was fast-forwarded and pushed to master. Both configured app outputs are
 `7mgfv60pn5nhzj43m6h14wy9jvr40diz`, wrapping the physically accepted executable
 `1wmwvnx7ldz9rbn1m809sx6pbf7h90mv`. Worktree and master evaluations agree.
-Chimera now runs system `b1s87cv1ib6cay76f9x06ydvkk3dn15d`; Crystal runs
+Unit A now runs system `b1s87cv1ib6cay76f9x06ydvkk3dn15d`; unit B runs
 `xcramlhw3rax9lb80bfm3b233d31v7mb`. Activation completed without reboot,
 Phosh restart or WirePlumber restart, and neither phone has failed system or
 user services. The kernel, initrd, root policy, fingerprint configuration,
 other apps, audio services and each handset's calibration match the retained
 systems. D-Bus Camera activation on both phones resolves to the shared GPU
-launcher. Crystal's physical check remains pending.
-
-Build, configuration audit, activation and launch evidence is saved under
-`oneplus8-camera-gpu-yuv-shared-` in the existing flat artifacts directory.
-
+launcher. Unit B's physical check remains pending.
 
 ## Selfie mirroring and preview brightness — 2026-09-29
 
-Crystal's owner accepted the shared GPU update: both cameras, video, audio and
+Unit B's owner accepted the shared GPU update: both cameras, video, audio and
 photos work with smoother motion. They requested a front-camera mirror option
 for preview and saved selfies, and reported darker selfie video playback.
 
@@ -1223,12 +1166,8 @@ transfer function both at raw I420 output and in the saved H.264 stream.
 
 The generated playback fixture also verifies that GtkMediaFile honors a
 mirrored MP4 display matrix: asymmetric bars swap left/right as expected.
-Its reproducible source and runner are `oneplus8-camera-preview-playback-check.c`
-and `oneplus8-camera-preview-playback-run.sh` in the flat artifacts directory.
-Run the latter with the existing `oneplus8-camera-gpu-app-shell.nix`; generated
-media stays in tmpfs and is deleted after the check. The receipt is
-`oneplus8-camera-selfie-preview-playback.log`. This establishes the rendering
-cause and mirror support; a real-scene brightness comparison is still needed.
+The fixture generated and discarded its test media in tmpfs. A real-scene
+brightness comparison remains necessary.
 
 ### DMA import failure cleanup
 
@@ -1242,15 +1181,14 @@ cache pointer and releases retained caps at finalization.
 
 The standalone `gl-dmabuf-failure-check.nix` compiles the real private pool and
 cache with AddressSanitizer. Six cases fail before the fix and pass afterward,
-on the host and natively on Chimera, each through three activation cycles.
+on the host and natively on unit A, each through three activation cycles.
 Weak notifications verify producer-buffer and caps lifetimes. LeakSanitizer is
 disabled for process-global EGL allocations; invalid-access checks remain on.
 These fixtures use deliberately invalid generated buffers, without opening
 cameras or hardware codecs. They do not prove recovery from every GPU failure.
-Evidence uses the `oneplus8-camera-dmabuf-` prefix in artifacts.
 
 The combined native app build passes 35 Aperture tests and three UI tests.
-The full capture fixture passes on Chimera with cached GPU I420 and with the
+The full capture fixture passes on unit A with cached GPU I420 and with the
 RGBA fallback. It verifies real saved JPEG/MP4 mirror tags, unchanged rear
 orientation, decoded capture geometry and preserved video transfer metadata.
 The I420 warning categories and counts match the accepted baseline, including
@@ -1262,47 +1200,40 @@ or import failure appears. See `oneplus8-camera-selfie-native-test.log`,
 Physical mirror/brightness acceptance is pending. The broader camera roadmap,
 including hardware encoding and further quality/detail work, remains open.
 
-
 Commit `2c7cda73` is merged into master. The candidate wrapper
 `8dyq8422qh8b0xa5x83m25q24bryqdji`, executable
 `r20g291714rpk0v790sqms1s8w634mn4`, and GStreamer base
-`j77sdrfzrmfknizzgg7kv2a3rgqslqqw` opened on Chimera at 08:21 UTC as
+`j77sdrfzrmfknizzgg7kv2a3rgqslqqw` opened on unit A at 08:21 UTC as
 PID 118267. Its startup has no critical or bus error. The existing system and
 boot remain active; the candidate is an app-only trial. A no-deadline physical
-mirror/brightness comparison is pending. Crystal's installed app is unchanged.
-The launch receipt is `oneplus8-camera-selfie-chimera-open.json` in artifacts.
+mirror/brightness comparison is pending. Unit B's installed app is unchanged.
 
-
-Both shared system outputs are built and audited: Chimera
-`dc8pcxqkbpwcgfqmvcj7s1bg267vszw5`, Crystal
+Both shared system outputs are built and audited: unit A
+`dc8pcxqkbpwcgfqmvcj7s1bg267vszw5`, unit B
 `8a98cn45ww54d6n8mnx3l6ws1xk5vmk4`. Master and worktree evaluations match,
 and both select the same app wrapper. The audit preserves each phone's kernel,
 initrd, encrypted-root policy, fingerprint stack, other apps, audio services,
 camera providers and per-device calibration. These systems are prepared for
 promotion after the physical comparison, not yet activated.
 
-
-The owner accepted Chimera's physical comparison: “Mirroring and brightness
+The owner accepted unit A's physical comparison: “Mirroring and brightness
 match.” The same shared outputs were then activated and retained on both
 phones at about 08:27 UTC. Normal D-Bus activation launches the tested
-executable: Chimera PID 120658, Crystal PID 21118. Both remain on their previous
+executable: unit A PID 120658, unit B PID 21118. Both remain on their previous
 boots with unchanged Phosh and WirePlumber processes, no failed services and
-no Camera startup error. Crystal's allocator was not yet mapped in the first
+no Camera startup error. Unit B's allocator was not yet mapped in the first
 five-second launch sample; the subsequent check verifies it without restarting
-the app. Startup alone is not a capture check. Crystal has a no-deadline front-preview,
-photo and video comparison pending. The retained launch and activation
-receipts use `oneplus8-camera-selfie-{chimera,crystal}-` in artifacts.
+the app. Startup alone is not a capture check. Unit B has a no-deadline front-preview,
+photo and video comparison pending.
 
 The existing host GC roots for both current phone systems and the camera app
 now point to these outputs; no additional backup tree was created.
 
-
-Crystal's owner then confirmed: “Crystal: mirroring and brightness match.”
+Unit B's owner then confirmed: “unit B: mirroring and brightness match.”
 This accepts the front preview, saved photo and video brightness/mirroring on
 both handsets. The shared update is retained; no further physical check for
 this slice is pending. Hardware encoding and the broader camera quality and
 pacing roadmap remain separate open work.
-
 
 The first real-camera GPU NV12 trial failed live-preview color acceptance.
 A generated-pixel test reproduces corruption in GTK's direct NV12 external

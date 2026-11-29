@@ -4,39 +4,33 @@ This work targets the OnePlus 8 / `oneplus,instantnoodle`, not the 8T or 8 Pro.
 The accepted IMX471 front camera remains available. Rear identification and
 streaming use mutually exclusive options:
 `mobile.oneplus8.camera.rearProbe.enable` and
-`mobile.oneplus8.camera.rearStream.enable`. The shared Chimera and Crystal
-camera profiles select streaming; the identification output explicitly
-disables it. Crystal's profile also retains its fingerprint-enabled desktop.
+`mobile.oneplus8.camera.rearStream.enable`. The two tested camera profiles selected streaming. To use the identification
+probe, disable streaming explicitly.
+
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
 
 ## Current deployment, 2026-09-27
 
 Both phones retain the shared rear-camera configuration and the same Camera
-and libcamera packages through commit `de230534`. Chimera was updated without
-rebooting; Crystal booted the reviewed rear-camera device tree. Both selected
-generations are active, with no failed system or user services. Crystal's
+and libcamera packages through commit `de230534`. Unit A was updated without
+rebooting; unit B booted the reviewed rear-camera device tree. Both selected
+generations are active, with no failed system or user services. Unit B's
 fingerprint records are unchanged.
 
-The automated video-to-photo transition passes on both phones. Crystal saves
+The automated video-to-photo transition passes on both phones. Unit B saves
 a 1920 by 1080 H.264/AAC recording with 392 frames, a 33 ms first frame and a
 33.667 ms maximum frame duration, followed by a 3992 by 3000 photo. The owner
-confirms that Chimera's video startup freeze is gone and photos and preview
-work. On Crystal, the owner confirms upright rear preview, front/rear
+confirms that unit A's video startup freeze is gone and photos and preview
+work. On unit B, the owner confirms upright rear preview, front/rear
 switching and normal video startup. The shared main rear-camera milestone
 is complete; image quality and autofocus remain follow-up work.
 
-Chimera's actual Camera recording contains 266 H.264 frames at 1920 by 1080
+Unit A's actual Camera recording contains 266 H.264 frames at 1920 by 1080
 with AAC audio. Its first and median frame durations are 33.333 ms; the maximum
 is 66.667 ms. The temporary app tracing is removed, without a desktop restart
 or reboot. Buffer-recycle errors seen after still transitions remain a
 separate logging/reliability follow-up; the accepted captures and provider
 stability do not establish that every transition is error-free.
-
-Evidence: `oneplus8-camera-shared-runtime.json`,
-`oneplus8-camera-video-negotiation-chimera-deploy.json`,
-`oneplus8-camera-rear-final-crystal-deploy.json`, and
-`oneplus8-camera-rear-crystal-transition-analysis.json`, and
-`oneplus8-camera-video-fixed-owner-analysis.json` in the flat artifacts
-directory. The following sections preserve the bring-up history.
 
 ## Identification before streaming
 
@@ -68,15 +62,15 @@ the base tree remain governed by that policy. No streaming, configuration,
 EEPROM, lens movement or calibration write is performed. There is no rear
 media endpoint yet, so CAMSS will not wait for an unsupported C-PHY sensor.
 
-Build the `hydraJobs.chimera-rear-camera-{probe,dtb,system,boot}` outputs on
-native ARM builders. The probe verifies the exact selected kernel config
+Build the probe and boot image for your configuration with `rearProbe.enable`
+selected, using native ARM. The probe verifies the exact selected kernel config
 and exports and requires the persistent ccache wrapper. It is a development
 module, not an upstream sensor binding. Keep the generic V4L2 driver separate
 from this board-specific identification experiment.
 
 ## Physical identification result, 2026-09-27
 
-Chimera read `0x0586` on the first boot and on two bounded leaf-driver
+Unit A read `0x0586` on the first boot and on two bounded leaf-driver
 unbind/rebind cycles. All three completed cleanup. The six rear regulator
 consumers have zero enable and load votes; MCLK0 has zero enable count;
 reset GPIO145 and analog gates GPIO26/GPIO156 are low. Always-on base rails
@@ -87,14 +81,12 @@ through libcamera, each with 2,628,608 bytes. Enabling CCI0 changes the front
 I2C adapter number to 22; discover sensors from their device-tree paths rather
 than hard-coding adapter numbers. No image pixels were saved for this check.
 
-Chimera retains the diagnostic system `gd0nq1sd0r6z646zfnj1f8b7c6w1cny5`
-and boot `<runtime-boot-id>`. Its boot image has a verified
+Unit A retains the diagnostic system `gd0nq1sd0r6z646zfnj1f8b7c6w1cny5`.
+Its boot image has a verified
 96 MiB padded SHA-256 of
 `7beb09a7484adef8491906950b958b9035625bb39c28dfb08e73203ff1209f9e`.
 The init program, encrypted-root policy and accepted camera applications
-are unchanged. There are no failed system services. Crystal is unchanged.
-Evidence: `oneplus8-camera-rear-runtime.json`, the deployment receipt and the
-image audit in the flat artifacts directory.
+are unchanged. There are no failed system services. Unit B is unchanged.
 
 ## Remaining capture boundary
 
@@ -147,15 +139,13 @@ ways, photos and video in the existing application.
 
 ## Evidence
 
-Flat artifacts are under `<artifact-directory>`:
+The board comparison used the stock Android B boot image and the IN2017 overlay
+to identify supply phandles, GPIOs and CCI/CSIPHY routing.
 
-- `oneplus8-camera-inventory.json`: stock Android B boot plus exact IN2017
-  overlay, including supply phandles, pins and CCI/CSIPHY routing.
-- `oneplus8-camera-stock-imx586-modes.json`: decoded Semco module with source
-  SHA-256 `1517d6220b99be67de9e16ebd0355419bc75105c19ce8a1796ad0129c728fcd1`.
-- `oneplus8-camera-rear-stock-source.json`: hashes and URLs for the stock
-  power-sequence enum, regulator handling and CSIPHY 1.2.1 driver tables.
-- `oneplus8-camera-reference-hotdog.json`: reference patch provenance.
+The decoded Semco module had SHA-256
+`1517d6220b99be67de9e16ebd0355419bc75105c19ce8a1796ad0129c728fcd1`.
+The stock power-sequence enum, regulator handling and CSIPHY 1.2.1 driver
+tables were checked against the board data.
 
 Primary code:
 
@@ -201,10 +191,9 @@ on start/stop failures. A host harness runs the actual power functions through
 Host tests and native module compilation pass. This section describes the
 candidate implementation; hardware streaming results are recorded separately.
 
-
 ## First rear frames and the CAMNOC clock fault, 2026-09-27
 
-Chimera now captures four consecutive 4000 × 3000 RAW10 sensor test-pattern
+Unit A now captures four consecutive 4000 × 3000 RAW10 sensor test-pattern
 frames at approximately 30.1 fps. Each buffer contains 15,024,000 bytes with
 5,008-byte row stride. The four buffers have identical synthetic-pattern
 hashes; sampled Bayer values repeat correctly down the frame. The sensor
@@ -239,8 +228,7 @@ booted 7.1.9 kernel. CAMSS must unload before IMX586 because it owns a sensor
 subdevice module reference. No force unload or reboot is needed. WirePlumber
 is stopped only for replacement and restored afterward. Sensors return to
 runtime suspend and the test-pattern control returns to zero after captures.
-Chimera's booted system remains `gahl919irbcwk5wkqnbqxd8mjn8j41w8` and boot ID
-`<runtime-boot-id>`; Crystal is unchanged.
+Unit A's booted system remains `gahl919irbcwk5wkqnbqxd8mjn8j41w8`. The boot ID was unchanged.
 
 The final source-formatted module package is
 `zl7hgys0aqc5x8bb4yzb4l5y0wiza0b9-oneplus8-camera-rear-stream-7.1.9`.
@@ -249,23 +237,13 @@ Its CAMSS bytes are identical to the tested live package `zcm5vlwv…`, SHA-256
 Both native ARM builds use persistent ccache. Strict kernel checkpatch passes.
 The boot image has not yet been updated with the clock correction.
 
-Flat evidence:
-
-- `oneplus8-camera-rear-clock-capture.log`: first rear RAW frames and clocks.
-- `oneplus8-camera-rear-pattern-statistics.json`: synthetic Bayer samples.
-- `oneplus8-camera-rear-clock-front-regression.log`: front capture afterward.
-- `oneplus8-camera-rear-processed.log`: processed rear frame sequence.
-- `oneplus8-camera-rear-repack-capture.log`: unsuccessful decode/repack test.
-- `oneplus8-camera-rear-clocks.log`: original 19.2 MHz clock observation.
-- `oneplus8-camera-rear-live-clock.log`: loaded module hashes and build IDs.
-
 ## Retained desktop camera update, 2026-09-27
 
 System `46myrd6r54kzjm53v25jk7mbrf0ay7dh` now retains the qualified rear
 modules, libcamera helper, sensor-specific color profile and rebuilt GNOME
-Camera on Chimera. The existing boot image is identical; selecting the new
+Camera on unit A. The existing boot image is identical; selecting the new
 system makes the module package persistent without a boot-partition write or
-reboot. Boot ID remains `<runtime-boot-id>`. Phosh, other
+reboot. Phosh, other
 daily-use apps, RAM swap, encrypted-root policy and fingerprint records are
 preserved. No system or user services have failed.
 
@@ -281,15 +259,11 @@ Camera is open for the owner's preview, orientation and switching check.
 Native application tests pass all seven cases; pre-existing upstream
 `DeviceExt` ambiguity warnings remain. This is live module and desktop
 qualification, not a newly tested cold boot of the final module selection.
-Crystal remains unchanged pending rear camera application acceptance.
-
-Deployment and capture results are recorded in
-`oneplus8-camera-rear-final-deploy.json` and
-`oneplus8-camera-rear-capture-result.json` in the flat artifacts directory.
+Unit B remains unchanged pending rear camera application acceptance.
 
 ### Physical preview feedback and orientation correction
 
-The owner confirms that Chimera's rear camera produces a recognizable picture
+The owner confirms that unit A's rear camera produces a recognizable picture
 and switches with the front camera, but reports both inverted axes and a
 green-purple color wash. This rejects the initial rear preview as qualified.
 The rear mounting angle is corrected from the borrowed 90-degree value to a
@@ -299,8 +273,8 @@ register orientation remains unchanged, avoiding a Bayer-order change.
 
 The stock-derived rear CCM is loaded by both direct libcamera and WirePlumber.
 A dark-scene capture cannot qualify white balance; a lit neutral reference is
-requested before changing the tuning. Crystal remains on its accepted front
-camera system until the rear corrections are tested on Chimera.
+requested before changing the tuning. Unit B remains on its accepted front
+camera system until the rear corrections are tested on unit A.
 
 A 180-frame neutral-reference sequence after reboot runs at about 30 fps with
 red/blue gains near 1.864/1.814. Its 5 by 5 grid is neutral within about 1–2
@@ -321,7 +295,7 @@ but denoising, autofocus and broader lighting calibration remain unfinished.
 IMX586 horizontal blanking is fixed at 3872 pixels. Reporting its minimum as
 zero made libcamera use 4000 rather than 7872 pixels per line when calculating
 exposure. The corrected read-only range reports the real 32.8 ms maximum
-instead of 16.7 ms. This metadata fix is loaded on Chimera and verified with
+instead of 16.7 ms. This metadata fix is loaded on unit A and verified with
 60 processed frames; it is not a demonstrated cure for image noise.
 
 Full-resolution still renegotiation exposed a separate libcamera 0.7.0 bug.
@@ -335,15 +309,10 @@ CAMSS has no frame-start emitter here, so that history is never advanced by
 frame-start events it uses the hardware frame sequence; without them it reads
 the directly applied controls, whose timing remains approximate. The IPA
 validates types before access and completes a failed read without inventing
-metadata. Six consecutive full-resolution stills pass on Chimera with a stable
+metadata. Six consecutive full-resolution stills pass on unit A with a stable
 WirePlumber PID and no invalid-control fallback. The native library build,
 existing stream-format test and upstream style checker pass. Shared system
-builds and Crystal activation are still pending.
-
-Evidence: `oneplus8-camera-rear-still-repeat.log`,
-`oneplus8-camera-rear-still-fixed-client.log`,
-`oneplus8-camera-rear-still-fixed.log` and
-`oneplus8-camera-rear-timing-capture.log` in the flat artifacts directory.
+builds and unit B activation are still pending.
 
 GNOME Camera 50.0 has no pinch-to-zoom or user-facing quality/resolution
 selector. The retained Aperture patch selects the largest advertised still
@@ -374,12 +343,8 @@ caps list. Applying the restriction at recording start delivers the first
 frames about 33 ms apart, then successfully saves a 3992 by 3000 still after
 video. The native Camera build and all seven existing tests pass, and the
 shared systems are installed on both phones. The owner confirms normal video
-startup on both, working photo/preview on Chimera and upright rear preview
-with front/rear switching on Crystal. The final owner recording also verifies
+startup on both, working photo/preview on unit A and upright rear preview
+with front/rear switching on unit B. The final owner recording also verifies
 that the multi-second frozen first frame is gone.
 
-Flat evidence: `oneplus8-camera-video-start-app.log`,
-`oneplus8-camera-video-start-broad.log`,
-`oneplus8-camera-video-start-transition.log`, and
-`oneplus8-camera-video-start-transition-analysis.json`. Test media stays in
-tmpfs; only timing, format and status evidence is retained.
+Test media stayed in tmpfs. Only timing, format and status were recorded.

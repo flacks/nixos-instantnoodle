@@ -1,0 +1,464 @@
+Subject: [PATCH] camera: adjust exposure with a viewfinder slider
+
+diff --git a/aperture/src/exposure.rs b/aperture/src/exposure.rs
+index 81face3..21445aa 100644
+--- a/aperture/src/exposure.rs
++++ b/aperture/src/exposure.rs
+@@ -55,6 +55,12 @@ impl State {
+         if !minimum_ev.is_finite() || !maximum_ev.is_finite() || minimum_ev > maximum_ev {
+             return None;
+         }
++        // Intersect the camera range with the EV range stored by Snapshot.
++        let minimum_ev = minimum_ev.max(-2.0);
++        let maximum_ev = maximum_ev.min(2.0);
++        if minimum_ev > maximum_ev {
++            return None;
++        }
+         Some(Self {
+             exposure: Exposure::parse(snapshot)?,
+             minimum_ev,
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 6f4c8a9..c7167f5 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -76,6 +76,7 @@ mod imp {
+         exposure_locked: Cell<bool>,
+         #[property(get, explicit_notify)]
+         pub exposure_controls_supported: Cell<bool>,
++        pub exposure_limits: Cell<Option<(f64, f64)>>,
+         pub held_exposure: Cell<Option<(i32, f32)>>,
+         pub exposure_applied_stream: Cell<Option<(u64, u64)>>,
+ 
+@@ -337,6 +338,7 @@ mod imp {
+             // A camera switch starts with automatic exposure on the new sensor.
+             self.set_exposure_locked(false);
+             self.exposure_applied_stream.set(None);
++            self.exposure_limits.set(None);
+             if self.exposure_controls_supported.replace(false) {
+                 obj.notify_exposure_controls_supported();
+             }
+@@ -944,6 +946,10 @@ impl Viewfinder {
+         self.set_focus_state(FocusState::Idle);
+     }
+ 
++    pub fn exposure_compensation_limits(&self) -> Option<(f64, f64)> {
++        self.imp().exposure_limits.get()
++    }
++
+     fn apply_exposure_controls(&self) -> bool {
+         let imp = self.imp();
+         let Some(source) = imp.camera_element.borrow().clone() else {
+@@ -952,7 +958,9 @@ impl Viewfinder {
+         let Some(state) = crate::exposure::State::read(&source) else {
+             return false;
+         };
+-        if !imp.exposure_controls_supported.replace(true) {
++        let limits = Some((f64::from(state.minimum_ev), f64::from(state.maximum_ev)));
++        let old_limits = imp.exposure_limits.replace(limits);
++        if !imp.exposure_controls_supported.replace(true) || old_limits != limits {
+             self.notify_exposure_controls_supported();
+         }
+         let stream = (state.exposure.selection, state.exposure.stream);
+diff --git a/data/resources/icons/camera-exposure-symbolic.svg b/data/resources/icons/camera-exposure-symbolic.svg
+deleted file mode 100644
+index e6ab52c..0000000
+--- a/data/resources/icons/camera-exposure-symbolic.svg
++++ /dev/null
+@@ -1 +0,0 @@
+-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 2a6 6 0 0 1 0 12z"/></svg>
+diff --git a/data/resources/resources.gresource.xml.in b/data/resources/resources.gresource.xml.in
+index f2f4437..2b81569 100644
+--- a/data/resources/resources.gresource.xml.in
++++ b/data/resources/resources.gresource.xml.in
+@@ -16,7 +16,6 @@
+     <file preprocess="xml-stripblanks" alias="camera-flash-on-symbolic.svg">icons/camera-flash-on-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="camera-flash-off-symbolic.svg">icons/camera-flash-off-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="camera-flash-auto-symbolic.svg">icons/camera-flash-auto-symbolic.svg</file>
+-    <file preprocess="xml-stripblanks" alias="camera-exposure-symbolic.svg">icons/camera-exposure-symbolic.svg</file>
+     <file alias="video-camera-symbolic.svg">icons/video-camera-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="cameras-symbolic.svg">icons/cameras-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="camera-timer-symbolic.svg">icons/camera-timer-symbolic.svg</file>
+diff --git a/data/resources/style.css b/data/resources/style.css
+index 826fc92..1910549 100644
+--- a/data/resources/style.css
++++ b/data/resources/style.css
+@@ -82,3 +82,14 @@ camera .recording-label {
+   padding: 12px 24px;
+   border-radius: 500px;
+ }
++
++camera .exposure-rail {
++  border-radius: 16px;
++  padding: 4px;
++}
++
++camera .exposure-rail button {
++  min-height: 40px;
++  min-width: 40px;
++  padding: 2px 4px;
++}
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 1016a8c..f174b05 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -9,6 +9,7 @@
+     <child>
+       <object class="AdwBreakpoint" id="single_landscape_bp">
+         <condition>max-aspect-ratio: 4/3 or max-height: 600</condition>
++        <setter object="exposure_rail" property="margin-end">8</setter>
+         <setter object="multi_layout_view" property="layout-name">single_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
+@@ -29,6 +30,7 @@
+     <child>
+       <object class="AdwBreakpoint" id="dual_landscape_bp">
+         <condition>max-aspect-ratio: 4/3 and max-width: 500</condition>
++        <setter object="exposure_rail" property="margin-end">8</setter>
+         <setter object="multi_layout_view" property="layout-name">dual_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
+@@ -135,9 +137,10 @@
+                                   </object>
+                                 </child>
+                                 <child>
+-                                  <object class="GtkMenuButton" id="exposure_control">
+-                                    <property name="menu-model">exposure_menu</property>
+-                                    <property name="icon-name">camera-exposure-symbolic</property>
++                                  <object class="GtkToggleButton" id="exposure_control">
++                                    <property name="label" translatable="yes" context="exposure compensation button">EV</property>
++                                    <property name="width-request">44</property>
++                                    <property name="height-request">44</property>
+                                     <property name="tooltip-text" translatable="yes">Exposure</property>
+                                     <style>
+                                       <class name="circular"/>
+@@ -519,6 +522,52 @@
+                             </child>
+                           </object>
+                         </child>
++                        <child type="overlay">
++                          <object class="GtkBox" id="exposure_rail">
++                            <property name="orientation">vertical</property>
++                            <property name="halign">end</property>
++                            <property name="valign">center</property>
++                            <property name="margin-end">96</property>
++                            <property name="visible" bind-source="exposure_control" bind-property="active" bind-flags="sync-create"/>
++                            <style><class name="osd"/><class name="exposure-rail"/></style>
++                            <child>
++                              <object class="GtkButton" id="exposure_reset">
++                                <property name="action-name">camera-exposure.compensation</property>
++                                <property name="action-target">0.0</property>
++                                <property name="tooltip-text" translatable="yes">Reset Exposure Compensation</property>
++                                <style><class name="flat"/><class name="numeric"/></style>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkScale" id="exposure_scale">
++                                <property name="orientation">vertical</property>
++                                <property name="inverted">True</property>
++                                <property name="height-request">140</property>
++                                <property name="width-request">48</property>
++                                <property name="round-digits">1</property>
++                                <property name="adjustment">
++                                  <object class="GtkAdjustment">
++                                    <property name="lower">-2</property>
++                                    <property name="upper">2</property>
++                                    <property name="step-increment">0.1</property>
++                                    <property name="page-increment">0.5</property>
++                                  </object>
++                                </property>
++                                <accessibility>
++                                  <property name="label" translatable="yes">Exposure Compensation</property>
++                                </accessibility>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkToggleButton" id="exposure_lock">
++                                <property name="action-name">camera-exposure.lock</property>
++                                <property name="icon-name">changes-prevent-symbolic</property>
++                                <property name="tooltip-text" translatable="yes">Lock Exposure</property>
++                                <style><class name="flat"/></style>
++                              </object>
++                            </child>
++                          </object>
++                        </child>
+                         <child type="overlay">
+                           <object class="GtkBox">
+                             <property name="orientation">horizontal</property>
+@@ -655,62 +704,6 @@
+       </item>
+     </section>
+   </menu>
+-  <menu id="exposure_menu">
+-    <section>
+-      <attribute name="label" translatable="yes">Exposure Compensation</attribute>
+-      <item>
+-        <attribute name="label" translatable="yes">−2 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">-2.0</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">−1.5 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">-1.5</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">−1 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">-1.0</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">−0.5 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">-0.5</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">0 EV (Default)</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">0.0</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">+0.5 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">0.5</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">+1 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">1.0</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">+1.5 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">1.5</attribute>
+-      </item>
+-      <item>
+-        <attribute name="label" translatable="yes">+2 EV</attribute>
+-        <attribute name="action">camera-exposure.compensation</attribute>
+-        <attribute name="target" type="d">2.0</attribute>
+-      </item>
+-    </section>
+-    <section>
+-      <item>
+-        <attribute name="label" translatable="yes">Lock Exposure</attribute>
+-        <attribute name="action">camera-exposure.lock</attribute>
+-      </item>
+-    </section>
+-  </menu>
+   <menu id="flash_menu">
+     <section>
+       <item>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 667c28a..f93e74f 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -40,7 +40,13 @@ mod imp {
+         #[template_child]
+         pub flash_control: TemplateChild<gtk::MenuButton>,
+         #[template_child]
+-        pub exposure_control: TemplateChild<gtk::MenuButton>,
++        pub exposure_control: TemplateChild<gtk::ToggleButton>,
++        #[template_child]
++        pub exposure_rail: TemplateChild<gtk::Box>,
++        #[template_child]
++        pub exposure_scale: TemplateChild<gtk::Scale>,
++        #[template_child]
++        pub exposure_reset: TemplateChild<gtk::Button>,
+         #[template_child]
+         pub countdown_control: TemplateChild<gtk::MenuButton>,
+         #[template_child]
+@@ -178,6 +184,21 @@ mod imp {
+                     }
+                 }
+             ));
++            self.exposure_scale.connect_value_changed(glib::clone!(
++                #[weak]
++                obj,
++                #[weak]
++                compensation,
++                move |scale| {
++                    let adjustment = scale.adjustment();
++                    let current = obj.imp().viewfinder.exposure_compensation();
++                    if compensation.is_enabled()
++                        && scale.value() != current.clamp(adjustment.lower(), adjustment.upper())
++                    {
++                        compensation.change_state(&scale.value().to_variant());
++                    }
++                }
++            ));
+             let lock = gio::SimpleAction::new_stateful("lock", None, &false.to_variant());
+             lock.connect_change_state(glib::clone!(
+                 #[weak]
+@@ -311,6 +332,13 @@ mod imp {
+                 #[weak]
+                 obj,
+                 move |gesture, _| {
++                    if gesture
++                        .bounding_box_center()
++                        .is_some_and(|(x, y)| obj.on_exposure_rail(x, y))
++                    {
++                        gesture.set_state(gtk::EventSequenceState::Denied);
++                        return;
++                    }
+                     gesture.set_state(gtk::EventSequenceState::Claimed);
+                     obj.imp()
+                         .gesture_zoom_start
+@@ -321,7 +349,7 @@ mod imp {
+                 #[weak]
+                 obj,
+                 move |gesture, scale| {
+-                    if scale.is_finite() && scale > 0.0 {
++                    if gesture.is_recognized() && scale.is_finite() && scale > 0.0 {
+                         gesture.set_state(gtk::EventSequenceState::Claimed);
+                         let imp = obj.imp();
+                         imp.viewfinder
+@@ -338,7 +366,7 @@ mod imp {
+                 #[weak]
+                 obj,
+                 move |gesture, count, x, y| {
+-                    if count != 1 {
++                    if count != 1 || obj.on_exposure_rail(x, y) {
+                         return;
+                     }
+                     let imp = obj.imp();
+@@ -1003,6 +1031,21 @@ impl Camera {
+         );
+     }
+ 
++    fn on_exposure_rail(&self, x: f64, y: f64) -> bool {
++        let imp = self.imp();
++        imp.exposure_rail.is_visible()
++            && imp
++                .preview_overlay
++                .compute_point(
++                    &*imp.exposure_rail,
++                    &gtk::graphene::Point::new(x as f32, y as f32),
++                )
++                .is_some_and(|p| {
++                    imp.exposure_rail
++                        .contains(f64::from(p.x()), f64::from(p.y()))
++                })
++    }
++
+     fn update_exposure_control(&self) {
+         let imp = self.imp();
+         let viewfinder = &imp.viewfinder;
+@@ -1018,12 +1061,29 @@ impl Camera {
+             action.set_state(&locked.to_variant());
+             action.set_enabled(available);
+         }
++        let (lower, upper) = viewfinder
++            .exposure_compensation_limits()
++            .unwrap_or((-2.0, 2.0));
++        let shown = ev.clamp(lower, upper);
++        let adjustment = imp.exposure_scale.adjustment();
++        if (adjustment.lower(), adjustment.upper(), adjustment.value()) != (lower, upper, shown) {
++            adjustment.configure(shown, lower, upper, 0.1, 0.5, 0.0);
++        }
++        let label = gettext("{} EV").replace("{}", &format!("{shown:+.1}"));
++        imp.exposure_reset.set_label(&label);
++        imp.exposure_reset
++            .set_sensitive(available && !locked && (lower..=upper).contains(&0.0));
++        imp.exposure_scale
++            .set_sensitive(available && !locked && lower < upper);
++        if !available {
++            imp.exposure_control.set_active(false);
++        }
+         imp.exposure_control.set_visible(supported);
+         imp.exposure_control.set_sensitive(available);
+         let tooltip = if locked {
+             gettext("Exposure Locked")
+         } else {
+-            gettext("Exposure: {} EV").replace("{}", &format!("{ev:+.1}"))
++            gettext("Exposure: {} EV").replace("{}", &format!("{shown:+.1}"))
+         };
+         imp.exposure_control.set_tooltip_text(Some(&tooltip));
+         imp.exposure_control
+@@ -1201,12 +1261,20 @@ mod tests {
+         // otherwise miss toolbar/shutter collisions.
+         imp.flash_control.set_visible(true);
+         imp.exposure_control.set_visible(true);
++        imp.exposure_control.set_active(true);
+         camera.show_recording_label();
+         // Exercise the real recording overlay, including a long elapsed time.
+         // Preview-only allocation misses collisions with the hidden timer.
+         imp.recording_duration.set(6000);
+         imp.recording_label.set_label("100∶00");
+-        for (width, height) in [(360, 800), (400, 700), (800, 360), (1100, 700)] {
++        for (width, height) in [
++            (360, 800),
++            (400, 700),
++            (540, 1153),
++            (600, 360),
++            (800, 360),
++            (1100, 700),
++        ] {
+             window.set_default_size(width, height);
+             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+             while std::time::Instant::now() < deadline {
+@@ -1219,11 +1287,33 @@ mod tests {
+             let zoom_bounds = imp.zoom_reset.compute_bounds(&camera).unwrap();
+             let shutter_bounds = shutter.compute_bounds(&camera).unwrap();
+             let timer_bounds = imp.recording_label.compute_bounds(&camera).unwrap();
++            assert_eq!((camera.width(), camera.height()), (width, height));
++            assert_eq!(imp.exposure_control.label().as_deref(), Some("EV"));
++            assert!(imp.exposure_control.width() >= 44 && imp.exposure_control.height() >= 44);
++            let rail = imp.exposure_rail.compute_bounds(&camera).unwrap();
++            assert!(rail.height() >= 140.0 && rail.width() >= 48.0);
++            for other in [shutter_bounds, zoom_bounds, timer_bounds] {
++                assert!(
++                    rail.intersection(&other).is_none(),
++                    "exposure rail overlaps a control at {width}x{height}: {rail:?} {other:?}"
++                );
++            }
++            let center = imp
++                .exposure_scale
++                .compute_point(
++                    &*imp.preview_overlay,
++                    &gtk::graphene::Point::new(
++                        imp.exposure_scale.width() as f32 / 2.0,
++                        imp.exposure_scale.height() as f32 / 2.0,
++                    ),
++                )
++                .unwrap();
++            assert!(camera.on_exposure_rail(f64::from(center.x()), f64::from(center.y())));
+             let mut button_bounds = Vec::new();
+             for button in [
+-                &*imp.countdown_control,
+-                &*imp.flash_control,
+-                &*imp.exposure_control,
++                imp.countdown_control.upcast_ref::<gtk::Widget>(),
++                imp.flash_control.upcast_ref(),
++                imp.exposure_control.upcast_ref(),
+             ] {
+                 let bounds = button.compute_bounds(&camera).unwrap();
+                 assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+@@ -1234,6 +1324,10 @@ mod tests {
+                     bounds.intersection(&shutter_bounds).is_none(),
+                     "capture option overlaps shutter at {width}x{height}"
+                 );
++                assert!(
++                    rail.intersection(&bounds).is_none(),
++                    "exposure rail overlaps toolbar at {width}x{height}"
++                );
+                 for previous in &button_bounds {
+                     assert!(
+                         bounds.intersection(previous).is_none(),
+@@ -1286,9 +1380,15 @@ mod tests {
+         // Activate the real action without needing a physical sensor in this
+         // allocation test. Production enablement remains capability dependent.
+         compensation.set_enabled(true);
+-        compensation.change_state(&(-1.0_f64).to_variant());
+-        assert_eq!(imp.viewfinder.exposure_compensation(), -1.0);
+-        assert_eq!(imp.settings().double("exposure-compensation"), -1.0);
++        assert_eq!(imp.exposure_scale.value(), 0.5);
++        assert!(!imp.exposure_rail.is_visible());
++        imp.exposure_scale.set_value(-0.7);
++        assert_eq!(imp.viewfinder.exposure_compensation(), -0.7);
++        assert_eq!(imp.settings().double("exposure-compensation"), -0.7);
++        compensation.set_enabled(true);
++        imp.exposure_reset.emit_clicked();
++        assert_eq!(imp.viewfinder.exposure_compensation(), 0.0);
++        assert_eq!(imp.exposure_scale.value(), 0.0);
+         // Without live completed metadata, neither the action nor the viewfinder
+         // may claim an exposure lock.
+         let lock = imp.exposure_lock_action.get().unwrap();

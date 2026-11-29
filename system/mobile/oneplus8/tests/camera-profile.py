@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Check built camera systems against the accepted Crystal fingerprint system.
+"""Compare built camera and fingerprint closures from two handsets."""
 
-Usage: camera-profile.py FINGERPRINT_SYSTEM CRYSTAL_CAMERA_SYSTEM CHIMERA_CAMERA_SYSTEM
-This reads store closures only; it does not access biometric state or a handset.
-"""
-
+import argparse
 from pathlib import Path
-import sys
 
 
 def contents(system, name):
@@ -28,7 +24,12 @@ def exec_start(system, unit):
     )
 
 
-baseline, crystal, chimera = map(Path, sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("baseline", type=Path, help="Accepted fingerprint system closure")
+parser.add_argument("matching", type=Path, help="Camera system closure for the same handset")
+parser.add_argument("second", type=Path, help="Camera system closure for the other handset")
+args = parser.parse_args()
+baseline, matching, second = args.baseline, args.matching, args.second
 for name in (
     "etc/pam.d/phosh-fingerprint",
     "etc/phosh/fingerprint.ini",
@@ -37,19 +38,19 @@ for name in (
     "etc/oneplus8-fingerprint/touch.ini",
     "etc/fstab",
 ):
-    assert contents(baseline, name) == contents(crystal, name), name
+    assert contents(baseline, name) == contents(matching, name), name
 for unit in ("phosh.service", "fprintd.service", "qsee-supplicant.service"):
-    assert exec_start(baseline, unit) == exec_start(crystal, unit), unit
-assert executable(baseline, "gnome-control-center") == executable(crystal, "gnome-control-center")
+    assert exec_start(baseline, unit) == exec_start(matching, unit), unit
+assert executable(baseline, "gnome-control-center") == executable(matching, "gnome-control-center")
 
-for system in (crystal, chimera):
+for system in (matching, second):
     wanted = system / "etc/systemd/user/graphical-session-pre.target.wants/xdg-user-dirs.service"
     assert wanted.is_file(), f"Media directory initialization is not enabled in {system.name}"
     assert "xdg-user-dirs-update" in wanted.read_text()
     executable(system, "xdg-user-dir")
 
 for name in ("snapshot", "riff", "keepassxc", "firefox", "thunderbird", "nautilus"):
-    assert executable(crystal, name) == executable(chimera, name), name
+    assert executable(matching, name) == executable(second, name), name
 
 print(
     "PASS: camera profiles retain accepted fingerprint authentication, "

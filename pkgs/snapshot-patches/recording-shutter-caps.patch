@@ -1,0 +1,284 @@
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 48753de..08adb85 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -4,7 +4,7 @@ use crate::focus_geometry::{Mapping, Point, Rect};
+ use crate::orientation::Orientation;
+ use std::path::Path;
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, LazyLock};
+ 
+ use gst::prelude::*;
+@@ -169,6 +169,7 @@ mod imp {
+         pub camera_element: RefCell<Option<gst::Element>>,
+         pub(super) source_path: Cell<SourcePath>,
+         pub capsfilter: RefCell<Option<gst::Element>>,
++        pub starting_native_video: Arc<AtomicBool>,
+         pub sink_paintable: OnceCell<gst::Element>,
+         pub tee: OnceCell<crate::PipelineTee>,
+         pub bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+@@ -557,7 +558,16 @@ mod imp {
+             tee.add_branch(&sink);
+             camerabin.set_property("viewfinder-sink", &tee);
+ 
+-            camerabin.set_property("video-filter", create_recording_filter());
++            let filter = create_recording_filter();
++            let starting = self.starting_native_video.clone();
++            filter
++                .static_pad("src")
++                .unwrap()
++                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
++                    starting.store(false, Ordering::Relaxed);
++                    gst::PadProbeReturn::Ok
++                });
++            camerabin.set_property("video-filter", filter);
+ 
+             let caps_video = gst_video::video_make_raw_caps(&[
+                 gst_video::VideoFormat::I420,
+@@ -1471,6 +1481,10 @@ impl Viewfinder {
+         // reaches the main loop. Preserve the negotiated-source fallback.
+         self.pin_recording_source();
+         let imp = self.imp();
++        imp.starting_native_video.store(
++            imp.source_path.get() == SourcePath::NativeNv12,
++            Ordering::Relaxed,
++        );
+         let camerabin = imp.camerabin();
+         camerabin.set_property_from_str("mode", "mode-video");
+         camerabin.set_property("location", location.display().to_string());
+@@ -1500,6 +1514,7 @@ impl Viewfinder {
+             return Err(crate::CaptureError::StopRecordingInProgress);
+         }
+ 
++        imp.starting_native_video.store(false, Ordering::Relaxed);
+         imp.is_stopping_recording.set(true);
+ 
+         imp.camerabin().emit_by_name::<()>("stop-capture", &[]);
+@@ -1720,6 +1735,7 @@ impl Viewfinder {
+     fn cancel_current_operation(&self) {
+         let imp = self.imp();
+         self.cancel_picture_capture();
++        imp.starting_native_video.store(false, Ordering::Relaxed);
+ 
+         if imp.is_recording_video.replace(None).is_some() {
+             self.notify_is_recording();
+@@ -2278,6 +2294,46 @@ impl Viewfinder {
+             .build()
+             .expect("Missing GStreamer Bad Plug-ins");
+ 
++        if path == SourcePath::NativeNv12
++            && device_src
++                .factory()
++                .is_some_and(|factory| factory.name() == "pipewiresrc")
++        {
++            protect_shutter_caps(&capsfilter, self.imp().starting_native_video.clone());
++            let weak: glib::SendWeakRef<Self> = self.downgrade().into();
++            wrappercamerabinsrc
++                .static_pad("vfsrc")
++                .unwrap()
++                .connect_notify(Some("caps"), move |pad, _| {
++                    let weak = weak.clone();
++                    let pad = pad.downgrade();
++                    glib::idle_add_once(move || {
++                        if let Some(view) = weak.upgrade()
++                            && view.video_preview()
++                            && !view.is_recording()
++                            && let Some(preview) = pad.upgrade()
++                            && let Some(wrapper) = preview.parent_element()
++                            && view
++                                .imp()
++                                .camerabin()
++                                .property::<Option<gst::Element>>("camera-source")
++                                .as_ref()
++                                == Some(&wrapper)
++                        {
++                            let wanted = view
++                                .imp()
++                                .camerabin()
++                                .property::<gst::Caps>("video-capture-caps");
++                            prepare_recording_caps(
++                                &preview,
++                                &wrapper.static_pad("vidsrc").unwrap(),
++                                &wanted,
++                            );
++                        }
++                    });
++                });
++        }
++
+         Ok((wrappercamerabinsrc, capsfilter))
+     }
+ 
+@@ -2548,6 +2604,65 @@ fn venus_level(caps: &gst::Caps) -> &'static str {
+     }
+ }
+ 
++fn native_recording_caps(caps: &gst::CapsRef) -> bool {
++    caps.is_fixed()
++        && caps.structure(0).is_some_and(|s| {
++            s.get::<&str>("format").ok() == Some("NV12")
++                && s.get::<gst::Fraction>("framerate").ok() == Some(gst::Fraction::new(60, 1))
++        })
++}
++
++// Negotiate the idle recording branch from the live preview. Venus activates
++// its queues only when it receives media. Camerabin opens the file and starts
++// each audio/video segment itself when the shutter opens.
++fn prepare_recording_caps(preview: &gst::Pad, video: &gst::Pad, wanted: &gst::CapsRef) {
++    let Some(stream) = preview.sticky_event::<gst::event::StreamStart>(0) else {
++        return;
++    };
++    let Some(format) = preview.sticky_event::<gst::event::Caps>(0) else {
++        return;
++    };
++    if native_recording_caps(format.caps())
++        && format.caps().is_subset(wanted)
++        && video.push_event(stream)
++    {
++        video.push_event(format);
++    }
++}
++
++// Camerabin relinks its tee when the shutter opens. Propagating its
++// RECONFIGURE to the already-pinned PipeWire source can stop dequeueing camera
++// buffers during encoder negotiation. End the exception at the first recorded
++// buffer, and always allow a new stream or a different source format.
++fn protect_shutter_caps(filter: &gst::Element, starting: Arc<AtomicBool>) {
++    let events = gst::PadProbeType::EVENT_BOTH | gst::PadProbeType::EVENT_FLUSH;
++    filter
++        .static_pad("sink")
++        .unwrap()
++        .add_probe(events, move |pad, info| {
++            match info.event().map(|event| event.type_()) {
++                Some(gst::EventType::StreamStart | gst::EventType::FlushStart) => {
++                    starting.store(false, Ordering::Relaxed);
++                }
++                Some(gst::EventType::Reconfigure) if starting.load(Ordering::Relaxed) => {
++                    if let Some(source) = pad.peer()
++                        && source
++                            .parent_element()
++                            .is_some_and(|camera| camera.current_state() == gst::State::Playing)
++                        && let Some(current) = source.current_caps()
++                        && native_recording_caps(&current)
++                        && let Some(filter) = pad.parent_element()
++                        && current == filter.property::<gst::Caps>("caps")
++                    {
++                        return gst::PadProbeReturn::Drop;
++                    }
++                }
++                _ => {}
++            }
++            gst::PadProbeReturn::Ok
++        });
++}
++
+ fn create_recording_filter() -> gst::Bin {
+     let bin = gst::Bin::new();
+     let convert = gst::ElementFactory::make("videoconvert")
+@@ -3452,6 +3567,7 @@ mod tests {
+             filter.set_property("caps", &caps);
+             view.imp().camera_element.replace(Some(source.clone()));
+             view.imp().capsfilter.replace(Some(filter));
++            view.imp().source_path.set(path);
+             let sink = gst::ElementFactory::make("appsink")
+                 .property("max-buffers", 1_u32)
+                 .property("drop", true)
+@@ -3833,6 +3949,96 @@ mod tests {
+                 assert!(left.abs_diff(if zoom == 1.0 { 16 } else { 32 }) <= 2);
+             }
+         }
++        let preview = sink.static_pad("sink").unwrap();
++        let video = gst::Pad::new(gst::PadDirection::Src);
++        let idle = gst::ElementFactory::make("fakesink").build().unwrap();
++        let receiver = idle.static_pad("sink").unwrap();
++        video.set_active(true).unwrap();
++        receiver.set_active(true).unwrap();
++        video.link(&receiver).unwrap();
++        prepare_recording_caps(&preview, &video, &caps);
++        assert_eq!(
++            preview
++                .sticky_event::<gst::event::StreamStart>(0)
++                .unwrap()
++                .seqnum(),
++            receiver
++                .sticky_event::<gst::event::StreamStart>(0)
++                .unwrap()
++                .seqnum()
++        );
++        assert_eq!(
++            preview
++                .sticky_event::<gst::event::Caps>(0)
++                .unwrap()
++                .seqnum(),
++            receiver
++                .sticky_event::<gst::event::Caps>(0)
++                .unwrap()
++                .seqnum()
++        );
++        assert!(receiver.sticky_event::<gst::event::Segment>(0).is_none());
++        video.unlink(&receiver).unwrap();
++        video.set_active(false).unwrap();
++        receiver.set_active(false).unwrap();
++
++        let starting = Arc::new(AtomicBool::new(false));
++        protect_shutter_caps(&filter, starting.clone());
++        let source = input.static_pad("src").unwrap();
++        let upstream = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++        let seen = upstream.clone();
++        source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
++            if let Some(event) = info.event()
++                && event.type_() == gst::EventType::Reconfigure
++            {
++                seen.lock().unwrap().push(event.seqnum());
++            }
++            gst::PadProbeReturn::Ok
++        });
++        let reaches_camera = || {
++            let event = gst::event::Reconfigure::new();
++            let id = event.seqnum();
++            filter.static_pad("sink").unwrap().push_event(event);
++            upstream.lock().unwrap().contains(&id)
++        };
++
++        // Preview zoom/passthrough has completed on the pinned format.
++        assert!(reaches_camera());
++        starting.store(true, Ordering::Relaxed);
++        assert!(!reaches_camera());
++
++        // A format change must reach the live source even while starting.
++        let mut lower_rate = caps.clone();
++        lower_rate
++            .make_mut()
++            .set("framerate", gst::Fraction::new(30, 1));
++        filter.set_property("caps", &lower_rate);
++        assert!(reaches_camera());
++        input.set_property("caps", &lower_rate);
++        sink.set_property("caps", &lower_rate);
++        let push = || {
++            let mut buffer = gst::Buffer::with_size(info.size()).unwrap();
++            buffer.get_mut().unwrap().set_pts(gst::ClockTime::SECOND);
++            input
++                .emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer])
++                .into_result()
++                .unwrap();
++            sample(&sink)
++        };
++        assert_eq!(push().caps(), Some(lower_rate.as_ref()));
++        assert!(reaches_camera());
++
++        // A restarted camera must renegotiate even when it returns to the
++        // previous 60-fps format on the same source/filter pair.
++        pipeline.set_state(gst::State::Null).unwrap();
++        input.set_property("caps", &caps);
++        filter.set_property("caps", &caps);
++        sink.set_property("caps", &caps);
++        starting.store(true, Ordering::Relaxed);
++        pipeline.set_state(gst::State::Playing).unwrap();
++        assert_eq!(push().caps(), Some(caps.as_ref()));
++        assert!(!starting.load(Ordering::Relaxed));
++        assert!(reaches_camera());
+         pipeline.set_state(gst::State::Null).unwrap();
+     }
+ 

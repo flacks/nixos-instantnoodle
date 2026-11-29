@@ -4,6 +4,8 @@ This manually loaded module connects the proven OnePlus 8 board sequence to the
 opt-in checked QSEE application lifecycle API. It is not in either phone's
 normal system and does not implement enrollment, matching or Phosh unlock.
 
+The hardware trials used two OnePlus 8 handsets, labeled unit A and unit B.
+
 The module requires `run=1`; `detect=1` additionally enables the bounded
 sensor detection sequence described below. `initialize=1` additionally selects
 the initialization command; it requires `detect=1`. `algorithm=1` adds algorithm
@@ -58,7 +60,7 @@ firmware search directory and restore the previous search path after the call.
 Capture metadata rather than private buffers. The first trial returned an
 unresolved error and recovered through a normal-image reboot. Offline analysis
 then identified the insufficient staging extent. The corrected allocation
-passed a Chimera hardware trial on 2026-09-23: load and owned shutdown both
+passed a unit A hardware trial on 2026-09-23: load and owned shutdown both
 returned success, the GPIO states were restored, quarantine remained off and
 the module unloaded cleanly. Exact tested module SHA-256:
 `0a583f93af1fb8aa4c76ac6f80861f7ecdd25eb1770684ccdeec2659b4cb9f2b`.
@@ -120,7 +122,7 @@ is recorded below.
 
 ## First command trial and page-layout follow-up
 
-The 2026-09-23 Chimera trial completed load, the modified command transport and
+The 2026-09-23 unit A trial completed load, the modified command transport and
 owned shutdown with zero SCM transport/result statuses. Whitelist feature 15
 reported `0x401000`. The application rejected command 0 with outer status
 `0x3f4`, leaving the nested status sentinel untouched. The caller therefore
@@ -146,8 +148,7 @@ completion retention cover both pages. The observed outer rejection now returns
 `-EREMOTEIO` without requiring the never-dispatched nested reply to be written;
 an untouched outer status still returns `-EPROTO`.
 
-
-On the next Chimera trial, module SHA-256
+On the next unit A trial, module SHA-256
 `46d1ed99d597845924d2a1390cc617467bf0d26de956b515555e2aa4a18e00a7`
 returned outer/nested status 0 for preparation. Detection then reached the
 sensor command and returned `0x401` in both statuses. The signed firmware's SPI
@@ -187,7 +188,7 @@ It does not select the separate calibration, capture or template operations.
 A fresh diagnostic boot and normal-image recovery remain required; no persistent
 fingerprint service is installed by this package.
 
-## Sensor detection succeeds on Chimera
+## Sensor detection succeeds on unit A
 
 On 2026-09-24, module SHA-256
 `a6565af6c2a89ff46fa61baf768e507ed3a3933e84936cb91ae6b92024b4caaf`
@@ -206,7 +207,6 @@ still unimplemented.
 
 The initialization diagnostic below follows the installed Delmar HAL's
 272-byte command 2 payload and the traced calibration-storage boundary.
-
 
 ## Optional initialization diagnostic
 
@@ -255,14 +255,10 @@ mutations are rejected, including omission of the stock initialization field.
 The initial new-mode assertion failed before implementation. Native compilation
 and a monitored physical initialization trial remain separate checks.
 
-Static evidence is in the flat project artifacts: `oneplus8-fingerprint-init-contract`
-(JSON, disassembly and reproduction script), the 44-function G5 calibration-store
-export and the seven-function common-library storage-service export. These use
-the exact preserved G5/HAL and installed common-library hashes. This probe is
-still manual and absent from both production configurations.
+The static analysis used the pinned G5/HAL and common-library hashes,
+including 44 calibration-store functions and seven storage-service functions.
 
-
-## Initialization succeeds on Chimera
+## Initialization succeeds on unit A
 
 On 2026-09-24, commit `462fd1ca` and module SHA-256
 `5ba0be07bae37b6b36998bdfa257f3f4cae76b2ef401e23ee64e2170ad97cf7e`
@@ -283,10 +279,7 @@ Owned shutdown and module unload succeeded, resources were released, GPIOs
 were restored, quarantine remained off, and RAM firmware staging was removed.
 Automatic recovery returned the normal kernel and generation 38 with the full
 normal boot-image digest verified, working cellular IPv4/IPv6 and no failed
-services. Temporary trial files, units and timers were removed. See
-`oneplus8-fingerprint-init-{app-runtime,recovery-health,cleanup}.json` in the
-flat artifacts directory for the attributed observations. The probe remains
-manual and absent from both normal phone configurations.
+services. Temporary trial files, units and timers were removed.
 
 Capture, enrollment, matching and desktop integration remain unfinished.
 The next step is the stock capture/interrupt sequence and its display
@@ -295,7 +288,6 @@ command 3 selects three callbacks in sequence. The installed Delmar HAL sends
 56 bytes, while the dispatcher accepts a 40-byte minimum. The callback reads
 fields at offsets 28, 32, 40 and 48. Complete the buffer-ownership, hardware
 callback and display audit before extending the hardware probe.
-
 
 ## Optional frame read
 
@@ -344,14 +336,11 @@ bytes and ordering, earlier/new command failures, malformed/unwritten replies,
 unresolved completion and all failed-shutdown states after acquisition. A fifth
 mutation substitutes command 102 (mask calculation) for 101 and must fail.
 The complete suite has 111 cases. Native Kbuild and a hardware trial remain
-separate checks. Offline evidence: `oneplus8-fingerprint-hal-capture` exports,
-disassembly and manifest, and the G5 `capture-entry` exports in the flat artifacts
-directory. The normal system and Crystal do not load this diagnostic.
+separate checks.
 
 ### First internal frame-read result
 
-On 2026-09-24 at 14:30 UTC, Chimera boot
-`20d2ea5c-27e0-4abc-9fba-92ab3b0bc1c6` completed module 1002 commands
+On 2026-09-24 at 14:30 UTC, unit A completed module 1002 commands
 9, 0, 1, 2, 3 and 101 with completed transport and zero outer/nested statuses.
 The tested source is `ef7917a9`; module SHA-256 is
 `ab82dff9352de0f725b6d09afa822ec9e7afb46e9f26da536f8febb1a1e6ef45`.
@@ -365,17 +354,9 @@ This establishes one internal frame-read command, not fingerprint image quality,
 enrollment or unlocking. Next, trace the installed HAL's illumination and image
 quality path before a controlled finger-placement test.
 
-Automatic recovery returned normal kernel/generation 38 on boot
-`210022a4-e4fc-4911-97d1-1ef70d39a0fb`. The complete normal boot-image digest,
+Automatic recovery returned normal kernel/generation 38. The complete normal boot-image digest,
 cellular IPv4/IPv6, Phosh and ModemManager checks passed, with no failed services.
-Temporary units, timers, trial roots and image copies were removed. Evidence:
-`oneplus8-fingerprint-capture-{app-runtime,recovery-health,cleanup}.json`
-in the flat artifacts directory. Crystal and Android B were unchanged.
-
-Jean requested that routine display/touch questions stop for trials that do not
-change those components. Automated service, cellular and recovery checks still
-apply; a fresh physical check is appropriate when changing the panel/touch path
-or investigating a concrete regression.
+Temporary units, timers, trial roots and image copies were removed.
 
 ## Optional algorithm initialization
 
@@ -414,7 +395,7 @@ mutation that sends the algorithm request to the sensor module. These tests
 exercise caller ownership and protocol handling, not proprietary algorithm
 behavior. Hardware acceptance remains separate.
 
-## Algorithm initialization succeeds on Chimera
+## Algorithm initialization succeeds on unit A
 
 At 15:08 UTC on 2026-09-24, source `f8dfb662` and module SHA-256
 `ec8c0d027ce20083844e03373e35ec59446f9e46657010cbb001e7b6b5d52ebb`
@@ -431,6 +412,6 @@ enrollment or matching. Those remain required before Phosh unlock integration.
 
 The automatic return to normal generation 38 passed the complete boot-image
 hash, cellular IPv4/IPv6 and service-health checks. Temporary trial units,
-timers, GC roots and image copies were removed. Crystal and Android B were
+timers, GC roots and image copies were removed. Unit B and Android B were
 unchanged. Automated checks were used without another routine display/touch
-question, following Jean's preference for unchanged components.
+question.

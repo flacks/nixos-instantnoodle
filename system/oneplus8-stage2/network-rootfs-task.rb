@@ -1,4 +1,4 @@
-class Tasks::ChimeraNetworkRootfs < SingletonTask
+class Tasks::OnePlus8NetworkRootfs < SingletonTask
   def initialize()
     add_dependency(:Target, :Environment)
     add_dependency(:Target, :Networking)
@@ -10,7 +10,7 @@ class Tasks::ChimeraNetworkRootfs < SingletonTask
   end
 
   def run()
-    System.run("sh", "/chimera-network-rootfs.sh")
+    System.run("sh", "/oneplus8-network-rootfs.sh")
   end
 
   def ux_priority()

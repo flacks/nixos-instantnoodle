@@ -1,6 +1,7 @@
 # G5 enrollment and image processing
 
-These findings combine static inspection of Chimera's installed OnePlus 8
+The hardware trials used two OnePlus 8 handsets, labeled unit A and unit B.
+These findings combine static inspection of unit A's installed OnePlus 8
 firmware with the explicitly identified hardware tests below. The analysis
 ELF SHA-256 is
 `92347f64b15c628ae4b4085721bb647fff68c5b033df0da9598087f1ec431bbd`.
@@ -36,7 +37,7 @@ yet another interface, passing a 256-byte envelope to `gf_set_hmac_key` at RVA
 its dynamic relocation. It stores a nonzero unwrapped key inside the app.
 This is a wrapped message between trusted apps, not a plaintext key setter.
 The installed Keymaster command `0x205` produces this message. On 2026-09-24,
-Chimera returned 152 wrapped bytes while the signed G5 app was resident, and
+unit A returned 152 wrapped bytes while the signed G5 app was resident, and
 G5 accepted the envelope through core command 10. A later Linux Gatekeeper
 credential enrollment and verification succeeded through RPMB, returning a
 58-byte handle and a 69-byte token. At 20:59 UTC, G5 also accepted a fresh token
@@ -56,12 +57,12 @@ were analyzed separately. Their qualified SHA-256 identities are:
 
 The stock service's initialization path opens `keymaster`, not a separate
 Gatekeeper firmware file. Its utility constructor also tries `keymaster64`;
-Chimera's boot firmware exposes that latter name. A live lookup of `keymaster`
+unit A's boot firmware exposes that latter name. A live lookup of `keymaster`
 returned `-ENOENT`, consistent with the earlier firmware version probe and the
 existing disk-key-release driver's use of `keymaster64`. Linux must use the
 resident registry name rather than infer it from the stock initialization call.
 The device-utils legacy predicate is API major less than five and minor zero.
-Chimera's earlier runtime version reply was API 4.0, TA 4.558, selecting legacy
+Unit A's earlier runtime version reply was API 4.0, TA 4.558, selecting legacy
 commands `0x1001` and `0x1002`. The related enuma port's CBOR commands `0x21001`
 and `0x21002` are a different branch. Do not infer packet compatibility from
 the shared Qualcomm platform alone.
@@ -138,8 +139,8 @@ returned token's version, challenge and password-authenticator type, but its
 MAC must still be checked by the fingerprint trusted app.
 
 The RPMB listener's target discovery, counter exchange and registration passed
-on Chimera without changing its kernel or rebooting. It runs alongside FS and
-GPFS. At 20:51 UTC on 2026-09-24, fresh enrollment for Linux ID 2001000 returned
+on unit A without changing its kernel or rebooting. It runs alongside FS and
+GPFS. At 20:51 UTC on 2026-09-24, fresh enrollment for the test account returned
 a 58-byte handle with status zero and successful cleanup. The callback log
 recorded reads of 34 and 14 frames, followed by a successful authenticated
 write. A subsequent correct-credential verification returned a 69-byte token
@@ -174,7 +175,7 @@ depends on the storage result and a secure-state query; an unlocked bootloader
 alone does not establish that SFS will be selected. Selection is cached in the
 resident app.
 
-Chimera's retained kernel has BSG and UFS BSG enabled, with `CONFIG_RPMB` and
+Unit A's retained kernel has BSG and UFS BSG enabled, with `CONFIG_RPMB` and
 `CONFIG_CHR_DEV_SG` disabled. It nevertheless exposes the RPMB well-known LUN
 through `/dev/bsg/0:0:0:49476` (SCSI type 30). A bounded counter-only probe used
 the standard SECURITY PROTOCOL OUT/IN sequence, protocol `0xec`, specific value
@@ -189,7 +190,7 @@ counter transport, not authenticated Gatekeeper storage access.
 The subsequent listener and credential tests supersede the counter-only
 milestone as described above. The generated Linux test secret, opaque handle
 and token remain in root-private files under `/run/oneplus8-gatekeeper` on
-Chimera. They were not exported to documentation or artifacts. Do not rerun
+unit A. They were not exported to documentation or artifacts. Do not rerun
 fresh enrollment against this ID merely because a wrapper exited or a file is
 missing: inspect the recorded transaction first. No Android credential ID,
 RPMB key programming, delete-all operation or boot-state setter was used.
@@ -247,7 +248,7 @@ the packet's end. Its callback at RVA `0x1f047c` is a four-byte branch to
 callbacks without issuing sensor commands. The probe uses sensor zero and
 test variant zero.
 
-On 2026-09-24, Chimera completed one illuminated quality capture with a finger
+On 2026-09-24, unit A completed one illuminated quality capture with a finger
 on the preview circle. All six commands and cleanup returned zero; calibrated
 algorithm flags were one. The service ran for 959 ms. The returned metrics
 were 45 and 100, with the suspected-fake flag zero. Illumination remained active
@@ -293,7 +294,7 @@ packet, which starts with the existing 28-byte common header.
 The larger 176-byte matching packet comes from the installed
 HAL allocation and call, not the generic dispatcher's minimum. Client 0.11
 adds an opt-in `match-sample USER_ID HANDLE_FILE` diagnostic. Version 0.11.1
-passed an enrolled-finger match and rejected a different finger on Crystal.
+passed an enrolled-finger match and rejected a different finger on unit B.
 
 The diagnostic reloads the group's templates and authenticator ID before
 capturing one frame. Capture preparation uses stage zero and operation two,
@@ -321,11 +322,11 @@ illumination is released after capture even on failure. Host tests exercise
 the actual ioctl path, empty and malformed inventories, malformed matching
 responses, stale challenges, capture failures and cancellation failure.
 
-Crystal's resident Gatekeeper returns the packed 58-byte handle with version
+Unit B's resident Gatekeeper returns the packed 58-byte handle with version
 zero and its hardware-backed flag set. The first invocation rejected that
 version before issuing a sensor command. Version 0.11.1 accepts supported
 versions zero through two with the same layout. Its next invocation matched
-the stored finger `1931346652` in group `2002000`, checked all token fields and
+the stored fingerprint in its enrolled group, checked all token fields and
 completed all 14 commands and cleanup in 892 ms. A different finger returned
 1008 (`0x3f0`, no match). An uncovered-circle control returned 1014 (`0x3f6`),
 which `gf_algo_do_authenticate` selects when image quality falls below the
@@ -333,8 +334,7 @@ runtime minimum. Both rejected runs cancelled and cleaned up normally, without
 a match report. The control recorder had initially expected 1008; its receipt
 retains that failed assertion and the subsequent decoded-status annotation.
 These are separate fresh-app sessions using the saved enrollment, not an
-in-memory enrollment result. Evidence is in
-`oneplus8-fingerprint-crystal-match-runtime.json`. Desktop authentication and
+in-memory enrollment result. Desktop authentication and
 cross-reboot state restoration are still unfinished.
 
 `inventory USER_ID` starts the authentication context before enumeration and
@@ -410,7 +410,7 @@ instructions and eight functions / 629 instructions respectively. Both use
 the same preserved installed firmware and HAL hashes as earlier qualification.
 Their JSON receipts include filename strings and the HAL's literal command
 headers. These are static findings; the multi-sample session, template save,
-reload and matching have not yet been exercised on Chimera.
+reload and matching have not yet been exercised on unit A.
 
 The additional `matching-response` exports contain ten G5 functions / 1,315
 instructions and four installed HAL functions / 551 instructions. They cover
@@ -420,17 +420,10 @@ algorithm; it does not by itself establish encrypted template storage.
 
 ## Evidence and next work
 
-Flat project artifacts with prefix `oneplus8-fingerprint-g5-enrollment-policy-`
-contain the reproducible analysis and Ghidra log; the corresponding `.decomp.c`
-and `.disasm` files contain the exports. Disassembly is generated from verified
+Disassembly is generated from verified
 executable program segments and must contain every expected instruction.
 The reconstructed ELF has no usable section disassembly through plain
 `objdump -d`; file-format headers alone are not instruction evidence.
-
-The first quality test is recorded in the flat artifact
-`oneplus8-fingerprint-quality-runtime.json`; its `first` run is consumed.
-Source, host/native tests and staged package identities are recorded alongside
-it under the same quality prefix.
 
 `oneplus8-fingerprint-enrollment-policy-runtime.json` records the successful
 531 ms initialization-only policy query. Client 0.2.1 reads the existing
@@ -467,7 +460,7 @@ required no kernel replacement or reboot.
 verification transactions. `oneplus8-fingerprint-authorization-runtime.json`
 records the ten-command G5 acceptance test from source `8e97ce8b`. The sample
 build and staging receipts use prefix `oneplus8-fingerprint-sample-`, source
-`52b6f3f8`. The first sample passed on Chimera at 22:48 UTC on September 24, 2026. All
+`52b6f3f8`. The first sample passed on unit A at 22:48 UTC on September 24, 2026. All
 13 commands and cleanup succeeded in a 1.143-second service run, with
 `enrollment_sample_accepted=1`, 30 samples remaining and both part statuses zero.
 The application closed without an explicit template save. Illumination returned
@@ -478,10 +471,9 @@ Next qualify the prepared multi-sample session, private template persistence,
 matching and fprintd/Phosh authentication.
 Preserve Android enrollment and calibration throughout.
 
-
 ## Retaining progress after duplicate-area samples
 
-The first retained session on Chimera accepted three samples, with remaining
+The first retained session on unit A accepted three samples, with remaining
 counts 30, 28 and 26. The fourth capture completed, but enrollment processing
 returned matching outer and nested status 1047 (`0x417`). The old client
 cancelled and performed post-enrollment cleanup. No template was saved, the
@@ -507,7 +499,7 @@ with zero remaining. Other errors retain their cancellation behavior.
 Actual-client tests cover rejection before and between accepted samples,
 retained application and authorization state, save refusal after rejection,
 malformed statuses, wrong command identity, TEE failure and the attempt limit.
-Client 0.10.0 then passed the retry behavior on Chimera: three samples were
+Client 0.10.0 then passed the retry behavior on unit A: three samples were
 accepted, and seven duplicate-area responses retained the same progress at 26
 remaining. Explicit cancellation, post-enrollment and cleanup succeeded. No
 file was added to the private state directory. The receipt is
@@ -537,7 +529,7 @@ extend that application deadline.
 
 ## Enrollment quality and area retries
 
-On September 25, 2026, Crystal's native GNOME enrollment accepted eight samples
+On September 25, 2026, unit B's native GNOME enrollment accepted eight samples
 with 17 parts remaining. A subsequent completed `enrollment-sample` command
 returned matching outer and nested status 1014 (`0x3f6`). Capture preparation,
 frame reading, cancellation, post-enrollment and shutdown all succeeded. The
@@ -578,7 +570,7 @@ A missing identity can return success, so the client checks a full validated
 inventory before removal and requires the subsequent inventory to retain every
 other identity. It validates the exact removed finger/group acknowledgment,
 queries the resulting authenticator and checks app shutdown before reporting
-success. Crystal subsequently passed absence after a fresh app load and the
+success. Unit B subsequently passed absence after a fresh app load and the
 owner verified that the deleted spare finger cannot unlock, while retained
 thumbs still unlock. The explicit Settings removal action also passed without
 the earlier reenrollment/cancellation error. Secure object removal does not
@@ -608,16 +600,16 @@ transport failures, including an errno equal to Keymaster's rejection code.
 Neither the probe nor its host tests establish genuine HAT acceptance. Desktop
 matching still reports `token_hmac_verified=0`.
 
-The first hardware probe on Crystal returned -49 at key generation, before
+The first hardware probe on unit B returned -49 at key generation, before
 Begin. Cleanup passed with unchanged enrollment metadata and no transport
 quarantine. The firmware's `add_kmta_origin_tags` at RVA `0x5fcc` unconditionally
 calls `get_current_time` at `0x1c8e8`, which maps a failed `time_getutcsec` to -49.
-This matches the earlier missing-UTC generation failure on Chimera. The new
+This matches the earlier missing-UTC generation failure on unit A. The new
 optional UTC listener supplies ordinary wall-clock metadata through the
 existing provider; it does not change authentication policy or trusted time.
 See [the listener documentation](../qsee-supplicant/UTC.md).
 
-At 08:47 UTC on September 25, enabling that listener on Crystal changed the
+At 08:47 UTC on September 25, enabling that listener on unit B changed the
 probe from generation failure to successful generation and Begin, authentication
 rejection (-26) and consumed-operation confirmation (-28), with clean cleanup.
 The same probe binary was used. The provider logged a valid UTC callback.

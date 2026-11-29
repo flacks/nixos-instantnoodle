@@ -2,7 +2,7 @@
 
 ## Evidence and scope
 
-After the LPASS cleanup, Chimera's C54 estimate was 0.527 W during a
+After the LPASS cleanup, the test handset's C54 estimate was 0.527 W during a
 ten-minute sleep envelope. The CX/AOSS/DDR collapse counters remained zero.
 This is not evidence that one remaining clock alone accounts for that power.
 

@@ -90,4 +90,4 @@ prevents a compensation write to another owner.
 The oneshot has bounded start/stop operations, no restart loop and a sandbox with
 only that input attribute writable. Driver removal stops the device-owned unit;
 the next matching registration reapplies the configured mode. See the source
-design and implementation plan for the separate Chimera-first rollout checks.
+design and implementation plan for the staged hardware qualification.

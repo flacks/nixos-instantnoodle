@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Verify the QRTR LPA is packaged only for the Chimera development phone."""
+"""Verify the QRTR LPA is packaged only on a phone with eUICC enabled."""
 
-import json
-from pathlib import Path
-import subprocess
+from operator_flake import evaluate, parser_for
 
+parser = parser_for(__doc__)
+parser.add_argument("--enabled", required=True, metavar="CONFIG", help="Phone configured for the QRTR LPA")
+parser.add_argument("--disabled", required=True, metavar="CONFIG", help="Phone without the QRTR LPA")
+args = parser.parse_args()
 
-repo = Path(__file__).resolve().parents[4]
 expression = """c:
   let lpas = builtins.filter (p: (p.pname or "") == "lpac") c.environment.systemPackages;
   in {
@@ -15,24 +16,10 @@ expression = """c:
     flags = if lpas == [] then [] else (builtins.head lpas).cmakeFlags;
   }"""
 
-for host in ("chimera", "crystal"):
-    result = subprocess.check_output(
-        [
-            "nix",
-            "eval",
-            "--json",
-            f".#nixosConfigurations.{host}.config",
-            "--no-update-lock-file",
-            "--apply",
-            expression,
-        ],
-        cwd=repo,
-        text=True,
-    )
-    config = json.loads(result)
-    expected = host == "chimera"
+for host, expected in ((args.enabled, True), (args.disabled, False)):
+    config = evaluate(args, host, expression)
     assert config["enabled"] == expected, host
     assert config["count"] == int(expected), host
     assert ("-DLPAC_WITH_APDU_QMI_QRTR:BOOL=TRUE" in config["flags"]) == expected, host
 
-print("PASS: QRTR LPA staged only on Chimera")
+print("PASS: QRTR LPA staged only on the enabled phone")

@@ -177,14 +177,14 @@ a separately qualified controller-monitoring and ownership contract exists.
 3. Port the narrow four-bit multistep protocol, contextual adapter identity,
    watchdog and stop behavior against the pinned reference. Keep unsupported
    widths, unknown firmware families and unqualified current levels rejected.
-4. Prepare a bounded Chimera candidate and exact source/firmware assumptions,
+4. Prepare a bounded hardware trial and exact source/firmware assumptions,
    with external-path stop evidence and a verified normal return. Hardware
    approval must identify the permitted current, cable, adapter, timeout
-   and cleanup. Only accepted shared behavior then goes to Crystal.
+   and cleanup. Repeat the trial on a second handset before wider rollout.
 
 Focused checks must exercise the actual driver/gauge code, including races
 at property reads and gauge-window closure. Compile ARM only natively on
-Ideal/Pyrocene using the production ccache preflight. No source-only check
+native ARM builders using the production ccache preflight. No source-only check
 qualifies a controller variant, battery-current level or physical cutoff.
 
 ## Primary source links

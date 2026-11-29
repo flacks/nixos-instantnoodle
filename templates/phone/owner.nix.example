@@ -1,6 +1,6 @@
 { instantnoodle }:
 { pkgs, ... }: {
-  mobile.chimera.rootfs = {
+  mobile.oneplus8.rootfs = {
     label = "PHONE_ROOT";
     partitionID = "REPLACE-WITH-YOUR-BACKING-EXT4-UUID";
   };

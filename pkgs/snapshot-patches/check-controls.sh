@@ -12,7 +12,7 @@ mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
 glib-compile-schemas data
 
 : > test-display
-Xvfb -displayfd 3 -screen 0 600x900x24 -nolisten tcp 3>test-display &
+Xvfb -displayfd 3 -screen 0 1280x1400x24 -nolisten tcp 3>test-display &
 camera_xvfb_pid=$!
 trap 'kill "$camera_xvfb_pid"; wait "$camera_xvfb_pid" || true' EXIT
 for camera_wait in $(seq 1 50); do

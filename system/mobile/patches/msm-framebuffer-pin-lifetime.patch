@@ -12,7 +12,7 @@ mutex over pin state changes, initialize it before publishing the object,
 and unwind all acquired references and the dirtyfb count on failure.
 Keep address lookup lockless while its caller holds a prepared reference.
 
-Crystal's display SMMU faults include IOVA 0x100 during rotation. Host
+Display SMMU faults on one handset include IOVA 0x100 during rotation. Host
 regressions reproduce both interleavings and failure on each plane with
 the exact prepare/cleanup functions. This fixes those code defects; the
 separate spontaneous reset still requires hardware attribution.

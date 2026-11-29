@@ -58,6 +58,48 @@ class CameraTreeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already enabled"):
             prepare_camera(self.source, self.output)
 
+    def test_ultrawide_voltage_mismatch_rejected(self):
+        self.change(
+            "/soc@0/rsc@18200000/regulators-2/ldo4",
+            "regulator-max-microvolt",
+            "i",
+            "1200000",
+        )
+        with self.assertRaisesRegex(ValueError, "ultrawide supply voltage"):
+            prepare_camera(self.source, self.output, ultrawide_probe=True)
+
+    def test_ultrawide_probe_coexists_with_front_and_main(self):
+        prepare_camera(self.source, self.output, rear_stream=True, ultrawide_probe=True)
+        tree = fdt_properties(self.output.read_bytes())
+        sensor = "/soc@0/cci@ac50000/i2c-bus@1/camera@1a"
+        self.assertEqual(
+            tree[(sensor, "compatible")], b"oneplus,instantnoodle-imx481-probe\0"
+        )
+        self.assertEqual(tree[(sensor, "reg")], u32(0x1A))
+        self.assertEqual(tree[(sensor, "assigned-clock-rates")], u32(19200000))
+        self.assertEqual(tree[(sensor, "clocks")][-4:], u32(79))
+        for name, controller, number, flags in (
+            ("reset", "/soc@0/pinctrl@f100000", 78, 1),
+            ("vana", "/soc@0/spmi@c440000/pmic@a/gpio@c000", 1, 0),
+            ("vaf", "/soc@0/pinctrl@f100000", 159, 0),
+        ):
+            self.assertEqual(
+                tree[(sensor, name + "-gpios")],
+                tree[(controller, "phandle")] + u32(number) + u32(flags),
+            )
+        for name, node in [
+            ("bob", SUPPLIES["BOB"][0]),
+            ("vio", SUPPLIES["VIO"][0]),
+            ("vdig", "/soc@0/rsc@18200000/regulators-2/ldo4"),
+        ]:
+            self.assertEqual(tree[(sensor, name + "-supply")], tree[(node, "phandle")])
+        self.assertFalse(any(n.startswith(sensor + "/port") for n, _ in tree))
+        for camera, port in [(SENSOR, 2), (REAR_SENSOR, 0)]:
+            self.assertEqual(
+                tree[(camera + "/port/endpoint", "remote-endpoint")],
+                tree[(CAMSS + f"/ports/port@{port}/endpoint", "phandle")],
+            )
+
     def test_rear_probe_preserves_front_graph(self):
         front = self.root / "front.dtb"
         prepare_camera(self.source, front)
@@ -127,7 +169,7 @@ class CameraTreeTests(unittest.TestCase):
         )
         self.assertEqual(
             tree[(REAR_SENSOR + "/port/endpoint", "link-frequencies")],
-            (421203125).to_bytes(8, "big"),
+            b"".join(rate.to_bytes(8, "big") for rate in (421203125, 711200000, 527996875)),
         )
 
     def test_probe_and_stream_are_mutually_exclusive(self):

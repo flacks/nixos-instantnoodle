@@ -2,33 +2,26 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-Status: owner approved design and source implementation on 2026-11-13. No phone
-installation, reboot, current request or sleep is authorized by this document.
-The previous canaries are retired. The originally approved document has SHA
-`38ce3c207c2c6a0f6e6446c5031a8cad635a065f4f3bbdd8d9602749e1b522c0`.
+Design baseline, November 2026. See [charging policy](../../charging-policy.md)
+for the current module and the [capability map](../../oneplus8-charging-capabilities.md)
+for subsequent hardware results.
 
 ## Intent and existing decisions
 
-Make the qualified fixed-5 V charging path useful on Chimera and Crystal without
-running a temporary canary. The target remains a **1.8 A input ceiling and 2 A
-battery-current allowance**. Chimera's tested path measured approximately 8.2 W
+Apply the qualified fixed-5 V charging policy persistently at charger
+registration. The target remains a **1.8 A input ceiling and 2 A
+battery-current allowance**. One tested path measured approximately 8.2 W
 input and 6 W net battery power. Those observations do not promise 2 A measured
 battery current, every thermal condition, or higher-voltage PD support.
 
 Keep the user's charge thresholds, power profile, radios and suspend settings.
 Kernel probe and the pre-unlock environment must still start at a requested
 900 mA input ceiling. A shared stage-2 policy may subsequently request the higher
-ceiling. Qualify that normal policy on Chimera before deploying it on Crystal.
+ceiling. Qualify that policy on each handset before wider deployment.
 Charging-mode UI is a separate follow-up and must not delay the electrical rollout.
 
 ## Source and evidence inspected
 
-- Public configuration master: `b1a09299012f75af6f72d8d3fdd1a932257b44a7`,
-  including the reviewed, natively built systemd wake-timer backport. It is
-  integrated locally; the remote remains at `1424649`.
-- Mobile NixOS local master: `682fdf27da5dd75d9c121a0d2cd7ad126e87229c`.
-  Its eight local charging commits are not yet published. The public flake's
-  existing Mobile NixOS lock remains `0d4aa3b3`.
 - `smb_set_property()` validates the request and serializes assignment to
   `input_requested_ua` with the complete charge-control audit. The only other
   assignment initializes it from the 900 mA board ceiling at probe.
@@ -36,13 +29,11 @@ Charging-mode UI is a separate follow-up and must not delay the electrical rollo
   that requested ceiling. Existing source/work/sleep callbacks re-evaluate it.
   `input_current_limit` readback reports the effective programmed limit; it is
   not a readback of retained user intent.
-- The qualified higher-current canary DTS is retained in
-  `oneplus8-higher-input-20261112-v1/canary-higher-dtb.patch`. It pairs the 1 A
+- The qualified higher-current DTS pairs the 1 A
   active fallback, 1.8 A higher input, 2 A higher FCC and real charging-skin IIO
   input. Ordinary DTS currently omits this hardware opt-in.
-- The independent timer and observation reviews live in the same artifact tree,
-  under `runtime-preparation/timer-and-connection-followups-v1/`. Native binding
-  review is approved; it makes no claim of a newly deployed phone fix.
+- [Charging timer follow-ups](../../charging-timer-followups.md) describes the
+  independent timer and preconnect-observation behavior.
 
 ## Approaches and recommendation
 
@@ -84,7 +75,7 @@ source pins or missing required protections.
 The feature stays off in generic defaults during source preparation. Candidate
 configurations for both phones use this same module with higher selected; no
 phone-specific copy of the policy is allowed. Shared normal enablement follows
-Chimera qualification and explicit rollout approval. Keep the existing operator,
+hardware qualification. Keep the existing operator,
 firmware, USB, audio, Waydroid and kernel-ccache configurations for each phone.
 
 ## A small privileged helper, not another hardware owner
@@ -185,7 +176,7 @@ policy and generic disabled configuration stays unchanged.
 
 Run existing actual-C driver/source/thermal/sleep cases and DTS binding checks
 for the optional hardware delta, with no relaxed assertions. Compile ARM only
-on Ideal/Pyrocene with local jobs disabled. Every kernel realization must first
+on native ARM builders with local jobs disabled. Every kernel realization must first
 prove the production persistent ccache wrapper and exact target configuration.
 Review exact source, native artifacts and packed image before a phone packet.
 Source compilation uses frozen local Git identities as necessary; keep lockfile
@@ -193,22 +184,19 @@ publication separate and do not claim an unpublished revision is remotely usable
 
 ## Hardware rollout and acceptance
 
-No existing physical grant covers this normal policy. A later concrete Chimera
-packet must disclose that startup now automatically requests the configured
+Before hardware testing, account for the fact that startup automatically requests the configured
 ceiling, scope the installation/reboot and observation, retain the fallback and
 specify whether success keeps the policy for future eligible charge cycles.
 Observe ordinary host-source clamping, wall-source improvement, one reconnect,
 and one charging-sleep recovery while preserving thresholds and settings. Reuse
 existing evidence and avoid unrelated touch/PIN/call checklists.
 
-After Chimera acceptance, prepare Crystal's exact image and scoped approval.
+For a second handset, build its exact image.
 Validate its real skin sensor at the lower rate before higher admission, then
-measure its own charging and focused lifecycle behavior. Source success on
-Chimera is not physical calibration of Crystal. Failed trials need verified
+measure its own charging and focused lifecycle behavior. Each unit needs its own skin-sensor qualification. Failed trials need verified
 standard-ceiling restoration and a retained normal fallback, without adding
 unapproved reboots or resetting a safety fault.
 
-Keep Vikunja task22 Doing. Record source/integration/hardware evidence separately
-in XWiki and the existing Obsidian battery notebook. A bounded room-temperature
+A bounded room-temperature
 rollout does not establish every thermal envelope. Higher-voltage PD, Warp,
 charging-only UI and Android removal remain outside this change.

@@ -9,7 +9,7 @@ The driver comes from upstream Linux commit
 the initial IMX471 addition. The local patch adds OF enumeration and the
 separate analog, digital and I/O supplies. It retains the ACPI supply contract.
 The proposed binding accompanies the patch. Sensor detection and initial
-RAW10 capture are observed on Chimera; upstream review remains pending.
+RAW10 capture are observed on the test handset; upstream review remains pending.
 
 Stock evidence comes from the preserved OnePlus 8 Android B boot image,
 19855 overlay and `com.qti.sensormodule.truly_imx471.bin` in the ODM image.
@@ -28,7 +28,7 @@ Camera PHY/PLL supplies and CSI lane numbering follow the stock topology
 and upstream SM8250 RB5 camera overlay.
 
 The initial mode is upstream's 1928 by 1088 RAW10, four-lane, 200 MHz mode.
-Its initialization table differs from the stock phone table. Chimera identified
+Its initialization table differs from the stock phone table. The test handset identified
 the sensor and captured four complete, sequential frames through CSIPHY2,
 CSID0 and VFE0 RDI0. Image quality, native phone modes, orientation, exposure
 and camera-application integration remain unqualified.

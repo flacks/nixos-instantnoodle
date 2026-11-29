@@ -7,7 +7,7 @@ notification and application acquisition tests run during the build.
 The local patch fixes the result offset for reads using an invalid file handle.
 FS read replies place their result after the data buffer; the generic error
 helper put it inside the data instead. A regression test checks the read result
-and `EBADF`. Host replay also verifies full reads of Chimera's calibration files
+and `EBADF`. Host replay also verifies full reads of unit A's calibration files
 without placing those private fixtures in this repository or the Nix store.
 
 This package does not enable a service. It requires the separate QSEECOM TEE
@@ -64,9 +64,9 @@ and `--once` with no automatic restart after an uncertain transport failure.
 RPMB access defaults to disabled. The module is opt-in and is not yet enabled
 in either phone's normal configuration.
 
-Crystal has now completed enrollment, template save and fresh-app matching
+Unit B has now completed enrollment, template save and fresh-app matching
 with the RPMB-capable provider and corrected GPFS transfer limit. The live
-provider also loads the same enrollment from Crystal's encrypted root at
+provider also loads the same enrollment from unit B's encrypted root at
 `/var/lib/oneplus8-fingerprint-development/state`; activation across reboot
 and desktop authentication remain unfinished. See the fingerprint client's
 protocol notes for exact positive and negative capture evidence.

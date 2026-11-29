@@ -1,0 +1,216 @@
+Subject: [PATCH] libcamera: software_isp: accumulate RAW10 autofocus by row
+
+Use the regular packed Bayer grid to accumulate green-channel edge energy
+in a separate row loop. The original colour histogram, sums, autofocus
+grid and frame cadence are preserved. Exercise changing inputs on every
+Bayer order and on regular and intermediate exposure frames.
+
+diff --git a/include/libcamera/internal/software_isp/swfocusstats.h b/include/libcamera/internal/software_isp/swfocusstats.h
+index 518587b..94f9bb7 100644
+--- a/include/libcamera/internal/software_isp/swfocusstats.h
++++ b/include/libcamera/internal/software_isp/swfocusstats.h
+@@ -81,6 +81,49 @@ public:
+ 		havePrevious_ = true;
+ 	}
+ 
++	/*
++	 * RAW10 statistics sample the upper eight bits of two green pixels in
++	 * each five-byte group. The grid and region stay fixed across a frame.
++	 */
++	void addPacked10Line(unsigned int x, unsigned int groups,
++			     const uint8_t *green0, const uint8_t *green1)
++	{
++		if (!lineSelected_)
++			return;
++
++		/* Only include complete 2x2 Bayer blocks within the metering region. */
++		const int64_t first = std::max<int64_t>(0, (left_ - x + 3) / 4);
++		const int64_t end = std::min<int64_t>(groups, (right_ - x + 2) / 4);
++		if (first >= end)
++			return;
++
++		const size_t count = end - first;
++		green0 += first * 5;
++		green1 += first * 5;
++		packedLine_.resize(count);
++		int last = (*green0 + *green1) / 2;
++		uint64_t sum = 0, horizontal = 0, vertical = 0;
++		for (size_t i = 0; i < count; ++i) {
++			const int green = (green0[i * 5] + green1[i * 5]) / 2;
++			const int dx = green - last;
++			const int dy = green - packedLine_[i];
++			sum += green;
++			horizontal += dx * dx;
++			vertical += dy * dy;
++			packedLine_[i] = green;
++			last = green;
++		}
++		sum_ += sum;
++		samples_ += count;
++		horizontalEdges_ += horizontal;
++		horizontalCount_ += count - 1;
++		if (count == previousLineCount_) {
++			verticalEdges_ += vertical;
++			verticalCount_ += count;
++		}
++		lineSamples_ = count;
++	}
++
+ 	bool valid() const { return horizontalCount_ || verticalCount_; }
+ 
+ 	uint64_t sharpness() const
+@@ -125,6 +168,7 @@ private:
+ 	uint64_t horizontalEdges_ = 0, horizontalCount_ = 0;
+ 	uint64_t verticalEdges_ = 0, verticalCount_ = 0;
+ 	std::vector<Sample> previousLine_;
++	std::vector<uint8_t> packedLine_;
+ 	size_t lineSamples_ = 0, previousLineCount_ = 0;
+ 	uint32_t previous_ = 0;
+ 	bool havePrevious_ = false;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 9a6aeb3..c3a110a 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -180,7 +180,7 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t sumG = 0;                \
+ 	uint64_t sumB = 0;
+ 
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div, pixelX)                                     \
++#define SWSTATS_ACCUMULATE_COLOUR_STATS(div)                                     \
+ 	sumR += r;                                                                     \
+ 	sumG += g;                                                                     \
+ 	sumB += b;                                                                     \
+@@ -188,7 +188,10 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal = r * kRedYMul;                                                           \
+ 	yVal += g * kGreenYMul;                                                        \
+ 	yVal += b * kBlueYMul;                                                         \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++
++#define SWSTATS_ACCUMULATE_LINE_STATS(div, pixelX) \
++	SWSTATS_ACCUMULATE_COLOUR_STATS(div)       \
+ 	focus.addSample(window_.x + (pixelX), g);
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+@@ -293,10 +296,11 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats, SwFo
+ 		r = src1[x + 1];
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+-		SWSTATS_ACCUMULATE_LINE_STATS(1, x / 5 * 4)
++		SWSTATS_ACCUMULATE_COLOUR_STATS(1)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
++	focus.addPacked10Line(window_.x, window_.width / 4, src0 + 1, src1);
+ }
+ 
+ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats, SwFocusStats &focus)
+@@ -319,10 +323,11 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats, SwFo
+ 		g2 = src1[x + 1];
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+-		SWSTATS_ACCUMULATE_LINE_STATS(1, x / 5 * 4)
++		SWSTATS_ACCUMULATE_COLOUR_STATS(1)
+ 	}
+ 
+ 	SWSTATS_FINISH_LINE_STATS()
++	focus.addPacked10Line(window_.x, window_.width / 4, src0, src1 + 1);
+ }
+ 
+ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats, SwFocusStats &focus)
+diff --git a/test/swfocusstats.cpp b/test/swfocusstats.cpp
+index 9d92ea9..2b2d224 100644
+--- a/test/swfocusstats.cpp
++++ b/test/swfocusstats.cpp
+@@ -99,6 +99,80 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	int checkPackedFrames(const CameraManager &cm, const PixelFormat &format)
++	{
++		SwStatsCpu stats(cm, true);
++		StreamConfiguration cfg;
++		cfg.pixelFormat = format;
++		cfg.size = { 68, 40 };
++		cfg.stride = 96;
++		CHECK(stats.configure(cfg) == 0);
++		const Rectangle crop{ 4, 2, 60, 32 };
++		stats.setWindow(crop);
++
++		std::vector<uint8_t> pixels(cfg.stride * cfg.size.height);
++		SharedFD fd(MemFd::create("packed-stats-test", pixels.size()));
++		const std::array<FrameBuffer::Plane, 1> planes = {{
++			{ fd, 0, static_cast<unsigned int>(pixels.size()) }
++		}};
++		FrameBuffer buffer(planes);
++		MappedFrameBuffer image(&buffer, MappedFrameBuffer::MapFlag::Read);
++		CHECK(image.isValid());
++		void *mapped = mmap(nullptr, sizeof(SwIspStats), PROT_READ,
++				    MAP_SHARED, stats.getStatsFD().get(), 0);
++		CHECK(mapped != MAP_FAILED);
++		const auto *result = static_cast<const SwIspStats *>(mapped);
++		const bool redFirst = format == formats::SRGGB10_CSI2P || format == formats::SGRBG10_CSI2P;
++		const bool blueSecond = format == formats::SGBRG10_CSI2P || format == formats::SRGGB10_CSI2P;
++		const std::array<Rectangle, 5> windows = {{
++			crop, { 9, 5, 27, 13 }, { 16, 6, 2, 15 }, { 5, 8, 40, 2 }, { 250, 250, 8, 8 }
++		}};
++		uint32_t seed = 965;
++		RGB<uint64_t> expectedSum({ 0, 0, 0 });
++		SwIspStats::Histogram expectedHistogram{};
++		for (unsigned int frame = 0; frame < 20; ++frame) {
++			for (auto &byte : pixels) {
++				seed = seed * 1664525U + 1013904223U;
++				byte = seed >> 24;
++			}
++			CHECK(pwrite(fd.get(), pixels.data(), pixels.size(), 0) == static_cast<ssize_t>(pixels.size()));
++			const SwIspFocusRegion roi{ windows[frame % windows.size()], frame + 100, frame % 5 != 0 };
++			SwFocusStats reference;
++			reference.startFrame(roi, crop, {});
++			RGB<uint64_t> sum({ 0, 0, 0 });
++			SwIspStats::Histogram histogram{};
++			for (unsigned int y = 0; y < crop.height; y += 4) {
++				reference.startLine(crop.y + y);
++				const auto *row = pixels.data() + (crop.y + y) * cfg.stride + crop.x / 4 * 5;
++				const auto *redRow = row + (redFirst ? 0 : cfg.stride);
++				const auto *blueRow = row + (redFirst ? cfg.stride : 0);
++				for (unsigned int x = 0; x < crop.width; x += 4) {
++					const unsigned int group = x / 4 * 5;
++					const unsigned int r = redRow[group + !blueSecond];
++					const unsigned int b = blueRow[group + blueSecond];
++					const unsigned int g = (redRow[group + blueSecond] + blueRow[group + !blueSecond]) / 2;
++					reference.addSample(crop.x + x, g);
++					sum.r() += r;
++					sum.g() += g;
++					sum.b() += b;
++					++histogram[(r * 77 + g * 150 + b * 29) / 1024];
++				}
++			}
++			if (reference.valid()) {
++				expectedSum = sum;
++				expectedHistogram = histogram;
++			}
++			stats.processFrame(frame, 0, image, roi);
++			CHECK(result->frame == frame && result->focusGeneration == roi.generation);
++			CHECK(result->valid == (frame % SwStatsCpu::kStatPerNumFrames == 0));
++			CHECK(result->focusValid == reference.valid());
++			CHECK(result->sharpness == (reference.valid() ? reference.sharpness() : 0));
++			CHECK(result->sum_ == expectedSum && result->yHistogram == expectedHistogram);
++		}
++		CHECK(munmap(mapped, sizeof(SwIspStats)) == 0);
++		return TestPass;
++	}
++
+ 	int checkSmallRegions()
+ 	{
+ 		SwFocusStats stats;
+@@ -133,6 +207,10 @@ protected:
+ 	{
+ 		CameraManager cameraManager;
+ 		CHECK(checkSmallRegions() == TestPass);
++		for (const PixelFormat &format : { formats::SBGGR10_CSI2P, formats::SGBRG10_CSI2P,
++						  formats::SGRBG10_CSI2P, formats::SRGGB10_CSI2P }) {
++			CHECK(checkPackedFrames(cameraManager, format) == TestPass);
++		}
+ 		for (const auto &[format, depth, packed] : std::array{
+ 			     std::tuple{ formats::SBGGR8, 8U, false },
+ 			     std::tuple{ formats::SGRBG10, 10U, false },

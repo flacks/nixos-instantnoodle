@@ -76,7 +76,7 @@
   mobile.phosh.remoteDesktop.enable = lib.mkDefault config.mobile.oneplus8.apps.daily.enable;
   mobile.oneplus8.touchWake.enable = lib.mkDefault true;
 
-  # Keep the driver set qualified on Chimera shared with every OnePlus 8.
+  # Share the driver set qualified on a OnePlus 8 development handset.
   # Otherwise an ordinary rebuild silently drops the idle-clock and retained
   # modem-link fixes that were previously selected only by build overrides.
   # These defaults do not enable automatic suspend or change the user's profile.
@@ -92,7 +92,7 @@
   };
 
   # A phone need not be a build server to have its kernel built with the same
-  # persistent ccache wrapper on pyrocene/ideal. The builder role already adds it.
+  # persistent ccache wrapper on the native builders. The builder role already adds it.
   nixpkgs.overlays = lib.optional (!(config.module.build-ccache.enable or false)) (
     import ../kernel-ccache-overlay.nix { }
   ) ++ [

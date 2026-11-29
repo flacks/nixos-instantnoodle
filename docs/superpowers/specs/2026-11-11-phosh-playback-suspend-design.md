@@ -8,7 +8,7 @@ Keep music playing with the screen locked, while allowing an idle phone to save
 power once playback pauses/stops. Protect native applications and Waydroid through
 the host audio session, without patches to individual apps or a polling daemon.
 
-Read-only Chimera observation: authenticated idle owner:1.12 fired watch77 after
+On a test handset, authenticated idle owner:1.12 fired watch77 after
 60.025962 seconds while VLC155488 was Playing with an uncorked stream at both
 endpoints. SessionManager suspend and idle inhibition were false. The maintenance
 blocker remained held and actual automatic policy disabled; no sleep was requested.
@@ -22,8 +22,6 @@ Recommended: extend existing PhoshSuspendManager using its existing
 PhoshAudioManager/GVC connection and GNOME SessionManager suspend inhibition.
 This reuses the policy owner already protecting hotspots and gives GSD the flag4
 it consults while locked. It covers host playback without trusting optional MPRIS.
-This is the implementer's recommendation, not an approach already approved by Jean.
-
 A separate PipeWire/session helper would avoid a Phosh rebuild but adds another
 policy owner, audio connection and lifecycle. MPRIS-only inhibition is smaller but
 misses players without MPRIS and is unsuitable as the shared playback boundary.
@@ -81,16 +79,13 @@ Apply the integration in shared nixos-instantnoodle Phosh configuration, not
 host-named packages. In system/mobile/phosh-resume.nix append the patch after the
 existing postPatch materializes GVC and applies the reconnect fix; patching bundled
 GVC earlier would be discarded. Preserve all existing patches and tests. Keep new
-patch/test material adjacent to existing shared Phosh patches/tests. Preserve the
-unrelated daily-apps.nix change. No private configuration or mobile-nixos kernel edit.
+patch/test material adjacent to existing shared Phosh patches/tests.
 
 ## Scope, limitations and verification
 
-This proposed approval is SOURCE ONLY: implementation, focused offline regression
-checks and native ARM compilation. No phone deployment, desktop restart, setting
-write, suspend, reset or reboot. No persistent auto-suspend enablement, calls-policy
-change, modem change, new power claim or Crystal action. Phone tests require a later
-concrete reviewed packet. Existing automatic-suspend trial approvals are consumed.
+Source verification covers offline regressions and native ARM compilation. The
+[hardware results](../../automatic-suspend.md) record separate idle and
+suspend/resume trials.
 
 RED tests must exercise actual patched GVC/Phosh callbacks, not a reimplemented
 policy: no streams, uncork/cork, removal, simultaneous players, volume-update race,
@@ -100,7 +95,7 @@ cookie acquire failure/duplicate release/disposal, same-owner release failure an
 backend-owner changes during acquire/release.
 Verify no descriptor is closed for a session cookie, and hotspot and playback tokens
 remain independent. Show actual generated Nix patch ordering, run focused checks,
-then build only natively on Ideal/Pyrocene with explicit ARM builders. No emulation.
+then build only on native ARM with configured builders. No emulation.
 
 Later physical qualification must prove playing prevents automatic sleep, paused
 VLC releases protection, Waydroid playing/paused semantics behave correctly, display

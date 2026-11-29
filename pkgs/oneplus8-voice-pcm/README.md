@@ -1,9 +1,8 @@
 # Experimental modem call PCM endpoint
 
 This package connects the generic QDSP6 host-PCM owner to one duplex ALSA
-device. It is opt-in development code, absent from either phone's normal
-configuration. The `chimera-host-pcm-trial` and `crystal-host-pcm-trial` flake
-outputs select the complete kernel patch stack and shared qualification module.
+device. For isolated qualification, `lib.mkOnePlus8VoiceTrial` with `hostPCM = true`
+selects the kernel patch stack and shared qualification module.
 Local AirPods playback and microphone levels have passed;
 Bluetooth modem speech has not.
 
@@ -11,7 +10,7 @@ The kernel must include Mobile NixOS patches 0090–0094. The module defaults to
 disabled and accepts `arm=1` only on `oneplus,instantnoodle`. Its initial
 hardware qualification uses the existing Q6ASM DMA device with IOMMU SID
 `0x1801` and address tag bit 32. Live duplex pacing and acknowledged stop/unmap
-passed on Crystal; these assumptions are not a portable device-tree binding.
+passed on the test handset; these assumptions are not a portable device-tree binding.
 
 The factory RX/TX chains contain no device host-PCM modules. This package
 registers separate IDs `0x1f825001` and `0x1f825002`, preserving factory module

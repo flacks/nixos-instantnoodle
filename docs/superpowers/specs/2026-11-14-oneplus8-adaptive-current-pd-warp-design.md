@@ -109,9 +109,8 @@ The actual below-5% test remains deferred as the owner requested.
 
 First build a board-specific capability matrix from the stock configuration,
 PMIC path, USB/charging switches and available existing stock evidence. If a
-physical stock observation is needed, prepare it on Chimera with an exact
-read-only recorder and a normal-return path. Do not interrupt Crystal's primary
-Signal setup to obtain this evidence.
+physical stock observation is needed, use a test handset with a read-only
+recorder and a verified path back to the normal image.
 
 The matrix distinguishes ordinary 5 V Type-C current, fixed 5 V PD, candidate
 fixed 9 V PD and programmable/proprietary modes. For each, record the advertised
@@ -169,7 +168,7 @@ disabled.
 
 ## Configuration, controls and preservation
 
-Keep all hardware and protocol code shared by Crystal and Chimera. Private
+Keep all hardware and protocol code shared across handsets. Private
 configuration supplies policy and operator data, not duplicated driver logic.
 New unqualified voltage/Warp capabilities default off until acceptance.
 
@@ -192,14 +191,12 @@ and old-current drain. Verify USB and MCU transport/ownership at their real
 integration boundaries. Existing lower budgets and source rejection remain
 regressions that must pass.
 
-Build ARM only on Ideal/Pyrocene through the exact persistent-ccache-qualified
+Build on native ARM through the exact persistent-ccache-qualified
 production output. Bind reviewed sources to the realized module, DTB, initrd,
 helper identity and OEM boot-argument limit. Prefer one qualified image per
 completed change over repeated physical experiments with changing assumptions.
 
-Prepare concrete bounded Chimera trials and fallback before requesting physical
-handoff. Target the changed charging behavior; do not repeat touch/PIN/call
-checklists unless evidence requires them. Roll accepted shared changes to Crystal
-afterward. Higher-voltage and Warp tests require explicit electrical profiles,
+Prepare a bounded test and fallback for the changed charging behavior.
+Qualify each handset's charging path before rollout. Higher-voltage and Warp tests require explicit electrical profiles,
 measured input/battery evidence and verified cleanup; source tests alone do not
 qualify those hardware modes.

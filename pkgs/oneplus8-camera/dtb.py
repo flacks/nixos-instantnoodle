@@ -45,6 +45,7 @@ def prepare_camera(
     rear_stream=False,
     rear_focus=False,
     rear_flash=False,
+    ultrawide_probe=False,
 ):
     require(
         not (rear_probe and rear_stream), "Rear probe and stream are mutually exclusive"
@@ -80,6 +81,41 @@ def prepare_camera(
     )
     supplies = dict(SUPPLIES)
     replacements = {}
+    uw_pmic = "/soc@0/spmi@c440000/pmic@a/gpio@c000"
+    if ultrawide_probe:
+        bus = CCI + "/i2c-bus@1"
+        require(
+            old.get((bus, "reg")) == u32(1)
+            and old.get((bus, "#address-cells")) == u32(1)
+            and old.get((bus, "#size-cells")) == u32(0),
+            "Unexpected ultrawide CCI bus",
+        )
+        require(
+            not any(n.startswith(bus + "/") for n, _ in old),
+            "Ultrawide bus already in use",
+        )
+        require(
+            old.get((uw_pmic, "#gpio-cells")) == u32(2)
+            and b"qcom,spmi-gpio" in old.get((uw_pmic, "compatible"), b"").split(b"\0"),
+            "Unexpected PM8009 GPIO controller",
+        )
+        supplies["UW_VDIG"] = (REGULATORS + "/regulators-2/ldo4", "vreg_l4f_1p05")
+        for token, low, high in (
+            ("UW_VDIG", 1056000, 1056000),
+            ("BOB", 3008000, 3960000),
+        ):
+            node = supplies[token][0]
+            require(
+                old.get((node, "regulator-min-microvolt")) == u32(low)
+                and old.get((node, "regulator-max-microvolt")) == u32(high),
+                "Unexpected ultrawide supply voltage",
+            )
+        new_roots += (
+            bus + "/camera@1a",
+            TLMM + "/camera-ultrawide-default-state",
+            uw_pmic + "/camera-ultrawide-vana-state",
+        )
+
     if rear_probe or rear_stream:
         require(
             old.get((REAR_CCI, "status")) == b"disabled\0",
@@ -143,7 +179,9 @@ def prepare_camera(
     tokens = {}
     targets = {"TLMM": TLMM, "CAMCC": CAMCC}
     additions = {}
-    for token, node in (("TLMM", TLMM), ("CAMCC", CAMCC)):
+    if ultrawide_probe:
+        targets["UW_PMIC"] = uw_pmic
+    for token, node in targets.items():
         require((node, "phandle") in old, "Missing controller phandle")
         tokens[token] = int.from_bytes(old[(node, "phandle")], "big")
     if rear_flash:
@@ -325,6 +363,28 @@ def prepare_camera(
                 check=True,
             )
             merged = flashed
+        if ultrawide_probe:
+            overlay = temp / "ultrawide.dtbo"
+            subprocess.run(
+                [
+                    "dtc",
+                    "-@",
+                    "-I",
+                    "dts",
+                    "-O",
+                    "dtb",
+                    "-o",
+                    str(overlay),
+                    str(Path(__file__).with_name("ultrawide-probe.dts")),
+                ],
+                check=True,
+            )
+            probed = temp / "ultrawide.dtb"
+            subprocess.run(
+                ["fdtoverlay", "-i", str(merged), "-o", str(probed), str(overlay)],
+                check=True,
+            )
+            merged = probed
         for token in targets:
             subprocess.run(
                 [
@@ -385,6 +445,7 @@ if __name__ == "__main__":
     rear.add_argument("--rear-stream", action="store_true")
     parser.add_argument("--rear-focus", action="store_true")
     parser.add_argument("--rear-flash", action="store_true")
+    parser.add_argument("--ultrawide-probe", action="store_true")
     args = parser.parse_args()
     prepare_camera(
         args.source,
@@ -393,4 +454,5 @@ if __name__ == "__main__":
         rear_stream=args.rear_stream,
         rear_focus=args.rear_focus,
         rear_flash=args.rear_flash,
+        ultrawide_probe=args.ultrawide_probe,
     )

@@ -14,26 +14,50 @@ async def follow_demand(events, start, stop):
     await follow_camera_demand(named(), selected, stop)
 
 
+PLANAR_MODES = {(1280, 960, 15), (1920, 1080, 30), (1920, 1080, 60),
+                (3840, 2160, 30), (3840, 2160, 60)}
+
+
+def parse_demand(line, planar=False):
+    if line == b'0\n':
+        return 0
+    if not planar and line == b'1\n':
+        return 1
+    if planar:
+        for mode in PLANAR_MODES:
+            if line == ("1 %d %d %d\n" % mode).encode("ascii"):
+                return mode
+    raise ValueError('Invalid camera demand event')
+
+
 async def follow_camera_demand(events, start, stop):
     """Newest requested side owns the one physical pipeline; always join release."""
-    requested=[]
-    active=None
+    requested = {}
+    active = None
     try:
-        async for side,count in events:
-            if side not in ('rear','front') or type(count) is not int or count not in (0,1):
+        async for side, demand in events:
+            plain = type(demand) is int and demand in (0, 1)
+            video = side == 'rear' and type(demand) is tuple and demand in PLANAR_MODES
+            if side not in ('rear', 'front') or not (plain or video):
                 raise ValueError('Invalid camera demand event')
-            if count and side not in requested:
-                requested.append(side)
-            elif not count and side in requested:
-                requested.remove(side)
-            wanted=requested[-1] if requested else None
+            if demand == 0:
+                requested.pop(side, None)
+            elif requested.get(side) != demand:
+                # A rate change can replace an intervening zero in the V4L event ring.
+                requested.pop(side, None)
+                requested[side] = demand
+            wanted = next(reversed(requested.items()), None)
             if active != wanted:
                 if active is not None:
                     await stop()
-                    active=None
+                    active = None
                 if wanted is not None:
-                    active=wanted
-                    await start(wanted)
+                    active = wanted
+                    side, mode = wanted
+                    if mode == 1:
+                        await start(side)
+                    else:
+                        await start(side, *mode)
     finally:
         if active is not None:
             await stop()
@@ -61,8 +85,8 @@ class Producer:
         self.child = None
         self.release = None
 
-    async def start(self):
-        self.child = await asyncio.create_subprocess_exec(self.feed,
+    async def start(self, *mode):
+        self.child = await asyncio.create_subprocess_exec(self.feed, *map(str, mode),
             stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
         return self.child
 
@@ -101,9 +125,7 @@ async def serve(args):
     async def read(side, watcher):
         try:
             while line := await watcher.stdout.readline():
-                if line not in (b'0\n', b'1\n'):
-                    raise ValueError('Invalid camera demand event')
-                await queue.put((side, int(line)))
+                await queue.put((side, parse_demand(line, args.planar_rear and side == 'rear')))
             raise RuntimeError('Camera demand watcher ended')
         except asyncio.CancelledError:
             raise
@@ -117,9 +139,9 @@ async def serve(args):
                 raise item
             yield item
 
-    async def start(side):
+    async def start(side, *mode):
         producer.feed = feeds[side]
-        child = await producer.start()
+        child = await producer.start(*mode)
         async def exited(process):
             await process.wait()
             if producer.child is process and producer.release is None and not failed.done():
@@ -139,7 +161,8 @@ async def serve(args):
         loop.add_signal_handler(sig, stop_requested.set)
     try:
         for side, device in devices.items():
-            watcher = await asyncio.create_subprocess_exec(args.watcher, device,
+            options = ['--planar'] if args.planar_rear and side == 'rear' else []
+            watcher = await asyncio.create_subprocess_exec(args.watcher, device, *options,
                 stdout=asyncio.subprocess.PIPE, limit=64, start_new_session=True)
             watchers.append(watcher)
             readers.append(asyncio.create_task(read(side, watcher)))
@@ -163,6 +186,7 @@ if __name__ == '__main__':
     parser.add_argument('--watcher', required=True)
     parser.add_argument('--device', default='/dev/video42')
     parser.add_argument('--feed', required=True)
+    parser.add_argument('--planar-rear', action='store_true')
     parser.add_argument('--front-device')
     parser.add_argument('--front-feed')
     args = parser.parse_args()

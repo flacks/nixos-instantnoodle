@@ -13,16 +13,17 @@ for each session, so redundant ALSA writes are coalesced without hiding the
 `volume-test.py` checks the actual control and wire format, command failures,
 reset handling and the gain-before-unmute ordering.
 
-Build the optional artifact from the shared phone configuration:
+From a consuming flake with `lib.mkPhone` or a matching voice-trial
+configuration, build the modules for the target kernel. Replace `phone` with
+your exported configuration name if needed:
 
 ```sh
-nix build .#nixosConfigurations.crystal-voice-trial.config.system.build.oneplus8VoiceModules \
+PHONE_CONFIG=phone
+nix build --impure ".#nixosConfigurations.${PHONE_CONFIG}.config.system.build.oneplus8VoiceModules" \
   --no-link --max-jobs 0 --builders @/etc/nix/machines --option extra-platforms i686-linux
 ```
 
-Use `chimera-voice-trial` for Chimera. Both use the same code, while their
-kernel/device-tree identities remain distinct. Verify the selected derivation
-uses persistent ccache before starting a build. No module is automatically
+Verify that the selected kernel derivation uses persistent ccache. No module is automatically
 loaded by this artifact. In particular, the mailbox's published DMA remains
 pinned until reboot and becomes unusable after an ADSP reset.
 
@@ -54,29 +55,25 @@ that table with `modules_prepare`; it does not rebuild vmlinux or substitute
 made-up exports. Kbuild checks imports against the final kernel. The helper
 package records the kernel path and exact configuration beside its modules.
 
-The private `oneplus8-voice-calibration-v1.tar.xz` input contains only the three
-previously qualified factory-derived table headers, in stream/device/processor
-order. Its SHA-256 is pinned by `requireFile`. Preserve it with the project
-artifacts and import it once on the build controller:
+## Supply the factory tables
 
-```sh
-nix-store --add-fixed sha256 oneplus8-voice-calibration-v1.tar.xz
-```
-
-This small input and its tables embedded in the resulting module enter the
-private Nix build/store; they contain no subscriber identities or recordings.
-They are not published in the source repository. The four separate AudioPD
-firmware files still use their existing private on-device provisioning path.
-The maintained workstation tools reproduce the accepted archive from the pinned
-stock ODM image, without booting Android or reading per-handset EFS/NV:
+The package expects a fixed-output archive of three factory-derived table
+headers, in stream/device/processor order. Build it on a workstation from
+the supported stock ODM image with `oneplus8-owner-tools`. Set `ODM_IMAGE`
+to the image path and `CALIBRATION_DIR` to a new private output directory.
 
 ```sh
 nix run .#oneplus8-owner-tools -- export-voice-calibration \
-  --odm-image /private/android-images/odm.img \
-  --output /private/voice-calibration
-nix-store --add-fixed sha256 \
-  /private/voice-calibration/oneplus8-voice-calibration-v1.tar.xz
+  --odm-image "$ODM_IMAGE" --output "$CALIBRATION_DIR"
+nix-store --add-fixed sha256 "$CALIBRATION_DIR/oneplus8-voice-calibration-v2.tar.xz"
 ```
+
+For a newly exported v2 archive, set
+`mobile.oneplus8.voiceRuntime.calibrationArchiveVersion = 2;` in the consuming
+configuration. Installations using the original v1 archive retain the default
+version 1. Nix verifies the corresponding archive digest. The archive and
+compiled tables enter the build store. Provision the four AudioPD firmware
+files separately on the phone.
 
 Use `acquire-android-images` first for the qualified embedded snapshot layout;
 the owner-tools README documents its supported source versions and complete

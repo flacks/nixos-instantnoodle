@@ -1,0 +1,456 @@
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index a4f73e4..48753de 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -18,6 +18,57 @@ use crate::code_detector::QrCodeDetector;
+ 
+ const PROVIDER_TIMEOUT: u64 = 2;
+ 
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++enum SourcePath {
++    #[default]
++    Decode,
++    Raw,
++    RawVideo,
++    NativeNv12,
++}
++
++impl SourcePath {
++    /// Use the native YUV path only for an explicitly advertised recording
++    /// format with the same color interpretation as the encoder and display.
++    fn select(
++        raw_only: bool,
++        mode: Option<&crate::utils::caps::RecordingMode>,
++        native_nv12: bool,
++    ) -> (Self, Option<gst::Caps>) {
++        if !raw_only {
++            return (Self::Decode, mode.map(|mode| mode.source.clone()));
++        }
++        if let Some(mode) = mode
++            && mode.rate == Some(60)
++            && native_nv12
++            && let Some(size) = &mode.output
++        {
++            let wanted = gst::Caps::builder("video/x-raw")
++                .field("width", size.width)
++                .field("height", size.height)
++                .field("format", "NV12")
++                .field("colorimetry", crate::gpu_crop::YUV_COLORIMETRY)
++                .build();
++            let advertised = mode
++                .source
++                .iter_with_features()
++                .filter(|(s, _)| s.has_field("format") && s.has_field("colorimetry"))
++                .map(|(s, f)| (s.to_owned(), f.to_owned()))
++                .collect::<gst::Caps>()
++                .intersect(&wanted);
++            if !advertised.is_empty() {
++                return (Self::NativeNv12, Some(advertised));
++            }
++        }
++        let path = if mode.is_some_and(|m| m.rate == Some(60)) {
++            Self::RawVideo
++        } else {
++            Self::Raw
++        };
++        (path, mode.map(|mode| mode.source.clone()))
++    }
++}
++
+ struct FlashPreparation {
+     view: Viewfinder,
+     epoch: u64,
+@@ -116,7 +167,7 @@ mod imp {
+         pub camera_src: RefCell<Option<gst::Element>>,
+         pub camerabin: OnceCell<gst::Element>,
+         pub camera_element: RefCell<Option<gst::Element>>,
+-        pub camera_is_raw: Cell<bool>,
++        pub(super) source_path: Cell<SourcePath>,
+         pub capsfilter: RefCell<Option<gst::Element>>,
+         pub sink_paintable: OnceCell<gst::Element>,
+         pub tee: OnceCell<crate::PipelineTee>,
+@@ -783,7 +834,7 @@ impl Viewfinder {
+ 
+     fn focus_mapping(&self, state: &Readback) -> Option<Mapping> {
+         let imp = self.imp();
+-        if !imp.camera_is_raw.get() {
++        if imp.source_path.get() == SourcePath::Decode {
+             return None;
+         }
+         let source = imp.camera_element.borrow();
+@@ -2065,10 +2116,11 @@ impl Viewfinder {
+     fn create_camera_element(
+         &self,
+         device_src: &gst::Element,
+-        raw_only: bool,
++        path: SourcePath,
+     ) -> Result<(gst::Element, gst::Element), glib::BoolError> {
+         use gst::prelude::*;
+ 
++        let raw_only = path != SourcePath::Decode;
+         let zoom_source = raw_only.then(crate::native_zoom_source::NativeZoomSource::new);
+         let bin = zoom_source
+             .as_ref()
+@@ -2094,7 +2146,9 @@ impl Viewfinder {
+             // Keep the source at full field of view and resize only after the
+             // ISP. Smaller raw-source outputs can be sensor crops, not scales.
+             // This also avoids decodebin3 pinning the still capture size.
+-            let gpu = if std::env::var_os("APERTURE_GL_CROP").is_some() {
++            let gpu = if matches!(path, SourcePath::Raw | SourcePath::RawVideo)
++                && std::env::var_os("APERTURE_GL_CROP").is_some()
++            {
+                 let render_node = std::env::var("APERTURE_GL_RENDER_NODE")
+                     .map_err(|_| glib::bool_error!("GPU crop needs a DRM render node"))?;
+                 Some(crate::gpu_crop::GpuCrop::new(&render_node)?)
+@@ -2198,7 +2252,23 @@ impl Viewfinder {
+             }
+             gst::PadProbeReturn::Ok
+         });
+-        let ghost_pad = gst::GhostPad::with_target(&pad)?;
++        // Keep the live source acquiring while camerabin activates recording
++        // and Venus consumes earlier frames. A separate source is constructed
++        // for stills, which must synchronize resolution changes immediately.
++        let output = if matches!(path, SourcePath::RawVideo | SourcePath::NativeNv12) {
++            let queue = gst::ElementFactory::make("queue")
++                .name("aperture-video-source-queue")
++                .property("max-size-buffers", 4_u32)
++                .property("max-size-time", 0_u64)
++                .property("max-size-bytes", 0_u32)
++                .build()?;
++            bin.add(&queue)?;
++            capsfilter_post_decode.link(&queue)?;
++            queue.static_pad("src").unwrap()
++        } else {
++            pad
++        };
++        let ghost_pad = gst::GhostPad::with_target(&output)?;
+         ghost_pad.set_active(true)?;
+ 
+         bin.add_pad(&ghost_pad)?;
+@@ -2226,27 +2296,7 @@ impl Viewfinder {
+         self.set_zoom(1.0);
+         imp.camerabin().set_property("zoom", 1.0_f32);
+         let caps = camera.caps();
+-        let raw_only = caps.as_ref().is_some_and(crate::utils::caps::is_raw_only);
+-        let existing_element = imp.camera_element.borrow().clone();
+-
+-        if let Some(element) = existing_element
+-            && raw_only == imp.camera_is_raw.get()
+-        {
+-            camera.reconfigure(&element)?;
+-        } else {
+-            if let Some((source, handler)) = imp.focus_listener.take() {
+-                source.disconnect(handler);
+-            }
+-            let element = camera.create_element()?;
+-            self.connect_focus_source(&element);
+-            let (wrapper, capsfilter) = self.create_camera_element(&element, raw_only)?;
+-            imp.camerabin().set_property("camera-source", &wrapper);
+-            imp.camera_element.replace(Some(element));
+-            imp.capsfilter.replace(Some(capsfilter));
+-            imp.camera_is_raw.set(raw_only);
+-        }
+-
+-        self.configure_camera_modes(camera);
++        self.configure_camera_modes(camera, true)?;
+         self.configure_photo_capture(caps.as_ref());
+ 
+         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
+@@ -2255,7 +2305,11 @@ impl Viewfinder {
+         Ok(())
+     }
+ 
+-    fn configure_camera_modes(&self, camera: &crate::Camera) {
++    fn configure_camera_modes(
++        &self,
++        camera: &crate::Camera,
++        switching_camera: bool,
++    ) -> Result<(), glib::BoolError> {
+         let imp = self.imp();
+         let caps = camera.recording_caps();
+         imp.camerabin().set_property_from_str(
+@@ -2273,12 +2327,31 @@ impl Viewfinder {
+                 self.video_frame_rate(),
+             )
+         });
++        let raw_only = caps.as_ref().is_some_and(crate::utils::caps::is_raw_only);
++        let native_nv12 = std::env::var_os("APERTURE_GL_YUV").is_some()
++            && crate::gpu_crop::yuv_format() == gst_video::VideoFormat::Nv12;
++        let (path, video_source) = SourcePath::select(raw_only, mode.as_ref(), native_nv12);
++        let existing = imp.camera_element.borrow().clone();
++        if let Some(element) = existing
++            && path == imp.source_path.get()
++        {
++            if switching_camera {
++                camera.reconfigure(&element)?;
++            }
++        } else {
++            let element = camera.create_element()?;
++            let (wrapper, filter) = self.create_camera_element(&element, path)?;
++            if let Some((previous, handler)) = imp.focus_listener.take() {
++                previous.disconnect(handler);
++            }
++            self.connect_focus_source(&element);
++            imp.camerabin().set_property("camera-source", &wrapper);
++            imp.camera_element.replace(Some(element));
++            imp.capsfilter.replace(Some(filter));
++            imp.source_path.set(path);
++        }
+         if let Some(filter) = imp.capsfilter.borrow().as_ref() {
+-            let source = mode
+-                .as_ref()
+-                .map(|m| m.source.clone())
+-                .unwrap_or_else(|| camera.source_caps());
+-            filter.set_property("caps", source);
++            filter.set_property("caps", video_source.unwrap_or_else(|| camera.source_caps()));
+         }
+         // The native GPU source scales before camerabin tees off recording.
+         // Give it the recording size so UHD is never enlarged from preview.
+@@ -2298,6 +2371,7 @@ impl Viewfinder {
+             .set_property("viewfinder-caps", preview.build());
+         self.configure_video_capture(caps.as_ref());
+         self.setup_recording();
++        Ok(())
+     }
+ 
+     fn refresh_video_preview(&self) {
+@@ -2317,7 +2391,11 @@ impl Viewfinder {
+                 return;
+             }
+         }
+-        self.configure_camera_modes(&camera);
++        if let Err(err) = self.configure_camera_modes(&camera, false) {
++            log::error!("Could not prepare the camera source: {err}");
++            imp.set_state(ViewfinderState::Error);
++            return;
++        }
+         if running {
+             // The source is now NULL. Issue PLAYING before returning so an
+             // immediate shutter action sees the newly constructed camera bin.
+@@ -2863,7 +2941,9 @@ mod tests {
+                 .parse()
+                 .unwrap();
+         source.set_property("caps", &caps);
+-        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        let (wrapper, filter) = view
++            .create_camera_element(&source, SourcePath::Raw)
++            .unwrap();
+         filter.set_property("caps", &caps);
+         let sink = gst::ElementFactory::make("appsink")
+             .property("sync", false)
+@@ -2993,7 +3073,9 @@ mod tests {
+             .parse()
+             .unwrap();
+         source.set_property("caps", &caps);
+-        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        let (wrapper, filter) = view
++            .create_camera_element(&source, SourcePath::Raw)
++            .unwrap();
+         filter.set_property("caps", &caps);
+         let sink = gst::ElementFactory::make("appsink")
+             .property("sync", false)
+@@ -3191,6 +3273,38 @@ mod tests {
+         check_venus_source(display, Some(serial));
+     }
+ 
++    #[test]
++    fn native_yuv_uses_the_advertised_recording_contract() {
++        gst::init().unwrap();
++        let choices = "video/x-raw,format=BGRx,width=1920,height=1080,framerate=60/1,colorimetry=sRGB;video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1,colorimetry=2:3:7:1".parse().unwrap();
++        let mode = crate::utils::caps::recording_mode(&choices, "1920x1080", 60);
++        let (path, input) = SourcePath::select(true, Some(&mode), true);
++        assert_eq!(path, SourcePath::NativeNv12);
++        let input = input.unwrap();
++        assert!(input.is_fixed());
++        assert_eq!(
++            input.structure(0).unwrap().get::<&str>("format").unwrap(),
++            "NV12"
++        );
++        assert_eq!(
++            SourcePath::select(true, Some(&mode), false).0,
++            SourcePath::RawVideo
++        );
++        assert_eq!(SourcePath::select(true, None, true).0, SourcePath::Raw);
++        for source in [
++            "video/x-raw,width=1920,height=1080,framerate=60/1",
++            "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1,colorimetry=bt709",
++            "video/x-raw,format=BGRx,width=1920,height=1080,framerate=60/1,colorimetry=sRGB",
++        ] {
++            let mode =
++                crate::utils::caps::recording_mode(&source.parse().unwrap(), "1920x1080", 60);
++            assert_eq!(
++                SourcePath::select(true, Some(&mode), true).0,
++                SourcePath::RawVideo
++            );
++        }
++    }
++
+     fn check_venus_recording(display: bool) {
+         check_venus_source(display, None);
+     }
+@@ -3289,7 +3403,6 @@ mod tests {
+                     .build()
+                     .unwrap()
+             };
+-            let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
+             // Match the real application's full-rate camera input, even when
+             // the recording filter selects 15 fps. Do not retime sensor frames.
+             let source_rate = if camera_serial.is_some() && requested_size.is_none() {
+@@ -3307,7 +3420,35 @@ mod tests {
+                     .field("colorimetry", "sRGB")
+                     .field("interlace-mode", "progressive");
+             }
+-            let caps = caps.build();
++            let (path, caps) = if let (Some(serial), Some(size)) = (&camera_serial, &requested_size)
++            {
++                let provider =
++                    gst::DeviceProviderFactory::by_name("pipewiredeviceprovider").unwrap();
++                provider.start().unwrap();
++                let camera = provider
++                    .devices()
++                    .iter()
++                    .map(crate::Camera::new)
++                    .find(|device| device.target_object() == serial.parse().ok())
++                    .unwrap();
++                let advertised = camera.recording_caps().unwrap();
++                provider.stop();
++                let mode = crate::utils::caps::recording_mode(&advertised, size, rate);
++                let (path, caps) = SourcePath::select(true, Some(&mode), true);
++                assert_eq!(mode.rate, Some(rate));
++                (path, caps.unwrap())
++            } else {
++                (
++                    if rate == 60 {
++                        SourcePath::RawVideo
++                    } else {
++                        SourcePath::Raw
++                    },
++                    caps.build(),
++                )
++            };
++            let (wrapper, filter) = view.create_camera_element(&source, path).unwrap();
++            eprintln!("VENUS acquisition path={path:?} caps={caps}");
+             filter.set_property("caps", &caps);
+             view.imp().camera_element.replace(Some(source.clone()));
+             view.imp().capsfilter.replace(Some(filter));
+@@ -3603,13 +3744,108 @@ mod tests {
+         }
+     }
+ 
++    fn native_nv12_preserves_storage_and_zoom(view: &Viewfinder) {
++        let caps: gst::Caps = "video/x-raw,format=NV12,width=64,height=48,framerate=60/1,pixel-aspect-ratio=1/1,colorimetry=2:3:7:1".parse().unwrap();
++        let input = gst::ElementFactory::make("appsrc")
++            .property("caps", &caps)
++            .property("is-live", true)
++            .property("format", gst::Format::Time)
++            .build()
++            .unwrap();
++        let (wrapper, filter) = view
++            .create_camera_element(&input, SourcePath::NativeNv12)
++            .unwrap();
++        filter.set_property("caps", &caps);
++        let native = wrapper.property::<gst::Element>("video-source");
++        let sink = gst::ElementFactory::make("appsink")
++            .property("sync", false)
++            .property("caps", &caps)
++            .build()
++            .unwrap();
++        let pipeline = gst::Pipeline::new();
++        pipeline.add_many([&native, &sink]).unwrap();
++        native.link(&sink).unwrap();
++        pipeline.set_state(gst::State::Playing).unwrap();
++        let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
++        // Exercise the padded, contiguous two-plane layout exposed by PipeWire.
++        let pitch = 256_usize;
++        let uv = pitch * 48;
++        for (frame, zoom) in [1.0_f32, 2.0, 1.0].into_iter().enumerate() {
++            native.set_property("zoom", zoom);
++            let mut input_frame = gst::Buffer::with_size(uv + pitch * 24).unwrap();
++            let buf = input_frame.get_mut().unwrap();
++            gst_video::VideoMeta::add_full(
++                buf,
++                gst_video::VideoFrameFlags::empty(),
++                gst_video::VideoFormat::Nv12,
++                64,
++                48,
++                &[0, uv],
++                &[pitch as i32; 2],
++            )
++            .unwrap();
++            {
++                let mut pixels = buf.map_writable().unwrap();
++                pixels[uv..].fill(128);
++                for row in pixels[..uv].chunks_exact_mut(pitch) {
++                    for (x, pixel) in row[..64].iter_mut().enumerate() {
++                        *pixel = 16 + x as u8;
++                    }
++                }
++            }
++            let memory = input_frame.peek_memory(0);
++            for i in 0..3 {
++                let mut buffer = input_frame.copy();
++                buffer
++                    .get_mut()
++                    .unwrap()
++                    .set_pts(gst::ClockTime::from_nseconds(
++                        (frame * 3 + i) as u64 * 16_666_667,
++                    ));
++                assert!(
++                    input
++                        .emit_by_name::<gst::FlowReturn>("push-buffer", &[&buffer])
++                        .into_result()
++                        .is_ok()
++                );
++                let out = sample(&sink);
++                if i != 2 {
++                    continue;
++                }
++                assert_eq!(
++                    gst_video::VideoInfo::from_caps(out.caps().unwrap()).unwrap(),
++                    info
++                );
++                let output = out.buffer().unwrap();
++                assert_eq!(
++                    output.peek_memory(0).as_ptr() == memory.as_ptr(),
++                    zoom == 1.0,
++                    "Native NV12 must preserve the camera allocation at 1× and crop only when zoomed"
++                );
++                if zoom == 1.0 {
++                    let meta = output.meta::<gst_video::VideoMeta>().unwrap();
++                    assert_eq!(meta.offset(), [0, uv]);
++                    assert_eq!(meta.stride(), [pitch as i32; 2]);
++                }
++                let picture =
++                    gst_video::VideoFrameRef::from_buffer_ref_readable(output, &info).unwrap();
++                let left = picture.plane_data(0).unwrap()[0];
++                assert!(left.abs_diff(if zoom == 1.0 { 16 } else { 32 }) <= 2);
++            }
++        }
++        pipeline.set_state(gst::State::Null).unwrap();
++    }
++
+     #[test]
+     fn full_frame_zoom_capture_pipeline() {
+         crate::init("org.gnome.Snapshot.Tests");
+         let controls = Viewfinder::new();
++        native_nv12_preserves_storage_and_zoom(&controls);
+         if std::env::var_os("APERTURE_GL_CROP").is_some() {
+             let source = gst::ElementFactory::make("videotestsrc").build().unwrap();
+-            let (wrapper, _) = controls.create_camera_element(&source, true).unwrap();
++            let (wrapper, _) = controls
++                .create_camera_element(&source, SourcePath::Raw)
++                .unwrap();
+             assert!(
+                 wrapper
+                     .property::<gst::Element>("video-source")
+@@ -3663,7 +3899,9 @@ mod tests {
+             .property("is-live", true)
+             .build()
+             .unwrap();
+-        let (wrapper, filter) = view.create_camera_element(&source, true).unwrap();
++        let (wrapper, filter) = view
++            .create_camera_element(&source, SourcePath::Raw)
++            .unwrap();
+         filter.set_property(
+             "caps",
+             "video/x-raw,format=BGRx,width=640,height=480,framerate=15/1,colorimetry=sRGB,interlace-mode=progressive"

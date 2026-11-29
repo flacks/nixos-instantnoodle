@@ -16,6 +16,7 @@ let
       ../gstreamer-patches/gldownload-release-completed-inputs.patch
       ../gstreamer-patches/gldownload-planar-caps.patch
       ../gstreamer-patches/gldmabuf-failure-cleanup.patch
+      ../gstreamer-patches/glupload-direct-rgba.patch
     ];
   });
   gst = gst_all_1 // {
@@ -78,10 +79,17 @@ let
         ./venus-display-check.patch
         ./venus-repeat-recording.patch
         ./photo-flash.patch
+        ./pending-preview-start.patch
+        ./recording-source-modes.patch
+        ./recording-startup.patch
+        ./recording-native-nv12.patch
+        ./recording-shutter-caps.patch
+        ./remember-camera.patch
       ]
       ++ lib.optionals exposureControls [
         ./exposure-controls.patch
         ./exposure-toolbar.patch
+        ./exposure-slider.patch
       ];
     buildInputs = old.buildInputs ++ [ plugin ];
     preFixup = (old.preFixup or "") + ''

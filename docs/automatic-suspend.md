@@ -42,8 +42,8 @@ and the existing audio/call/hotspot leases; it adds no separate scheduler.
 `mobile.maintenance.inhibitSuspend = true` deliberately holds a system sleep
 blocker for remote work. Clear that option only when the phone is ready to use
 its normal GNOME idle policy. A separate build-server inhibitor may also be
-present: Chimera's operator configuration keeps it awake for SSH and Nix builds.
-That role must be disabled explicitly for a persistent phone-use pilot.
+present on a handset used for SSH and Nix builds. Disable that role’s inhibitor
+before testing persistent automatic suspend.
 
 Changing the Phosh package alone neither releases these development blockers
 nor restarts the active desktop during an unrelated configuration switch. The
@@ -52,7 +52,7 @@ desktop restart.
 
 ## Qualified behavior and remaining rollout
 
-The bounded Chimera qualification on 2026-11-12 observed playback alone for
+A bounded handset trial on 2026-11-12 observed playback alone for
 76.898 seconds and microphone capture alone for 76.707 seconds. Each interval
 included an authenticated 60-second idle notification, 34 stream/policy samples
 and no suspend request while the ordinary maintenance blocker was absent.

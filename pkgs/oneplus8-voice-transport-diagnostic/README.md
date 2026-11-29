@@ -1,8 +1,9 @@
 # OnePlus 8 voice transport diagnostics
 
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
 These relay tools support bounded diagnostics and the qualified continuous
 calling service. They preserve the transport that carried native outgoing
-and incoming two-way speech on Crystal on October 4, 2026. Answering and hangup were
+and incoming two-way speech on unit B on October 4, 2026. Answering and hangup were
 performed in GNOME Calls. The qualified route uses the loudspeakers.
 
 The notifier relay advertises only to the external modem gateway and
@@ -12,8 +13,8 @@ relay carries packets unchanged between the modem and ADSP; its output
 contains header metadata, not payloads or audio.
 
 The APR relay discovers the unique service 4101, version 2, instance 0 on
-the ADSP node. Its allocated port differs between boots and devices: Crystal
-reported port 9 and Chimera port 10. The relay pins the discovered address
+the ADSP node. Its allocated port differs between boots and devices: unit B
+reported port 9 and unit A port 10. The relay pins the discovered address
 for its lifetime. A different node, duplicate service, invalid port,
 withdrawal or replacement fails closed rather than rerouting live speech.
 
@@ -63,8 +64,8 @@ ADSP state as UP; it did not synthesize a new UP notification to the modem.
 That call passed, but does not establish processor-reset recovery.
 
 Ordinary phone configurations enable qualified boot preparation and the
-continuous service. Crystal's cold startup and earpiece/Speaker calls are
-qualified. Chimera has passed cold boot preparation and local DSP/route checks;
+continuous service. Unit B's cold startup and earpiece/Speaker calls are
+qualified. Unit A has passed cold boot preparation and local DSP/route checks;
 its data-only SIM cannot qualify carrier speech. The discovered APR endpoint
 fix is active on both phones without another reboot. Processor-reset recovery,
 headset speech, suspend wake and emergency calling remain separate tasks.
@@ -79,7 +80,7 @@ and shutdown-ready indication within ten seconds. A response alone is not
 completion; failure leaves transport teardown to the caller's explicit policy.
 The library does not reset hardware, read modem memory, or run automatically.
 
-On Chimera on October 6, the acknowledged request before the existing
+On unit A on October 6, the acknowledged request before the existing
 controlled PCI removal and warm reset allowed firmware loading to reach
 Mission again. The replacement transport remained accessible, but DMS online
 returned DeviceNotReady. This establishes the shutdown protocol and transport

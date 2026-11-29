@@ -1,6 +1,6 @@
 # GVC audio-server reconnection
 
-Crystal's volume buttons stopped responding after PipeWire was stopped
+The test handset's volume buttons stopped responding after PipeWire was stopped
 long enough for a GVC reconnect attempt to fail immediately. Settings
 Daemon stayed alive, but no longer appeared as a PulseAudio client after
 the server returned. Restarting only the MediaKeys target restored the

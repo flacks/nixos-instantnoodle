@@ -1,7 +1,7 @@
 { config, lib, ... }:
 
 {
-  mobile.chimera = {
+  mobile.oneplus8 = {
     networkRootfs.enable = lib.mkForce false;
     rootfs.useSquashfs = lib.mkForce false;
     volatileState.enable = lib.mkForce false;

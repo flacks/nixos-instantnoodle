@@ -1,0 +1,181 @@
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index f976e05..a4f73e4 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -1378,11 +1378,8 @@ impl Viewfinder {
+                 return Err(crate::CaptureError::NotReady);
+             }
+         }
+-        self.configure_video_capture(
+-            self.camera()
+-                .and_then(|camera| camera.recording_caps())
+-                .as_ref(),
+-        );
++        // Entering video mode already configures the capture filter. Rewriting
++        // its caps here asks the streaming thread to renegotiate at the shutter.
+ 
+         // Set after we cannot fail anymore.
+         if imp
+@@ -1393,33 +1390,43 @@ impl Viewfinder {
+             self.notify_is_recording();
+         };
+ 
+-        // Recording uses the preview format already selected by negotiation.
+-        // Querying all still modes through the recording converters can stall
+-        // frame delivery for several seconds after the first encoded frame.
+-        if let Some(capsfilter) = imp.capsfilter.borrow().as_ref()
+-            && let Some(caps) = imp
+-                .camera_element
+-                .borrow()
+-                .as_ref()
+-                .and_then(|source| source.static_pad("src"))
+-                .and_then(|pad| pad.current_caps())
+-                .filter(|caps| {
+-                    caps.is_fixed() && caps.is_subset(&capsfilter.property::<gst::Caps>("caps"))
+-                })
+-        {
++        self.start_recording_pipeline(location.as_ref());
++        Ok(())
++    }
++
++    fn pin_recording_source(&self) {
++        let imp = self.imp();
++        let Some(filter) = imp.capsfilter.borrow().clone() else {
++            return;
++        };
++        let Some(caps) = imp
++            .camera_element
++            .borrow()
++            .as_ref()
++            .and_then(|source| source.static_pad("src"))
++            .and_then(|pad| pad.current_caps())
++        else {
++            return;
++        };
++        let allowed = filter.property::<gst::Caps>("caps");
++        if caps.is_fixed() && caps != allowed && caps.is_subset(&allowed) {
+             log::debug!("Recording with negotiated camera caps: {caps}");
+-            capsfilter.set_property("caps", caps);
++            filter.set_property("caps", caps);
+         }
++    }
+ 
++    fn start_recording_pipeline(&self, location: &Path) {
++        // The shutter can be pressed before the first preview CAPS notification
++        // reaches the main loop. Preserve the negotiated-source fallback.
++        self.pin_recording_source();
++        let imp = self.imp();
+         let camerabin = imp.camerabin();
+         camerabin.set_property_from_str("mode", "mode-video");
+-        camerabin.set_property("location", location.as_ref().display().to_string());
++        camerabin.set_property("location", location.display().to_string());
+ 
+         self.set_tags();
+ 
+         camerabin.emit_by_name::<()>("start-capture", &[]);
+-
+-        Ok(())
+     }
+ 
+     /// Stop recording video.
+@@ -2150,6 +2157,25 @@ impl Viewfinder {
+             ));
+         }
+ 
++        // Fix the sensor's actual format while displaying the video preview.
++        // Applying this narrower filter for the first time at the shutter
++        // makes the GL allocation queries compete with the first video frame.
++        let weak: glib::SendWeakRef<Self> = self.downgrade().into();
++        device_src
++            .static_pad("src")
++            .unwrap()
++            .connect_notify(Some("caps"), move |_, _| {
++                let weak = weak.clone();
++                glib::idle_add_once(move || {
++                    if let Some(view) = weak.upgrade()
++                        && view.video_preview()
++                        && !view.is_recording()
++                    {
++                        view.pin_recording_source();
++                    }
++                });
++            });
++
+         let pad = capsfilter_post_decode.static_pad("src").unwrap();
+         let weak: glib::SendWeakRef<Self> = self.downgrade().into();
+         let generation = self.imp().orientation_generation.clone();
+@@ -2232,6 +2258,14 @@ impl Viewfinder {
+     fn configure_camera_modes(&self, camera: &crate::Camera) {
+         let imp = self.imp();
+         let caps = camera.recording_caps();
++        imp.camerabin().set_property_from_str(
++            "mode",
++            if self.video_preview() {
++                "mode-video"
++            } else {
++                "mode-image"
++            },
++        );
+         let mode = caps.as_ref().filter(|_| self.video_preview()).map(|caps| {
+             crate::utils::caps::recording_mode(
+                 caps,
+@@ -3275,6 +3309,8 @@ mod tests {
+             }
+             let caps = caps.build();
+             filter.set_property("caps", &caps);
++            view.imp().camera_element.replace(Some(source.clone()));
++            view.imp().capsfilter.replace(Some(filter));
+             let sink = gst::ElementFactory::make("appsink")
+                 .property("max-buffers", 1_u32)
+                 .property("drop", true)
+@@ -3332,10 +3368,13 @@ mod tests {
+                     .parse::<gst::Caps>()
+                     .unwrap(),
+             );
++            view.set_video_preview(true);
++            bin.set_property_from_str("mode", "mode-video");
+             view.configure_video_capture(Some(&caps));
+             view.setup_recording();
+             bin.set_state(gst::State::Playing).unwrap();
+             sample(&sink);
++            view.pin_recording_source();
+             if let Some(window) = &window.0 {
+                 eprintln!(
+                     "VENUS displayed renderer={}",
+@@ -3348,9 +3387,7 @@ mod tests {
+                 let output = directory.join(format!("venus-gpu-{rate}-{cycle}.mp4"));
+                 assert!(!output.exists(), "Do not overwrite existing media");
+                 eprintln!("VENUS capture cycle={cycle} rate={rate} starting");
+-                bin.set_property_from_str("mode", "mode-video");
+-                bin.set_property("location", output.to_str().unwrap());
+-                bin.emit_by_name::<()>("start-capture", &[]);
++                view.start_recording_pipeline(&output);
+                 sample(&sink);
+                 let encoder = bin
+                     .clone()
+@@ -3713,9 +3750,10 @@ mod tests {
+         // during preroll. An outstanding PLAYING request must survive that call.
+         let pad = source.static_pad("src").unwrap();
+         let held = pad
+-            .add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, |_, _| {
+-                gst::PadProbeReturn::Ok
+-            })
++            .add_probe(
++                gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER,
++                |_, _| gst::PadProbeReturn::Ok,
++            )
+             .unwrap();
+         view.set_property("stream-paused", false);
+         // The fixture has no window to start the viewfinder on resume.
+@@ -3732,7 +3770,10 @@ mod tests {
+         let elapsed = started.elapsed();
+         pad.remove_probe(held);
+         assert_eq!(pending, gst::State::Playing);
+-        assert!(elapsed < Duration::from_secs(1), "Duplicate start blocked GTK for {elapsed:?}");
++        assert!(
++            elapsed < Duration::from_secs(1),
++            "Duplicate start blocked GTK for {elapsed:?}"
++        );
+         assert_eq!(pixels(&sample(&sink)).len(), original.len());
+         let mut tags = gst::TagList::new();
+         tags.get_mut()

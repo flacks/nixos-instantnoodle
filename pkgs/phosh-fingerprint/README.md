@@ -78,12 +78,12 @@ before completion. Native builds use these focused checks rather than claiming
 the full upstream Phosh test suite. A private D-Bus fixture also covers empty
 enrollment, reader and enrollment errors, current-user lookup, refreshed
 enrollment and delayed replies after cancellation or destruction. Physical
-checks on Crystal established
+checks on unit B established
 correct placement, real PAM unlock, wrong-finger rejection and PIN fallback;
 the focused tests alone are not that hardware evidence.
 
 Native GNOME enrollment, explicit per-finger deletion, the revised idle target,
-and mandatory Keymaster token verification are accepted on Crystal. Backend
+and mandatory Keymaster token verification are accepted on unit B. Backend
 verification is documented in `../libfprint-goodixtee/README.md`.
 
 Software screenshots and direct framebuffer samples showed black surrounding
@@ -97,5 +97,5 @@ that surface below the lock-screen mask during capture and hardware cleanup.
 On September 25, 2026, the owner accepted normal fingerprint unlocking after
 this correction: only the circle brightens and everything returns normally.
 The temporary full-redraw setting is off. This qualifies the lock-screen
-transition on Crystal, without claiming atomic display/HBM synchronization or
-physical fingerprint qualification on Chimera's damaged display.
+transition on unit B, without claiming atomic display/HBM synchronization or
+physical fingerprint qualification on unit A's damaged display.

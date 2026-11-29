@@ -1,12 +1,14 @@
 # OnePlus 8 rear autofocus
 
-Chimera and Crystal now use the integrated autofocus camera packages. The
+both test handsets now use the integrated autofocus camera packages. The
 owner confirms near/far focus, saved photos and camera switching. Natural
 colors and useful detail in full-resolution saved photos are requirements
 still to qualify on both phones, not a reported acceptance result.
 Recovery and capture-continuity improvements are deployed on both phones.
-Recovery and two-photo checks pass on both phones. Crystal's rear-camera pink
+Recovery and two-photo checks pass on both phones. Unit B's rear-camera pink
 whites remain an image-quality issue under investigation.
+
+Hardware results below distinguish two OnePlus 8 test handsets as unit A and unit B.
 
 ## Stock module and physical observations
 
@@ -18,7 +20,7 @@ There are no deinitialization writes in the module. The stock actuator uses
 10-bit position codes; that module limit is narrower than the controller's
 11-bit interface.
 
-On Chimera, a targeted read at the verified CCI0 master 0 path returns ready
+On unit A, a targeted read at the verified CCI0 master 0 path returns ready
 status `0x00` and position `0x0200`. This was a register-read check, with no
 actuator position, OIS, EEPROM or calibration write.
 
@@ -28,8 +30,8 @@ Four-byte reads return:
 
 | Device | Macro code | Infinity code |
 | --- | ---: | ---: |
-| Chimera | 904 | 222 |
-| Crystal | 892 | 210 |
+| unit A | 904 | 222 |
+| unit B | 892 | 210 |
 
 These are factory lens positions, not measured subject distances. Stock
 applies a 20% macro margin and a -10% infinity margin, then clamps to its
@@ -59,17 +61,17 @@ hardware behavior are not changed by building this development module.
 The actual C power/control functions pass injected regulator, initialization,
 read, timeout, position-write and suspend failure checks. All 13 DT tests pass,
 including front-camera preservation, the correct actuator address/supplies and
-rejection of focus without rear streaming. The final module builds on ideal
+rejection of focus without rear streaming. The final module builds on native ARM
 with warnings as errors and clean modpost. Its baseline kernel/config and
 CCI dependency are verified. The initial module was built with the option disabled. The first integration
-used Chimera’s separate focus profile while Crystal retained the camera baseline;
+used unit A’s separate focus profile while unit B retained the camera baseline;
 both phones now use the shared autofocus profiles recorded below.
 
 ## Remaining work
 
-- Recovery and two-photo checks pass on Chimera and Crystal;
+- Recovery and two-photo checks pass on both test handsets;
   the same robustness update is deployed on both, preserving boot and tuning.
-  Host tests cover retry after an inconclusive search; the physical Chimera
+  Host tests cover retry after an inconclusive search; the physical unit A
   trace confirms scene-triggered retry and retained focus across capture.
 - Qualify natural colors and useful detail from both front and rear cameras
   on both phones by inspecting saved photos at full resolution. Check neutral
@@ -79,16 +81,12 @@ both phones now use the shared autofocus profiles recorded below.
   separate app follow-ups below. Near/far focus and capture functionality have
   owner acceptance on both phones; final color/detail qualification remains open.
 
-Flat evidence includes `oneplus8-camera-actuator-readonly.json`,
-`oneplus8-camera-focus-calibration.json`,
-`oneplus8-camera-actuator-build-preflight.json`, the build log/result,
-`oneplus8-camera-autofocus-dtb-test.log` and the pinned reference manifests.
 The EEPROM source layout is checked against the preserved stock binary and
 the CamX EEPROM/actuator schemas and readers. No factory data is overwritten.
 
 ## First physical integration
 
-The first Chimera image (`93bd274b`) reached Phosh, but the actuator probe
+The first unit A image (`93bd274b`) reached Phosh, but the actuator probe
 expired after 20 ms and held camera registration pending. A bounded stock
 initialization measurement found status `0x20` until 87 ms, then `0x00`;
 the DAC stayed at 512. Commit `f512e575` raises the timeout to 400 ms and adds
@@ -101,7 +99,7 @@ It performs coarse/fine searches, ignores stale and settling samples, takes
 three-sample medians, requires contrast improvement, verifies the winning
 position and restores the starting position on failure or cancellation.
 The separate IPA prototype below first integrated this policy; the deployment
-section records its later selection for normal Camera use on Chimera.
+section records its later selection for normal Camera use on unit A.
 Run its synthetic convergence and fault checks with:
 
 ```sh
@@ -111,9 +109,7 @@ c++ -std=c++17 -Wall -Wextra -Werror contrast_af_test.cpp -o /dev/shm/oneplus8-c
 
 Standard V4L2 writes to 222, 512 and 904 match the physical DAC register,
 followed by restoration to 512. Runtime autosuspend and reopening also pass.
-The corrected module is retained in Chimera system
-`rqvfzfpbyaks55fi1mqxyjala4k64hz0-nixos-system-chimera-26.11pre1031299.0bb7ec54c848`
-without a second reboot; the focus boot image is unchanged. Source changes are
+The corrected module was installed without a second reboot; the focus boot image is unchanged. Source changes are
 `93bd274b`, `f512e575` and `646559bd`.
 
 The first optical comparisons were unsuitable: small previews were clipped,
@@ -129,19 +125,17 @@ every position. Central green-channel edge energy was 10.84 at DAC 222, 59.04 at
 No sampled pixels were clipped. Mean green changed only from 132 to 123 across
 the sweep, and the normalized edge score also peaked strongly at 392. The lens
 and exposure controls were restored after capture, and temporary image pixels
-were removed. Evidence is in `oneplus8-camera-focus-text-fixed-check.json`.
+were removed.
 This proves the actuator can change optical focus; automatic convergence,
 near/far behavior and user-visible sharpness still require qualification.
 
-The separate `chimera-camera-autofocus-libcamera` IPA prototype builds
+The separate libcamera IPA prototype builds
 successfully on native ARM and passes the upstream stream-format test and
 contrast-policy checks. Its output is
 `z1x7ln1lq8cshzjkazp3d2lr9hml0px2-libcamera-0.7.0`. It requires explicit tuning limits, tracks the successfully applied
 lens position with each raw frame, and leaves production packages unchanged.
 At that checkpoint, per-unit tuning integration, physical autofocus and
-image-quality acceptance remained pending. Evidence is in the flat `oneplus8-camera-actuator-ready-*`,
-`oneplus8-camera-actuator-control-check.json` and
-`oneplus8-camera-focus-ready-*` records.
+image-quality acceptance remained pending.
 
 ## Automatic text focus
 
@@ -162,14 +156,13 @@ filtering remain active; continuous-mode cooldown and persistence are adjusted
 to preserve their approximate elapsed durations. Front-camera statistics
 retain their previous cadence. The native ARM build passes the stream-format
 and contrast-policy checks without compiler warnings. Output
-`9n9r00i7mw0bi48rc3y6ywb319vkdh55-libcamera-0.7.0` is staged on Chimera;
+`9n9r00i7mw0bi48rc3y6ywb319vkdh55-libcamera-0.7.0` is staged on unit A;
 a 30-frame front-camera smoke capture passes with its normal tuning, without
 advertising autofocus. Existing missing-static-sensor-properties warnings
 remain. With the owner restoring the text target, the faster prototype converged at
 DAC 375 in 12.2 seconds and held focus for 267 of 450 frames, without a
 failed-focus state. This is a static-text check, not yet near/far qualification. Production packages remain
-unchanged. Evidence: `oneplus8-camera-autofocus-fast-build-full.log` and
-`oneplus8-camera-autofocus-fast-front-smoke.log`.
+unchanged.
 
 ## Shared deployment profiles
 
@@ -180,24 +173,23 @@ calibration is required; missing, reversed and values outside the module's
 10-bit range fail evaluation. The actual module boundary checks cover those
 cases and both valid handset records.
 
-Factory data lives in `system/machine/{chimera,crystal}/camera-calibration.nix`.
-The `mkOnePlus8Autofocus` helper builds both profiles from their accepted camera
-systems, including Crystal's full fingerprint stack. New Hydra outputs are
-`chimera-camera-autofocus-system`, `crystal-camera-autofocus-system` and their
-`-boot`/`-tuning` companions. Building a candidate does not select it on a phone.
+Supply calibration measurements for each handset from your consuming flake.
+`lib.mkOnePlus8Autofocus` combines a camera configuration with its per-unit
+calibration. The two trial builds preserved the existing camera and fingerprint
+configuration on each device.
 
-The existing camera profiles retain exactly the same store paths. Chimera's
+The existing camera profiles retain exactly the same store paths. Unit A's
 candidate reuses its installed focus boot image; only userspace needs switching.
-Crystal needs the lens Device Tree link and matching actuator module; its kernel,
+Unit B needs the lens Device Tree link and matching actuator module; its kernel,
 initramfs and encrypted-root policy must match its accepted image. Both profiles
-built natively; the exact kernel and Crystal module derivations use the
+built natively; the exact kernel and unit B module derivations use the
 persistent ccache wrapper. Camera’s seven capture utility tests pass. The
 complete artifact audit verifies each lens module against its kernel, both
-per-unit tuning files, shared applications and Crystal’s accepted fingerprint
-stack. Crystal’s boot image differs only by the lens node and its sensor link;
-Chimera’s entire boot image is unchanged.
+per-unit tuning files, shared applications and unit B’s accepted fingerprint
+stack. Unit B’s boot image differs only by the lens node and its sensor link;
+unit A’s entire boot image is unchanged.
 
-Chimera retained system `hjn2w1rhvklqspngsgi4dl4xxn95n3da` from commit
+Unit A retained system `hjn2w1rhvklqspngsgi4dl4xxn95n3da` from commit
 `7f9fd19b` through a userspace switch. Its boot ID and Phosh PID stayed the
 same, and no system services failed. The first deployment wrapper stopped
 before mutation because its transient unit lacked PATH; the corrected wrapper
@@ -207,17 +199,14 @@ user manager and D-Bus activation environment were updated to the new tuning
 without restarting the desktop. Normal Camera is open for the owner’s
 near/far and photo check. This check has no short recording deadline.
 
-Crystal’s candidate is `0fp66kj82yhilxzs0b6ijhgm0an8kaad`, with boot image
+Unit B’s candidate is `0fp66kj82yhilxzs0b6ijhgm0an8kaad`, with boot image
 `vkxv2qn3qid6vl82pj1dj154m93bvid7`. It is staged, not activated. Its promotion
-follows Chimera’s functional check. Flat evidence includes
-`oneplus8-camera-autofocus-integration-audit.json`, the native build logs,
-`oneplus8-camera-autofocus-chimera-deploy.json` and the stage logs.
-
+follows unit A’s functional check.
 
 ## Physical acceptance and next camera controls
 
-The owner confirms Chimera focuses at both near and far targets, takes photos,
-and keeps the preview running. After Crystal's lens Device Tree reboot, its
+The owner confirms unit A focuses at both near and far targets, takes photos,
+and keeps the preview running. After unit B's lens Device Tree reboot, its
 near/far focus, saved-photo sharpness and front-camera switching also pass.
 The owner requests natural colors and useful detail on both phones, especially
 when inspecting full-resolution saved pictures. This is an image-quality
@@ -226,12 +215,9 @@ confirm improved colors and working focus/capture, but full-resolution quality
 qualification remains open. Low-light denoising and additional sensor modes
 remain later work.
 
-Crystal retains system `0fp66kj82yhilxzs0b6ijhgm0an8kaad`. Its booted lens driver,
+Unit B retains system `0fp66kj82yhilxzs0b6ijhgm0an8kaad`. Its booted lens driver,
 both camera registrations and unchanged fingerprint-record digest are verified.
-Its Wi-Fi address changed to `192.168.1.154`; USB discovery on Ruin restored
-access without another reboot. Evidence is in
-`oneplus8-camera-autofocus-crystal-deploy.json` and
-`oneplus8-camera-autofocus-crystal-live.json`.
+USB discovery restored connectivity after the Wi-Fi address changed.
 
 The installed Snapshot 50.0 source has automatic mode selection and fixed JPEG
 quality 95, with no live-view zoom, focus-target or quality selector. The
@@ -262,7 +248,6 @@ pipeline changes, separately from the accepted hardware baseline:
 - [ ] Separate sensible JPEG compression and video bitrate presets from pixel
   resolution; preserve settings across camera switching and app restarts.
 
-
 ## Recovery and capture-continuity deployment
 
 The next libcamera output, `af50argcbw0b9r9899ql4v5h2smhfqlg`, builds natively
@@ -284,19 +269,15 @@ still matches. This preserves focus through quick preview/still transitions;
 failed, cancelled, moved or expired focus starts a new search. Logs explicitly
 identify retained focus and scene-triggered retries.
 
-Chimera retains system `pyjzrdm3wp834261184abjsj4s7hf4n4`; Crystal retains
+Unit A retains system `pyjzrdm3wp834261184abjsj4s7hf4n4`; unit B retains
 `i39w0yqnr5nwca5hv7rzvdck3dzha74m`. Both boot images, tuning, root policy,
 shared applications and fingerprint packages are unchanged. Neither system
-has failed services. Chimera's owner confirms recovery after a covered lens
+has failed services. Unit A's owner confirms recovery after a covered lens
 and two working photos. Its trace retains focus at DAC 358 through both
 3992 × 3000 captures. This physical run shows a scene-triggered retry, but
-not an inconclusive search; that path remains covered by host tests. Crystal's
+not an inconclusive search; that path remains covered by host tests. Unit B's
 corresponding physical check also passes. The owner reports pink whites
-specifically on Crystal's rear camera and has a color reference board available.
-
-Evidence: `oneplus8-camera-autofocus-recovery-audit.json`, both
-`oneplus8-camera-autofocus-recovery-<device>-deploy.json` records and
-`oneplus8-camera-autofocus-recovery-chimera-uat.log`.
+specifically on unit B's rear camera and has a color reference board available.
 
 ## Full-field framing and Camera controls
 
@@ -306,11 +287,11 @@ already cropped. Matching its aspect ratio alone does not restore 1×.
 The Camera candidate fixes raw input to the largest usable image and scales
 it downstream, with one zoom control shared by preview, photo and video.
 Compression presets are separate from the outstanding resolution selectors.
-The initial controls update was retained on Chimera as
+The initial controls update was retained on unit A as
 `5wgy1ql7zkc94gx8148dbq6sdllijmkh`, without rebooting or restarting Phosh.
 The corrected input update now retains `dsm94s9mammk5j70z68djp85f0q1pm58`.
-Crystal candidate `rdg0zpmyb59k2l0k96s47xrsjhp8n120` is built but not selected. The owner confirms both cameras start at 1× and capture works, but pinch
-zoom fails and the full-field rear preview is slow. Crystal promotion is
+Unit B candidate `rdg0zpmyb59k2l0k96s47xrsjhp8n120` is built but not selected. The owner confirms both cameras start at 1× and capture works, but pinch
+zoom fails and the full-field rear preview is slow. Unit B promotion is
 held for the zoom correction.
 
 A direct 120-frame rear capture at 3992 × 3000 delivers about 15.1 fps after
@@ -328,14 +309,12 @@ Headless EGL fallback and existing still-size/decoder warnings are retained in
 stopped before mutation because `gapplication` was unavailable; the standard
 GApplication D-Bus quit action completed the subsequent switch.
 
-Crystal's first color-board capture contains a bright central hotspot: its
+Unit B's first color-board capture contains a bright central hotspot: its
 red and blue channels clip around 253–254 while green remains around 243–248;
 the unclipped sides are cooler. Exposure was 32.8 ms at analogue gain 13.47.
 This is unsuitable for a global white-balance correction. An evenly lit
 repeat is requested. Only metadata/region statistics are durable; reference
-pixels were held only in RAM and removed after analysis. `oneplus8-crystal-rear-board-baseline.json` records the
-measurements and their limits.
-
+pixels were held only in RAM and removed after analysis.
 
 ## Pinch input and hardware acceleration follow-up
 
@@ -347,22 +326,22 @@ capture phase and raises the reset control. Both hit-target checks fail before
 the correction and pass afterward. A landscape allocation check also catches
 reset/shutter overlap; follow-up `e3c887b8` moves the reset above capture
 controls and checks three window shapes. All 14 native tests pass; the update is active on
-Chimera without another reboot or Phosh restart. Physical acceptance remains
+unit A without another reboot or Phosh restart. Physical acceptance remains
 pending; pipeline zoom alone did not cover input routing.
 
-The repeated Crystal board capture still clips its center: red/blue are near
+The repeated unit B board capture still clips its center: red/blue are near
 253–254, while green is around 244–247. The sides are cooler, not uniformly
 pink. The owner reports a good-looking preview after adjusting the setup.
 Neither capture supports a global tint correction or proves the cause is
 illumination rather than lens shading or exposure/headroom handling. No color
-matrix was changed. Evidence: `oneplus8-crystal-rear-board-even.json`.
+matrix was changed.
 
-Chimera exposes a Qualcomm Venus encoder at `/dev/video15` and GStreamer
+Unit A exposes a Qualcomm Venus encoder at `/dev/video15` and GStreamer
 registers `v4l2h264enc`; Camera's hardware encoding setting is false. A single
 synthetic 1280 × 720 NV12, 30 fps, 6 Mb/s H.264 test negotiates level 1, emits
 stream errors, and logs a Venus firmware exception at uptime 10505 seconds:
 `Exception: TID = Unknown IP = 0xb1856 FA = 0x0 cause = 0x0`.
-Chimera subsequently reboots unexpectedly. Console pstore matches this test;
+Unit A subsequently reboots unexpectedly. Console pstore matches this test;
 the separate dmesg pstore contains an older init panic at 87 seconds and must
 not be attributed to it. No further encoder tests were run. The first reboot
 leaves the modem in Sahara memory-debug mode; one unchanged-system normal
@@ -376,7 +355,6 @@ library lacks. A process-scoped GPU trial should preserve color correction,
 autofocus, full-field framing, and photo/video continuity, then measure frame
 rate and CPU/memory load before changing either phone's default. This is
 separate from Venus encoding and from implementing the Qualcomm hardware ISP.
-
 
 A diagnostic EGL build now exists separately from both selected profiles:
 `glwjdp76vzpswja4paz21aqmyq2058ip-libcamera-0.7.0`. Its native stream-format
@@ -392,18 +370,17 @@ import and matching NAR hash after ordinary copy rejected the local signing
 key, which the phone does not trust. No trusted-key policy was changed.
 See `oneplus8-camera-gpu-comparison.json` and its two capture logs.
 
-
 The corrected Camera package is `v94y1m7f4sigk9czh3qp4786gc7gzgm2`.
-The selected/live Chimera system, boot ID and Phosh PID were checked after
-activation, with no failed services. Crystal remains on its accepted autofocus
-system pending the owner's Chimera pinch/reset, zoomed-photo and landscape
+The selected/live unit A system, boot ID and Phosh PID were checked after
+activation, with no failed services. Unit B remains on its accepted autofocus
+system pending the owner's unit A pinch/reset, zoomed-photo and landscape
 shutter check. The 14 native tests pass; existing headless Fontconfig/EGL and
 GStreamer negotiation warnings are recorded rather than described as clean.
 The GPU comparison also confirms active `msm` DRM GPU-engine accounting.
 
 ## Stream recovery after direct camera diagnostics
 
-The next Chimera check failed with “Could not play camera stream.” WirePlumber
+The next unit A check failed with “Could not play camera stream.” WirePlumber
 reported `EBUSY` enabling the front sensor's `msm_csiphy2` to `msm_csid0` link.
 The kernel media graph still had the rear sensor's `msm_csiphy0` link enabled
 after the direct GPU/CPU captures. Only WirePlumber held camera device nodes;
@@ -428,13 +405,9 @@ interrupts audio, so avoid unnecessary direct probes. Do not leave an existing
 libcamera manager alive across another process's media-graph changes, and do
 not reset links underneath an active stream.
 
-Evidence: `oneplus8-camera-pinch-stream-failure.log`,
-`oneplus8-camera-stream-media-before.log`, and
-`oneplus8-camera-stream-recovery-check.log` in the flat artifacts directory.
-
 ## Display rotation and EGL application profile
 
-The owner now accepts Chimera's stream, front/rear switching, pinch zoom,
+The owner now accepts unit A's stream, front/rear switching, pinch zoom,
 reset, zoomed-photo crop and landscape shutter access. A separate issue
 remains: the landscape preview keeps portrait framing, although the owner
 describes the scene as upright. The app previously relied on the camera's
@@ -472,25 +445,24 @@ NixOS's GLVND vendor configuration without an `LD_LIBRARY_PATH` override.
 The GPU system containing rotation and the encoding preference lock is now
 built as `x25608i1lnqfkaslyh7l9q9p9s8axzg2`, with Camera
 `jdy4ahp1rjwjsimizj8iicplmic7bxhc`. All 17 native tests pass, with the same
-MP4 metadata-discovery warning retained. The audit against Chimera’s installed
+MP4 metadata-discovery warning retained. The audit against unit A’s installed
 CPU system confirms matching EGL library/provider links and unchanged boot,
 root policy, authentication, tuning, other apps and encoding preference.
 Physical application qualification remains pending. Neither phone has switched
 its processing backend.
 
-Chimera now retains `b2ahhancgn8a44m7agcdvznbvygg55vr` with Camera
+Unit A now retains `b2ahhancgn8a44m7agcdvznbvygg55vr` with Camera
 `yz2wi7s57a7jafrdwdm93gsjpvarjsia`. The switch preserves the boot ID and
 compositor PID, with no failed services. The owner has been asked to check
 portrait and both landscape directions, plus saved landscape photo/video
-orientation and playback. Crystal's matching CPU system
+orientation and playback. Unit B's matching CPU system
 `ky9gf8yi7lpn3bcpydjdg5ykyljwa7yp` is built and passes the shared-app and
-fingerprint-profile comparison, but is not deployed pending Chimera acceptance.
+fingerprint-profile comparison, but is not deployed pending unit A acceptance.
 
 Commit `4fb88fd6` keeps hardware video encoding disabled through a read-only
 Camera preference until Venus is qualified. The built dconf profile and the
 live handset both report the setting as false and not writable. This does not
 disable the independent EGL processing trial.
-
 
 ## Photo resolution selection
 
@@ -512,9 +484,8 @@ JPEGs, checks their decoded dimensions and crop against the live preview, and
 verifies the raw input remains full size and preview/video continue. GTK tests
 cover selecting, restoring and persisting choices across capability lists.
 Native ARM build and physical acceptance are pending. Neither handset has
-received this candidate; Chimera retains the orientation trial awaiting its
+received this candidate; unit A retains the orientation trial awaiting its
 owner's framing and playback check.
-
 
 ## Tap-to-focus control boundaries
 
@@ -609,19 +580,17 @@ clean. Both native ARM builds also pass the stream-format, contrast-policy,
 spatial-statistics and real AF control checks. CPU library
 `0afaria8xddq30lr7hsyxj9d61flc3vy` and GPU library
 `7ix0zs8whg31km7jyca7pz2xm1gjzgd3` include this change (`dbae35f7`).
-Evidence uses the flat `oneplus8-camera-focus-controls-` prefix.
+
 Neither phone has received this code;
 PipeWire/GStreamer transport and the visible application target remain work.
 The frontend mapping must also account for the software debayer's small input
 crop, in addition to display rotation, mirroring, digital zoom and letterboxing.
 
-
 The full-decode diagnostic for the synthetic MP4 succeeds through EOS on the
 host using `qtdemux`, `h264parse` and `openh264dec`. The file is a one-second,
 320 × 240, 15 fps constrained-baseline stream. This supplements the orientation
 metadata test; it does not close the native ARM discovery warning or replace
-phone playback acceptance. Evidence: `oneplus8-camera-mp4-decode-diagnostic.log`.
-
+phone playback acceptance.
 
 ## Front-camera landscape correction
 
@@ -642,8 +611,7 @@ and front/rear JPEG tags. A combined native build with photo resolution
 selection is pending. The earlier photo-resolution candidate passed all 18
 native tests but will not be deployed with the known front-rotation defect.
 
-
-The combined correction is now built and deployed on Chimera as
+The combined correction is now built and deployed on unit A as
 `1jv05w5pzis214il7hv8z8x4bh1zy0g8`, with Camera
 `cmh89mlqgbqgrwjdk64in0y8yszhjaa7`. All 19 native tests pass; the known MP4
 metadata-discovery negotiation diagnostic remains recorded. Both system
@@ -652,17 +620,14 @@ and the other shared apps. The switch preserves boot ID and compositor PID,
 with no failed system or user services. Camera is open for the owner's front
 preview, saved landscape photo and video-orientation check.
 
-Crystal's matching CPU candidate `i0bjsczd5y627vdqswjv613ssalnzkyb` is built
+Unit B's matching CPU candidate `i0bjsczd5y627vdqswjv613ssalnzkyb` is built
 and audited but remains undeployed. The previous GPU candidate `x25608...`
 lacks this front-camera correction and photo selector; it needs a fresh build
-before a GPU application trial. The stage/deploy helpers now accept an
-explicit evidence prefix and target address, removing their hard-coded
-Chimera address for future Crystal promotion. Evidence uses the flat
-`oneplus8-camera-front-rotation-*` artifact set.
+before a GPU application trial. The stage/deploy helpers accepted an explicit target and output location.
 
 ## Recording timer and zoom layout
 
-The owner confirms Chimera's corrected front-camera preview and saved landscape
+The owner confirms unit A's corrected front-camera preview and saved landscape
 photos and videos are upright, with working playback. During video recording,
 the elapsed timer covers the zoom indicator. Both were independent bottom
 overlays; the recording state was absent from the earlier layout test.
@@ -675,17 +640,16 @@ covers portrait, landscape and desktop sizes, on-screen bounds, shutter
 clearance and zoom button hit testing. Evidence:
 `oneplus8-camera-recording-layout-{red,green}.log`.
 
-
 Both native ARM variants pass the same 19 tests. The known synthetic MP4
 metadata-discovery negotiation warning remains; the owner has separately
-accepted real-phone saved video playback. Chimera now retains system
+accepted real-phone saved video playback. Unit A now retains system
 `s5zypcsaklkqqxfgj6jnnjwjm5difi6r`, Camera
 `wrn59bi21fmdhckj4dxz6d90wbrzbvvj`, switched at 19:40 UTC without rebooting
 or restarting Phosh. Boot ID and compositor PID are unchanged, and there are
 no failed system or user services. The owner now confirms that the elapsed
 timer and zoom multiplier remain separate and that tapping reset works.
 
-Crystal's matching system `2qa9nsasa9bcfqjn7xq3j6scnx31slww` is built and
+Unit B's matching system `2qa9nsasa9bcfqjn7xq3j6scnx31slww` is built and
 passes the boot/authentication/app audit and the shared camera/fingerprint
 profile check. It was activated successfully at 20:42 UTC, with the live and
 selected system matching, unchanged boot ID and Phosh PID, and no failed
@@ -694,15 +658,14 @@ sensor firmware-link cleanup; the sensor setup/RPC services restarted during
 activation. Network access disappeared on the subsequent check, then recovered
 over cellular. At 21:00 UTC the live/selected system, boot ID and compositor PID
 still match, with no failed system or user services. The updated Camera is open
-as `oneplus8-camera-recording-layout-preview.service` for Crystal's orientation,
+as `oneplus8-camera-recording-layout-preview.service` for unit B's orientation,
 zoom/reset, timer and playback check. The owner now confirms that all of these
-checks work on Crystal, including both cameras in portrait and landscape. No
+checks work on unit B, including both cameras in portrait and landscape. No
 reboot or repeated deployment was attempted. The GPU variant
 `ssj1m4qw1fynky2ny5i5fp62p6msgw7k` also builds with the current controls,
 but neither phone has switched to GPU processing. The CPU camera backend,
 tuning, boot images, root and authentication policy and other shared apps
 remain unchanged. Implementation `6681929d` is merged into local master.
-Flat evidence uses the `oneplus8-camera-recording-layout-` prefix.
 
 ## Typed focus-window transport
 
@@ -799,7 +762,6 @@ warning exclusions. Native package checks and application integration remain
 pending. Neither phone has received this patch. Evidence uses the flat
 `oneplus8-camera-focus-metadata-` prefix.
 
-
 The first full ARM build caught an architecture-dependent serializer failure:
 a Struct builder received an integer zero terminator where the variadic API
 expects a pointer. The 32-bit frame number and constant Long bounds also had
@@ -811,8 +773,7 @@ and the cookie descriptor bounds. Both host and native sanitizer checks pass;
 the corrected full packages are being rebuilt. No phone received the failing
 package, and the dependent old system build was cancelled.
 
-
-## Native validation and Chimera readback
+## Native validation and unit A readback
 
 The corrected CPU and GPU PipeWire packages both pass all 54 native ARM tests.
 CPU output is `105050pl6vjf3c9y4ixkvlpva42h3x5g`; GPU output is
@@ -820,13 +781,13 @@ CPU output is `105050pl6vjf3c9y4ixkvlpva42h3x5g`; GPU output is
 passes all 19 native checks. The known synthetic MP4 metadata-discovery
 negotiation warning and Fontconfig diagnostics remain in the test log.
 
-Chimera retains system `5i3n7xpjfxkjxw0lcwvb0fasqr60b5rg`, with Camera
+Unit A retains system `5i3n7xpjfxkjxw0lcwvb0fasqr60b5rg`, with Camera
 `s0rxw9vc4g5mhdxffy2rh6i6rrf43y5s`, CPU libcamera
 `gwj2082vxk2n94cd97n7f08sg04hpx0f` and the corrected PipeWire source. Activation
 at 21:51 UTC preserved the boot ID and Phosh PID; no system or user services
 failed. WirePlumber restarted once to load the new camera provider. Boot image,
 tuning, root policy, authentication and other requested apps are unchanged.
-Crystal remains on its earlier app update, awaiting the owner's camera check.
+Unit B remains on its earlier app update, awaiting the owner's camera check.
 
 A bounded diagnostic resolves the selected source by its current object serial,
 then discovers control IDs and enum values from PropInfo. The registry omits
@@ -851,12 +812,9 @@ but this native client uses an unrestricted connection; a sandboxed portal FD
 has not been exercised by this check. The app adapter must reuse the selected
 source's existing core and check its actual permissions.
 
-Evidence is flat under `oneplus8-camera-focus-metadata-typed-*` and
-`oneplus8-camera-focus-readback-*`. The retained deployment receipt must not be
-replayed. Remaining work is the GStreamer command/result adapter, stale-node
+Remaining work is the GStreamer command/result adapter, stale-node
 and lifecycle handling, preview-to-sensor mapping and the visible tap target.
 GPU application qualification and physical focus-window accuracy remain open.
-
 
 ## GStreamer camera control adapter
 
@@ -885,8 +843,7 @@ notification read-back and rejection without an active camera. Both Meson tests
 and address/undefined-behavior sanitizer checks pass. The plugin builds under
 PipeWire's warning flags. Native ARM and live GStreamer-source checks are next;
 this adapter has not been installed on either phone, and the touch UI is not
-implemented yet. Evidence uses `oneplus8-camera-gstreamer-` in the flat artifact
-directory. Crystal's earlier app acceptance is complete; no new owner check is
+implemented yet.  unit B's earlier app acceptance is complete; no new owner check is
 pending for that update.
 
 The first complete ARM package passed all 56 tests, but the live source probe
@@ -901,12 +858,11 @@ remain pending. Each diagnostic ended with normal Camera reopened; the system,
 boot ID and Phosh process stayed unchanged. Evidence includes the retained
 startup backtrace and lifecycle RED/GREEN logs.
 
-
 ## GStreamer source hardware validation and shared app acceptance
 
 The corrected CPU PipeWire package `634jnv4v6rmrllvg0pisd7jbm6x9rl54`
 passes all 57 native ARM tests, including the private-server lifecycle test.
-The rebuilt client `px796dxfgby0czgd14d9hqc39cll1v2k` passes on Chimera's
+The rebuilt client `px796dxfgby0czgd14d9hqc39cll1v2k` passes on unit A's
 rear camera through the real GStreamer source. The old installed plugin fails
 its API guard before opening a stream. The candidate processes 23 frames,
 returns the requested (3000, 2000, 800, 600) window with full-width cookie
@@ -922,20 +878,18 @@ retained. The normal Camera is reopened, no system or user services have
 failed, and boot ID, Phosh PID 1142 and system `5i3n7xpjfxkjxw0lcwvb0fasqr60b5rg`
 are unchanged. This isolated plugin check does not install the adapter into
 the normal app generation. The sandboxed portal-FD path and GPU app pipeline
-remain unqualified. Evidence is `oneplus8-camera-gstreamer-live.log` and
-`oneplus8-camera-gstreamer-live-result.json` in the flat artifact directory.
+remain unqualified.
 
-The owner also confirms Crystal's retained camera update: both cameras in
+The owner also confirms unit B's retained camera update: both cameras in
 portrait and landscape, pinch/reset zoom, separate timer/zoom indicators and
 landscape video playback. Smaller Photo Resolution and Full Resolution both
 save and open with unchanged framing and a working preview. This closes the
-pending Crystal app checks. Chimera's timer/zoom separation and reset were
+pending unit B app checks. Unit A's timer/zoom separation and reset were
 already accepted; its photo-resolution selector has not received a separate
 physical check. The acceptance artifact is
 `oneplus8-camera-recording-layout-owner-acceptance.json`. Tap-to-focus mapping
 and UI, natural colors and full-resolution detail, video quality choices, GPU
 app qualification and hardware encoder qualification remain on the roadmap.
-
 
 ## Tap-to-focus application integration
 
@@ -974,14 +928,13 @@ regions agree with the delivered pixels. The existing photo/video and GTK
 controls smoke checks pass. These checks retain the existing compiler, Mesa
 software-rendering, Fontconfig and synthetic MP4 discovery diagnostics; no
 new GStreamer criticals remain. The native ARM package and physical focus/UI
-accuracy still require qualification before deployment to Crystal. Evidence:
+accuracy still require qualification before deployment to unit B. Evidence:
 `oneplus8-camera-focus-geometry-*`, `oneplus8-camera-focus-client-check.log`,
 `oneplus8-camera-tap-focus-host.log` and `oneplus8-camera-tap-focus-ui-host.log`.
 
-
 The native ARM application `fxcmxrin1mg7xam4p48xylhiy16g0i4w` passes all
 30 checks (28 Aperture and 2 Snapshot). The installed-output trial opened on
-Chimera at 23:27 UTC as `oneplus8-camera-tap-focus-preview.service`, PID 15939.
+unit A at 23:27 UTC as `oneplus8-camera-tap-focus-preview.service`, PID 15939.
 Its process maps confirm GStreamer adapter `634jnv4v6rmrllvg0pisd7jbm6x9rl54`.
 Only the owned Camera process was replaced; boot ID, Phosh PID 1142 and system
 `5i3n7xpjfxkjxw0lcwvb0fasqr60b5rg` are unchanged, with no failed services.
@@ -1023,8 +976,8 @@ list image-plane phase-difference AF. Our current software ISP instead uses
 contrast searches; it does not consume phase-detection data.
 
 - [x] Qualify the current EGL processing library, PipeWire provider and Camera
-  together on Chimera, including actual app smoothness, colors, front/rear
-  switching and photo/video continuity. Keep Crystal on its accepted backend
+  together on unit A, including actual app smoothness, colors, front/rear
+  switching and photo/video continuity. Keep unit B on its accepted backend
   until that check passes. The earlier direct 30 versus 15 fps comparison
   does not establish app performance or reliable focus.
 - [ ] Fix regional-focus retention and qualify selection of a foreground
@@ -1038,13 +991,13 @@ The cable was more than 30 cm from the rear camera, according to the owner.
 Keep that distance with the reproduction case; do not assume a too-close
 subject explains the failure.
 
-The refreshed packages built natively on Ideal with local ARM emulation
+The refreshed packages built on native ARM with local ARM emulation
 disabled. Provider `qlhxdzwvq5sh1nq9adb293phbgxxl3c5` passes all 57 tests;
 Camera `dkcr245f6jb89sp6901fib2m3jj0zi2b` passes 28 Aperture and 2 Snapshot
 tests. The existing headless Fontconfig and synthetic MP4 discovery diagnostics
 remain in the native log. The GPU library is
 `r4mzrwp3alhv4wp44y5f6l9f5babbfg5`. All three outputs are staged and rooted on
-Chimera, with authenticated import and matching store hashes.
+unit A, with authenticated import and matching store hashes.
 
 The application trial opened at 23:55 UTC in
 `oneplus8-camera-gpu-tap-preview.service`, PID 17330. WirePlumber PID 17301
@@ -1053,9 +1006,9 @@ The first provider activation was correctly rejected by the maps check: the
 runtime file named `90-oneplus8-camera-gpu.conf` sorted before NixOS's
 `overrides.conf`, leaving the CPU SPA path effective. The corrected owned
 runtime file is
-`/run/user/1000/systemd/user/wireplumber.service.d/zz-oneplus8-camera-gpu.conf`.
+`$XDG_RUNTIME_DIR/systemd/user/wireplumber.service.d/zz-oneplus8-camera-gpu.conf`.
 The superseded file is removed. No system generation, boot or Phosh restart
-occurred; no system/user services failed. Crystal is unchanged.
+occurred; no system/user services failed. Unit B is unchanged.
 
 The owner has an untimed check for rear preview smoothness at 1x, colors,
 front/rear switching and photo/video capture. At the initial post-open check,
@@ -1082,7 +1035,7 @@ that evidence without images. Focus searches still report
 inconclusive results in this session, so this acceptance does not close the
 regional-focus defect or its wider optical-quality checks.
 
-Chimera now retains the reproducible `chimera-camera-gpu-system` output
+Unit A retained the GPU-enabled system
 `pqqx2xn8sn2hbqdl9n2xv1rh8h7hrj8b`. The userspace switch completed at about
 00:04 UTC on September 28 without a reboot or Phosh restart. The audit checks
 identical kernel/initrd/module links, root/authentication settings, tuning,
@@ -1093,9 +1046,8 @@ declarative WirePlumber unit selects GPU processing. The selected system now
 roots the packages, so their three redundant trial GC roots are removed too.
 Camera is reopened as `oneplus8-camera-gpu-preview.service`, PID 19041;
 WirePlumber PID 18559 maps the expected GPU provider/library. There are no
-failed system or user services. Crystal remains unchanged. Evidence:
+failed system or user services. Unit B remains unchanged. Evidence:
 `oneplus8-camera-gpu-tap-system-*` and `oneplus8-camera-gpu-tap-retained.json`.
-
 
 ## Successful regional focus retention, September 28
 
@@ -1133,9 +1085,8 @@ Both patches are shared Nix inputs. This is not a claim that the earlier blue-ca
 focus failure is resolved: initial distance selection, score directionality,
 search latency and foreground/background physical qualification remain open.
 Successful focus locking can require another tap after moving to a new subject.
-The GPU processing accepted by the owner remains enabled on Chimera; Crystal is
-unchanged. Evidence uses the flat `oneplus8-camera-focus-retention-` prefix.
-
+The GPU processing accepted by the owner remains enabled on unit A; unit B is
+unchanged.
 
 A read-only stock-reference check during the native build found concrete
 starting points for later PDAF work. The preserved
@@ -1153,21 +1104,16 @@ for an auxiliary stream. No sensor registers or firmware were changed by this
 inspection. Preserve the existing module and calibration evidence when tracing
 packet extraction and the stock phase algorithm.
 
-
-Commit `58a31243` exposes `crystal-camera-gpu-{libcamera,pipewire,app,system}`
-through the same small GPU-profile helper as Chimera. Evaluation proves that
-the library, provider and app derivations match across phones, while Crystal
-keeps tuning `wld77rdk9qzlpfx2bbajikzkym2nfdpc`. Chimera's system output is
-identical before and after this refactor. The Crystal system candidate is
+The same GPU profile helper produced both camera systems. Evaluation proves that
+the library, provider and app derivations match across phones, while unit B
+keeps tuning `wld77rdk9qzlpfx2bbajikzkym2nfdpc`. Unit A's system output is
+identical before and after this refactor. The candidate for unit B is
 `mj1vbqxlxqz9pfq9m0h1sww1lafh2iw8`; its build passed using the same native
 packages. The host comparison preserves kernel/initrd/modules, root and
 authentication, fingerprint configuration, tuning and other applications. This prepares promotion only: physical focus acceptance is still pending
-before Crystal deployment, and its running configuration is unchanged.
-Evidence: `oneplus8-camera-focus-retention-shared-eval.json` and
-`oneplus8-camera-focus-retention-crystal-build.*`.
+before unit B deployment, and its running configuration is unchanged.
 
-
-Chimera retains the focus candidate `r98gr8dsbhh4irz71p2srw49zamgpkms-nixos-system-chimera-26.11pre1031299.0bb7ec54c848` after the
+Unit A retained the focus candidate after the
 00:41 UTC userspace switch on September 28. Camera is
 `40nrmd8j6h75k2pnf90r08d4vpggxj4d-snapshot-50.0`, the camera provider is
 `85dl9j2n8zn9whjab37q5s5rssbxpmmn-pipewire-1.6.7` and GPU libcamera is
@@ -1185,21 +1131,19 @@ irrelevant AMD Vulkan probe warning; no stream error is reported at startup.
 The owner has an untimed foreground/background check: select a nearby detailed
 object more than 30 cm away, verify it stays sharp after feedback fades and
 inspect a saved photo. This physical check is pending. Leave the application
-available while awaiting feedback. Crystal's new system is built and host
+available while awaiting feedback. Unit B's new system is built and host
 checked, but has not been staged or deployed. Deployment/open receipts use
 the `oneplus8-camera-focus-retention-` prefix and must not be replayed.
 
-
 ## Photo reset investigation and GPU resource ownership (September 28)
 
-The owner accepts regional focus on Chimera: the selected foreground object
+The owner accepts regional focus on unit A: the selected foreground object
 stays sharp after feedback fades and in the saved photo. The owner then reports
 an unsolicited reset while taking another photo. This blocks promotion of the
-prepared GPU candidate to Crystal; it does not invalidate the observed focus
+prepared GPU candidate to unit B; it does not invalidate the observed focus
 result.
 
-The boot ID changes from `<runtime-boot-id>` to
-`<runtime-boot-id>`. The prior journal ends at about
+The boot ID changed. The prior journal ends at about
 00:47:55 UTC during rear-camera reconfiguration and EGL initialization after a
 still capture. There is no normal shutdown sequence, recorded OOM kill,
 thermal shutdown, fresh panic or GPU fault explaining the reset. The saved
@@ -1212,8 +1156,7 @@ The exact cause of the whole-device reset remains unproven.
 The reset leaves SDX55 in Sahara memory-debug mode after the early image
 transfers, with three failed modem services. One normal reboot of the unchanged
 `r98gr8dsbhh4irz71p2srw49zamgpkms` system recovers cellular IPv4 and IPv6
-HTTP 204 and leaves no failed system or user services. The recovered boot ID is
-`<runtime-boot-id>`. No partitions, firmware, generations,
+HTTP 204 and leaves no failed system or user services. No partitions, firmware, generations,
 boot images or modem configuration were changed. Read-only evidence and the
 recovery receipt use `oneplus8-camera-spontaneous-reset-20260928-` in artifacts.
 
@@ -1241,11 +1184,9 @@ uses `oneplus8-camera-egl-resources-`, `oneplus8-camera-egl-context-` and
 physical still-capture stability and their relationship to the reset still
 need qualification. No claim of a resolved hardware reset is made.
 
-
 The complete native build passes: library lifecycle/AF/geometry checks,
 57 provider tests, and 28 Aperture plus 2 Snapshot tests. Existing headless
-Fontconfig and synthetic MP4 negotiation diagnostics remain. The new system
-is `/nix/store/n86xscdyfkmgg8v8hmhl16hw92ng7n4s-nixos-system-chimera-26.11pre1031299.0bb7ec54c848`; Camera is `/nix/store/pbwahvy7hg0ln75ya3s1bmy1ahza3qw4-snapshot-50.0`, provider
+Fontconfig and synthetic MP4 negotiation diagnostics remain. The new system included Camera `/nix/store/pbwahvy7hg0ln75ya3s1bmy1ahza3qw4-snapshot-50.0`, provider
 `/nix/store/q9b9gajprws0g4c76dy5na6qgln19xhh-pipewire-1.6.7` and libcamera `/nix/store/s55m9chr96vsn2l50ay8h318fmxysz0c-libcamera-0.7.0`.
 Seventeen new store paths were imported and verified. The configuration
 comparison preserves kernel/initrd/modules, root and authentication,
@@ -1265,7 +1206,7 @@ records boot identity, process RSS, memory/CMA availability and DRM counters.
 No image pixels are recorded. The owner has a five-photo check, including a
 zoomed shot, with a 30-minute observer window. Physical stability remains
 pending; neither these tests nor the code inspection proves the reset cause.
-Crystal remains unchanged, and its older prepared GPU image must not be
+Unit B remains unchanged, and its older prepared GPU image must not be
 promoted because it lacks these cleanup fixes.
 
 - [ ] Separate the camera SPA/GStreamer plugin packaging from the compiled
@@ -1273,10 +1214,9 @@ promoted because it lacks these cleanup fixes.
   libcamera-only change currently rebuilds PipeWire and the GTK/Rust app,
   unnecessarily lengthening hardware iteration.
 
+## Photo qualification, unit B promotion and preview detail — 2026-09-28
 
-## Photo qualification, Crystal promotion and preview detail — 2026-09-28
-
-The owner confirms that all five requested Chimera photos, including a zoomed
+The owner confirms that all five requested unit A photos, including a zoomed
 shot, save without another reset. File metadata records nine new JPEGs during
 the monitored interval. Through 01:49 UTC, 203 resource samples retain the same
 boot ID. WirePlumber RSS ranges from 42,052 to 129,972 KiB; Camera ranges from
@@ -1293,27 +1233,22 @@ individual measured sections; these are not end-to-end frame rates or a full
 capture of compositor latency. Existing DSI error messages and the previously
 interrupted JPEG are distinguished from new capture failures.
 
-Crystal now retains system
-`/nix/store/xgsy0s7n3dzca0lckhsmi8z49n5cd252-nixos-system-crystal-26.11pre1031299.0bb7ec54c848`,
-using the same qualified Camera, provider and GPU library as Chimera. Its own
+Unit B retained a system using the same qualified Camera, provider and GPU library as unit A. Its own
 `tuning` path remains `wld77rdk9qzlpfx2bbajikzkym2nfdpc`. Seventeen new store
 paths were imported and verified. Kernel, initrd, root, fingerprint and other
 authentication configuration, core audio, calibration and other apps compare
-unchanged. The switch retains boot ID `<runtime-boot-id>`
-and Phosh PID 1181. Camera PID 7557 and WirePlumber PID 7187 map the intended
+unchanged. The switch preserved the boot ID and Phosh process. Camera PID 7557 and WirePlumber PID 7187 map the intended
 packages and GPU configuration; no failed system or user units are present.
-A front/rear preview and repeated-photo owner check is pending. Evidence uses
-`oneplus8-camera-egl-crystal-`, with the system build under
-`oneplus8-camera-egl-resources-crystal-build`.
+A front/rear preview and repeated-photo owner check is pending.
 
-Crystal's post-switch data check does not pass: the modem is registered and
+Unit B's post-switch data check does not pass: the modem is registered and
 powered on, but no cellular bearer is active. NetworkManager first records
 an unknown-APN rejection and then IPv4/IPv6 call throttling. The existing
 Google Fi profile still requests `h2g2`, with automatic APN selection off.
 One normal connection retry also encounters throttling. Wi-Fi is available;
 no radio reset, APN change or reboot is used. The runtime firmware provider
 starts as part of normal activation and exits without serving an image read.
-Do not report Crystal cellular data as verified by this camera deployment.
+Do not report unit B cellular data as verified by this camera deployment.
 
 The owner reports occasional sluggishness and a zoomed preview that looks
 softer than saved photos. Code inspection finds that Aperture's raw source
@@ -1324,7 +1259,6 @@ GStreamer test reproduces the distinction at 4× zoom: a two-pixel checker
 loses all contrast when resized first, while cropping first retains its
 96-level standard deviation and exactly matches the native crop. This is a
 scaling-order reproduction, not yet a production app fix or hardware result.
-Evidence: `oneplus8-camera-preview-detail-repro.py`, `.json` and `.log`.
 
 Current image processing uses exposure and white-balance adjustment, black
 level, color correction, gamma and GPU demosaicing. No ML model, multi-frame
@@ -1353,21 +1287,20 @@ Host and native ARM checks pass for rotated detail, reduced contrast,
 exposure scaling, packed RAW10 and unpacked 8/10/12-bit formats, crop parity,
 small/empty regions, frame history, exposure metering and AF retention. The
 GPU resource tests also pass. Native library output is
-`/nix/store/mx4vqlc0gkf31w51n8xln3g4k7yd7xgj-libcamera-0.7.0`, built on Ideal
-with local jobs disabled. Evidence prefix: `oneplus8-camera-focus-directions-`.
+`/nix/store/mx4vqlc0gkf31w51n8xln3g4k7yd7xgj-libcamera-0.7.0`, built on native ARM
+with local jobs disabled.
 Both deployed phones retain the prior qualified library. Pipeline and
 physical focus/performance qualification of this candidate remain pending.
 
-
 ## Native-frame zoom release — 2026-09-28
 
-The owner confirms Crystal's GPU front/rear previews and repeated zoomed
+The owner confirms unit B's GPU front/rear previews and repeated zoomed
 photos work without reset. Its 180-sample observer completes on the same boot.
 The later disabled modem state is intentional: the owner switched Cellular
 off during the camera check. Preserve that setting; it is not evidence of
 another modem failure. The earlier APN/throttling result remains recorded.
 
-The owner requests Crystal for testing the next release, with Chimera synced.
+The owner requests unit B for testing the next release, with unit A synced.
 Commit `939d67da` moves digital zoom ahead of Aperture's raw-preview resize.
 A source bin exposes camerabin's standard zoom property, disabling the
 wrapper's later digital crop. Its crop follows negotiated native input,
@@ -1392,25 +1325,25 @@ provider finishes, to retain that work while compiling the corrected UI.
 
 ## Native zoom deployment — 2026-09-28
 
-The owner confirms the preceding GPU cleanup works on Crystal: front/rear previews and repeated photos, including zoom, pass without reset. Its 180-sample observer stayed on the same boot. The owner intentionally disabled Cellular; preserve that setting. That disabled state is not evidence of a modem failure.
+The owner confirms the preceding GPU cleanup works on unit B: front/rear previews and repeated photos, including zoom, pass without reset. Its 180-sample observer stayed on the same boot. The owner intentionally disabled Cellular; preserve that setting. That disabled state is not evidence of a modem failure.
 
-The next camera release is now deployed to Crystal first, then synced to Chimera as requested. Native-frame cropping before preview resizing preserves zoom detail. Balanced horizontal/vertical focus statistics improve scoring of detail in different directions. The actual pipeline regression first showed mean pixel error 96, then passed with error below 3 after the fix. A separate stopped-source/input-resize regression passes after clearing the applied crop on stop and restoring selected zoom from new caps. All 28 Aperture and 2 Camera tests pass on host and native ARM; all 57 provider tests pass. Existing headless X/Mesa and synthetic decoder-negotiation warnings remain recorded. No ML or hardware video encoder was added.
+The next camera release is now deployed to unit B first, then synced to unit A as requested. Native-frame cropping before preview resizing preserves zoom detail. Balanced horizontal/vertical focus statistics improve scoring of detail in different directions. The actual pipeline regression first showed mean pixel error 96, then passed with error below 3 after the fix. A separate stopped-source/input-resize regression passes after clearing the applied crop on stop and restoring selected zoom from new caps. All 28 Aperture and 2 Camera tests pass on host and native ARM; all 57 provider tests pass. Existing headless X/Mesa and synthetic decoder-negotiation warnings remain recorded. No ML or hardware video encoder was added.
 
-Implementation commits c861c28a and 939d67da are merged into canonical master. Clean canonical build 74b3f493 matches the feature build exactly. The ARM builders were Ideal and Pyrocene with local jobs disabled. Both phones use Camera 0v9irv9c7xfa828f803adbdxnx1648z7, provider 26jhvxpyinzw4v8432am62ijf0ay0xxg and libcamera mx4vqlc0gkf31w51n8xln3g4k7yd7xgj. Crystal retains its own tuning wld77rdk9qzlpfx2bbajikzkym2nfdpc; Chimera retains n1gyqys5fkjk8959vigc1rgfa40sh359.
+Implementation commits c861c28a and 939d67da are merged into canonical master. Clean canonical build 74b3f493 matches the feature build exactly. Both builds ran on native ARM with local jobs disabled. Both phones use Camera 0v9irv9c7xfa828f803adbdxnx1648z7, provider 26jhvxpyinzw4v8432am62ijf0ay0xxg and libcamera mx4vqlc0gkf31w51n8xln3g4k7yd7xgj. Unit B retains its own tuning wld77rdk9qzlpfx2bbajikzkym2nfdpc; unit A retains n1gyqys5fkjk8959vigc1rgfa40sh359.
 
-Seventeen new store paths were transferred and verified on each phone. Crystal retains system 627i3rdcq7yyaidfj3pfgzh5bxvid7vy and Chimera z9w6vsjb0s595wbl7fg86235ysr28apn. Live and selected generations match. Kernel, initrd, root layout, authentication, fingerprint configuration, core audio and unrelated apps compare unchanged. Neither phone rebooted or restarted Phosh. Crystal boot <runtime-boot-id> and Phosh PID 1181 remain; Chimera boot <runtime-boot-id> and Phosh PID 1138 remain. Camera and provider process maps match the intended packages and GPU mode. No failed system or user units. Crystal Cellular remains disabled/low power; Chimera cellular IPv4 and IPv6 return HTTP 204 through qmapmux0.0.
+Seventeen new store paths were transferred and verified on each phone. Unit B retains system 627i3rdcq7yyaidfj3pfgzh5bxvid7vy and unit A z9w6vsjb0s595wbl7fg86235ysr28apn. Live and selected generations match. Kernel, initrd, root layout, authentication, fingerprint configuration, core audio and unrelated apps compare unchanged. Neither phone rebooted or restarted Phosh. Camera and provider process maps match the intended packages and GPU mode. No failed system or user units. Unit B Cellular remains disabled/low power; unit A cellular IPv4 and IPv6 return HTTP 204 through qmapmux0.0.
 
-Camera is open on both phones. Crystal physical qualification is pending: compare zoomed detail, tap-focus targeting and saved photo/video. This deployment does not claim physical acceptance of the new zoom/AF release. Bounded read-only resource observers are running; no camera pixels are saved by them. Evidence prefix oneplus8-camera-native-zoom- in the flat artifacts directory. The earlier unsolicited reset cause remains unproven; frame pacing, full-resolution quality, video controls and hardware encoder qualification remain open.
+Camera is open on both phones. Unit B physical qualification is pending: compare zoomed detail, tap-focus targeting and saved photo/video. This deployment does not claim physical acceptance of the new zoom/AF release. Bounded read-only resource observers are running; no camera pixels are saved by them. The earlier unsolicited reset cause remains unproven; frame pacing, full-resolution quality, video controls and hardware encoder qualification remain open.
 
 ## Preview timing isolation — 2026-09-28
 
-The bounded Chimera probe discards all image data. Each path delivers 180
+The bounded unit A probe discards all image data. Each path delivers 180
 frames; the summaries discard the first 20. These are headless timing
 measurements, not sensor-to-display latency or a visual quality comparison.
 The installed system, boot and Phosh process stay unchanged. Camera is
 reopened as PID 50859 in `oneplus8-camera-pacing-restored-preview.service`.
 The previous observer tied to the intentionally closed Camera PID is stopped;
-Crystal's independent owner check remains pending.
+unit B's independent owner check remains pending.
 
 | Path | Settled source delivery | Added source-to-sink time |
 | --- | ---: | ---: |
@@ -1443,23 +1376,19 @@ running provider nor application was replaced by this experiment. Another candid
 with independent CPU statistics while retaining output synchronization and
 resource lifetimes.
 
-Evidence prefixes: `oneplus8-camera-pacing-` (probe, traces, summary and
-analysis script) and `oneplus8-camera-stats-cadence-` (candidate checks).
-
 Native candidate output is `j0r91im7xpzznpczky7ghjs4bhnz2462-libcamera-0.7.0`.
 Its patch is retained as `oneplus8-camera-stats-cadence-candidate.patch` in
 artifacts; source branch `experiment/colour-statistics-cadence` preserves
 commit `649e245`. The main source work continues from deployed `7346d37`
 on `perf/gpu-statistics-overlap`. All four 180-frame comparisons terminate
 normally, with the installed system, boot, Phosh and reopened Camera intact.
-Crystal's observer completes 180 samples without a changed boot or failed
+Unit B's observer completes 180 samples without a changed boot or failed
 connection; this idle observation is not a substitute for the pending owner
 zoom/focus/capture check.
 
-
 ## Live pinch freeze diagnosis, 2026-09-28
 
-Crystal's owner reported that zoom freezes Camera while the phone remains
+Unit B's owner reported that zoom freezes Camera while the phone remains
 responsive. Boot ID, Phosh and WirePlumber were unchanged; memory and I/O
 pressure were zero at inspection. PipeWire reported `No supported formats
 found` and `not-negotiated` in the native zoom source.
@@ -1481,8 +1410,7 @@ covered. Host checks pass 28 Aperture and 2 Snapshot tests. Nix integration:
 `f8a4651a`, `serialize-native-zoom.patch`. Native build and physical acceptance
 are tracked in the release evidence.
 
-Evidence is flat under `artifacts/oneplus8-camera-live-zoom-*`, including the
-app trace, exact RED/GREEN results and native crop baseline. No camera images
+No camera images
 were retained. The separate GPU/statistics overlap candidate built as
 `660h9xdh1x8vm6ri2nx2kic368sf8v1f-libcamera-0.7.0`; it is not deployed or part
 of this fix. Its Nix changes are preserved in
@@ -1491,33 +1419,33 @@ of this fix. Its Nix changes are preserved in
 ### Live pinch correction deployment
 
 Native ARM checks also pass all 30 tests. Clean canonical master `f8a4651a`
-builds the same three outputs as the feature branch. Crystal and Chimera
+builds the same three outputs as the feature branch. both test handsets
 now run `w33rm9yyzq3lm32in74xnrwz4b4xp0px-snapshot-50.0`; systems are
-`pbkbpmzswrd1xx89grag13f2x0h9vbys` (Crystal) and
-`70h1hi96m29dgn6xyyihnd9hg6mk6akp` (Chimera). Thirteen new store paths were
+`pbkbpmzswrd1xx89grag13f2x0h9vbys` (unit B) and
+`70h1hi96m29dgn6xyyihnd9hg6mk6akp` (unit A). Thirteen new store paths were
 transferred and verified per phone. Both current and selected systems match.
 Boot IDs and Phosh, WirePlumber and core audio processes remain unchanged;
-there are no failed services. Crystal Cellular remains disabled/low power;
-Chimera cellular IPv4 and IPv6 both return HTTP 204.
+there are no failed services. Unit B Cellular remains disabled/low power;
+unit A cellular IPv4 and IPv6 both return HTTP 204.
 
-Camera is open as PID 59259 on Crystal and 58896 on Chimera, in
-`oneplus8-camera-live-zoom-preview.service`. The physical Crystal check is
+Camera is open as PID 59259 on unit B and 58896 on unit A, in
+`oneplus8-camera-live-zoom-preview.service`. The physical unit B check is
 pending: repeated pinch on both cameras, then a zoomed photo and short video.
 No claim of visual acceptance is made yet. Kernel, initrd, encrypted root,
 fingerprint configuration, calibration and unrelated apps compare unchanged.
 
-Crystal's owner initially confirmed repeated zooming, a zoomed photo and a
+Unit B's owner initially confirmed repeated zooming, a zoomed photo and a
 short video, then withdrew the broad acceptance after a recording froze.
 The original acceptance journal covered a Camera process that had already
 exited; the reopened process did log negotiation errors. That receipt
 (`oneplus8-camera-live-zoom-acceptance.json`) does not establish reliable
 zoom during recording. The streaming-thread correction remains necessary,
-but a second failure is described below. Chimera has the same correction
+but a second failure is described below. Unit A has the same correction
 installed, without a separate physical acceptance claim.
 
 ## Zoom during MP4 recording, 2026-09-28
 
-Crystal starts rear-camera recording normally, then freezes after zooming.
+Unit B starts rear-camera recording normally, then freezes after zooming.
 The native trace shows `qtmux` rejecting a change in pixel aspect ratio from
 499/500 to 714/715 while the encoded dimensions remain 1400 × 1050. Native
 crop rounding slightly changes the image aspect; the scaler compensates by
@@ -1534,13 +1462,11 @@ MP4 zoom, completion and saved square-pixel metadata. Shared Nix integration
 `a819edba` adds `stable-recording-pixel-aspect.patch`. Native build and device
 qualification are pending; this is not yet a physical acceptance claim.
 
-Evidence prefix: `oneplus8-camera-record-zoom-`, including the actual current
-app journal, bounded thread backtraces, native encoder trace and host
-RED/GREEN logs. No camera images or credentials are saved by these probes.
+No camera images or credentials are saved by these probes.
 
 ## Background camera power, 2026-09-28
 
-The owner reports Crystal reached about 7% after Camera was left open
+The owner reports unit B reached about 7% after Camera was left open
 overnight. The app only reacted to the compositor's suspended-window state;
 ordinary focus loss did not release its source. Camera was already closed
 when inspected at 13:25 UTC. USB charging is stable (about 262–282 mA into
@@ -1562,8 +1488,8 @@ superseded. Device qualification remains pending. Evidence prefix:
 
 The owner tried two 65 W chargers; both rapidly alternated charging and
 disconnected sounds without a charging indicator. USB is stable and remains
-connected by request. Record this as a new Crystal charging-source issue,
-with no assumption that it has the same cause as older Chimera failures.
+connected by request. Record this as a new unit B charging-source issue,
+with no assumption that it has the same cause as older unit A failures.
 The device TODO retains the follow-up; no charger or driver experiment is
 performed during this low-battery camera update.
 
@@ -1576,7 +1502,7 @@ releasing an unused camera.
 
 ### Offline hardware encoder audit
 
-The running Chimera kernel is 7.1.9, output
+The running unit A kernel is 7.1.9, output
 `34vmhra86n0h9qq9wm9bjdfkiacs9zb0-linux-qseecom-app-lifecycle-7.1.9`.
 Its exact source's `drivers/media/platform/qcom/venus/venc_ctrls.c` defaults
 the H.264 level control to 1.0, and `venc.c` passes that selected level to
@@ -1602,14 +1528,14 @@ All 31 native ARM checks pass (28 Aperture and 3 Snapshot), including the
 real pipeline and GLib timeout cases. Canonical master reproduces all three
 build outputs. Both phones now run
 `rmmfarpyqdb91a1mzdn7clkfccj6ymj4-snapshot-50.0`; retained systems are
-`n10y9l0rh4rla0966nyababkyjj39wbr` on Crystal and
-`yyspwj2qp34wg3jgnna5mi032h6qgvn2` on Chimera. Thirteen new paths were
+`n10y9l0rh4rla0966nyababkyjj39wbr` on unit B and
+`yyspwj2qp34wg3jgnna5mi032h6qgvn2` on unit A. Thirteen new paths were
 transferred and verified on each phone. Current and selected systems match,
 boot IDs and Phosh/WirePlumber processes are unchanged, and no services fail.
-Crystal retains Cellular disabled/low power. Chimera's real cellular IPv4
+Unit B retains Cellular disabled/low power. Unit A's real cellular IPv4
 and IPv6 HTTP 204 checks pass. The default timeout reads 30 seconds on both.
 
-Camera remains closed after deployment. Crystal rises to 12% on stable USB;
+Camera remains closed after deployment. Unit B rises to 12% on stable USB;
 both PipeWire camera source nodes are suspended. A bounded source-state
 observer records only node states, app PID and battery status, not image
 buffers. Owner qualification is pending: rear recording with live zoom,
@@ -1617,21 +1543,15 @@ stop/playback, then background for about 45 seconds and return to preview.
 This baseline proves released sources with the app closed, not yet timeout
 release while an inactive Camera window remains open.
 
-The previous host build cache had been collected, requiring dependency
-rebuilds. Two reusable indirect GC roots in artifacts, named
-`oneplus8-camera-current-chimera` and `oneplus8-camera-current-crystal`, now
-retain only the current systems and their shared store dependencies. Reuse
-these names for later releases rather than creating per-release cache roots.
-
 ### Owner recording acceptance and tap-focus follow-up
 
-The owner confirms Crystal's rear recording, live zoom, playback, background
+The owner confirms unit B's rear recording, live zoom, playback, background
 release and preview resume work on the combined update. A metadata-only
 inspection of the new 26.14-second clip reports 1400 × 1050 H.264 video with
 square pixels and an AAC audio stream. The source observer also sees suspend
 and resume while the same Camera process remains alive. The observer is
 stopped and its final state trace is saved; this is not an overnight battery
-measurement. Camera was closed afterward and Crystal reached 12% on USB.
+measurement. Camera was closed afterward and unit B reached 12% on USB.
 
 The same check exposes a tap-to-focus regression. Do not treat the accepted
 recording and power behavior as overall camera acceptance. The installed
@@ -1643,14 +1563,14 @@ new kernel, provider, tuning or encoder change is made during this diagnosis.
 
 The owner clarifies that tapping currently produces no focus square; earlier
 attempts left a few stray pixels at the tapped location. Before reboot,
-Crystal's rear source still publishes valid autofocus metadata, but no tap
+unit B's rear source still publishes valid autofocus metadata, but no tap
 request is logged. Snapshot `10c6b73` / Nix `182b3fcc` adds debug-level reasons
 for rejected taps. Its app-only ARM build succeeds and all 31 tests pass;
 the diagnostic package `8i812i1jidi8dgiw6g4md6ihmyzd3kms` is not yet deployed.
 An expanded synthetic pixel-mapping check with differing source aspect ratios
 passes, so this has not reproduced or fixed the physical focus regression.
 
-At the owner's request, Crystal reboots its unchanged normal image to test
+At the owner's request, unit B reboots its unchanged normal image to test
 65 W charger recovery. It returns at 13% with no failed services, and USB
 charging initially works. The owner then confirms the adapter still cycles
 and returns to USB. The saved 0.5-second telemetry captures repeated attach
@@ -1663,14 +1583,11 @@ not be misattributed as successful recovery on the 65 W adapter.
 
 Camera stays closed for battery recovery, and the bounded charger recorder
 is stopped after saving the trace. No charging limits or driver controls are
-changed. Evidence uses the flat `crystal-charger-reboot-` prefix. The new boot
-ID is `<runtime-boot-id>`; earlier process identities no
-longer apply. Resume tap diagnostics after the battery has recovered.
-
+changed. The phone rebooted, invalidating the earlier process IDs. Resume tap diagnostics after the battery has recovered.
 
 ## Tap-focus format regression — 2026-09-28
 
-The owner completed a rear-camera tap, zoom and second tap on Chimera, then
+The owner completed a rear-camera tap, zoom and second tap on unit A, then
 closed Camera. Both taps reached Aperture and were rejected as having no valid
 image mapping. Source and crop caps report 3992 × 3000 BGRx with pixel aspect
 1/2147483647, while the scaled output is square-pixel 1400 × 1050. The focus
@@ -1684,14 +1601,11 @@ before downstream intersection. This agrees with [GStreamer's raw video format
 contract](https://gstreamer.freedesktop.org/documentation/additional/design/mediatype-video-raw.html).
 Missing, square, wide and tall cases pass; existing camera control, metadata
 and lifecycle tests also pass. Aperture's square-pixel recording output remains
-unchanged. Native build and physical focus acceptance are pending. Evidence:
-`oneplus8-camera-focus-regression-*` and `oneplus8-camera-focus-par-*` in the
-flat artifacts directory. Sluggish preview remains a separate measurement.
+unchanged. Native build and physical focus acceptance are pending. Sluggish preview remains a separate measurement.
 
 The roadmap also now includes motion stabilization at zoom and tracking the
 selected subject rather than a fixed screen location, with explicit tracking-loss
 feedback. These are requested future behavior, not implemented capabilities.
-
 
 ### Native correction trial
 
@@ -1699,11 +1613,11 @@ The native build passes all 58 PipeWire tests and all 28 Aperture plus 3 Camera
 tests, including live fractional MP4 zoom. Existing headless X/Mesa warnings
 and the previously recorded synthetic decoder-negotiation warning remain;
 this is not a warning-free test claim. The host mapping and UI smoke tests also
-pass. On Chimera, app `gjp6xx5y5f5cw6s4ci57bfszy0bx41zi` maps corrected plugin
+pass. On unit A, app `gjp6xx5y5f5cw6s4ci57bfszy0bx41zi` maps corrected plugin
 `9nvwg562vimvykyc4ywnxaqb7yl4921q`. Both new store paths were verified. The app
 was opened at 15:05 UTC on September 28 without switching the system or
 restarting Phosh, WirePlumber or the phone. The owner has been asked to repeat
-a rear tap at 1× and after zooming; physical acceptance is pending. Crystal
+a rear tap at 1× and after zooming; physical acceptance is pending. Unit B
 remains on its previous app, Camera closed, at 20% and charging on USB.
 
 The earlier trace has roughly 20 streaming-thread caps reads per second near
@@ -1712,19 +1626,18 @@ frame-rate measurement or resolution of the sluggishness report. See
 `oneplus8-camera-focus-par-pacing.json`. Shared system candidates are building;
 neither has been activated.
 
-
 ### Retained on both phones
 
-The owner confirms Chimera now shows the square and focuses the selected
+The owner confirms unit A now shows the square and focuses the selected
 object at both 1× and zoom. Its native trace reports source PAR 1/1 and valid
 sensor-region commands. Some attempts still report `Failed` confidence rather
 than convergence, despite the owner's visible sharpening report. The geometry
 regression is resolved; autofocus confidence and difficult-subject reliability
 remain open rather than being silently counted as passed.
 
-The audited systems are now retained: Chimera `jxs3x692fjidzsjdfh2akx240fm1cwsn`,
-Crystal `0balpd75flkvr2fxzxv98gklmmkzix0i`. Fourteen new paths were verified on
-Chimera and sixteen on Crystal. Both selected and running system profiles match;
+The audited systems are now retained: unit A `jxs3x692fjidzsjdfh2akx240fm1cwsn`,
+unit B `0balpd75flkvr2fxzxv98gklmmkzix0i`. Fourteen new paths were verified on
+unit A and sixteen on unit B. Both selected and running system profiles match;
 there was no reboot or Phosh restart and no system or user services failed.
 WirePlumber restarted to load the updated camera SPA package path; its GPU mode
 and each phone's calibration are retained. The kernel, boot image, root policy,
@@ -1732,28 +1645,25 @@ fingerprint configuration, other applications and core audio service remain
 unchanged. The existing Mobile NixOS boot-loader warning occurred during the
 userspace switches; no new boot installation is claimed.
 
-Crystal's Camera now maps the corrected provider and is ready for its own
+Unit B's Camera now maps the corrected provider and is ready for its own
 untimed rear focus check. Its owner-selected Cellular off state remains disabled.
 Battery is 22%, charging at about 496 mA on USB. Evidence: the shared systems
-build/audit, per-device deploy records and Crystal open record under
+build/audit, per-device deploy records and unit B open record under
 `oneplus8-camera-focus-par-*`. No charging-driver experiment was performed.
 
+### Unit B focus acceptance
 
-### Crystal focus acceptance
-
-Crystal's owner confirms that the square appears and the selected object
+Unit B's owner confirms that the square appears and the selected object
 sharpens at both 1× and zoom. The live trace shows source PAR 1/1, valid
 sensor-region requests and two `Focused` results, with one intervening
 `Failed` confidence result. This closes the missing-square regression on
 both phones while preserving the remaining confidence-tuning requirement.
-The diagnostic Camera has exited and its source reached NULL; Crystal can
-continue charging with no camera capture running. Evidence:
-`oneplus8-camera-focus-par-crystal-acceptance.log`.
-
+The diagnostic Camera has exited and its source reached NULL; unit B can
+continue charging with no camera capture running.
 
 ## GPU and CPU overlap — 2026-09-28
 
-Four alternating, bounded native-camera runs on Chimera isolate processing
+Four alternating, bounded native-camera runs on unit A isolate processing
 order. Each discards 180 frames in memory, with the first 20 excluded from
 pacing calculations. Calibration, sensor mode (3992 × 3000), system, boot,
 Phosh and WirePlumber are identical throughout the comparison.
@@ -1775,10 +1685,8 @@ These are headless source-delivery measurements, not display latency, image
 quality or energy-efficiency qualification. All four runs finish normally;
 no system or user services failed. Native tests pass, including the expected
 injected EGL errors and memfd/DMA-sync diagnostic messages in the test harness.
-Evidence: `oneplus8-camera-gpu-overlap-compare.json`, four run logs, native
-checks and upstream style output in the flat artifacts directory.
 
-At 15:26 UTC, Chimera's camera provider loaded the measured library through
+At 15:26 UTC, unit A's camera provider loaded the measured library through
 an explicit runtime drop-in, with its current tuning and corrected GStreamer
 plugin retained. WirePlumber restarted, while the system profile, boot and
 Phosh remained unchanged. The owner confirms smoother preview, working
@@ -1790,28 +1698,26 @@ synthetic decoder negotiation warning remain in the retained logs; passing
 tests are not a claim of warning-free output. The clean canonical checkout
 resolves the same release outputs as the development build.
 
-Both final systems are retained after userspace activation: Chimera
-`h68icyk8wlqcfwaiy9minr8x8gnnpnxj` and Crystal
+Both final systems are retained after userspace activation: unit A
+`h68icyk8wlqcfwaiy9minr8x8gnnpnxj` and unit B
 `n88649bp5y8minzbj716ns9sdj6cpmmd`. Both load libcamera
 `fkgz1s4b64ll18bcng5fnzq334ma8v84` and camera provider
 `bja8iizsvlfs74924flf2hpgbvi3sl4s`; Camera is
 `g81swl1krpn73kyb4dwgdi4323a92nhy`. Running and selected systems agree. The
-temporary Chimera drop-in is removed, both current-system GC roots are updated,
+temporary unit A drop-in is removed, both current-system GC roots are updated,
 and redundant staging/prototype roots are removed. Neither phone rebooted or
 restarted Phosh, and neither has failed system or user services. Boot artifacts,
 root policy, fingerprint configuration, calibration, other apps and core audio
 configuration match the protected baseline. The existing Mobile NixOS
 boot-loader warning is unchanged; this was a userspace release.
 
-Crystal's final Camera process maps the new GStreamer provider. Its owner
+Unit B's final Camera process maps the new GStreamer provider. Its owner
 confirms smoother preview, front/rear switching, zoom/focus, normal colors,
 photos and video, closing this shared performance update's physical check. USB charging is stable at 31% and about 494 mA.
 Both phones retain full-resolution/high-quality photos, the 30-second background
-timeout and disabled hardware encoding. Crystal's owner confirms intentionally enabling Cellular during this session.
+timeout and disabled hardware encoding. Unit B's owner confirms intentionally enabling Cellular during this session.
 The connected modem is expected; do not treat the earlier disabled observation
-as evidence of a configuration-switch regression. Evidence: `oneplus8-camera-gpu-overlap-*`
-build, audit, deployment, open and final-health records in the flat artifacts
-directory. The broader camera quality matrix remains open.
+as evidence of a configuration-switch regression. The broader camera quality matrix remains open.
 
 ### Detail and digital zoom expectations
 
@@ -1855,28 +1761,26 @@ OpenH264 discovery negotiation errors; passing assertions are not a claim of
 warning-free output or real-phone playback acceptance.
 
 Canonical master and the development checkout resolve identical outputs:
-Snapshot `7li95vk8df96m4vfilwx07v9d30asfx6`, Chimera
-`xqvvaisjs6cx80wa5l1avsmcams64dw1`, and Crystal
+Snapshot `7li95vk8df96m4vfilwx07v9d30asfx6`, unit A
+`xqvvaisjs6cx80wa5l1avsmcams64dw1`, and unit B
 `4fg3gljs97n7125zhrhaq1n638g0rfs0`. All three build from clean canonical
 master. The audit preserves boot artifacts, root policy, fingerprints, audio,
-calibration and other apps. Chimera has retained its new system and opened the
+calibration and other apps. Unit A has retained its new system and opened the
 new app without rebooting or restarting Phosh or WirePlumber; no system or
-user services failed. Crystal remains on the accepted GPU-overlap release,
+user services failed. Unit B remains on the accepted GPU-overlap release,
 charging steadily over USB at 36%. Its video-controls candidate is built and
-rooted locally, awaiting Chimera's physical check before promotion.
+rooted locally, awaiting unit A's physical check before promotion.
 
-Chimera's requested check is a short rear video at a smaller size and 15 fps,
+Unit A's requested check is a short rear video at a smaller size and 15 fps,
 then another at the largest size and 30 fps, including live zoom and playback
 with sound. This is pending; no physical frame-rate guarantee is claimed.
-Evidence uses the `oneplus8-camera-video-modes-` prefix in the flat artifacts
-directory.
 
 ## Large-pinch recording stall and accelerator priorities — 2026-09-28
 
 The owner confirms both video resolution/rate selections save and play with
 sound, but reports temporary freezes in preview and captured video during
 large pinch gestures. This is not complete acceptance of live recording;
-Crystal retains its previous accepted release pending a fix.
+unit B retains its previous accepted release pending a fix.
 
 A bounded rear crop/scale/OpenH264 comparison does not reproduce a long
 freeze. A GPU shader with fixed output geometry is slower than the CPU path
@@ -1893,8 +1797,6 @@ separate video-engine leads. Camera's actual recording path needs a trace
 from the owner's gesture. The timing hook reads timestamps and call durations
 only, with no pixel mapping or extra camera recordings. Host and native
 synthetic smoke checks must pass before opening the unchanged app with it.
-Evidence prefixes: `oneplus8-camera-zoom-pacing-`,
-`oneplus8-camera-record-pacing-` and `oneplus8-camera-pinch-trace-`.
 
 ## Non-increasing source timestamps break MP4 — 2026-09-28
 
@@ -1906,15 +1808,15 @@ encoded frame. Recording dimensions remain fixed throughout the zoom.
 The source-side timestamp guard and two regression tests are described in
 [the accelerator investigation](acceleration.md). The initial regression is
 RED without the guard; all 35 tests pass on both host and ARM. The correction
-is retained on Chimera as `rg297qijx08x68h9l9fq2vmnjvpxc7wg`, with app
+is retained on unit A as `rg297qijx08x68h9l9fq2vmnjvpxc7wg`, with app
 `a7j1mnnmpyikky0d8zdblz13irmkb0hm`. No reboot or Phosh/WirePlumber restart
 was needed, and service checks pass. The owner confirms recording
 finalization now works, but pauses and pixel artifacts remain. The next trace
 identifies preview QoS dropping recording
 frames at the shared crop; preview feedback isolation now passes all 37
-host and ARM tests and is retained on Chimera without a reboot. See the
+host and ARM tests and is retained on unit A without a reboot. See the
 accelerator investigation for the partial acceptance
-and remaining source/pixel questions. Crystal retains the qualified
+and remaining source/pixel questions. Unit B retains the qualified
 GPU-overlap release; the shared candidate is built, audited and rooted but
 not deployed. No hardware encoder or extra GPU processing is enabled by
 this change.
@@ -1930,12 +1832,11 @@ improves on three-plane readback but remains slower than the CPU path. See
 [the measured comparison and source controls](acceleration.md) for evidence
 and the remaining buffer-handling investigation.
 
-
 ### Shared GPU buffer synchronization — 2026-09-28
 
 The next crop/scale prototype exposed a missing GL completion request in
 GStreamer. Its standalone regression fails before the correction and passes
-on Chimera afterward; all 180 synthetic output buffers then carry completion
+on unit A afterward; all 180 synthetic output buffers then carry completion
 metadata, and four retained buffers remain unchanged without a forced `glFinish()`. This is a correction to the experimental processing path, not a proven
 cause of the deployed app's old-frame replay. Correctly synchronized GPU
 processing remains slower than CPU crop/scale in the bounded comparison

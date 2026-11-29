@@ -4,7 +4,7 @@ This package backports upstream [client registration support](https://gitlab.fre
 to libqmi 1.38.0 and adds the documented 64-bit engine lock mask fields. It also lets `qmicli
 --loc-get-engine-lock` decode firmware that returns only the newer mask.
 
-On Chimera's OnePlus 8 / SDX55, the original engine mask is 3 (AFW and NFW
+On the test handset's OnePlus 8 / SDX55, the original engine mask is 3 (AFW and NFW
 blocked). Permitting AFW while retaining the NFW block, then registering AFW
 before LOC Start, produces satellite, position-status and NMEA indications.
 Changing the engine lock alone does not make the existing ModemManager start
@@ -35,4 +35,4 @@ firmware that supports it.
 The registration backport retains upstream `Since: 1.40` annotations. The lock
 mask extension uses local `Since: 1.38` annotations, not an upstream release
 promise; adjust those before submitting the remaining delta.
-The project record and remaining acceptance are in [XWiki](https://wiki.tailnet.4ray.co/wiki/research/view/Devices/OnePlus8/GNSS/).
+See the [ModemManager GNSS notes](../modemmanager-gnss/README.md) for integration tests and hardware results.

@@ -16,6 +16,10 @@ let
   rearProbe = import ../../../pkgs/oneplus8-camera/rear-probe.nix {
     inherit kernel lib qcomteeProbe;
   };
+  ultrawideProbe = import ../../../pkgs/oneplus8-camera/rear-probe.nix {
+    inherit kernel lib qcomteeProbe;
+    ultrawide = true;
+  };
   rearStream = import ../../../pkgs/oneplus8-camera/rear-stream.nix {
     inherit kernel lib qcomteeProbe;
     inherit (pkgs) python3;
@@ -23,12 +27,17 @@ let
   actuator = import ../../../pkgs/oneplus8-camera/actuator.nix {
     inherit kernel lib qcomteeProbe;
   };
+  venusLevel = import ../../../pkgs/oneplus8-venus {
+    inherit kernel lib qcomteeProbe;
+    h264Level52 = true;
+  };
   baseLibcamera = pkgs.libcamera.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
       ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
       ../../../pkgs/libcamera-patches/native-range-size.patch
       ../../../pkgs/libcamera-patches/simple-frame-controls.patch
+      ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
     ];
     doCheck = true;
     checkPhase = ''
@@ -100,6 +109,7 @@ let
         patches = old.patches ++ [
           ../../../pkgs/libcamera-patches/release-egl-resources.patch
           ../../../pkgs/libcamera-patches/overlap-gpu-statistics.patch
+          ../../../pkgs/libcamera-patches/check-cached-output.patch
         ];
         checkPhase = old.checkPhase + ''
           "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -DLIBCAMERA_BASE_PRIVATE \
@@ -120,13 +130,23 @@ let
       }
     else
       processingLibcamera;
-  cameraLibcamera =
+  exposureLibcamera =
     if cfg.exposureControls.enable then
       import ../../../pkgs/libcamera-patches/exposure-controls-candidate.nix {
         libcamera = shadingLibcamera;
       }
     else
       shadingLibcamera;
+  cameraLibcamera =
+    if cfg.processing == "gpu" && cfg.lensShading.enable then
+      exposureLibcamera.overrideAttrs (old: {
+        patches = old.patches ++ [
+          ../../../pkgs/libcamera-patches/software-isp-nv12.patch
+          ../../../pkgs/libcamera-patches/packed-bayer-focus-rows.patch
+        ];
+      })
+    else
+      exposureLibcamera;
   cameraPipewire = (pkgs.pipewire.override { libcamera = cameraLibcamera; }).overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ../../../pkgs/pipewire-patches/libcamera-rectangle-controls.patch
@@ -134,6 +154,7 @@ let
       ../../../pkgs/pipewire-patches/gstreamer-camera-controls.patch
       ../../../pkgs/pipewire-patches/gstreamer-pixel-aspect.patch
       ../../../pkgs/pipewire-patches/camera-exposure-metadata.patch
+      ../../../pkgs/pipewire-patches/libcamera-mode-frame-rates.patch
     ];
   });
   cameraAppUnwrapped =
@@ -242,13 +263,16 @@ let
       ../../../pkgs/oneplus8-camera/rear-probe.dts
       ../../../pkgs/oneplus8-camera/rear-stream.dts
       ../../../pkgs/oneplus8-camera/rear-focus.dts
+      ../../../pkgs/oneplus8-camera/ultrawide-probe.dts
       ../../../pkgs/oneplus8-camera/rear-flash.dts
     ];
   };
   dtb =
     pkgs.runCommand
       "oneplus8-${
-        if cfg.rearStream.enable then
+        if cfg.ultrawideProbe.enable then
+          "ultrawide-probe"
+        else if cfg.rearStream.enable then
           "rear-stream"
         else if cfg.rearProbe.enable then
           "rear-probe"
@@ -268,6 +292,7 @@ let
       ''
         python3 -B ${dtbSource}/test_dtb.py ${baseDtb}
         python3 -B ${dtbSource}/dtb.py ${baseDtb} "$out" \
+          ${lib.optionalString cfg.ultrawideProbe.enable "--ultrawide-probe"} \
           ${lib.optionalString cfg.rearProbe.enable "--rear-probe"} \
           ${lib.optionalString cfg.rearStream.enable "--rear-stream"} \
           ${lib.optionalString cfg.rearFocus.enable "--rear-focus"} \
@@ -281,6 +306,8 @@ in
     lib.mkEnableOption "OnePlus 8 IMX471 front camera development";
   options.mobile.oneplus8.camera.rearProbe.enable =
     lib.mkEnableOption "bounded IMX586 identification using the OnePlus 8 stock power sequence";
+  options.mobile.oneplus8.camera.ultrawideProbe.enable =
+    lib.mkEnableOption "identify the OnePlus 8 IMX481 ultrawide and release its power";
   options.mobile.oneplus8.camera.rearStream.enable =
     lib.mkEnableOption "development SM8250 C-PHY receiver and IMX586 rear capture";
   options.mobile.oneplus8.camera.rearFocus.enable =
@@ -396,12 +423,15 @@ in
     boot.extraModulePackages = [
       driver
     ]
+    ++ lib.optional cfg.hardwareEncoding.enable venusLevel
+    ++ lib.optional cfg.ultrawideProbe.enable ultrawideProbe
     ++ lib.optional cfg.rearProbe.enable rearProbe
     ++ lib.optional cfg.rearStream.enable rearStream
     ++ lib.optional cfg.rearFocus.enable actuator;
     boot.kernelModules = [
       "imx471"
     ]
+    ++ lib.optional cfg.ultrawideProbe.enable "oneplus8-imx481-probe"
     ++ lib.optional cfg.rearProbe.enable "oneplus8-imx586-probe"
     ++ lib.optional cfg.rearStream.enable "imx586"
     ++ lib.optional cfg.rearFocus.enable "lc898217xc";
@@ -423,7 +453,7 @@ in
             LIBCAMERA_IPA_CONFIG_PATH = cameraTuning;
           }
           // lib.optionalAttrs (cfg.processing == "gpu") {
-            LIBCAMERA_SOFTISP_MODE = "gpu";
+            LIBCAMERA_SOFTISP_MODE = lib.mkDefault "gpu";
           }
         );
     environment.sessionVariables.LIBCAMERA_IPA_CONFIG_PATH = cameraTuning;
@@ -441,10 +471,12 @@ in
       cameraApp
     ];
     system.build.oneplus8CameraModule = driver;
+    system.build.oneplus8CameraUltrawideProbe = ultrawideProbe;
     system.build.oneplus8CameraRearProbe = rearProbe;
     system.build.oneplus8CameraRearStream = rearStream;
     system.build.oneplus8CameraActuator = actuator;
     system.build.oneplus8CameraDtb = dtb;
+    system.build.oneplus8VenusH264Level = venusLevel;
     system.build.oneplus8CameraLibcamera = cameraLibcamera;
     system.build.oneplus8CameraAutofocusLibcamera = autofocusLibcamera;
     system.build.oneplus8CameraPipewire = cameraPipewire;

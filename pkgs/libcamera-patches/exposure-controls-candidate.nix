@@ -2,7 +2,10 @@
 { libcamera }:
 
 libcamera.overrideAttrs (old: {
-  patches = (old.patches or [ ]) ++ [ ./software-isp-exposure-controls.patch ];
+  patches = (old.patches or [ ]) ++ [
+    ./software-isp-exposure-controls.patch
+    ./exposure-at-sensor-limits.patch
+  ];
   doCheck = true;
   checkPhase = (old.checkPhase or "") + ''
     "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -DLIBCAMERA_BASE_PRIVATE \

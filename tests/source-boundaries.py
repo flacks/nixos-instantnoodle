@@ -1,14 +1,28 @@
 """Check the public source boundary without accessing any operator state."""
+import argparse
 import json
 import re
-import sys
 from pathlib import Path
 
-root = Path(sys.argv[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("root", type=Path)
+parser.add_argument("--forbid-name", action="append", default=[], metavar="NAME",
+                    help="Reject this private name in paths or contents, ignoring case (repeatable)")
+args = parser.parse_args()
+if "" in args.forbid_name:
+    parser.error("--forbid-name requires a nonempty name")
+forbidden = [name.casefold() for name in args.forbid_name]
+root = args.root
 errors = []
 for path in root.rglob("*"):
     relative = path.relative_to(root)
-    if not path.is_file() or any(part in {".git", ".worktrees", "__pycache__"} for part in relative.parts):
+    if any(part in {".git", ".worktrees", "__pycache__"} for part in relative.parts):
+        continue
+    if any(name in path.name.casefold() for name in forbidden):
+        errors.append(f"private name in source path: {relative}")
+    if path.is_symlink() and any(name in str(path.readlink()).casefold() for name in forbidden):
+        errors.append(f"private name in symlink target: {relative}")
+    if not path.is_file():
         continue
     if path.suffix in {".img", ".mbn", ".mdt", ".apk", ".pem", ".key"}:
         errors.append(f"unexpected binary/credential artifact: {relative}")
@@ -17,10 +31,14 @@ for path in root.rglob("*"):
     except UnicodeDecodeError:
         errors.append(f"unexpected binary artifact: {relative}")
         continue
-    # Patch attribution is public; operator identities and local paths are not.
-    for marker in ["/home/" + "jean", "/mnt/" + "reptile", "racecar." + "tailnet", "BEGIN RSA " + "PRIVATE KEY", "BEGIN OPENSSH " + "PRIVATE KEY"]:
-        if marker in text:
-            errors.append(f"private workspace dependency: {relative}")
+    if forbidden:
+        folded = text.casefold()
+        if any(name in folded for name in forbidden):
+            errors.append(f"private name in source text: {relative}")
+    if re.search(r"\b[a-z0-9-]+\.tailnet\b", text, re.IGNORECASE):
+        errors.append(f"private DNS dependency: {relative}")
+    if re.search(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----", text):
+        errors.append(f"embedded private key: {relative}")
     if "ssh-ed25519 " + "AAAA" in text:
         errors.append(f"embedded SSH identity: {relative}")
 lock = json.loads((root / "flake.lock").read_text())

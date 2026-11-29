@@ -7,11 +7,10 @@ IN2017 stock-Android-B firmware: 15 modem boot files, five runtime files and 23
 split SLPI files. Another stock release must be qualified and given its own
 catalogue; a hash mismatch is an unsupported input, not permission to bypass checks.
 
-Legacy package and marker names containing `chimera-sdx55` identify this shared
-firmware set, not a handset's calibration. The default modem package has only
-the 15 generic boot files. Each phone's EFS/NV is served separately from its own
-local partitions. The runtime provenance limitation described below is separate;
-do not infer a complete calibration/privacy audit from the legacy package name.
+The modem package contains the 15 generic boot files and the
+`lib/firmware/.oneplus8-sdx55-set-id` marker. The marker identifies the
+firmware set. Each handset serves EFS/NV from its own local partitions.
+The five runtime files have a separate provenance limitation described below.
 
 Build or run the tool from this flake:
 

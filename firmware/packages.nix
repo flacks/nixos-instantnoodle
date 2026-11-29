@@ -46,7 +46,7 @@ in
   modem = mk "oneplus8-owner-modem-firmware" ''
     mkdir -p "$out/lib/firmware/qcom/sdx55m"
     cp ${source}/modem/* "$out/lib/firmware/qcom/sdx55m/"
-    printf '%s\n' ${lib.escapeShellArg catalogue.modem_set_id} > "$out/lib/firmware/.chimera-sdx55-set-id"
+    printf '%s\n' ${lib.escapeShellArg catalogue.modem_set_id} > "$out/lib/firmware/.oneplus8-sdx55-set-id"
   '';
   runtime = mk "oneplus8-owner-runtime-firmware" ''
     mkdir -p "$out"

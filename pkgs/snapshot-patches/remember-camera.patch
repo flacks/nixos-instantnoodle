@@ -1,0 +1,53 @@
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 878a52f..7e6ac92 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -287,7 +287,16 @@ mod imp {
+             provider.connect_camera_added(glib::clone!(
+                 #[weak]
+                 obj,
+-                move |provider, _| {
++                move |provider, camera| {
++                    // PipeWire can announce the saved lens after a temporary
++                    // fallback is already streaming. Restore it on arrival.
++                    let imp = obj.imp();
++                    if !imp.viewfinder.is_recording()
++                        && imp.viewfinder.camera().as_ref() != Some(camera)
++                        && id_from_pw(camera) == imp.settings().string("last-camera-id")
++                    {
++                        imp.viewfinder.set_camera(Some(camera.clone()));
++                    }
+                     obj.update_cameras_button(provider);
+                 }
+             ));
+@@ -454,6 +463,9 @@ mod imp {
+                 }
+             ));
+ 
++            // The viewfinder chooses the saved camera as devices appear. The
++            // list must not silently select and persist its first inserted item.
++            self.selection.set_autoselect(false);
+             self.selection.set_model(Some(provider));
+             self.selection.connect_selected_item_notify(glib::clone!(
+                 #[weak]
+@@ -465,13 +477,19 @@ mod imp {
+                         if matches!(
+                             obj.imp().viewfinder.state(),
+                             aperture::ViewfinderState::Ready | aperture::ViewfinderState::Error
+-                        ) {
++                        ) && camera != obj.imp().viewfinder.camera()
++                        {
+                             obj.set_camera_inner(camera);
+                         }
+                     }
+                 }
+             ));
+ 
++            self.viewfinder.connect_camera_notify(glib::clone!(
++                #[weak]
++                obj,
++                move |_| obj.update_cameras_button(obj.imp().provider.get().unwrap())
++            ));
+             self.camera_controls.set_selection(self.selection.clone());
+             self.camera_controls.connect_camera_switched(glib::clone!(
+                 #[weak]

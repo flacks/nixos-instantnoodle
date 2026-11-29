@@ -19,14 +19,13 @@ in which the stock pipeline interpolates.
 The stock sensor-module data defines a RAW10 black level of 64, equivalent to
 4096 in libcamera's 16-bit tuning representation. The software ISP must include
 the upstream CPU black-level ordering fix before applying these matrices.
-On Chimera, metadata confirms the selected matrix, a neutral reference remains
+On one test handset, metadata confirms the selected matrix, a neutral reference remains
 approximately neutral, and the owner reports improved colors in Camera.
 
 Install the file through `LIBCAMERA_IPA_CONFIG_PATH` under `simple/imx471.yaml`.
 Do not apply it as a global tuning-file override: a rear sensor needs its own
 profile. The configuration path is shared by WirePlumber and direct libcamera
 clients, while retained audio SPA providers are unchanged.
-
 
 `imx586.yaml` is the initial Semco rear profile. Its ambient-light matrix
 comes from the default CC13 IFE block (symbol 53), following the first DRC,
@@ -38,9 +37,7 @@ not substituted for the selected CC13 ambient branch.
 Source: preserved OnePlus 8 ODM `/lib64/camera/com.qti.tuned.semco_imx586.bin`,
 SHA-256 `687e7deb2a196fee250f1b817ed0342f58f4c2fcd9a9a4473257a7b648eefc42`.
 The extraction also reproduces all accepted IMX471 coefficients before
-processing the rear table. Provenance and the exact branch are in the flat
-`oneplus8-camera-stock-imx586-ccm.json` artifact; extraction uses
-`oneplus8-camera-decode-ccm.py`. This is a stock-derived starting profile,
+processing the rear table. This is a stock-derived starting profile,
 not a measured rear color-chart calibration. Physical color acceptance,
 lens shading and autofocus remain separate checks.
 
@@ -51,7 +48,7 @@ The preserved Semco sensor-module binary also describes the rear EEPROM at
 at offsets `0x0d`, `0x0f`, `0x11` and `0x13`, in R, Gr, Gb, B order. The
 stock reader derives ratios against Gb with a Q value of 1. The five listed
 illuminants all reference these same fields; they are not five independent
-measurements. The per-handset green ratios measured on Chimera and Crystal
+measurements. The per-handset green ratios measured on both test handsets
 are approximately 0.996, with different red and blue ratios.
 
 The module's lens-shading layout specifies 221 points starting at `0x200`,
@@ -69,19 +66,16 @@ The rule is verified in the preserved Android `camera.qcom.so`, SHA-256
 `0x709460`–`0x70948c` selects the four point indices, and `0x7092c8`–`0x709324`
 advances all eight MSB/LSB offsets. The bounded read spans now match twice
 on both phones; the 1105-byte prefixes match the earlier saved measurements.
-Raw table values range from 221–1023 on Chimera and 221–1023 on Crystal,
+Raw table values range from 221–1023 on unit A and 221–1023 on unit B,
 with channel-specific differences. These fields are collected read-only
 and are not applied to the software ISP.
 Normalization, mesh geometry, the stock golden-reference relationship and
 mode-dependent mapping still need qualification. Preserve calibration per
 handset rather than copying one phone's EEPROM values to the other.
 
-The flat `oneplus8-camera-factory-calibration-{chimera,crystal}.json` artifacts
-retain the stock module hash, decoded layout, repeat-read check and measured
-fields. `oneplus8-camera-factory-calibration.py` rejects unexpected layouts
-and reads only the named WB/LSC regions. The later
-`oneplus8-camera-factory-padding-qualify.py` completes the physical span and
-preserves the earlier read digest. No EEPROM contents are modified.
+The diagnostic compared the stock module hash, decoded layout and repeated
+reads on each handset. It read only the named WB/LSC regions and verified the
+complete padded span against the earlier read. No EEPROM contents were modified.
 
 ## Stock LSC40 reference and arithmetic
 
@@ -133,9 +127,7 @@ not bit-identical to full-field resampling. The current IMX586 driver uses
 module/AEC/CCT selection and the software ISP's mapping still require
 qualification before applying these gains to either phone.
 
-Evidence: flat `oneplus8-camera-stock-imx586-lsc40.json`,
-`oneplus8-camera-lsc40-stock-qualify.py/json` and
-`oneplus8-camera-lsc40-stock-geometry.py/json` artifacts. The original
+The original
 binary/tuning remain in the existing backup; this work reads saved data,
 exports no image pixels and performs no EEPROM writes. No shading
 correction is deployed yet.
@@ -186,7 +178,7 @@ not reproduced. Color/detail qualification and source pacing remain open.
 The candidate installs `libexec/libcamera/lens-shading-gpu-check` and its small
 synthetic shader fixture for a camera-free GPU check on the handset. It saves
 no images and requires no board positioning. Actual tuning activation and
-Chimera qualification precede any Crystal deployment.
+unit A qualification precede any unit B deployment.
 
 ### Declarative development profiles
 
@@ -199,8 +191,6 @@ Each machine's `camera-lsc.json` contains its own read-only factory measurement
 and digest. No build or activation reads or writes the EEPROM.
 
 The opt-in `mobile.oneplus8.camera.lensShading` option currently requires the
-qualified GPU/autofocus patch stack. The `chimera-camera-lens-shading-*` and
-`crystal-camera-lens-shading-*` Hydra profiles extend the accepted hardware
-profiles, preserving Crystal's fingerprint stack. The normal hardware profiles
-remain unchanged while real-camera shading and AE/AWB behavior are qualified.
+qualified GPU/autofocus patch stack. The two hardware trials extended existing camera profiles and used separate
+per-unit measurements to qualify real-camera shading and AE/AWB behavior.
 The generated sensor document is JSON, a YAML subset accepted by libcamera.

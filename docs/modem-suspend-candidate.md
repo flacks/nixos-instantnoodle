@@ -2,7 +2,7 @@
 
 This opt-in OnePlus 8 candidate keeps the embedded modem reachable during
 `s2idle`. It does not enable automatic suspend. Long-duration battery savings,
-Crystal qualification and the occasional first-call audio startup failure remain
+repeat qualification on another handset and the occasional first-call audio startup failure remain
 open.
 
 ## Changes and ownership
@@ -53,7 +53,7 @@ package installation checks.
 
 ## Hardware evidence and limits
 
-On Chimera with its physical Tello SIM, the diagnostic kernel plus the final WDS
+On a handset with a physical Tello SIM, the diagnostic kernel plus the final WDS
 candidate produced these separately observed modem wakes:
 
 | Trial | Trigger | Machine-suspend interval | Result |
@@ -77,7 +77,7 @@ The final ModemManager output is
 `/nix/store/snnqw96f83rz8w6x78glkj6dsfwpziks-modemmanager-1.24.2`;
 its binary SHA-256 is
 `bbdeede8eb3f7d5c8b5bb3fe1d8520ed25d9df5b63e20fa8364f6650cc842f87`.
-This matches the live candidate used in C43–C46. Chimera currently uses a runtime
+This matches the live candidate used in C43–C46. The handset used a runtime
 service override: a reboot restores its installed package unless the candidate
 has subsequently been integrated and deployed.
 
@@ -90,7 +90,6 @@ Next measure charge-counter deltas across a screen-off baseline and one bounded
 RTC sleep. Record actual sleep residency, early wake, trace completeness and
 post-resume modem health. Do not derive daily battery life from a short current
 sample or count an early wake as sustained sleep.
-
 
 ## First sustained-power measurement (C47)
 

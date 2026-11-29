@@ -16,7 +16,7 @@ let
     device = config.mobile.device.name;
     hostname = config.networking.hostName;
     compatible = "oneplus,instantnoodle";
-    rootUuid = config.mobile.chimera.rootfs.partitionID;
+    rootUuid = config.mobile.oneplus8.rootfs.partitionID;
     partition = "boot_a";
     partitionUuid = cfg.partitionUuid;
     partitionSize = 96 * 1024 * 1024;

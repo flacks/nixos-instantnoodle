@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Check phone messaging/dialer integration and user-owned carrier settings."""
 
-import json
-from pathlib import Path
-import subprocess
+from operator_flake import evaluate, parser_for
 
+parser = parser_for(__doc__)
+parser.add_argument("phones", metavar="CONFIG", nargs="+", help="Phone configuration with telephony enabled")
+args = parser.parse_args()
 
-repo = Path(__file__).resolve().parents[4]
 expression = """c: {
   enabled = c.mobile.oneplus8.telephony.enable;
   calls = c.programs.calls.enable;
@@ -22,21 +22,8 @@ expression = """c: {
   modemRestartIfChanged = c.systemd.services.ModemManager.restartIfChanged;
 }"""
 
-for host in ("chimera", "crystal"):
-    result = subprocess.check_output(
-        [
-            "nix",
-            "eval",
-            "--json",
-            f".#nixosConfigurations.{host}.config",
-            "--no-update-lock-file",
-            "--apply",
-            expression,
-        ],
-        cwd=repo,
-        text=True,
-    )
-    config = json.loads(result)
+for host in args.phones:
+    config = evaluate(args, host, expression)
     assert config["enabled"] and config["calls"], host
     assert "calls" in config["packages"] and "chatty" in config["packages"], host
     assert "spacebar" not in config["packages"], host

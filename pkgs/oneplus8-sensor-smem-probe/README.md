@@ -1,11 +1,10 @@
 # OnePlus 8 sensor selector diagnostic
 
 This manually loaded module tests missing stock motion, light and proximity configuration on
-Chimera (OnePlus 8 IN2017). It is not loaded by either phone's configuration.
-Build the `hydraJobs.chimera-sensor-smem-probe` output natively on ideal or
-pyrocene with persistent ccache.
+the OnePlus 8 IN2017. Build [default.nix](default.nix) against the target kernel
+on native ARM with persistent ccache.
 
-The bootloader allocates SMEM item 130 with 4,768 zeroed bytes. Chimera's own
+The bootloader allocates SMEM item 130 with 4,768 zeroed bytes. The tested handset's
 stock SLPI firmware expects eleven 372-byte sensor vectors starting at offset
 4, each containing two 184-byte hardware choices. Eight 84-byte algorithm
 records start at offset 4,096. The currently bundled community firmware expects
@@ -42,4 +41,3 @@ original firmware is restarted.
 This is a diagnostic, not a production sensor initialization interface. An
 accepted implementation needs firmware/layout matching, boot ordering and
 per-device calibration handling, followed by real samples and desktop tests.
-Evidence and project progress are kept in XWiki and the flat artifacts directory.

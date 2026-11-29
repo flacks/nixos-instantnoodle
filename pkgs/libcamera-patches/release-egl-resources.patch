@@ -17,8 +17,8 @@ other users in the process.
 Exercise the actual debayer with counted EGL calls: successive frames,
 stream restarts, drawing errors, failed imports and repeated stop. These
 checks separately reproduced the frame leak, context leak and invalid
-cleanup before the corrections. They do not prove the cause of Chimera's
-unlogged hardware reset.
+cleanup before the corrections. They do not prove the cause of the
+unlogged reset on the test handset.
 ---
  include/libcamera/internal/egl.h           |   1 +
  src/libcamera/egl.cpp                      |  20 +-

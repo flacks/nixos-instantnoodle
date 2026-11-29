@@ -1,10 +1,12 @@
 """Ensure ordinary phone rebuilds retain native voice support."""
 
-import json
-import subprocess
-from pathlib import Path
+from operator_flake import evaluate, parser_for
 
-repo = Path(__file__).resolve().parents[4]
+parser = parser_for(__doc__)
+parser.add_argument("--profile", metavar=("CONFIG", "ENCRYPTED_ALIAS"), nargs=2, action="append", required=True,
+                    help="Normal phone output and its encrypted-root alias (repeat for other phones)")
+args = parser.parse_args()
+
 expression = """c: {
   voice = c.mobile.development.voiceAudio;
   runtime = c.mobile.oneplus8.voiceRuntime.enable;
@@ -29,22 +31,8 @@ expression = """c: {
   toplevel = c.system.build.toplevel.drvPath;
 }"""
 
-results = {}
-for host in ("chimera", "crystal"):
-    output = subprocess.check_output(
-        [
-            "nix",
-            "eval",
-            "--json",
-            f".#nixosConfigurations.{host}.config",
-            "--no-update-lock-file",
-            "--apply",
-            expression,
-        ],
-        cwd=repo,
-        text=True,
-    )
-    c = results[host] = json.loads(output)
+for host, encrypted_alias in args.profile:
+    c = evaluate(args, host, expression)
     assert c["voice"] and c["runtime"] and c["prepare"] and c["ims"] and c["calls"], (
         host
     )
@@ -74,21 +62,9 @@ for host in ("chimera", "crystal"):
         f"{host}: configuration switches restart firmware preparation"
     )
     assert c["preparation"] and c["calibration"], host
-    alias = subprocess.check_output(
-        [
-            "nix",
-            "eval",
-            "--raw",
-            f".#nixosConfigurations.{host}-encrypted-root.config.system.build.toplevel.drvPath",
-            "--no-update-lock-file",
-        ],
-        cwd=repo,
-        text=True,
-    )
+    alias = evaluate(args, encrypted_alias, "c: c.system.build.toplevel.drvPath")
     assert alias == c["toplevel"], f"{host}: encrypted-root alias loses native voice"
 
-# Chimera's tracing configuration deliberately differs from Crystal's kernel.
-# Each phone must bind its own boot image and modules to the same derivation.
 print(
     "PASS: normal phone outputs retain shared native voice, "
     "boot preparation and matching kernels"

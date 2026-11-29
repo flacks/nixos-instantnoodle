@@ -105,12 +105,12 @@
         "rev": "05f624a6c480d23b015de082eff15c2e90ded3b6",
         "revCount": 3426,
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git"
+        "url": "https://git.4ray.co/jean/mobile-nixos.git"
       },
       "original": {
         "ref": "refs/heads/master",
         "type": "git",
-        "url": "ssh://forgejo@racecar.tailnet.4ray.co:2223/jean/mobile-nixos.git"
+        "url": "https://git.4ray.co/jean/mobile-nixos.git"
       }
     },
     "nixpkgs": {

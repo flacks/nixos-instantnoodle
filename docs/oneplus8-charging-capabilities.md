@@ -22,8 +22,8 @@ input / 1 A battery allowance when gauge voltage reaches 4.25 V. A physical
 disconnect clears that session latch. The existing 75/80 charge-threshold
 policy is independent; the taper does not redefine the resume or stop level.
 
-Complete bulk/taper/software-stop sessions passed on Chimera's known wall
-source and Crystal's original Ruin USB-C port. Crystal reached 1.997 A
+Complete bulk/taper/software-stop sessions passed on two handsets, one on a
+wall charger and the other on a computer USB-C port. The second reached 1.997 A
 measured battery current, continued charging through 75–77% for 414 seconds,
 and stopped under software control at 80%, with no hardware termination.
 These observations qualify those sessions, not all accessories, temperatures

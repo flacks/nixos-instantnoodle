@@ -124,7 +124,7 @@ this firmware even when IMS is registered. Missing, duplicate or failed status
 reads do not establish readiness or trigger a reset of healthy hardware.
 
 The opt-in coordinator and generation service graph are now integrated, with
-startup observed on Chimera. Same-boot operational recovery and full hardware
+startup observed on the test handset. Same-boot operational recovery and full hardware
 acceptance remain unqualified. A coordinator reopened in `waiting` or `ready`
 uses its durable journal and existing owners; it does not replay startup.
 

@@ -1,0 +1,515 @@
+Subject: [PATCH] libcamera: software_isp: render NV12 video into contiguous DMA-BUF planes
+
+Keep the calibrated RGB intermediate in a GPU texture. Pack limited-range
+BT.709 luma and subsampled chroma directly into the exported frame.
+
+diff --git a/include/libcamera/internal/egl.h b/include/libcamera/internal/egl.h
+index 7ef53c1..7a6a91d 100644
+--- a/include/libcamera/internal/egl.h
++++ b/include/libcamera/internal/egl.h
+@@ -84,7 +84,7 @@ public:
+ 	uint32_t width_; /**< Image width in pixels */
+ 	uint32_t height_; /**< Image height in pixels */
+ 	uint32_t stride_; /**< Row stride in bytes */
+-	uint32_t offset_; /**< Buffer offset (reserved for future use) */
++	uint32_t offset_ = 0; /**< Byte offset of the imported DMA-BUF plane */
+ 	uint32_t framesize_; /**< Total frame size in bytes (stride * height) */
+ 	uint32_t texture_unit_uniform_id_; /**< Shader uniform id for texture unit */
+ 	GLenum texture_unit_; /**< Texture unit associated with this image eg (GL_TEXTURE0) */
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index 6c8c5ba..a37290b 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -210,7 +210,7 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 		EGL_HEIGHT, (EGLint)eglImage.height_,
+ 		EGL_LINUX_DRM_FOURCC_EXT, drm_format,
+ 		EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+-		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
++		EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)eglImage.offset_,
+ 		EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)eglImage.stride_,
+ 		EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+ 		EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 02fd17b..6f1f753 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -28,6 +28,7 @@
+ #include <libcamera/camera.h>
+ #include <libcamera/color_space.h>
+ #include <libcamera/control_ids.h>
++#include <libcamera/formats.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
+ #include <libcamera/property_ids.h>
+@@ -1087,8 +1088,13 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+ 
+-	/* Complete the buffer and the request. */
++	/* A failed software ISP draw has no statistics or IPA metadata. */
+ 	Request *request = buffer->request();
++	if (swIsp_ && buffer->metadata().status == FrameMetadata::FrameError) {
++		SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++		if (info)
++			info->metadataRequired = false;
++	}
+ 	if (pipe->completeBuffer(request, buffer))
+ 		tryCompleteRequest(request);
+ }
+@@ -1394,6 +1400,15 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		 * related) but we don't have a better option at the moment. Then in any
+ 		 * case, perform the standard pixel format based color space adjustment.
+ 		 */
++		if (data_->swIsp_ && cfg.pixelFormat == formats::NV12 && !raw) {
++			const ColorSpace nv12Color{ ColorSpace::Primaries::Rec709,
++						    ColorSpace::TransferFunction::Srgb,
++						    ColorSpace::YcbcrEncoding::Rec709,
++						    ColorSpace::Range::Limited };
++			if (cfg.colorSpace && *cfg.colorSpace != nv12Color)
++				status = Adjusted;
++			cfg.colorSpace = nv12Color;
++		}
+ 		if (!cfg.colorSpace) {
+ 			const PixelFormatInfo &info = PixelFormatInfo::info(cfg.pixelFormat);
+ 			switch (info.colourEncoding) {
+@@ -1576,9 +1591,18 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
+ 	 */
+ 	for (StreamRole role : roles) {
+ 		const auto &formats = (role == StreamRole::Raw ? rawFormats : processedFormats);
++		auto preferred = formats.begin();
++		/* NV12 sorts before the original RGB formats by DRM fourcc. */
++		if (data->swIsp_ && role != StreamRole::Raw && preferred->first == libcamera::formats::NV12) {
++			auto rgb = std::find_if(formats.begin(), formats.end(), [](const auto &entry) {
++				return PixelFormatInfo::info(entry.first).colourEncoding == PixelFormatInfo::ColourEncodingRGB;
++			});
++			if (rgb != formats.end())
++				preferred = rgb;
++		}
+ 		StreamConfiguration cfg{ StreamFormats{ formats } };
+-		cfg.pixelFormat = formats.begin()->first;
+-		cfg.size = formats.begin()->second[0].max;
++		cfg.pixelFormat = preferred->first;
++		cfg.size = preferred->second[0].max;
+ 
+ 		config->addConfiguration(cfg);
+ 	}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index e27c1f8..61ecce5 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -8,6 +8,8 @@ shader_files = files([
+     'bayer_unpacked.vert',
+     'identity.vert',
+     'lens_shading.glsl',
++    'nv12.frag',
++    'nv12.vert',
+ ])
+ 
+ # Generate header from shaders
+diff --git a/src/libcamera/shaders/nv12.frag b/src/libcamera/shaders/nv12.frag
+new file mode 100644
+index 0000000..c5bc3c3
+--- /dev/null
++++ b/src/libcamera/shaders/nv12.frag
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++precision highp float;
++uniform sampler2D rgb;
++uniform vec2 pixelSize;
++uniform bool chroma;
++
++const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
++
++float yAt(vec2 p)
++{
++	return (16.0 + 219.0 * dot(texture2D(rgb, p * pixelSize).rgb, luma)) / 255.0;
++}
++
++vec2 uvAt(vec2 p)
++{
++	/* A linear fetch halfway between four texel centres averages a 2x2 block. */
++	vec3 c = texture2D(rgb, p * pixelSize).rgb;
++	float y = dot(c, luma);
++	return (128.0 + 112.0 * (c.br - y) / (1.0 - luma.br)) / 255.0;
++}
++
++void main()
++{
++	vec2 origin = floor(gl_FragCoord.xy) * vec2(4.0, chroma ? 2.0 : 1.0);
++	vec4 bytes;
++	if (chroma) {
++		bytes = vec4(uvAt(origin + vec2(1.0, 1.0)), uvAt(origin + vec2(3.0, 1.0)));
++	} else {
++		bytes = vec4(yAt(origin + vec2(0.5, 0.5)), yAt(origin + vec2(1.5, 0.5)),
++			     yAt(origin + vec2(2.5, 0.5)), yAt(origin + vec2(3.5, 0.5)));
++	}
++	/* DRM_FORMAT_ARGB8888 has B,G,R,A byte order on little-endian machines. */
++	gl_FragColor = bytes.bgra;
++}
+diff --git a/src/libcamera/shaders/nv12.vert b/src/libcamera/shaders/nv12.vert
+new file mode 100644
+index 0000000..f8093cd
+--- /dev/null
++++ b/src/libcamera/shaders/nv12.vert
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++attribute vec2 position;
++void main()
++{
++	gl_Position = vec4(position, 0.0, 1.0);
++}
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 8e9ec34..bfffd96 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -10,6 +10,7 @@
+ #include "debayer_egl.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <assert.h>
+ #include <memory>
+ #include <stdlib.h>
+@@ -58,7 +59,8 @@ int DebayerEGL::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+ 	std::vector<PixelFormat> outputFormats = { formats::XRGB8888,
+ 						   formats::ARGB8888,
+ 						   formats::XBGR8888,
+-						   formats::ABGR8888 };
++						   formats::ABGR8888,
++						   formats::NV12 };
+ 
+ 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10) &&
+ 	    bayerFormat.packing == BayerFormat::Packing::None &&
+@@ -104,6 +106,11 @@ int DebayerEGL::getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &c
+ 		return 0;
+ 	}
+ 
++	if (outputFormat == formats::NV12) {
++		config.bpp = 8;
++		return 0;
++	}
++
+ 	LOG(Debayer, Info)
+ 		<< "Unsupported output format " << outputFormat;
+ 
+@@ -165,6 +172,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	 * are actually stored by EGL.
+ 	 */
+ 	switch (outputFormat) {
++	case formats::NV12:
+ 	case formats::ARGB8888:
+ 	case formats::XRGB8888:
+ 		break;
+@@ -385,6 +393,12 @@ DebayerEGL::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	/* Align stride to 256 bytes as a generic GPU memory access alignment */
+ 	unsigned int stride = libcamera::utils::alignUp(size.width * config.bpp / 8, 256);
+ 
++	if (outputFormat == formats::NV12) {
++		/* Linear Adreno targets need four rows of backing at the last level. */
++		const unsigned int uvRows = utils::alignUp(size.height / 2, 4);
++		return { stride, stride * (size.height + uvRows) };
++	}
++
+ 	return std::make_tuple(stride, stride * size.height);
+ }
+ 
+@@ -539,14 +553,15 @@ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optiona
+ 	return eglImageIn;
+ }
+ 
+-eGLImage *DebayerEGL::getCachedOutputFrameBuffer(FrameBuffer *output)
++eGLImage *DebayerEGL::getCachedOutputPlane(const FrameBuffer::Plane &plane, const Size &size)
+ {
+-	const SharedFD &fd = output->planes()[0].fd;
++	const SharedFD &fd = plane.fd;
+ 	bool cache_miss = true;
+ 	eGLImage *eglImageOut;
+ 
+ 	for (auto &[ifd, img] : eglImageOutCache_) {
+-		if (ifd == fd) {
++		if (ifd == fd && img->offset_ == plane.offset &&
++		    img->width_ == size.width && img->height_ == size.height) {
+ 			eglImageOut = img.get();
+ 			cache_miss = false;
+ 			break;
+@@ -554,16 +569,16 @@ eGLImage *DebayerEGL::getCachedOutputFrameBuffer(FrameBuffer *output)
+ 	}
+ 
+ 	if (cache_miss) {
+-		if (eglImageOutCache_.size() >= outputBufferCount_) {
++		if (eglImageOutCache_.size() >= outputBufferCount_ * (outputPixelFormat_ == formats::NV12 ? 2 : 1)) {
+ 			eglImageOutCache_.pop_front();
+ 			LOG(Debayer, Debug) << "Output cache " << outputBufferCount_ << " exceeded evicted entry";
+ 		}
+ 
+-		eglImageOutCache_.emplace_back(fd, std::make_unique<eGLImage>(GL_RGBA, outputSize_.width,
+-									      outputSize_.height, outputConfig_.stride, GL_TEXTURE1, 1));
++		eglImageOutCache_.emplace_back(fd, std::make_unique<eGLImage>(GL_RGBA, size.width,
++									      size.height, outputConfig_.stride, GL_TEXTURE1, 1));
+ 		eglImageOut = eglImageOutCache_.back().second.get();
+-
+-		if (egl_.createOutputDMABufTexture2D(*eglImageOut, output->planes()[0].fd.get())) {
++		eglImageOut->offset_ = plane.offset;
++		if (egl_.createOutputDMABufTexture2D(*eglImageOut, fd.get())) {
+ 			eglImageOutCache_.pop_back();
+ 			return nullptr;
+ 		}
+@@ -613,7 +628,6 @@ int DebayerEGL::debayerGPU(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
+ 			   std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	eGLImage *eglImageIn;
+-	eGLImage *eglImageOut;
+ 
+ 	/* eGL context switch */
+ 	egl_.makeCurrent();
+@@ -623,16 +637,16 @@ int DebayerEGL::debayerGPU(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
+ 	eglImageIn = getCachedInputFrameBuffer(input, inMapped, inDmaSyncer);
+ 	if (!eglImageIn)
+ 		return -ENOMEM;
+-	eglImageOut = getCachedOutputFrameBuffer(output);
+-	if (!eglImageOut)
+-		return -ENOMEM;
+-
+-	egl_.attachTextureToFBO(*eglImageOut);
++	eGLImage *target = rgbTexture_ ? rgbTexture_.get() : getCachedOutputPlane(output->planes()[0], outputSize_);
++	if (!target || egl_.attachTextureToFBO(*target))
++		return -ENODEV;
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	glViewport(0, 0, geometry_.viewport.width, geometry_.viewport.height);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++	if (rgbTexture_ && renderNv12(output))
++		return -ENODEV;
+ 
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+@@ -676,7 +690,18 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		goto error;
+ 	}
+ 
+-	metadata.planes()[0].bytesused = output->planes()[0].length;
++	if (outputPixelFormat_ == formats::NV12) {
++		const unsigned int ySize = outputConfig_.stride * outputSize_.height;
++		auto planes = metadata.planes();
++		planes[0].bytesused = ySize;
++		if (planes.size() == 1)
++			planes[0].bytesused += ySize / 2;
++		else
++			planes[1].bytesused = ySize / 2;
++	} else {
++		for (unsigned int i = 0; i < output->planes().size(); ++i)
++			metadata.planes()[i].bytesused = output->planes()[i].length;
++	}
+ 
+ 	inDmaSyncer.reset();
+ 
+@@ -688,9 +713,83 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	return;
+ 
+ error:
++	/* A later plane may fail after an earlier draw was submitted. */
++	egl_.syncOutput();
++	inDmaSyncer.reset();
+ 	bench_.finishFrame();
+ 	metadata.status = FrameMetadata::FrameError;
+-	return;
++	for (auto &plane : metadata.planes())
++		plane.bytesused = 0;
++	outputBufferReady.emit(output);
++	inputBufferReady.emit(input);
++}
++
++int DebayerEGL::initNv12()
++{
++	const std::vector<std::string> env{ "#version 100" };
++	GLuint vertex = 0, fragment = 0;
++	if (egl_.compileVertexShader(vertex, nv12_vert, env))
++		return -ENODEV;
++	utils::scope_exit deleteVertex([&] { glDeleteShader(vertex); });
++	if (egl_.compileFragmentShader(fragment, nv12_frag, env))
++		return -ENODEV;
++	utils::scope_exit deleteFragment([&] { glDeleteShader(fragment); });
++	if (egl_.linkProgram(nv12Program_, vertex, fragment))
++		return -ENODEV;
++
++	/* Keep calibrated RGB on the GPU; only the final NV12 is exported. */
++	rgbTexture_ = std::make_unique<eGLImage>(GL_RGBA, outputSize_.width, outputSize_.height,
++						 outputSize_.width * 4, GL_TEXTURE3, 3);
++	egl_.createTexture2D(*rgbTexture_, nullptr);
++	if (egl_.attachTextureToFBO(*rgbTexture_))
++		return -ENODEV;
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	egl_.useProgram(nv12Program_);
++	nv12Position_ = glGetAttribLocation(nv12Program_, "position");
++	nv12Chroma_ = glGetUniformLocation(nv12Program_, "chroma");
++	glUniform1i(glGetUniformLocation(nv12Program_, "rgb"), rgbTexture_->texture_unit_uniform_id_);
++	glUniform2f(glGetUniformLocation(nv12Program_, "pixelSize"),
++		    1.0f / outputSize_.width, 1.0f / outputSize_.height);
++	egl_.useProgram(programId_);
++	return glGetError() == GL_NO_ERROR ? 0 : -ENODEV;
++}
++
++int DebayerEGL::renderNv12(FrameBuffer *output)
++{
++	auto planes = output->planes();
++	std::array<FrameBuffer::Plane, 2> contiguous;
++	if (planes.size() == 1) {
++		const auto &plane = planes[0];
++		const unsigned int ySize = outputConfig_.stride * outputSize_.height;
++		if (plane.length < ySize + ySize / 2)
++			return -EINVAL;
++		contiguous = { FrameBuffer::Plane{ plane.fd, plane.offset, ySize },
++			       FrameBuffer::Plane{ plane.fd, plane.offset + ySize, plane.length - ySize } };
++		planes = contiguous;
++	}
++	if (planes.size() != 2)
++		return -EINVAL;
++
++	static const GLfloat positions[][2] = { { -1, -1 }, { -1, 1 }, { 1, 1 }, { 1, -1 } };
++	egl_.useProgram(nv12Program_);
++	utils::scope_exit restore([&] { egl_.useProgram(programId_); });
++	egl_.activateBindTexture(*rgbTexture_);
++	glEnableVertexAttribArray(nv12Position_);
++	glVertexAttribPointer(nv12Position_, 2, GL_FLOAT, GL_FALSE, 0, positions);
++	/* Each BGRA render-target texel holds four consecutive NV12 bytes. */
++	for (unsigned int i = 0; i < planes.size(); ++i) {
++		Size size{ (outputSize_.width + 3) / 4, outputSize_.height >> i };
++		if (planes[i].length < outputConfig_.stride * size.height)
++			return -EINVAL;
++		eGLImage *target = getCachedOutputPlane(planes[i], size);
++		if (!target || egl_.attachTextureToFBO(*target))
++			return -ENODEV;
++		glViewport(0, 0, size.width, size.height);
++		glUniform1i(nv12Chroma_, i);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++	}
++	return 0;
+ }
+ 
+ int DebayerEGL::start()
+@@ -706,12 +805,19 @@ int DebayerEGL::start()
+ 
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
++	if (outputPixelFormat_ == formats::NV12 && initNv12()) {
++		stop();
++		return -ENODEV;
++	}
+ 
+ 	return 0;
+ }
+ 
+ void DebayerEGL::stop()
+ {
++	rgbTexture_.reset();
++	if (nv12Program_)
++		glDeleteProgram(std::exchange(nv12Program_, 0));
+ 	if (shadingTexture_) {
+ 		glDeleteTextures(1, &shadingTexture_);
+ 		shadingTexture_ = 0;
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 763c990..b9006ea 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -75,7 +75,14 @@ private:
+ 		       std::optional<MappedFrameBuffer> *inMapped,
+ 		       std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+-	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
++	eGLImage *getCachedOutputPlane(const FrameBuffer::Plane &plane, const Size &size);
++	int initNv12();
++	int renderNv12(FrameBuffer *output);
++
++	GLuint nv12Program_ = 0;
++	GLint nv12Position_;
++	GLint nv12Chroma_;
++	std::unique_ptr<eGLImage> rgbTexture_;
+ 
+ 	/* Shader program identifiers */
+ 	GLuint vertexShaderId_ = 0;
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 2133490..8eb1be7 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -340,6 +340,11 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
+ 	if (stream == nullptr)
+ 		return -EINVAL;
+ 
++	const auto &cfg = stream->configuration();
++	if (cfg.pixelFormat == formats::NV12) {
++		const unsigned int ySize = cfg.stride * cfg.size.height;
++		return dmaHeap_.exportBuffers(count, { ySize, cfg.frameSize - ySize }, buffers);
++	}
+ 	return dmaHeap_.exportBuffers(count, { debayer_->frameSize() }, buffers);
+ }
+ 
+diff --git a/test/egl-resources.cpp b/test/egl-resources.cpp
+index 3d223e6..34aeea8 100644
+--- a/test/egl-resources.cpp
++++ b/test/egl-resources.cpp
+@@ -297,7 +297,7 @@ protected:
+ 		debayer.process(12, &in, &out, params);
+ 		CHECK(images.empty() && !badDestroy);
+ 		CHECK(createdImages == 8 && destroyedImages == 8);
+-		CHECK(draws == 13 && finishes == 12);
++		CHECK(draws == 13 && finishes == 13);
+ 		drawingError = false;
+ 		/*
+ 		 * A cached dma-buf never re-imports, so use a fresh buffer to
+@@ -312,7 +312,7 @@ protected:
+ 		debayer.process(13, &freshIn, &out, params);
+ 		CHECK(images.empty() && !badDestroy);
+ 		CHECK(createdImages == 8 && destroyedImages == 8);
+-		CHECK(draws == 14 && finishes == 13);
++		CHECK(draws == 14 && finishes == 14);
+ 		debayer.stop();
+ 		CHECK(contexts.empty() && currentContext == EGL_NO_CONTEXT && !badDestroy);
+ 		debayer.stop();
+@@ -344,6 +344,45 @@ protected:
+ 		debayer.stop();
+ 		CHECK(targets[0] && targets[1] && targets[0] != targets[1]);
+ 		CHECK(targets[2] == targets[0] && targets[3] == targets[1]);
++
++		output.pixelFormat = formats::NV12;
++		std::tie(output.stride, output.frameSize) = debayer.strideAndFrameSize(output.pixelFormat, output.size);
++		CHECK(output.stride == 256 && output.frameSize == 12288);
++		CHECK(debayer.configure(input, { output }, false) == 0);
++		SharedFD nv12Fd(MemFd::create("egl-test-nv12", output.frameSize));
++		const std::array<FrameBuffer::Plane, 2> nv12Planes = {{
++			{ nv12Fd, 0, 8192 }, { nv12Fd, 8192, 4096 }
++		}};
++		FrameBuffer nv12(nv12Planes);
++		CHECK(debayer.start() == 0);
++		for (unsigned int i = 0; i < 2; ++i) {
++			const unsigned int previousDraws = draws;
++			debayer.process(i, &in, &nv12, {});
++			CHECK(draws == previousDraws + 3);
++			CHECK(nv12.metadata().planes()[0].bytesused == 8192);
++			CHECK(nv12.metadata().planes()[1].bytesused == 4096);
++		}
++		debayer.stop();
++		CHECK(textures.empty() && contexts.empty() && !badDestroy);
++
++		/* Keep chroma at visible height and pad only after its last row. */
++		CHECK(std::get<1>(debayer.strideAndFrameSize(formats::NV12, { 2320, 1748 })) == 6717440);
++		output.size.height = 30;
++		std::tie(output.stride, output.frameSize) = debayer.strideAndFrameSize(output.pixelFormat, output.size);
++		CHECK(output.stride == 256 && output.frameSize == 11776);
++		CHECK(debayer.configure(input, { output }, false) == 0);
++		const std::array<FrameBuffer::Plane, 2> paddedPlanes = {{
++			{ nv12Fd, 0, 7680 }, { nv12Fd, 7680, 4096 }
++		}};
++		const std::array<FrameBuffer::Plane, 1> singlePlane = {{ { nv12Fd, 0, output.frameSize } }};
++		FrameBuffer padded(paddedPlanes), single(singlePlane);
++		CHECK(debayer.start() == 0);
++		debayer.process(0, &in, &padded, {});
++		CHECK(padded.metadata().planes()[0].bytesused == 7680 && padded.metadata().planes()[1].bytesused == 3840);
++		debayer.process(1, &in, &single, {});
++		CHECK(single.metadata().planes()[0].bytesused == 11520);
++		debayer.stop();
++		CHECK(textures.empty() && contexts.empty() && !badDestroy);
+ 		return TestPass;
+ 	}
+ };

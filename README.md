@@ -1,14 +1,16 @@
 # OnePlus 8 Mobile NixOS
 
-Composable configuration for `oneplus,instantnoodle` (SM8250). This repository
-owns the shared phone modules, package patches and feature construction. It
-pins the maintained Mobile NixOS fork for its device kernel and boot framework;
-it does not replace that framework or the OEM bootloader.
+This flake provides NixOS modules and packages for the OnePlus 8
+(`oneplus,instantnoodle`, Qualcomm SM8250). It uses the pinned Mobile NixOS
+device kernel and boot framework. You can evaluate the configuration on x86_64
+Linux with test fixtures. Building a system for a handset requires native ARM
+Linux and compatible firmware that you supply.
 
-This is a development port extracted from working OnePlus 8 installations.
-The extraction is being checked against those configurations. It is not yet a
-qualified, unattended installer for arbitrary stock phones. Keep Android and
-recovery access until the firmware and remaining hardware work is complete.
+Start with [the phone template](templates/phone/flake.nix) for a Phosh system.
+For a provisioned handset, `lib.mkPhone` composes camera, fingerprint, native
+voice, call routing and modem recovery. Hardware qualification used a limited
+set of devices and firmware versions. Initial installation from stock Android
+still needs a verified device-specific partition and recovery procedure.
 
 ## Layout
 
@@ -36,7 +38,7 @@ The default base includes Phosh and the hardware plumbing. Daily applications,
 Waydroid and the personal terminal profile are opt-in. Adding a flake input does
 not install its applications into a system closure.
 
-## Ownership boundary
+## Firmware and per-device configuration
 
 Supply your own modem, runtime DSP and sensor firmware packages using
 `mobile.oneplus8.firmware.{modem,runtime,sensors}`. No proprietary firmware images
@@ -46,7 +48,7 @@ stock modem image, and `lib.mkFirmwarePackages` produces these package layouts:
 
 | Package | Required layout |
 | --- | --- |
-| `modem` | `lib/firmware/qcom/sdx55m/` and `lib/firmware/.chimera-sdx55-set-id` |
+| `modem` | `lib/firmware/qcom/sdx55m/` and `lib/firmware/.oneplus8-sdx55-set-id` |
 | `runtime` | The layout consumed by `pkgs/sdx55-runtime` |
 | `sensors` | The manifest/firmware layout consumed by `system/mobile/oneplus8/sensors.py` |
 
@@ -88,13 +90,22 @@ qualify arbitrary firmware replacement or an automated installer.
 
 ## Compose a configuration
 
-Copy `templates/phone`, copy `owner.nix.example` to `owner.nix`, and provide your
-verified owner-firmware bundle path. Keep that path outside the source tree;
-pass it directly rather than declaring it as a flake input. The consuming flake
-requires `--impure` for this external local read. The template uses `lib.mkBase`,
-a minimal Phosh evaluation.
-Its `.eval` is the NixOS configuration; `.config` and `.pkgs` are also available.
-The `hostName` argument overrides the retained device framework's legacy name.
+From the root of this checkout, create a consuming flake in a new directory:
+
+```sh
+cp -R templates/phone ../my-oneplus8
+cd ../my-oneplus8
+cp owner.nix.example owner.nix
+```
+
+Set the firmware bundle path in `owner.nix` and supply the credentials and
+partition settings for your installation. Keep the bundle outside the flake's
+source tree. The consuming build uses `--impure` to read that external path.
+If you keep the configuration in Git, make `owner.nix` available to Nix's Git
+source filter and keep secret material out of the file.
+
+The template exports `nixosConfigurations.phone`. It uses `lib.mkBase` for
+a minimal Phosh system and selects `.eval` as the NixOS configuration.
 
 For the accepted full camera/fingerprint/call stack, use `lib.mkPhone`:
 
@@ -109,14 +120,15 @@ nixosConfigurations.phone = instantnoodle.lib.mkPhone {
   autofocus = import ./private/autofocus.nix;
   shading = ./private/lens-shading.json;
   fingerprintUsers.mobile = {
-    group = 2002000;
+    group = import ./private/fingerprint-group.nix;
     handle = "/var/lib/oneplus8-fingerprint-development/gatekeeper/handle.bin";
     secret = "/var/lib/oneplus8-fingerprint-development/gatekeeper/secret.bin";
   };
 };
 ```
 
-These are paths to separately provisioned credentials, not credential contents.
+Supply the group ID used when provisioning the Gatekeeper credential. The handle
+and secret paths refer to files on the handset.
 Never copy another phone's private credential state. Fingerprint provisioning
 and the encrypted-root layout must already be qualified before enabling them.
 The builder enables voice *before* constructing captured kernel wrappers; avoid
@@ -135,21 +147,39 @@ arguments fail evaluation. Cellular Off remains authoritative, and the
 coordinator does not reboot the phone. Kernel baselines, firmware, native voice,
 IMS and GNSS capability must satisfy the module's qualification assertions.
 
+## Camera recording
+
+In the native Camera app, select the rear camera and open **Preferences**.
+Set **Video Resolution** to **Full HD** or **4K UHD**, then choose **60 fps**
+under **Frame Rate**. The available rates follow the selected lens and
+resolution. Leave **Hardware Video Encoding** enabled to record H.264 with
+the phone's Venus encoder.
+
+Use the system's Performance power profile for 4K60. A 61-second rear-camera
+recording averaged 59.78 fps including startup. Power Saver sustained 1080p60
+and gave a lower frame rate at 4K.
+Android apps can request the cameras through Camera2. See the
+[Waydroid camera integration](system/mobile/waydroid-camera/README.md) for
+the available streams and the Android recorder's codec requirements.
 
 ## Verify and build
+
+From this repository, evaluate the flake and build the fixture checks:
 
 ```sh
 nix flake check --no-build
 nix build .#checks.x86_64-linux.module-contract .#checks.x86_64-linux.source-boundaries
+```
+
+Those checks evaluate a minimal ARM system with empty firmware fixtures.
+From your consuming flake, evaluate the template's system with your firmware:
+
+```sh
 nix eval --impure --raw .#nixosConfigurations.phone.config.system.build.toplevel.drvPath
 ```
 
-The first two commands apply to this repository; the last applies to your
-consuming flake. The checks evaluate a minimal ARM phone with empty firmware
-fixtures. They do not certify that fixture as a bootable installation.
-
-Build ARM outputs on a native ARM Linux builder. On an x86 workstation, configure
-`/etc/nix/machines` and disable local jobs/emulated ARM platforms:
+Build on a native ARM Linux machine, or configure an ARM builder in
+`/etc/nix/machines`. For example, from an x86 Linux workstation:
 
 ```sh
 nix build --impure .#nixosConfigurations.phone.config.system.build.toplevel \
@@ -182,22 +212,17 @@ switches retain the accepted modem/call ownership protections. Desktop package
 updates load on the next session rather than terminating a current call/session.
 Hardware/kernel changes still require their own recovery and acceptance checks.
 
-## Source and release status
+## Developing the port
 
-Initial source baseline: private configuration commit `b412d0e1465f4f3c8952c8c4eafe048b78e2a5f0`
-and maintained Mobile NixOS commit `3bd5ca13c1fa18b12f509bd0dd5dedd8c1c8431f`.
-Only the reusable source closure was copied, not the private repository history.
-Patch authorship and existing component license declarations are retained.
-Review licensing/provenance before a general public release; no new blanket
-license is asserted over third-party code or extracted tuning facts.
+The device kernel and boot framework come from the `mobile-nixos-oneplus8`
+input in [flake.lock](flake.lock). This repository owns the shared modules,
+packages, patches and tests. Existing component license declarations and
+patch authorship apply to their respective sources.
 
-Reusable phone packages, modules and diagnostics now belong here; the consuming
-private tree retains operator configuration, historical recovery/signer inputs
-and storage-migration transactions that still require parameterization. Remaining release work includes
-fresh vendor/ODM runtime extraction, clean-machine build/closure qualification,
-deployment acceptance on both phones, and published install/recovery documentation.
-
-The default-off `mobile.development.sdx55ResumeWakeVote` and
-`mobile.development.geniSerialSuspendIrqGuard` options retain separate modem and
-Bluetooth resume experiments for qualification. Copying their source does not
-enable either option or qualify the combined candidate.
+The [hardware and installation notes](system/mobile/oneplus8/README.md)
+describe native voice, power profiles, generation selection and recovery.
+[Diagnostics](docs/diagnostics.md) describes offline fixtures and opt-in
+hardware experiments. In particular, `mobile.development.sdx55ResumeWakeVote`
+and `mobile.development.geniSerialSuspendIrqGuard` default to off and require
+their own resume tests. Open release work includes qualifying clean-machine
+builds, fresh vendor/ODM runtime extraction and a stock-to-NixOS installer.

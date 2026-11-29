@@ -1,0 +1,113 @@
+Subject: [PATCH] negotiate discrete raw capture modes on the private rear relay
+
+--- a/v4l2loopback.c
++++ b/v4l2loopback.c
+@@ -824 +824 @@
+-	__u32 count;
++	__u32 count, width, height, fps;
+@@ -934,0 +935,8 @@
++#include "phone-formats.h"
++
++/* Only the named rear relay uses receiver-selected, discrete raw modes. */
++static bool phone_rear(struct v4l2_loopback_device *dev)
++{
++	return dev->vdev->num == 42 && !strcmp(dev->card_label, "AndroidRearCamera");
++}
++
+@@ -939,0 +948,10 @@
++
++	if (phone_rear(dev)) {
++		const struct phone_format *mode = phone_format_index(argp->index);
++		if (!mode || argp->pixel_format != V4L2_PIX_FMT_NV12)
++			return -EINVAL;
++		argp->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++		argp->discrete.width = mode->width;
++		argp->discrete.height = mode->height;
++		return 0;
++	}
+@@ -1022,0 +1041,10 @@
++	if (phone_rear(dev)) {
++		unsigned int fps = phone_fps(phone_format_size(argp->width, argp->height), argp->index);
++		if (!fps || argp->pixel_format != V4L2_PIX_FMT_NV12)
++			return -EINVAL;
++		argp->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++		argp->discrete.numerator = 1;
++		argp->discrete.denominator = fps;
++		return 0;
++	}
++
+@@ -1070,0 +1099,9 @@
++	if (phone_rear(dev)) {
++		if (f->index)
++			return -EINVAL;
++		f->pixelformat = V4L2_PIX_FMT_NV12;
++		f->flags = 0;
++		strscpy(f->description, "NV12 4:2:0", sizeof(f->description));
++		return 0;
++	}
++
+@@ -1104,0 +1142,15 @@
++	if (phone_rear(dev)) {
++		if (f->fmt.pix.pixelformat != V4L2_PIX_FMT_NV12 ||
++		    !phone_format_size(f->fmt.pix.width, f->fmt.pix.height))
++			return -EINVAL;
++		f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
++		f->fmt.pix.xfer_func = V4L2_XFER_FUNC_SRGB;
++		f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_709;
++		f->fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
++		/* Keep the capture-before-producer handshake. Wait for the old
++		 * writer to release its buffers on a resolution switch. */
++		if (has_other_owners(opener, dev) && (V4L2_TYPE_IS_CAPTURE(f->type) ||
++		    !pix_format_eq(&dev->pix_format, &f->fmt.pix, 0)))
++			return -EBUSY;
++		return 0;
++	}
+@@ -1139,0 +1192,9 @@
++
++	/* Recheck ownership under the allocation lock. A new capture or
++	 * writer can claim the old dimensions between TRY_FMT and this lock. */
++	if (phone_rear(dev) && has_other_owners(opener, dev) &&
++	    (V4L2_TYPE_IS_CAPTURE(f->type) ||
++	     !pix_format_eq(&dev->pix_format, &f->fmt.pix, 0))) {
++		result = -EBUSY;
++		goto exit_s_fmt_unlock;
++	}
+@@ -1304,0 +1366,21 @@
++
++	if (phone_rear(dev)) {
++		struct v4l2_fract interval = parm->parm.capture.timeperframe;
++		const struct phone_format *mode =
++			phone_format_size(dev->pix_format.width, dev->pix_format.height);
++		unsigned int rate;
++		if (!interval.numerator || !interval.denominator ||
++		    interval.denominator % interval.numerator)
++			return -EINVAL;
++		rate = interval.denominator / interval.numerator;
++		if (rate != phone_fps(mode, 0) && rate != phone_fps(mode, 1))
++			return -EINVAL;
++		/* An old writer must never overwrite the next capture's rate. */
++		if (parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT &&
++		    !has_capture_token(dev->format_tokens) &&
++		    (u64)rate * dev->capture_param.timeperframe.numerator !=
++			dev->capture_param.timeperframe.denominator)
++			return -EBUSY;
++		parm->parm.capture.timeperframe.numerator = 1;
++		parm->parm.capture.timeperframe.denominator = rate;
++	}
+@@ -2077,0 +2160,8 @@
++			if (phone_rear(dev)) {
++				/* This lease must begin with a new writer frame. The
++				 * global sequence survives STREAMOFF and buffer realloc. */
++				spin_lock_bh(&dev->lock);
++				opener->read_position = dev->write_position;
++				opener->reread_count = dev->reread_count;
++				spin_unlock_bh(&dev->lock);
++			}
+@@ -2158,0 +2249,7 @@
++	if (phone_rear(dev) && !has_capture_token(dev->stream_tokens)) {
++		struct v4l2_event_client_usage *usage = (void *)&ev.u;
++		usage->width = dev->pix_format.width;
++		usage->height = dev->pix_format.height;
++		usage->fps = dev->capture_param.timeperframe.denominator /
++			     dev->capture_param.timeperframe.numerator;
++	}

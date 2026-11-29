@@ -6,13 +6,34 @@
 }:
 let
   cfg = config.mobile.oneplus8.waydroidCamera;
+  camera = config.mobile.oneplus8.camera;
+  rearRateOption =
+    resolution:
+    lib.mkOption {
+      type = lib.types.enum [
+        0
+        30
+        60
+      ];
+      default =
+        if
+          camera.enable && camera.rearStream.enable && camera.processing == "gpu" && camera.lensShading.enable
+        then
+          60
+        else
+          0;
+      defaultText = lib.literalMD "60 on the rear streaming camera with GPU processing and factory lens shading, otherwise 0";
+      description = "Maximum rear ${resolution} Camera2 frame rate. Zero disables the mode and 60 also advertises 30 fps.";
+    };
+  rearVideo = cfg.rearFhdFps != 0 || cfg.rearUhdFps != 0;
   phosh = config.services.xserver.desktopManager.phosh;
   kernel = config.boot.kernelPackages.kernel;
   loopback = pkgs.callPackage ../../../pkgs/oneplus8-v4l2loopback {
     inherit kernel;
+    inherit (cfg) rearFhdFps rearUhdFps;
     source = pkgs.linuxPackages.v4l2loopback.src;
   };
-  adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal { };
+  adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal { inherit rearVideo; };
   demand = pkgs.callPackage ../waydroid-camera/demand-package.nix { };
   producer = pkgs.callPackage ../../../pkgs/waydroid-camera-producer { };
   nodesCheck =
@@ -36,7 +57,7 @@ let
     export GST_PLUGIN_SYSTEM_PATH_1_0=${lib.escapeShellArg plugins}
     export GST_PLUGIN_PATH_1_0=
     export GST_REGISTRY="$TMPDIR/camera-registry.bin"
-    for element in pipewiresrc videorate glupload glcolorscale glcolorconvert gldownload jpegenc fdsink; do
+    for element in pipewiresrc videorate glupload glcolorscale glcolorconvert gldownload jpegenc fdsink ${lib.optionalString rearVideo "appsink"}; do
       ${lib.getBin pkgs.gst_all_1.gstreamer}/bin/gst-inspect-1.0 "$element" > /dev/null
     done
     touch "$out"
@@ -62,10 +83,12 @@ let
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     exec ${pkgs.python3}/bin/python3 ${demand}/libexec/demand.py \
       --watcher ${demand}/bin/camera-client-events --feed ${feed} \
-      --front-device /dev/video43 --front-feed ${frontFeed}
+      --front-device /dev/video43 --front-feed ${frontFeed} ${lib.optionalString rearVideo "--planar-rear"}
   '';
 in
 {
+  options.mobile.oneplus8.waydroidCamera.rearFhdFps = rearRateOption "1920×1080";
+  options.mobile.oneplus8.waydroidCamera.rearUhdFps = rearRateOption "3840×2160";
   options.mobile.oneplus8.waydroidCamera.enable =
     lib.mkEnableOption "the Android 13 rear and front camera relay"
     // {
@@ -85,6 +108,22 @@ in
     ];
     mobile.androidApps.extraPatches = [ ../waydroid-camera/nodes.patch ];
     boot.extraModulePackages = [ loopback ];
+    # Android opens these private relays directly. Keep them out of desktop camera pickers.
+    services.pipewire.wireplumber.extraConfig."53-oneplus8-waydroid-camera"."monitor.v4l2.rules" = [
+      {
+        matches = [
+          {
+            "api.v4l2.path" = "/dev/video42";
+            "device.description" = "AndroidRearCamera";
+          }
+          {
+            "api.v4l2.path" = "/dev/video43";
+            "device.description" = "AndroidFrontCamera";
+          }
+        ];
+        actions.update-props."device.disabled" = true;
+      }
+    ];
     system.extraDependencies = [
       nodesCheck
       pipelineCheck
@@ -97,7 +136,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = [
-          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl"
+          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${lib.optionalString rearVideo "--planar-rear"}"
           "${overlay} --package ${adapter} --images ${images}"
         ];
         ExecStop = "${overlay} --disable";

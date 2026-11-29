@@ -3,6 +3,10 @@
 #include "control.h"
 #include "profile.h"
 #include "target.h"
+#include "planar-writer.h"
+#include <gst/app/gstappsink.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
 #include <gst/gst.h>
 #include <glib-unix.h>
 #include <sys/file.h>
@@ -11,6 +15,7 @@
 #include <sys/un.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <charconv>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -29,6 +34,66 @@ struct Producer {
     std::string socket;
     ino_t inode = 0;
     gint64 trace_time = 0;
+    int output_fd = -1, out_width = 0, out_height = 0;
+    GstVideoFormat out_format = GST_VIDEO_FORMAT_I420;
+    std::vector<uint8_t> packed;
+
+    bool open_output(int width, int height, int fps) {
+        output_fd = open("/dev/video42", O_RDWR | O_CLOEXEC);
+        if (output_fd < 0) return false;
+        v4l2_capability cap{};
+        if (ioctl(output_fd, VIDIOC_QUERYCAP, &cap) < 0) return false;
+        if (strcmp(reinterpret_cast<char*>(cap.card), "AndroidRearCamera") ||
+            strcmp(reinterpret_cast<char*>(cap.driver), "v4l2 loopback")) {
+            errno = ENODEV;
+            return false;
+        }
+        v4l2_format format{};
+        format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        if (ioctl(output_fd, VIDIOC_G_FMT, &format) < 0) return false;
+        const auto& pix = format.fmt.pix;
+        if (pix.width != uint32_t(width) || pix.height != uint32_t(height) ||
+            (pix.pixelformat != V4L2_PIX_FMT_YUV420 && pix.pixelformat != V4L2_PIX_FMT_NV12) ||
+            pix.bytesperline != uint32_t(width) ||
+            pix.sizeimage != size_t(width) * height * 3 / 2) {
+            errno = EINVAL;
+            return false;
+        }
+        // Claim the same mode as the streaming Android capture owner. Keep
+        // that lease until the pipeline has joined every streaming callback.
+        if (ioctl(output_fd, VIDIOC_S_FMT, &format) < 0) return false;
+        v4l2_streamparm parm{};
+        parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        if (ioctl(output_fd, VIDIOC_G_PARM, &parm) < 0) return false;
+        const auto& t = parm.parm.output.timeperframe;
+        if (!t.numerator || uint64_t(t.numerator) * fps != t.denominator) {
+            errno = EINVAL;
+            return false;
+        }
+        out_format = pix.pixelformat == V4L2_PIX_FMT_NV12 ? GST_VIDEO_FORMAT_NV12 : GST_VIDEO_FORMAT_I420;
+        out_width = width;
+        out_height = height;
+        return true;
+    }
+
+    static GstFlowReturn write_sample(GstAppSink* sink, gpointer data) {
+        auto& p = *static_cast<Producer*>(data);
+        GstSample* sample = gst_app_sink_pull_sample(sink);
+        if (!sample) return GST_FLOW_EOS;
+        GstVideoInfo info;
+        GstVideoFrame frame{};
+        bool written = false;
+        if (gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) &&
+            gst_video_frame_map(&frame, &info, gst_sample_get_buffer(sample), GST_MAP_READ)) {
+            written = write_planar_frame(p.output_fd, frame, p.out_width, p.out_height, p.packed, p.out_format);
+            if (!written) g_printerr("Camera relay frame write failed: %s\n", strerror(errno));
+            gst_video_frame_unmap(&frame);
+        } else {
+            g_printerr("Could not map the negotiated camera relay frame\n");
+        }
+        gst_sample_unref(sample);
+        return written ? GST_FLOW_OK : GST_FLOW_ERROR;
+    }
 
     static const GstStructure* nested(const GstStructure* s, const char* key) {
         const auto* value = s ? gst_structure_get_value(s, key) : nullptr;
@@ -153,8 +218,14 @@ struct Producer {
         auto& p = *static_cast<Producer*>(data);
         if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
             // Error details can contain stream configuration but no media.
-            GError* error = nullptr; gst_message_parse_error(message, &error, nullptr);
-            g_printerr("Camera pipeline failed: %s\n", error->message); g_error_free(error);
+            GError* error = nullptr;
+            gchar* detail = nullptr;
+            gst_message_parse_error(message, &error, &detail);
+            g_printerr("Camera pipeline failed at %s: %s%s%s\n",
+                       GST_OBJECT_NAME(GST_MESSAGE_SRC(message)), error->message,
+                       detail ? " — " : "", detail ? detail : "");
+            g_free(detail);
+            g_error_free(error);
             p.failed = true; g_main_loop_quit(p.loop);
         } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) g_main_loop_quit(p.loop);
         return G_SOURCE_CONTINUE;
@@ -193,6 +264,7 @@ struct Producer {
         // start the other sensor. It never leaves a detached Gst pipeline.
         if (pipeline) { gst_element_set_state(pipeline, GST_STATE_NULL); gst_object_unref(pipeline); }
         if (source) gst_object_unref(source);
+        if (output_fd >= 0) close(output_fd);
         if (client >= 0) close(client);
         if (server >= 0) close(server);
         struct stat info{};
@@ -202,23 +274,110 @@ struct Producer {
     }
 };
 
+// The source pad template includes unsupported formats. Inspect the selected
+// device's EnumFormat capabilities before requesting the direct ISP route.
+static bool advertises_nv12(uint64_t serial, GstCaps* wanted) {
+    GstDeviceProvider* provider = gst_device_provider_factory_get_by_name("pipewiredeviceprovider");
+    if (!provider) return false;
+    GList* devices = gst_device_provider_get_devices(provider);
+    bool supported = false;
+    for (GList* it = devices; it && !supported; it = it->next) {
+        auto* device = GST_DEVICE(it->data);
+        guint64 device_serial = 0;
+        g_object_get(device, "serial", &device_serial, nullptr);
+        if (device_serial == serial) {
+            GstCaps* caps = gst_device_get_caps(device);
+            for (guint i = 0; caps && i < gst_caps_get_size(caps); ++i) {
+                const GstStructure* format = gst_caps_get_structure(caps, i);
+                if (!gst_structure_has_field(format, "format") ||
+                    !gst_structure_has_field(format, "colorimetry")) continue;
+                GstCaps* one = gst_caps_copy_nth(caps, i);
+                supported = gst_caps_can_intersect(one, wanted);
+                gst_caps_unref(one);
+                if (supported) break;
+            }
+            if (caps) gst_caps_unref(caps);
+        }
+    }
+    g_list_free_full(devices, gst_object_unref);
+    gst_object_unref(provider);
+    return supported;
+}
+
 int main(int argc, char** argv) {
     gst_init(&argc, &argv);
     pw_init(nullptr, nullptr);
-    if (argc != 5) { g_printerr("Usage: camera-producer TARGET WIDTH HEIGHT SOCKET-or-dash\n"); return 2; }
+    if (argc != 5 && argc != 8) {
+        g_printerr("Usage: camera-producer TARGET WIDTH HEIGHT SOCKET-or-dash [RELAY_WIDTH RELAY_HEIGHT FPS]\n");
+        return 2;
+    }
     const std::string target = argv[1];
     if (target.empty() || target.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos) {
         g_printerr("Unsupported camera node name\n"); return 2;
     }
     const int width = atoi(argv[2]), height = atoi(argv[3]);
     if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return 2;
+    int out_width = 1280, out_height = 960, fps = 15;
+    const bool planar = argc == 8;
+    if (planar) {
+        auto parse = [](const char* value, int& result) {
+            const char* end = value + strlen(value);
+            const auto parsed = std::from_chars(value, end, result);
+            return parsed.ec == std::errc{} && parsed.ptr == end;
+        };
+        if (!parse(argv[5], out_width) || !parse(argv[6], out_height) || !parse(argv[7], fps))
+            return 2;
+        const bool preview = out_width == 1280 && out_height == 960 && fps == 15;
+        const bool wide = (out_width == 1920 && out_height == 1080) ||
+                          (out_width == 3840 && out_height == 2160);
+        const bool native_video = wide && (fps == 30 || fps == 60) &&
+                                  width == out_width && height == out_height;
+        if (!preview && !native_video) return 2;
+    }
     const uint64_t serial = camera_serial(target.c_str());
     if (!serial) { g_printerr("Configured native camera is unavailable or ambiguous\n"); return 1; }
     Producer producer;
     GError* error = nullptr;
-    gchar* description = g_strdup_printf("pipewiresrc name=camera target-object=%" G_GUINT64_FORMAT " ! video/x-raw,format=RGBA,width=%d,height=%d,framerate=15/1 ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1 ! glupload ! glcolorscale ! video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=960,pixel-aspect-ratio=1/1 ! glcolorconvert ! video/x-raw(memory:GLMemory),format=I420,colorimetry=bt709 ! gldownload ! video/x-raw,format=I420 ! jpegenc quality=85 ! fdsink fd=1 sync=false", serial, width, height);
+    const char* rate = planar ? "" : " ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1";
+    const char* sink = planar ? "appsink name=relay sync=false emit-signals=true enable-last-sample=false max-buffers=1"
+                              : "jpegenc quality=85 ! fdsink fd=1 sync=false";
+    if (planar && !producer.open_output(out_width, out_height, fps)) {
+        g_printerr("Could not claim the requested camera relay mode: %s\n", strerror(errno));
+        return 1;
+    }
+    const char* relay_format = gst_video_format_to_string(producer.out_format);
+    const char* colorimetry = planar ? "2:3:7:1" : "bt709";
+    GstCaps* wanted = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "NV12",
+        "width", G_TYPE_INT, width, "height", G_TYPE_INT, height,
+        "framerate", GST_TYPE_FRACTION, fps, 1, "colorimetry", G_TYPE_STRING, colorimetry, nullptr);
+    const bool direct = planar && width == out_width && height == out_height && out_width >= 1920 &&
+                        advertises_nv12(serial, wanted);
+    gchar* description;
+    if (direct) {
+        gchar* caps = gst_caps_to_string(wanted);
+        description = g_strdup_printf("pipewiresrc name=camera target-object=%" G_GUINT64_FORMAT
+                " ! %s ! %s", serial, caps, sink);
+        g_free(caps);
+    } else {
+        // Preserve full-field 4:3 preview and the RGB-only ISP route.
+        description = g_strdup_printf(
+            "pipewiresrc name=camera target-object=%" G_GUINT64_FORMAT
+            " ! video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1%s"
+            " ! glupload ! glcolorscale ! video/x-raw(memory:GLMemory),format=RGBA,width=%d,height=%d,pixel-aspect-ratio=1/1"
+            " ! glcolorconvert ! video/x-raw(memory:GLMemory),format=%s,colorimetry=%s"
+            " ! gldownload ! video/x-raw,format=%s ! %s",
+            serial, width, height, fps, rate, out_width, out_height, relay_format, colorimetry, relay_format, sink);
+    }
+    gst_caps_unref(wanted);
+    if (planar) g_printerr("Camera relay %dx%d at %d: %s to %s\n", out_width, out_height, fps,
+                           direct ? "native NV12" : "RGBA/GL", relay_format);
     producer.pipeline = gst_parse_launch(description, &error); g_free(description);
     if (error) { g_printerr("Camera pipeline construction failed: %s\n", error->message); g_error_free(error); return 1; }
+    if (planar) {
+        GstElement* sink = gst_bin_get_by_name(GST_BIN(producer.pipeline), "relay");
+        g_signal_connect(sink, "new-sample", G_CALLBACK(Producer::write_sample), &producer);
+        gst_object_unref(sink);
+    }
     producer.source = gst_bin_get_by_name(GST_BIN(producer.pipeline), "camera");
     producer.loop = g_main_loop_new(nullptr, FALSE);
     if (strcmp(argv[4], "-") && !producer.listen(argv[4])) { g_printerr("Private AF endpoint unavailable\n"); return 1; }

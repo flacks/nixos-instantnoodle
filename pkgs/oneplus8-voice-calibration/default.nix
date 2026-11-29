@@ -5,19 +5,25 @@
   python3,
   requireFile,
   operationalModem ? false,
-  calibrationData ? requireFile {
-    name = "oneplus8-voice-calibration-v1.tar.xz";
-    sha256 = "6a55ad2215c4518acd606ebccf73cf0b12611830d0eed8901aca5acf274a0e85";
-    message = ''
-      Supply the preserved OnePlus 8 factory voice calibration header archive:
-        nix-store --add-fixed sha256 oneplus8-voice-calibration-v1.tar.xz
-      See pkgs/oneplus8-voice-calibration/README.md. This input is private;
-      downloading or substituting calibration from another model is unsupported.
-    '';
-  },
+  calibrationArchiveVersion ? 1,
+  calibrationData ? null,
 }:
 
 let
+  name = "oneplus8-voice-calibration-v${toString calibrationArchiveVersion}.tar.xz";
+  archive = if calibrationData != null then calibrationData else requireFile {
+    inherit name;
+    sha256 = {
+      "1" = "6a55ad2215c4518acd606ebccf73cf0b12611830d0eed8901aca5acf274a0e85";
+      "2" = "78bbc7b8c39e69ab466d8f8676b8cf386030d7c239470f7dad286c45fb3607e5";
+    }.${toString calibrationArchiveVersion};
+    message = ''
+      Supply the preserved OnePlus 8 factory voice calibration header archive:
+        nix-store --add-fixed sha256 ${name}
+      See pkgs/oneplus8-voice-calibration/README.md. This input is private;
+      downloading or substituting calibration from another model is unsupported.
+    '';
+  };
   mailboxTests = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -47,7 +53,7 @@ kernel.overrideAttrs (old: {
   postBuild = ''
     cp ${kernel}/Module.symvers Module.symvers
     mkdir voice-modules factory-data
-    tar -xJf ${calibrationData} -C factory-data
+    tar -xJf ${archive} -C factory-data
     for name in stream device processor; do
       cp "factory-data/oneplus8-voice-$name-data.h" "voice-modules/$name-data.h"
     done

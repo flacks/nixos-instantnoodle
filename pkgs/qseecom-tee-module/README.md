@@ -27,7 +27,7 @@ GlobalPlatform or registered-user-memory support. The reference
   ASCII letters, digits, underscore or hyphen. Session allocation precedes load.
 - With the opt-in, read-only module parameter `allow_keymaster=1`, privileged
   open of `keymaster` or `keymaster64` looks up that exact resident name and
-  creates a Linux reference. Chimera's boot firmware provides `keymaster64`.
+  creates a Linux reference. Unit A's boot firmware provides `keymaster64`.
   It never loads firmware for that name, even if lookup fails. The default
   rejects this request. A zero app ID or collision with a different tracked app
   fails without changing either app. Ordinary client sessions can then share
@@ -77,7 +77,7 @@ quarantines the frontend. It can never be borrowed again. Larger images use
 independent bounded staging. Initialization failures and normal module exit free
 the reservation; failure to allocate a requested reserve prevents startup.
 
-This targets the October 16 failure on Crystal: app-load allocation returned
+This targets the October 16 failure on unit B: app-load allocation returned
 `ENOMEM` despite available ordinary RAM, before SCM submission, with quarantine
 off. A kernel compaction attempt did not recover it. The first occurrence
 preceded the terminal configuration switch. Regression tests reject new pool
@@ -151,7 +151,7 @@ MODPOST and every import's export check. A matching release string alone is
 insufficient: old checked-transport probe modules have an incompatible outcome
 structure.
 
-On 2026-09-24, a monitored Chimera / OnePlus 8 diagnostic boot registered FS 10
+On 2026-09-24, a monitored diagnostic boot on unit A registered FS 10
 and GPFS 0x7000 through this frontend. The signed G5 app read the isolated
 factory calibration copies in full: 296,976 bytes in 15 reads and 68 bytes in
 one read. Its algorithm initialization flag changed from 0 without the service
@@ -164,11 +164,9 @@ the same device loaded G5 through a privileged session, transferred ownership
 to a standard client session, completed calibrated sensor/algorithm
 initialization and an internal frame read, then closed the app and released
 sensor power. Both client runs passed on one boot; only the small power module
-was reloaded between them. Evidence is in `oneplus8-fingerprint-client-runtime.json`.
+was reloaded between them.
 These results do not establish fingerprint image quality, enrollment, matching
 or desktop authentication.
-Evidence is in `oneplus8-fingerprint-calibration-bridge-{analysis,app-runtime,
-filesystem-runtime}.json` under the project's private artifact directory.
 
 Test with isolated private state seeded from preserved calibration copies;
 never expose Android's persist or enrollment store to the daemon. A TA read

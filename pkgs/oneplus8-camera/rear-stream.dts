@@ -14,7 +14,7 @@
 				rear_sensor_ep: endpoint {
 					bus-type = <1>;
 					data-lanes = <0 1 2>;
-					link-frequencies = /bits/ 64 <421203125>;
+					link-frequencies = /bits/ 64 <421203125 711200000 527996875>;
 					remote-endpoint = <&rear_csiphy_ep>;
 				};
 			};

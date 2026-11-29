@@ -14,16 +14,18 @@ repaint timer, navigation changes, or software rendering are added.
 
 ## Build
 
-This package requires an **aarch64-linux build host**. From the canonical NixOS
-checkout on racecar, use the configured Ideal/Pyrocene builders:
+From this repository's root, build the shared library with the pinned Nixpkgs
+on native `aarch64-linux`. On a workstation with native ARM remote builders
+configured in `/etc/nix/machines`, run:
 
 ```sh
-rtk proxy nix build --impure --expr '
-  let f = builtins.getFlake "<source-checkout>";
-      p = import f.inputs.nixpkgs { system = "aarch64-linux"; };
-  in p.callPackage <source-checkout> {}
+nix build --impure --expr '
+  let
+    flake = builtins.getFlake (toString ./.);
+    pkgs = import flake.inputs.nixpkgs { system = "aarch64-linux"; };
+  in pkgs.callPackage ./pkgs/waydroid-hwcomposer {}
 ' --max-jobs 0 --builders @/etc/nix/machines \
-  --option extra-platforms i686-linux --no-link --print-out-paths
+  --no-link --print-out-paths
 ```
 
 `git-sources.json` pins the Waydroid source, Android interface headers, and
@@ -57,7 +59,7 @@ size hints, and honor fixed-size overrides.
 The native Nix build passed the callback tests and linked with `--no-undefined`.
 All 19 link libraries exported for comparison matched the pinned official images.
 The stripped output is about 563 KiB including its store archive and has no Nix
-runtime dependencies. The corrected release canary on Crystal passed startup and
+runtime dependencies. The corrected release canary on the test handset passed startup and
 six automatic native-app → Waydroid focus cycles (three each for Spotify and
 Signal), with stable compositor/framework processes, nondecreasing presented-frame
 counters, zero missing-buffer/import errors and no Android crash signals. FD650

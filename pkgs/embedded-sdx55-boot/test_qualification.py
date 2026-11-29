@@ -294,7 +294,7 @@ class InhibitorTests(unittest.TestCase):
             boot.require(probe(), description)
 
         with (
-            patch.object(qualification.socket, "gethostname", return_value="chimera"),
+            patch.object(qualification.socket, "gethostname", return_value="test-phone"),
             patch.object(boot, "bounded_wait", side_effect=immediate),
             patch.object(
                 boot,
@@ -308,7 +308,7 @@ class InhibitorTests(unittest.TestCase):
             qualification.wait_inhibitor(boot)
 
     def test_live_blocking_lease_matches_the_exact_unit_pid(self):
-        self.check(["sleep", "chimera-builder", "test", "block", 0, 42])
+        self.check(["sleep", "test-phone-builder", "test", "block", 0, 42])
 
     def test_other_owner_pid_mode_or_user_is_not_the_test_lease(self):
         for index, value in (
@@ -318,7 +318,7 @@ class InhibitorTests(unittest.TestCase):
             (4, 1000),
             (5, 43),
         ):
-            entry = ["sleep", "chimera-builder", "test", "block", 0, 42]
+            entry = ["sleep", "test-phone-builder", "test", "block", 0, 42]
             entry[index] = value
             with self.subTest(index=index), self.assertRaises(boot.BootFailure):
                 self.check(entry)

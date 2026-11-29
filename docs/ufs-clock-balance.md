@@ -1,6 +1,6 @@
 # Qualcomm UFS clock-reference leak
 
-Chimera's C47 measurement showed no useful difference between screen-off idle
+The test handset's C47 measurement showed no useful difference between screen-off idle
 (about 1.38 W) and 594 seconds of sustained `s2idle` (about 1.37 W). Subsequent
 read-only inspection found the UFS controller's clock enable counts increasing
 despite runtime suspend: over 20 seconds, the AXI, AHB, UniPro and TX-symbol clock
@@ -50,9 +50,9 @@ expose another dependency in the previously working wake path. Automatic suspend
 must remain blocked until those boundaries are qualified. No battery-runtime
 improvement or physical pass is claimed by the source tests or build alone.
 
-### Chimera boot and runtime-PM check, 2026-10-21
+### boot and runtime-PM check, 2026-10-21
 
-The candidate booted successfully on Chimera. Full boot-partition readback,
+The candidate booted successfully on the test handset. Full boot-partition readback,
 kernel digest and loaded module build notes matched the prepared image. During
 a 20-second read-only observation, the controller was runtime-suspended in 17
 of 41 samples; all six observed UFS clock enable counts were zero in every
@@ -68,7 +68,7 @@ ordinary runtime-PM observation only. No system-sleep attempt was made in this
 installation check; repeat power measurement and incoming-call/SMS wake checks
 remain pending before claiming a battery benefit or enabling automatic suspend.
 
-### Chimera matched power comparison (C48), 2026-10-21
+### matched power comparison (C48), 2026-10-21
 
 One five-minute screen-off baseline followed by one ten-minute RTC sleep used
 the same Power Saver profile and unchanged radios as C47:
@@ -102,7 +102,7 @@ uses a monotonic clock that excludes suspended wall time; zero idle-time deltas
 must not be read as proof that a domain remained powered throughout this sleep.
 Incoming call/SMS wake on this kernel and further standby-power diagnosis remain
 next; automatic suspend stays blocked.
-### Chimera incoming-call wake (C49), 2026-10-21
+### incoming-call wake (C49), 2026-10-21
 
 The same UFS-fixed kernel passed one incoming-call wake check. It spent 36.516
 seconds in `machine_suspend`; modem MSI 227 and the `mhi1` wake activation both
@@ -122,14 +122,14 @@ This qualifies one call-wake cycle on the power-saving kernel, not long-term
 reliability. SMS wake on this kernel remains to be checked, and automatic
 suspend remains blocked.
 
-### Chimera SMS wake (C50), 2026-10-21
+### SMS wake (C50), 2026-10-21
 
 One ordinary incoming SMS also woke the same kernel. The trace recorded 41.778
 seconds in `machine_suspend`, followed by modem MSI 228 and `mhi1` wake activation
 before machine-suspend exit and well before the RTC fallback. One incoming-SMS
 Added event arrived 1.194 seconds after machine-suspend exit, 11 ms after
 userspace thaw completed. No message text or phone number was read or saved.
-The operator observed Chimera return online shortly after sending.
+The operator observed the test handset return online shortly after sending.
 
 All eight CPUs incremented s2idle usage, PM recorded another success with zero
 failures, and modem/voice service owners and boot/kernel/module identities were
@@ -142,7 +142,7 @@ They do not establish long-term reliability or a screen-lighting policy. Further
 standby-power diagnosis and automatic-suspend policy qualification remain;
 automatic suspend is still blocked.
 
-### Chimera sleep-resource trace (C51), 2026-10-21
+### sleep-resource trace (C51), 2026-10-21
 
 The unchanged kernel completed another RTC sleep: 114.006 seconds in
 `machine_suspend`, all eight CPUs entering s2idle, one PM success and no new
@@ -166,7 +166,7 @@ sleep/wake requests, active ARC voltage requests, selected clocks and wake
 markers. C51 is retained as incomplete evidence; it does not qualify a new
 power-policy change or another battery-life improvement.
 
-### Chimera complete sleep-resource trace (C52), 2026-10-21
+### complete sleep-resource trace (C52), 2026-10-21
 
 The narrowed recorder captured 114.957 seconds of RTC sleep with no overflow,
 rejected records or truncation: 40 clock, 14 RPMh, 30 PM and 31 IRQ records.

@@ -6,7 +6,7 @@ let
     modules = [
       ({ pkgs, ... }: {
         networking.hostName = "phone";
-        mobile.chimera.rootfs = {
+        mobile.oneplus8.rootfs = {
           label = "PHONE_TEST";
           partitionID = "00000000-0000-4000-8000-000000000000";
         };
@@ -23,7 +23,7 @@ let
     hostName = "operator-test";
     modules = [
       ({ pkgs, ... }: {
-        mobile.chimera.rootfs = {
+        mobile.oneplus8.rootfs = {
           label = "PHONE_TEST";
           partitionID = "00000000-0000-4000-8000-000000000000";
         };
