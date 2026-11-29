@@ -21,6 +21,9 @@ fi
 
 # Small libcamera output sizes crop this sensor. Capture the full field before
 # GPU resize, preserving a square pixel aspect ratio for Android's rotation.
+# The relay already knows the JPEG format and frame rate. FFmpeg otherwise
+# samples about 50 frames before forwarding the first one.
 "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$CAMERA_WIDTH" "$CAMERA_HEIGHT" "$CAMERA_CONTROL_SOCKET" |
-    "$FFMPEG" -hide_banner -loglevel warning -f mjpeg -framerate 15 -i pipe:0 \
+    "$FFMPEG" -hide_banner -loglevel warning -probesize 32 -analyzeduration 1 -fpsprobesize 0 \
+        -f mjpeg -framerate 15 -i pipe:0 \
         -c:v copy -f v4l2 "$LOOPBACK_DEVICE"
