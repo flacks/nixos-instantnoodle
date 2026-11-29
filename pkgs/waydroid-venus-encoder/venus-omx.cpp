@@ -116,6 +116,14 @@ private:
         config.gopFrames = gopFrames_;
         config.profile = profileIdc(profile_);
         config.level = level_;
+        // A timed input Surface can submit 60 frames/s even when CameraX
+        // configures rate control for 30. Signal enough decoder capacity for
+        // that supported cadence without changing firmware rate control or GOP.
+        if (!level_ && (mInputDataIsMeta || mColorFormat == OMX_COLOR_FormatAndroidOpaque)) {
+            auto peak = config;
+            peak.fps = std::max(peak.fps, 60u);
+            config.level = venus::minimumLevel(peak);
+        }
         return config;
     }
 

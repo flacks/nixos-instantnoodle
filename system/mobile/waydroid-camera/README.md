@@ -150,6 +150,12 @@ it received 60.23 fps on Performance. In one uninterrupted 3840×2160 session,
 switching the requested rate from 30 to 60 and back delivered 30.00, 60.08
 and 30.01 fps, with increasing image timestamps throughout.
 
+For Android input surfaces, the encoder selects its default AVC level for up
+to 60 submitted frames per second. CameraX can configure 30 fps for rate
+control while sending frames faster. A portrait UHD recording therefore
+signals Level 5.2. Explicit caller levels, the target bitrate and the GOP
+configuration keep their negotiated values.
+
 When native hardware encoding and rear video modes are enabled, the port
 registers the phone's Venus H.264 encoder with Android's media service on
 qualified images. Camera2 apps can use a MediaRecorder input surface and a
