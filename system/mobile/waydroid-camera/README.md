@@ -94,10 +94,11 @@ limited BT.709 matrix and primaries and sRGB transfer, the producer writes its
 visible Y and UV planes to the NV12 loopback. It honors padded strides and uses
 one write per frame. An RGB-only source takes the GL conversion path. Android
 copies full-sized video directly into the client's YUV layout and scales a
-smaller preview separately. JPEG and privacy patterns use an intermediate buffer. The rear
-client usage event includes dimensions and rate so the demand supervisor
+smaller preview separately. JPEG and privacy patterns use an intermediate
+buffer. The rear client usage event includes dimensions and rate so the demand supervisor
 releases and reopens the producer when Android changes streams. The front relay
-uses its original MJPEG path.
+captures 1280×960 MJPEG at 15 fps. The recording configuration also offers
+a scaled 640×480 output for Android apps that request standard definition.
 
 Handset tests used a Camera2 preview surface and a YUV analysis reader together.
 At 1920×1080, the reader received 60.03 fps on Power Saver. At 3840×2160,
@@ -108,13 +109,16 @@ and 30.01 fps, with increasing image timestamps throughout.
 When native hardware encoding and rear video modes are enabled, the port
 registers the phone's Venus H.264 encoder with Android's media service on
 qualified images. Camera2 apps can use a MediaRecorder input surface and a
-separate preview. Apps select their own resolution and frame rate. Legacy
-camcorder profiles default to 30 fps. Set
+separate preview. The provider assigns rear camera ID 0 and front ID 1 to
+match Android's camcorder profiles. Apps can discover both through
+`CameraCharacteristics.LENS_FACING`. Apps that saved an earlier camera ID
+may need to select the lens again. Rear FHD and UHD camcorder profiles
+default to 30 fps, and Camera2 clients can request 60 fps. Set
 `mobile.oneplus8.waydroidCamera.hardwareEncoding = false;` to use the
 image's original codecs.
 
-With a live preview, an Android MediaRecorder test saved 1080p at 59.43 fps
-and 4K at 59.79 fps. The 4K test used the Performance power profile.
+With a live preview, an Android MediaRecorder test saved 1080p at 60.00 fps
+and 4K at 59.97 fps. The 4K test used the Performance power profile.
 Both MP4 files decoded in full. The image's software encoder previously
 delivered 32.67 fps for the same 1080p60 request.
 
@@ -130,7 +134,7 @@ analysis reader. It logs only frame counts and state/error names, never pixels.
 The phone must be unlocked with Android awake and visible; an asleep display has
 no preview surface and is not an acquisition failure. `analysis_only=true`
 separates acquisition from compositor import, `height=960` tests the four-three
-feed, `camera_id=142/143` selects rear/front, and `focus_probe=true` triggers one
+feed, `lens_facing=back/front` selects the lens, and `focus_probe=true` triggers one
 central rear focus request and logs actual Android AF states. The APK has only
 CAMERA permission and no account or network access.
 
@@ -152,11 +156,12 @@ keep Android awake and start an eight-second Camera2 recording with these comman
 
 ```sh
 adb shell am start -n org.mobilelinux.cameraprobe/.RecorderProbe \
-  --es camera_id 142 --ei width 1920 --ei height 1080 --ei fps 60
+  --es lens_facing back --ei width 1920 --ei height 1080 --ei fps 60 --ez check_profile true
 adb logcat -s RecorderProbe:I
 ```
 
-The activity checks the ordinary surface encoder choice, records an AVC MP4
+With `check_profile`, the activity verifies that Android exposes the matching
+camcorder profile for the selected lens. It checks the surface encoder choice, records an AVC MP4
 and reads its video track. It reports SPS profile and level, dimensions,
 color tags, sample count, track duration, key frames, presentation timestamp
 cadence, wall-clock cadence and the longest frame gap. Both cadence

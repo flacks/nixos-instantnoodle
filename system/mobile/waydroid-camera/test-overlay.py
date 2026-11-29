@@ -91,6 +91,24 @@ class OverlayTests(unittest.TestCase):
             self.assertFalse((self.root / "overlay/vendor" / name).exists())
         self.assertTrue((self.root / "overlay/vendor" / NAMES[0]).is_file())
 
+    def test_installs_profiles_in_android_framework_search_path(self):
+        for name in module.ENCODER_FILES:
+            path = self.package / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        module.reconcile(self.root, self.package, self.manifest, encoder=True)
+        profiles = self.root / 'overlay/vendor_extra/etc/media_profiles_V1_0.xml'
+        self.assertEqual(profiles.read_bytes(), (self.package / 'etc/media_profiles_V1_0.xml').read_bytes())
+        shadow = self.root / 'overlay_rw/system/vendor_extra/etc/media_profiles_V1_0.xml'
+        shadow.parent.mkdir(parents=True)
+        shadow.write_bytes(b'owner customization')
+        with self.assertRaises(RuntimeError):
+            module.reconcile(self.root, self.package, self.manifest, encoder=True)
+        self.assertEqual(shadow.read_bytes(), b'owner customization')
+        shadow.unlink()
+        module.reconcile(self.root, encoder=True)
+        self.assertFalse(profiles.exists())
+
     def test_disabled_encoder_preserves_unmanaged_registry(self):
         dest = self.root / "overlay/vendor/etc/media_codecs.xml"
         dest.parent.mkdir(parents=True)

@@ -17,7 +17,9 @@
   openssl,
   jsoncpp,
   libyuv,
+  libjpeg,
   rearVideo ? false,
+  hardwareEncoding ? false,
 }:
 let
   specs =
@@ -107,6 +109,7 @@ stdenv.mkDerivation {
     patch -d source -p1 < ${./front-camera.patch}
     ${lib.optionalString rearVideo "patch --fuzz=0 -d source -p1 < ${./planar-rear.patch}"}
     ${lib.optionalString rearVideo "cp ${./nv12-output.h} source/camera/device/3.4/default/nv12-output.h"}
+    ${lib.optionalString hardwareEncoding "patch --fuzz=0 -d source -p1 < ${./front-recording.patch}"}
     cp ${./profile.h} source/camera/device/3.4/default/profile.h
     cp ${./control.h} source/camera/device/3.4/default/control.h
     cp ${./focus-client.h} source/camera/device/3.4/default/focus-client.h
@@ -127,6 +130,9 @@ stdenv.mkDerivation {
   installPhase = ''
     install -Dm644 build/camera.device@3.4-external-impl.so "$out/lib/camera.device@3.4-external-impl.so"
     install -Dm644 ${libraries}/external_camera_config.xml "$out/etc/external_camera_config.xml"
+    ${lib.optionalString hardwareEncoding ''
+      python3 ${./camcorder-camera-ids.py} ${libraries}/external_camera_config.xml "$out/etc/external_camera_config.xml"
+    ''}
   '';
   doCheck = true;
   checkPhase = ''
@@ -136,6 +142,12 @@ stdenv.mkDerivation {
     ./control-test
     $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} ${./client-test.cpp} -o client-test
     ./client-test
+    python3 ${./.}/test-camcorder-camera-ids.py
+    ${lib.optionalString hardwareEncoding ''
+      $CXX -std=c++17 -Wall -Wextra -Werror -I${lib.getDev libjpeg}/include -I${lib.getDev libyuv}/include \
+        ${./front-scale-test.cpp} -L${lib.getLib libjpeg}/lib -ljpeg -L${lib.getLib libyuv}/lib -lyuv -o front-scale-test
+      ./front-scale-test
+    ''}
     ${lib.optionalString rearVideo ''
       $CXX -std=c++17 -Wall -Wextra -Werror -I${./.} -I${lib.getDev libyuv}/include \
         ${./nv12-output-test.cpp} -L${lib.getLib libyuv}/lib -lyuv -o nv12-output-test

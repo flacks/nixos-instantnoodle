@@ -105,16 +105,24 @@ Subject: [PATCH] identify the two native phone sensors truthfully
      }
      return Void();
  }
-@@ -2507,7 +2509,7 @@
+@@ -2489 +2491,7 @@
++// The device identifies the physical relay when it constructs static metadata.
++static bool isRearCamera(const common::V1_0::helper::CameraMetadata& chars) {
++    const auto facing = chars.find(ANDROID_LENS_FACING);
++    return facing.count == 1 && facing.data.u8[0] == ANDROID_LENS_FACING_BACK;
++}
++
+ status_t ExternalCameraDeviceSession::initDefaultRequests() {
+@@ -2507,7 +2515,7 @@
      const uint8_t aePrecaptureTrigger = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
      UPDATE(md, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &aePrecaptureTrigger, 1);
  
 -    const uint8_t afMode = ANDROID_CONTROL_AF_MODE_AUTO;
-+    const uint8_t afMode = mCameraId == "142" ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE : ANDROID_CONTROL_AF_MODE_OFF;
++    const uint8_t afMode = isRearCamera(mCameraCharacteristics) ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE : ANDROID_CONTROL_AF_MODE_OFF;
      UPDATE(md, ANDROID_CONTROL_AF_MODE, &afMode, 1);
  
      const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
-@@ -2624,19 +2626,29 @@
+@@ -2624,19 +2632,29 @@
          }
      }
  
@@ -132,7 +140,7 @@ Subject: [PATCH] identify the two native phone sensors truthfully
      camera_metadata_ro_entry activeArraySize =
              mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE);
 +    uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
-+    if (mCameraId == "142" && activeArraySize.count == 4) {
++    if (isRearCamera(mCameraCharacteristics) && activeArraySize.count == 4) {
 +        mobile_camera::Packet request{};
 +        request.mode = md.exists(ANDROID_CONTROL_AF_MODE) ? md.find(ANDROID_CONTROL_AF_MODE).data.u8[0]
 +                                                         : ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;

@@ -57,15 +57,42 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
         handler.postDelayed(this::finish, 15000);
     }
 
+    static String selectCamera(CameraManager manager, android.content.Intent intent)
+            throws android.hardware.camera2.CameraAccessException {
+        String[] ids = manager.getCameraIdList();
+        String requested = intent.getStringExtra("camera_id");
+        if (requested != null) {
+            if (Arrays.asList(ids).contains(requested)) return requested;
+            throw new IllegalStateException("requested camera ID missing");
+        }
+        String lens = intent.getStringExtra("lens_facing");
+        if (lens != null && !"front".equals(lens) && !"back".equals(lens))
+            throw new IllegalArgumentException("lens_facing must be front or back");
+        int facing = "front".equals(lens) ? CameraCharacteristics.LENS_FACING_FRONT :
+                CameraCharacteristics.LENS_FACING_BACK;
+        for (String id : ids) {
+            if (Integer.valueOf(facing).equals(manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING))) return id;
+        }
+        if (lens == null && ids.length != 0) return ids[0];
+        throw new IllegalStateException("requested camera facing missing");
+    }
+
+    static Range<Integer> selectFpsRange(CameraCharacteristics chars, int fps) {
+        Range<Integer> best = null;
+        Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges != null) {
+            for (Range<Integer> range : ranges) {
+                if (range.getUpper() == fps && (best == null || range.getLower() > best.getLower())) best = range;
+            }
+        }
+        return best;
+    }
+
     @Override public void surfaceCreated(SurfaceHolder holder) {
         try {
             CameraManager manager = getSystemService(CameraManager.class);
-            String[] ids = manager.getCameraIdList();
-            if (ids.length == 0) throw new IllegalStateException("no cameras");
-            String selected = getIntent().getStringExtra("camera_id");
-            if (selected == null) selected = ids[0];
-            if (!java.util.Arrays.asList(ids).contains(selected))
-                throw new IllegalStateException("requested camera missing");
+            String selected = selectCamera(manager, getIntent());
             CameraCharacteristics chars = manager.getCameraCharacteristics(selected);
             activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
             android.hardware.camera2.params.StreamConfigurationMap streams =
@@ -82,10 +109,7 @@ public final class CameraProbe extends Activity implements SurfaceHolder.Callbac
                     return;
                 }
                 long minNs = streams.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size);
-                for (Range<Integer> range : ranges) {
-                    if (range.getUpper() == fps && (targetRange == null || range.getLower() > targetRange.getLower()))
-                        targetRange = range;
-                }
+                targetRange = selectFpsRange(chars, fps);
                 Log.i(TAG, "requested=" + size + "@" + fps + " min_duration_ns=" + minNs +
                         " selected_ae_range=" + targetRange);
                 if (targetRange == null || minNs == 0 || minNs > (1000000000L + fps - 1) / fps) {

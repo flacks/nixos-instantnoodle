@@ -78,6 +78,12 @@ stdenv.mkDerivation {
     python3 configure-profiles.py "${imageFiles}/media_profiles_V1_0.xml" media_profiles_V1_0.xml ${lib.optionalString enableFhdProfile "--fhd"} ${lib.optionalString enableUhdProfile "--uhd"}
     runHook postBuild
   '';
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    python3 test-configure-profiles.py
+    runHook postCheck
+  '';
   installPhase = ''
     install -Dm644 libstagefrighthw.so "$out/lib/libstagefrighthw.so"
     install -Dm644 media_profiles_V1_0.xml "$out/etc/media_profiles_V1_0.xml"

@@ -22,6 +22,17 @@ def digest(path):
 ENCODER_FILES = ("lib/libstagefrighthw.so", "etc/media_codecs.xml", "etc/media_profiles_V1_0.xml")
 
 
+# The Android framework in these images searches vendor_extra for camcorder
+# profiles. Vendor components also use their conventional /vendor/etc copy.
+FRAMEWORK_PROFILES = 'vendor_extra/etc/media_profiles_V1_0.xml'
+
+
+def overlay_paths(root, name):
+    if name == FRAMEWORK_PROFILES:
+        return root / 'overlay' / name, root / 'overlay_rw/system' / name
+    return root / 'overlay/vendor' / name, root / 'overlay_rw/vendor' / name
+
+
 def reconcile(root, package=None, manifest=None, *, encoder=False):
     pairs = []
     if package is not None:
@@ -44,12 +55,14 @@ def reconcile(root, package=None, manifest=None, *, encoder=False):
         state_file = state_dir / 'state.json'
         state = json.loads(state_file.read_text()) if state_file.exists() else {}
         names = ENCODER_FILES if encoder else ['lib/camera.device@3.4-external-impl.so', 'etc/external_camera_config.xml']
-        wanted = {name: digest(package / name) for name in names} if package else {}
+        sources = {name: name for name in names}
+        if encoder:
+            sources[FRAMEWORK_PROFILES] = 'etc/media_profiles_V1_0.xml'
+        wanted = {name: digest(package / source) for name, source in sources.items()} if package else {}
         existing = {}
-        for name in names:
+        for name in sources:
             expected = wanted.get(name)
-            dest = root / 'overlay/vendor' / name
-            upper = root / 'overlay_rw/vendor' / name
+            dest, upper = overlay_paths(root, name)
             if upper.exists() or upper.is_symlink():
                 raise RuntimeError('Writable overlay shadows the camera configuration')
             if dest.exists() or dest.is_symlink():
@@ -74,12 +87,12 @@ def reconcile(root, package=None, manifest=None, *, encoder=False):
         supported = {name: image['observed'] for name, image in images.items()} in pairs
         if supported:
             for name in wanted:
-                dest = root / 'overlay/vendor' / name
+                dest, _ = overlay_paths(root, name)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as temporary:
                     staged = Path(temporary.name)
                     try:
-                        with (package / name).open('rb') as source:
+                        with (package / sources[name]).open('rb') as source:
                             shutil.copyfileobj(source, temporary)
                         temporary.flush()
                         os.fchmod(temporary.fileno(), 0o644)
@@ -90,7 +103,8 @@ def reconcile(root, package=None, manifest=None, *, encoder=False):
             value = {'installed': wanted, 'images': images}
         else:
             for name in existing:
-                (root / 'overlay/vendor' / name).unlink()
+                dest, _ = overlay_paths(root, name)
+                dest.unlink()
             value = {'installed': {}, 'images': images}
         with tempfile.NamedTemporaryFile(mode='w', dir=state_dir, delete=False) as temporary:
             staged = Path(temporary.name)

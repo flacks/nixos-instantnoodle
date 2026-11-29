@@ -33,7 +33,10 @@ let
     inherit (cfg) rearFhdFps rearUhdFps;
     source = pkgs.linuxPackages.v4l2loopback.src;
   };
-  adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal { inherit rearVideo; };
+  adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal {
+    inherit rearVideo;
+    inherit (cfg) hardwareEncoding;
+  };
   encoder = pkgs.callPackage ../../../pkgs/waydroid-venus-encoder {
     inherit (adapter) androidArm32;
     enableFhdProfile = cfg.rearFhdFps != 0;

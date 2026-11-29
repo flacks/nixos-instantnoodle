@@ -11,7 +11,6 @@ import android.view.*;
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -25,6 +24,7 @@ public final class RecorderProbe extends Activity implements SurfaceHolder.Callb
     private MediaRecorder recorder;
     private Surface video;
     private Pattern pattern;
+    private Range<Integer> cameraFps;
     private File clip;
     private int width, height, fps, seconds, bitrate, frames;
     private long firstNs, lastNs, startedNs;
@@ -84,6 +84,11 @@ public final class RecorderProbe extends Activity implements SurfaceHolder.Callb
                     " request=" + width + "x" + height + "@" + fps + " preview=" + preview + " synthetic=" + synthetic);
             require(hardware && expected.equals(selected), "hardware encoder selection failed");
 
+            CameraManager manager = getSystemService(CameraManager.class);
+            boolean checkProfile = getIntent().getBooleanExtra("check_profile", false);
+            String id = (!synthetic || checkProfile) ? CameraProbe.selectCamera(manager, getIntent()) : null;
+            if (checkProfile) checkCamcorderProfile(id);
+
             clip = File.createTempFile("recorder-probe-", ".mp4", getCacheDir());
             recorder = new MediaRecorder();
             recorder.setOnErrorListener((mr, what, extra) -> finishRun("recorder error " + what + "/" + extra));
@@ -102,20 +107,9 @@ public final class RecorderProbe extends Activity implements SurfaceHolder.Callb
                 startRecorder();
                 drawPattern();
             } else {
-                CameraManager manager = getSystemService(CameraManager.class);
-                String id = getIntent().getStringExtra("camera_id");
-                if (id == null) {
-                    for (String candidate : manager.getCameraIdList()) {
-                        Integer facing = manager.getCameraCharacteristics(candidate).get(CameraCharacteristics.LENS_FACING);
-                        if (Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(facing)) {
-                            id = candidate;
-                            break;
-                        }
-                    }
-                    if (id == null && manager.getCameraIdList().length > 0) id = manager.getCameraIdList()[0];
-                }
-                require(id != null, "no available camera");
-                log("camera_id=" + id);
+                cameraFps = CameraProbe.selectFpsRange(manager.getCameraCharacteristics(id), fps);
+                require(cameraFps != null, "requested camera frame rate unavailable");
+                log("camera_id=" + id + " target_fps=" + cameraFps);
                 manager.openCamera(id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice c) {
                         if (done) { c.close(); return; }
@@ -129,6 +123,30 @@ public final class RecorderProbe extends Activity implements SurfaceHolder.Callb
         } catch (Exception e) { finishRun(e.toString()); }
     }
 
+    private void checkCamcorderProfile(String id) {
+        require(Build.VERSION.SDK_INT >= 31, "getAll camera profiles requires Android 12 or newer");
+        int quality;
+        if (width == 640 && height == 480) quality = CamcorderProfile.QUALITY_480P;
+        else if (width == 1280 && height == 720) quality = CamcorderProfile.QUALITY_720P;
+        else if (width == 1920 && height == 1080) quality = CamcorderProfile.QUALITY_1080P;
+        else if (width == 3840 && height == 2160) quality = CamcorderProfile.QUALITY_2160P;
+        else throw new IllegalArgumentException("no named CamcorderProfile for " + width + "x" + height);
+        boolean has = CamcorderProfile.hasProfile(Integer.parseInt(id), quality);
+        EncoderProfiles profiles = CamcorderProfile.getAll(id, quality);
+        log("profile_camera_id=" + id + " quality=" + quality + " has_profile=" + has +
+                " video_profiles=" + (profiles == null ? 0 : profiles.getVideoProfiles().size()));
+        require(has && profiles != null, "camera has no requested CamcorderProfile");
+        boolean match = false;
+        for (EncoderProfiles.VideoProfile videoProfile : profiles.getVideoProfiles()) {
+            log(fmt("profile_camera_id=%s profile_codec=%d profile_size=%dx%d profile_fps=%d profile_bitrate=%d",
+                    id, videoProfile.getCodec(), videoProfile.getWidth(), videoProfile.getHeight(),
+                    videoProfile.getFrameRate(), videoProfile.getBitrate()));
+            if (videoProfile.getCodec() == MediaRecorder.VideoEncoder.H264 &&
+                    videoProfile.getWidth() == width && videoProfile.getHeight() == height) match = true;
+        }
+        require(match, "CamcorderProfile lacks AVC at requested dimensions");
+    }
+
     private void configureCamera() {
         try {
             List<Surface> targets = new ArrayList<>();
@@ -136,7 +154,7 @@ public final class RecorderProbe extends Activity implements SurfaceHolder.Callb
             if (preview) targets.add(view.getHolder().getSurface());
             CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
             for (Surface target : targets) req.addTarget(target);
-            req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(fps, fps));
+            req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, cameraFps);
             camera.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
                 @Override public void onConfigured(CameraCaptureSession s) {
                     if (done) { s.close(); return; }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <linux/videodev2.h>
 #include <optional>
 
 namespace mobile_camera {
@@ -12,6 +13,23 @@ inline std::optional<Profile> profile(int video) {
     if (video == 42) return Profile{42, false, true, 90};
     if (video == 43) return Profile{43, true, false, 90};
     return std::nullopt;
+}
+// The private front MJPEG relay captures at 1280x960; Camera2 can scale that
+// frame to the standard 4:3 SD recorder size without negotiating a new V4L2 mode.
+template<class Formats>
+inline bool needs_front_sd_output(bool front, const Formats& formats) {
+    if (!front) return false;
+    bool source = false;
+    for (const auto& fmt : formats) {
+        if (fmt.fourcc != V4L2_PIX_FMT_MJPEG) continue;
+        if (fmt.width == 640 && fmt.height == 480) return false;
+        if (fmt.width != 1280 || fmt.height != 960) continue;
+        for (const auto& rate : fmt.frameRates) {
+            if (rate.durationNumerator != 0 &&
+                uint64_t(rate.durationNumerator) * 15 == rate.durationDenominator) source = true;
+        }
+    }
+    return source;
 }
 struct Rect { int32_t x, y, width, height; };
 inline std::optional<Rect> focus_region(int32_t width, int32_t height, Rect region, Rect crop) {

@@ -1,0 +1,51 @@
+Subject: [PATCH] expose front SD recording from the native 4:3 relay
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -660,6 +660,14 @@
+         }
+     }
+ 
++    if (fourcc == V4L2_PIX_FMT_MJPEG &&
++            mobile_camera::needs_front_sd_output(mDevicePath == "/dev/video43", mSupportedFormats)) {
++        for (auto format : {HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, HAL_PIXEL_FORMAT_YCbCr_420_888}) {
++            streamConfigurations.insert(streamConfigurations.end(), {format, 640, 480, streamConfigTag});
++            minFrameDurations.insert(minFrameDurations.end(), {format, 640, 480, 1000000000LL / 15});
++            stallDurations.insert(stallDurations.end(), {format, 640, 480, 0});
++        }
++    }
+     UPDATE(streamConfiguration, streamConfigurations.data(), streamConfigurations.size());
+ 
+     UPDATE(minFrameDuration, minFrameDurations.data(), minFrameDurations.size());
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -24,5 +24,6 @@
+ #include "ExternalCameraDeviceSession.h"
+ #include "focus-client.h"
++#include "profile.h"
+ 
+ #include "android-base/macros.h"
+ #include <utils/Timers.h>
+@@ -2412,7 +2413,22 @@
+         uint32_t blobBufferSize) {
+     ATRACE_CALL();
+ 
+-    Status status = isStreamCombinationSupported(config, mSupportedFormats, mCfg);
++    // Validate front SD against its real backing mode. Use the original stream
++    // sizes below for gralloc allocation and the existing crop/scale converter.
++    V3_2::StreamConfiguration admission = config;
++    const auto facing = mCameraCharacteristics.find(ANDROID_LENS_FACING);
++    const bool front = facing.count == 1 && facing.data.u8[0] == ANDROID_LENS_FACING_FRONT;
++    if (mobile_camera::needs_front_sd_output(front, mSupportedFormats)) {
++        for (auto& stream : admission.streams) {
++            if (stream.width == 640 && stream.height == 480 &&
++                    (stream.format == PixelFormat::IMPLEMENTATION_DEFINED ||
++                     stream.format == PixelFormat::YCBCR_420_888 || stream.format == PixelFormat::YV12)) {
++                stream.width = 1280;
++                stream.height = 960;
++            }
++        }
++    }
++    Status status = isStreamCombinationSupported(admission, mSupportedFormats, mCfg);
+     if (status != Status::OK) {
+         return status;
+     }
