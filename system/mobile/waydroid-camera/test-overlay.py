@@ -9,7 +9,8 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('camera_overlay', Path(__file__).with_name('overlay.py'))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-NAMES = ['lib/camera.device@3.4-external-impl.so', 'etc/external_camera_config.xml']
+NAMES = ["lib/camera.device@3.4-external-impl.so", "etc/external_camera_config.xml",
+         "lib/hw/gralloc.gbm.so", "lib64/hw/gralloc.gbm.so"]
 
 
 class OverlayTests(unittest.TestCase):
@@ -40,7 +41,8 @@ class OverlayTests(unittest.TestCase):
         self.reconcile()
         (self.root / 'images/vendor.img').write_bytes(b'new image')
         self.reconcile()
-        self.assertFalse((self.root / 'overlay/vendor' / NAMES[0]).exists())
+        for name in NAMES:
+            self.assertFalse((self.root / 'overlay/vendor' / name).exists())
         (self.root / 'images/vendor.img').unlink()
         self.reconcile()
 
@@ -119,7 +121,8 @@ class OverlayTests(unittest.TestCase):
     def test_disable_removes_only_owned_overlay(self):
         self.reconcile()
         module.reconcile(self.root)
-        self.assertFalse((self.root / 'overlay/vendor' / NAMES[0]).exists())
+        for name in NAMES:
+            self.assertFalse((self.root / 'overlay/vendor' / name).exists())
         (self.root / 'overlay/vendor' / NAMES[0]).write_bytes(b'user file')
         with self.assertRaises(RuntimeError): module.reconcile(self.root)
         self.assertEqual((self.root / 'overlay/vendor' / NAMES[0]).read_bytes(), b'user file')

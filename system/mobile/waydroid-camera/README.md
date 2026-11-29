@@ -8,11 +8,19 @@ that default for an individual configuration.
 
 The ARM32 external HAL is built from pinned public Android 13 sources and linked
 against the qualified public image pair. It preserves the inherited 3.4 class
-layouts used by the installed 3.5/3.6 libraries. Only the shared library and camera
-XML enter the phone closure; Android sources, SDK and link libraries stay on
-native ARM builders. Android images and application data remain unmodified.
+layouts used by the installed 3.5/3.6 libraries. The same image-qualified
+overlay includes the camera XML and the 32- and 64-bit GBM allocator modules.
+For Camera2 JPEG buffers, both modules map the requested byte capacity to a
+linear R8 texture with rows up to 4096 bytes wide. Android retains the original
+one-row byte extent and the JPEG footer offset across DMA-BUF import.
+Android sources and link libraries stay on the builder.
 Unqualified image changes disable only owned overlay files. Conflicting user or
 writable-layer overrides are preserved and reported.
+
+For a JPEG allocation check, the camera adapter’s `gralloc.probes` output
+contains `lib/blob-probe` (ARM32) and `lib64/blob-probe` (AArch64).
+Run both inside Android. Each writes, transfers and verifies a 64-byte buffer
+and the 2,680,914- and 16,588,800-byte camera buffers.
 
 The exact-kernel loopback module must match its expected source identity. Its
 private relays are video42 (`AndroidRearCamera`) and video43

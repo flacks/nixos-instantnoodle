@@ -184,6 +184,10 @@ stdenv.mkDerivation {
   # dependencies from the pinned system/vendor ABI; never inject host RPATHs.
   dontFixup = true;
   allowedReferences = [ ];
+  passthru.androidArm64 = {
+    inherit ndk;
+    libraries = linkLibraries;
+  };
   passthru.supportedImages =
     let
       baseline = builtins.fromJSON (builtins.readFile ./supported-images.json);

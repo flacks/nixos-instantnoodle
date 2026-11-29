@@ -1,0 +1,73 @@
+--- a/gralloc_gbm.cpp
++++ b/gralloc_gbm.cpp
+@@ -110,6 +110,9 @@
+ 	uint32_t fmt;
+ 
+ 	switch (format) {
++	case HAL_PIXEL_FORMAT_BLOB:
++		fmt = GBM_FORMAT_R8;
++		break;
+ 	case HAL_PIXEL_FORMAT_RGBA_8888:
+ 		if (property_get_bool("persist.waydroid.invert_colors", false))
+ 			fmt = GBM_FORMAT_ARGB8888;
+@@ -206,6 +209,18 @@
+ 	return bind;
+ }
+ 
++// Android describes a BLOB as one row whose width is its capacity in bytes.
++// GBM creates 2D textures, so keep its row within the Adreno texture limit.
++// Allocation and import must derive the same physical extent from the handle.
++static bool blob_extent(uint32_t bytes, uint32_t rows, uint32_t *width, uint32_t *height)
++{
++	if (!bytes || bytes > INT32_MAX || rows != 1)
++		return false;
++	*width = bytes < 4096 ? bytes : 4096;
++	*height = 1 + (bytes - 1) / *width;
++	return true;
++}
++
+ static struct gbm_bo *gbm_import(struct gbm_device *gbm,
+ 		buffer_handle_t _handle)
+ {
+@@ -225,6 +240,10 @@
+ 	data.width = handle->width;
+ 	data.height = handle->height;
+ 	data.format = format;
++	if (handle->format == HAL_PIXEL_FORMAT_BLOB &&
++	    (!blob_extent(handle->width, handle->height, &data.width, &data.height) ||
++	     handle->stride < data.width))
++		return NULL;
+ 	/* Adjust the width and height for a GBM GR88 buffer */
+ 	if (handle->format == HAL_PIXEL_FORMAT_YV12) {
+ 		data.width /= 2;
+@@ -253,10 +272,17 @@
+ 	struct gralloc_handle_t *handle = gralloc_handle(_handle);
+ 	int format = get_gbm_format(handle->format);
+ 	int usage = get_pipe_bind(handle->usage);
+-	int width, height;
++	uint32_t width, height;
+ 
+ 	width = handle->width;
+ 	height = handle->height;
++	if (handle->format == HAL_PIXEL_FORMAT_BLOB) {
++		if (!blob_extent(handle->width, handle->height, &width, &height)) {
++			errno = EINVAL;
++			return NULL;
++		}
++		usage |= GBM_BO_USE_LINEAR;
++	}
+ 	if (usage & GBM_BO_USE_CURSOR) {
+ 		if (handle->width < 64)
+ 			width = 64;
+@@ -439,7 +465,10 @@
+ 	gbm_bo_handle_map.emplace(handle, bo);
+ 
+ 	/* in pixels */
+-	*stride = gralloc_handle(handle)->stride / gralloc_gbm_get_bpp(format);
++	// The handle stores the physical pitch for DMA-BUF import. Android
++	// consumers see a single byte row and locate the JPEG footer at its end.
++	*stride = format == HAL_PIXEL_FORMAT_BLOB ? width :
++	          gralloc_handle(handle)->stride / gralloc_gbm_get_bpp(format);
+ 
+ 	return handle;
+ }

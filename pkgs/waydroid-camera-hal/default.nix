@@ -1,5 +1,6 @@
 {
   lib,
+  callPackage,
   stdenv,
   fetchgit,
   fetchurl,
@@ -59,6 +60,11 @@ let
         debugfs -R 'dump /etc/external_camera_config.xml external_camera_config.xml' vendor.img
         python3 ${../../system/mobile/waydroid-camera/config.py} external_camera_config.xml "$out/external_camera_config.xml"
       '';
+  gralloc = callPackage ../waydroid-gralloc {
+    inherit sources;
+    androidArm32 = { inherit ndk libraries; };
+    inherit (callPackage ../waydroid-hwcomposer { }) androidArm64;
+  };
   generator = stdenv.mkDerivation {
     pname = "android-camera-hidl-gen";
     version = "13";
@@ -128,6 +134,9 @@ stdenv.mkDerivation {
     bash ${./build-android.sh}
   '';
   installPhase = ''
+    for abi in lib lib64; do
+      install -Dm644 ${gralloc}/"$abi/hw/gralloc.gbm.so" "$out/$abi/hw/gralloc.gbm.so"
+    done
     install -Dm644 build/camera.device@3.4-external-impl.so "$out/lib/camera.device@3.4-external-impl.so"
     install -Dm644 ${libraries}/external_camera_config.xml "$out/etc/external_camera_config.xml"
     ${lib.optionalString hardwareEncoding ''
@@ -161,6 +170,7 @@ stdenv.mkDerivation {
   '';
   dontFixup = true;
   allowedReferences = [ ];
+  passthru.gralloc = gralloc;
   passthru.androidArm32 = { inherit ndk libraries; };
   passthru.supportedImages =
     let

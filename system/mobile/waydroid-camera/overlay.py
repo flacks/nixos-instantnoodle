@@ -19,6 +19,10 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+CAMERA_FILES = (
+    "lib/camera.device@3.4-external-impl.so", "etc/external_camera_config.xml",
+    "lib/hw/gralloc.gbm.so", "lib64/hw/gralloc.gbm.so",
+)
 ENCODER_FILES = ("lib/libstagefrighthw.so", "etc/media_codecs.xml", "etc/media_profiles_V1_0.xml")
 
 
@@ -54,7 +58,7 @@ def reconcile(root, package=None, manifest=None, *, encoder=False):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state_file = state_dir / 'state.json'
         state = json.loads(state_file.read_text()) if state_file.exists() else {}
-        names = ENCODER_FILES if encoder else ['lib/camera.device@3.4-external-impl.so', 'etc/external_camera_config.xml']
+        names = ENCODER_FILES if encoder else CAMERA_FILES
         sources = {name: name for name in names}
         if encoder:
             sources[FRAMEWORK_PROFILES] = 'etc/media_profiles_V1_0.xml'
