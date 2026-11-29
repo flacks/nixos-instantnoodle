@@ -20,6 +20,10 @@ let
     inherit kernel lib qcomteeProbe;
     ultrawide = true;
   };
+  macroProbe = import ../../../pkgs/oneplus8-camera/rear-probe.nix {
+    inherit kernel lib qcomteeProbe;
+    sensor = "gc2375";
+  };
   rearStream = import ../../../pkgs/oneplus8-camera/rear-stream.nix {
     inherit kernel lib qcomteeProbe;
     inherit (pkgs) python3;
@@ -263,6 +267,7 @@ let
       ../../../pkgs/oneplus8-camera/rear-probe.dts
       ../../../pkgs/oneplus8-camera/rear-stream.dts
       ../../../pkgs/oneplus8-camera/rear-focus.dts
+      ../../../pkgs/oneplus8-camera/macro-probe.dts
       ../../../pkgs/oneplus8-camera/ultrawide-probe.dts
       ../../../pkgs/oneplus8-camera/rear-flash.dts
     ];
@@ -272,6 +277,8 @@ let
       "oneplus8-${
         if cfg.ultrawideProbe.enable then
           "ultrawide-probe"
+        else if cfg.macroProbe.enable then
+          "macro-probe"
         else if cfg.rearStream.enable then
           "rear-stream"
         else if cfg.rearProbe.enable then
@@ -292,6 +299,7 @@ let
       ''
         python3 -B ${dtbSource}/test_dtb.py ${baseDtb}
         python3 -B ${dtbSource}/dtb.py ${baseDtb} "$out" \
+          ${lib.optionalString cfg.macroProbe.enable "--macro-probe"} \
           ${lib.optionalString cfg.ultrawideProbe.enable "--ultrawide-probe"} \
           ${lib.optionalString cfg.rearProbe.enable "--rear-probe"} \
           ${lib.optionalString cfg.rearStream.enable "--rear-stream"} \
@@ -306,6 +314,8 @@ in
     lib.mkEnableOption "OnePlus 8 IMX471 front camera development";
   options.mobile.oneplus8.camera.rearProbe.enable =
     lib.mkEnableOption "bounded IMX586 identification using the OnePlus 8 stock power sequence";
+  options.mobile.oneplus8.camera.macroProbe.enable =
+    lib.mkEnableOption "identify the OnePlus 8 GC2375 macro and release its power";
   options.mobile.oneplus8.camera.ultrawideProbe.enable =
     lib.mkEnableOption "identify the OnePlus 8 IMX481 ultrawide and release its power";
   options.mobile.oneplus8.camera.rearStream.enable =
@@ -424,6 +434,7 @@ in
       driver
     ]
     ++ lib.optional cfg.hardwareEncoding.enable venusLevel
+    ++ lib.optional cfg.macroProbe.enable macroProbe
     ++ lib.optional cfg.ultrawideProbe.enable ultrawideProbe
     ++ lib.optional cfg.rearProbe.enable rearProbe
     ++ lib.optional cfg.rearStream.enable rearStream
@@ -431,6 +442,7 @@ in
     boot.kernelModules = [
       "imx471"
     ]
+    ++ lib.optional cfg.macroProbe.enable "oneplus8-gc2375-probe"
     ++ lib.optional cfg.ultrawideProbe.enable "oneplus8-imx481-probe"
     ++ lib.optional cfg.rearProbe.enable "oneplus8-imx586-probe"
     ++ lib.optional cfg.rearStream.enable "imx586"
@@ -471,6 +483,7 @@ in
       cameraApp
     ];
     system.build.oneplus8CameraModule = driver;
+    system.build.oneplus8CameraMacroProbe = macroProbe;
     system.build.oneplus8CameraUltrawideProbe = ultrawideProbe;
     system.build.oneplus8CameraRearProbe = rearProbe;
     system.build.oneplus8CameraRearStream = rearStream;
