@@ -13,7 +13,7 @@ def encoder_profile(quality, mode):
     return profile
 
 
-def configure(source, output, fhd, uhd):
+def configure(source, output, fhd, uhd, front_fhd=False):
     original = source.read_bytes()
     root = ET.fromstring(original, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
     cap, = root.findall("VideoEncoderCap[@name='h264']")
@@ -28,15 +28,19 @@ def configure(source, output, fhd, uhd):
 
     base = (1280, 960, 15, 4000000)
     rear = []
+    fhd_mode = (1920, 1080, 30, 16000000)
     if fhd:
-        rear.append(("1080p", (1920, 1080, 30, 16000000)))
+        rear.append(("1080p", fhd_mode))
     if uhd:
         rear.append(("2160p", (3840, 2160, 30, 48000000)))
 
     front_sd = (640, 480, 15, 2000000)
+    front = [("480p", front_sd)]
+    if front_fhd:
+        front.append(("1080p", fhd_mode))
     for camera_id, lowest, highest, qualities in (
         ("0", base, rear[-1][1] if rear else base, rear),
-        ("1", front_sd, base, [("480p", front_sd)]),
+        ("1", front_sd, fhd_mode if front_fhd else base, front),
     ):
         block = blocks[camera_id]
         # The image includes unrelated sizes such as QCIF/QVGA and a malformed
@@ -61,5 +65,6 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--fhd", action="store_true")
     parser.add_argument("--uhd", action="store_true")
+    parser.add_argument("--front-fhd", action="store_true")
     args = parser.parse_args()
-    configure(args.source, args.output, args.fhd, args.uhd)
+    configure(args.source, args.output, args.fhd, args.uhd, args.front_fhd)

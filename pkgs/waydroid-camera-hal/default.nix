@@ -20,6 +20,7 @@
   libyuv,
   libjpeg,
   rearVideo ? false,
+  frontVideo ? false,
   hardwareEncoding ? false,
 }:
 let
@@ -121,6 +122,7 @@ stdenv.mkDerivation {
       cp ${./zoom.h} source/camera/device/3.4/default/zoom.h
     ''}
     ${lib.optionalString hardwareEncoding "patch --fuzz=0 -d source -p1 < ${./front-recording.patch}"}
+    ${lib.optionalString frontVideo "patch --fuzz=0 -d source -p1 < ${./front-planar.patch}"}
     cp ${./profile.h} source/camera/device/3.4/default/profile.h
     cp ${./control.h} source/camera/device/3.4/default/control.h
     cp ${./focus-client.h} source/camera/device/3.4/default/focus-client.h

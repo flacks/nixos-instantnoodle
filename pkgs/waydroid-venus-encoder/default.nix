@@ -11,6 +11,7 @@
   python3,
   androidArm32,
   enableFhdProfile ? true,
+  enableFrontProfile ? false,
   enableUhdProfile ? true,
 }:
 let
@@ -75,7 +76,7 @@ stdenv.mkDerivation {
     export ANDROID_NDK=${androidArm32.ndk} ANDROID_LIBS=${androidArm32.libraries} OMX_LIBS=${imageFiles}
     bash build-android.sh
     python3 configure-codecs.py "${imageFiles}/media_codecs.xml" media_codecs.xml
-    python3 configure-profiles.py "${imageFiles}/media_profiles_V1_0.xml" media_profiles_V1_0.xml ${lib.optionalString enableFhdProfile "--fhd"} ${lib.optionalString enableUhdProfile "--uhd"}
+    python3 configure-profiles.py "${imageFiles}/media_profiles_V1_0.xml" media_profiles_V1_0.xml ${lib.optionalString enableFhdProfile "--fhd"} ${lib.optionalString enableUhdProfile "--uhd"} ${lib.optionalString enableFrontProfile "--front-fhd"}
     runHook postBuild
   '';
   doCheck = true;

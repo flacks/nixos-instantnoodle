@@ -13,7 +13,7 @@ export GST_GL_PLATFORM=egl
 
 if (( $# )); then
     if (( $# != 3 )); then exit 2; fi
-    if [[ $1 == 1280 && $2 == 960 ]]; then
+    if [[ $1 == 1280 && $2 == 960 || $1 == 640 && $2 == 480 ]]; then
         exec "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$CAMERA_WIDTH" "$CAMERA_HEIGHT" "$CAMERA_CONTROL_SOCKET" "$@"
     fi
     exec "$CAMERA_PRODUCER" "$CAMERA_TARGET" "$1" "$2" "$CAMERA_CONTROL_SOCKET" "$@"

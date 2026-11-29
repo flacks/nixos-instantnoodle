@@ -30,16 +30,17 @@ let
   kernel = config.boot.kernelPackages.kernel;
   loopback = pkgs.callPackage ../../../pkgs/oneplus8-v4l2loopback {
     inherit kernel;
-    inherit (cfg) rearFhdFps rearUhdFps;
+    inherit (cfg) rearFhdFps rearUhdFps frontVideo;
     source = pkgs.linuxPackages.v4l2loopback.src;
   };
   adapter = pkgs.callPackage ../../../pkgs/waydroid-camera-hal {
     inherit rearVideo;
-    inherit (cfg) hardwareEncoding;
+    inherit (cfg) hardwareEncoding frontVideo;
   };
   encoder = pkgs.callPackage ../../../pkgs/waydroid-venus-encoder {
     inherit (adapter) androidArm32;
     enableFhdProfile = cfg.rearFhdFps != 0;
+    enableFrontProfile = cfg.frontVideo;
     enableUhdProfile = cfg.rearUhdFps != 0;
   };
   encoderNode = "${pkgs.python3}/bin/python3 ${../waydroid-camera/encoder-node.py}";
@@ -83,19 +84,24 @@ let
     export CAMERA_HEIGHT=1748
     export LOOPBACK_DEVICE=/dev/video43
     export CAMERA_CONTROL_SOCKET=-
-    exec ${feed}
+    exec ${feed} "$@"
   '';
   overlay = "${pkgs.python3}/bin/python3 ${../waydroid-camera/overlay.py}";
+  planarFlags = lib.concatStringsSep " " (
+    lib.optional rearVideo "--planar-rear" ++ lib.optional cfg.frontVideo "--planar-front"
+  );
   startDemand = pkgs.writeShellScript "waydroid-camera-demand-start" ''
     desktop_uid=$(${pkgs.coreutils}/bin/id -u)
     export XDG_RUNTIME_DIR="/run/user/$desktop_uid"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     exec ${pkgs.python3}/bin/python3 ${demand}/libexec/demand.py \
       --watcher ${demand}/bin/camera-client-events --feed ${feed} \
-      --front-device /dev/video43 --front-feed ${frontFeed} ${lib.optionalString rearVideo "--planar-rear"}
+      --front-device /dev/video43 --front-feed ${frontFeed} ${planarFlags}
   '';
 in
 {
+  options.mobile.oneplus8.waydroidCamera.frontVideo =
+    lib.mkEnableOption "native front camera streams and a 1080p30 Android recording profile";
   options.mobile.oneplus8.waydroidCamera.hardwareEncoding = lib.mkOption {
     type = lib.types.bool;
     default = camera.hardwareEncoding.enable && rearVideo;
@@ -112,6 +118,10 @@ in
     };
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = !cfg.frontVideo || (rearVideo && cfg.hardwareEncoding && camera.processing == "gpu");
+        message = "The front camera video profile requires the GPU camera stack, planar relay and Android hardware encoder.";
+      }
       {
         assertion =
           config.mobile.androidApps.enable
@@ -154,7 +164,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = [
-          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${lib.optionalString rearVideo "--planar-rear"}"
+          "${pkgs.python3}/bin/python3 ${../waydroid-camera/prepare.py} --user ${phosh.user} --module ${loopback} --insmod ${pkgs.kmod}/bin/insmod --udevadm ${pkgs.systemd}/bin/udevadm --v4l ${pkgs.v4l-utils}/bin/v4l2-ctl ${planarFlags}"
           "${overlay} --package ${adapter} --images ${images}"
           (
             if cfg.hardwareEncoding then

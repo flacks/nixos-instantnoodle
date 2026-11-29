@@ -33,13 +33,15 @@ class CameraProfileTest(unittest.TestCase):
             source = Path(tmp, "vendor.xml")
             output = Path(tmp, "profiles.xml")
             source.write_text(SOURCE)
-            for fhd, uhd in itertools.product((False, True), repeat=2):
-                with self.subTest(fhd=fhd, uhd=uhd):
+            for fhd, uhd, front_fhd in itertools.product((False, True), repeat=3):
+                with self.subTest(fhd=fhd, uhd=uhd, front_fhd=front_fhd):
                     args = [sys.executable, str(SCRIPT), str(source), str(output)]
                     if fhd:
                         args.append("--fhd")
                     if uhd:
                         args.append("--uhd")
+                    if front_fhd:
+                        args.append("--front-fhd")
                     subprocess.run(args, check=True)
                     media = ET.parse(output).getroot()
                     cameras = media.findall("CamcorderProfiles")
@@ -62,6 +64,8 @@ class CameraProfileTest(unittest.TestCase):
                     sd = (640, 480, 15)
                     expected_front = {"low": sd, "high": native, "480p": sd,
                                       "timelapselow": sd, "timelapsehigh": native}
+                    if front_fhd:
+                        expected_front.update({"1080p": fhd_mode, "high": fhd_mode, "timelapsehigh": fhd_mode})
                     for camera, expected in ((rear, expected_rear), (front, expected_front)):
                         profiles = camera.findall("EncoderProfile")
                         self.assertEqual(len(profiles), len(expected))

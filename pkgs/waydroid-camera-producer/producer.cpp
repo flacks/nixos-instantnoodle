@@ -38,12 +38,12 @@ struct Producer {
     GstVideoFormat out_format = GST_VIDEO_FORMAT_I420;
     std::vector<uint8_t> packed;
 
-    bool open_output(int width, int height, int fps) {
-        output_fd = open("/dev/video42", O_RDWR | O_CLOEXEC);
+    bool open_output(bool front, int width, int height, int fps) {
+        output_fd = open(front ? "/dev/video43" : "/dev/video42", O_RDWR | O_CLOEXEC);
         if (output_fd < 0) return false;
         v4l2_capability cap{};
         if (ioctl(output_fd, VIDIOC_QUERYCAP, &cap) < 0) return false;
-        if (strcmp(reinterpret_cast<char*>(cap.card), "AndroidRearCamera") ||
+        if (strcmp(reinterpret_cast<char*>(cap.card), front ? "AndroidFrontCamera" : "AndroidRearCamera") ||
             strcmp(reinterpret_cast<char*>(cap.driver), "v4l2 loopback")) {
             errno = ENODEV;
             return false;
@@ -318,7 +318,10 @@ int main(int argc, char** argv) {
     const int width = atoi(argv[2]), height = atoi(argv[3]);
     if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return 2;
     int out_width = 1280, out_height = 960, fps = 15;
+    const char* device = std::getenv("LOOPBACK_DEVICE");
+    const bool front = device && strcmp(device, "/dev/video43") == 0;
     const bool planar = argc == 8;
+    if (planar && device && !front && strcmp(device, "/dev/video42") != 0) return 2;
     if (planar) {
         auto parse = [](const char* value, int& result) {
             const char* end = value + strlen(value);
@@ -327,12 +330,15 @@ int main(int argc, char** argv) {
         };
         if (!parse(argv[5], out_width) || !parse(argv[6], out_height) || !parse(argv[7], fps))
             return 2;
-        const bool preview = out_width == 1280 && out_height == 960 && fps == 15;
+        const bool preview = fps == 15 && ((out_width == 1280 && out_height == 960) ||
+                                           (front && out_width == 640 && out_height == 480));
         const bool wide = (out_width == 1920 && out_height == 1080) ||
                           (out_width == 3840 && out_height == 2160);
-        const bool native_video = wide && (fps == 30 || fps == 60) &&
-                                  width == out_width && height == out_height;
-        if (!preview && !native_video) return 2;
+        const bool native_mode = front
+            ? fps == 30 && ((out_width == 1920 && out_height == 1080) ||
+                            (out_width == 2320 && out_height == 1748))
+            : wide && (fps == 30 || fps == 60);
+        if (!preview && !(native_mode && width == out_width && height == out_height)) return 2;
     }
     const uint64_t serial = camera_serial(target.c_str());
     if (!serial) { g_printerr("Configured native camera is unavailable or ambiguous\n"); return 1; }
@@ -341,11 +347,18 @@ int main(int argc, char** argv) {
     // A full contrast search needs more sensor samples than the 15 fps
     // Android preview consumes. Decimate before scaling the full-field image.
     const bool photo_preview = planar && fps == 15;
-    const int source_fps = photo_preview ? 30 : fps;
-    const char* rate = planar && !photo_preview ? "" : " ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1";
+    const int source_fps = photo_preview && !front ? 30 : fps;
+    const char* rate = "";
+    if (!planar || photo_preview) {
+        rate = " ! videorate drop-only=true max-rate=15 ! video/x-raw,framerate=15/1";
+    } else if (front && width == 1920 && height == 1080) {
+        // The IMX471 cropped readout runs at 57.8 Hz even with 30 Hz caps.
+        // Keep newly captured frames on the requested Android cadence.
+        rate = " ! videorate drop-only=true max-rate=30 ! video/x-raw,framerate=30/1";
+    }
     const char* sink = planar ? "appsink name=relay sync=false emit-signals=true enable-last-sample=false max-buffers=1"
                               : "jpegenc quality=85 ! fdsink fd=1 sync=false";
-    if (planar && !producer.open_output(out_width, out_height, fps)) {
+    if (planar && !producer.open_output(front, out_width, out_height, fps)) {
         g_printerr("Could not claim the requested camera relay mode: %s\n", strerror(errno));
         return 1;
     }
@@ -360,7 +373,7 @@ int main(int argc, char** argv) {
     if (direct) {
         gchar* caps = gst_caps_to_string(wanted);
         description = g_strdup_printf("pipewiresrc name=camera target-object=%" G_GUINT64_FORMAT
-                " ! %s ! %s", serial, caps, sink);
+                " ! %s%s ! %s", serial, caps, rate, sink);
         g_free(caps);
     } else {
         // Preserve full-field 4:3 preview and the RGB-only ISP route.

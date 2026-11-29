@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Fixed-size contracts used by the qualified rear relay. A zero maximum
+/* Fixed-size contracts used by the private camera relays. A zero maximum
  * disables that resolution. Keep the ordinary 30 Hz interval in 60 Hz modes. */
 struct phone_format {
 	unsigned int width, height, max_fps;
@@ -10,22 +10,31 @@ static const struct phone_format phone_formats[] = {
 	{3840, 2160, PHONE_UHD_FPS},
 };
 
-static const struct phone_format *phone_format_index(unsigned int index)
+static const struct phone_format front_formats[] = {
+	{640, 480, 15},
+	{1280, 960, 15},
+	{1920, 1080, 30},
+	{2320, 1748, 30},
+};
+
+static const struct phone_format *phone_format_index(int front, unsigned int index)
 {
 	unsigned int i;
+	if (front)
+		return index < sizeof(front_formats) / sizeof(front_formats[0]) ? &front_formats[index] : 0;
 	for (i = 0; i < sizeof(phone_formats) / sizeof(phone_formats[0]); ++i)
 		if (phone_formats[i].max_fps && index-- == 0)
 			return &phone_formats[i];
 	return 0;
 }
 
-static const struct phone_format *phone_format_size(unsigned int width, unsigned int height)
+static const struct phone_format *phone_format_size(int front, unsigned int width, unsigned int height)
 {
 	unsigned int i;
-	for (i = 0; i < sizeof(phone_formats) / sizeof(phone_formats[0]); ++i)
-		if (phone_formats[i].max_fps && phone_formats[i].width == width &&
-		    phone_formats[i].height == height)
-			return &phone_formats[i];
+	const struct phone_format *mode;
+	for (i = 0; (mode = phone_format_index(front, i)); ++i)
+		if (mode->width == width && mode->height == height)
+			return mode;
 	return 0;
 }
 

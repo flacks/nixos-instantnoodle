@@ -3,6 +3,7 @@
   lib,
   source,
   rearFhdFps ? 0,
+  frontVideo ? false,
   rearUhdFps ? 0,
 }:
 
@@ -33,7 +34,9 @@ kernel.overrideAttrs (old: {
         done
       done
       cp ${./phone-formats.h} loopback/phone-formats.h
-      sed -i '1i #define PHONE_FHD_FPS ${toString rearFhdFps}\n#define PHONE_UHD_FPS ${toString rearUhdFps}' loopback/phone-formats.h
+      sed -i '1i #define PHONE_FHD_FPS ${toString rearFhdFps}\n#define PHONE_UHD_FPS ${toString rearUhdFps}\n#define PHONE_FRONT_VIDEO ${
+        if frontVideo then "1" else "0"
+      }' loopback/phone-formats.h
       patch --fuzz=0 -d loopback -p1 < ${./phone-formats.patch}
     ''}
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \

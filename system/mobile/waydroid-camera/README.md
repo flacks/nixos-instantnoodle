@@ -110,9 +110,25 @@ one write per frame. An RGB-only source takes the GL conversion path. Android
 copies full-sized video directly into the client's YUV layout and scales a
 smaller preview separately. JPEG and privacy patterns use an intermediate
 buffer. The rear client usage event includes dimensions and rate so the demand supervisor
-releases and reopens the producer when Android changes streams. The front relay
+releases and reopens the producer when Android changes streams. By default the front relay
 captures 1280×960 MJPEG at 15 fps. The recording configuration also offers
 a scaled 640×480 output for Android apps that request standard definition.
+
+The opt-in `mobile.oneplus8.waydroidCamera.frontVideo` switches the private
+front relay to NV12. Its modes include full-field 640×480 and 1280×960 at
+15 fps, 1920×1080 at 30 fps and 2320×1748 at 30 fps. The front camcorder
+profiles include SD and 1080p. These modes require the matching loopback,
+producer, demand watcher, camera HAL and media profiles. Enable at least one
+rear video mode, hardware encoding and the GPU camera stack with this option.
+
+On Power Saver, the factory LineageOS Camera saved a front H.264 recording
+at 1920×1080 with 298 frames in 9.89 seconds (30.12 fps). It saved a front
+4:3 JPEG at 2320×1740. Camera2 advertised and decoded a largest JPEG of
+2320×1748. A recorder with a separate 640×480 preview delivered 1080p
+at 30.12 fps and SD at 15.40 fps. All three recordings decoded in full.
+A pair of 1080p preview and analysis streams delivered 439 images at
+30.14 fps by image timestamps and 30.15 fps by elapsed delivery time.
+These tests used the front sensor's built-in pattern.
 
 Handset tests used a Camera2 preview surface and a YUV analysis reader together.
 At 1920×1080, the reader received 60.03 fps on Power Saver. At 3840×2160,
@@ -176,6 +192,10 @@ frame count, image-timestamp FPS, wall-clock delivery FPS, longest image gap and
 non-increasing timestamps. Compare both cadences with the requested rate.
 Exercise an ordinary Android camera’s rear/front switching and verify that
 closing the client releases the native camera.
+
+Start `.StillProbe --es lens_facing front` to enumerate JPEG sizes, capture
+the largest advertised size and decode it in memory. Its log reports the
+decoded dimensions and compressed byte count.
 
 No QR credentials or captured images belong in the evidence.
 

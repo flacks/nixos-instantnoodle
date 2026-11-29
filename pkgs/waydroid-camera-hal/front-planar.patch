@@ -1,0 +1,38 @@
+Subject: [PATCH] enumerate raw modes on the private front camera relay
+
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -698,7 +698,7 @@
+         // Empirical: webcams often have close to 2x fps error and cannot support fixed fps range
+         fpsRanges.push_back(framerate / 2);
+         fpsRanges.push_back(framerate);
+-        if (mDevicePath == "/dev/video42" && !mSupportedFormats.empty() &&
++        if ((mDevicePath == "/dev/video42" || mDevicePath == "/dev/video43") && !mSupportedFormats.empty() &&
+                 mSupportedFormats.front().fourcc == V4L2_PIX_FMT_NV12) {
+             fpsRanges.push_back(framerate);
+             fpsRanges.push_back(framerate);
+@@ -773,7 +773,7 @@
+         }
+     }
+     if (maximumFormat.fourcc == V4L2_PIX_FMT_NV12) {
+-        // Bound JPEG still capture for this rear profile independently of the front sensor.
++        // Bound the JPEG still buffer using the largest mode on this relay.
+         const int32_t jpegMaxSize = std::max<int32_t>(mCfg.maxJpegBufSize,
+                 int32_t(maximumFormat.width * maximumFormat.height * 2));
+         UPDATE(ANDROID_JPEG_MAX_SIZE, &jpegMaxSize, 1);
+@@ -963,12 +963,13 @@
+     const std::vector<ExternalCameraConfig::FpsLimitation>& fpsLimits, SupportedV4L2Format format,
+     std::vector<SupportedV4L2Format>& outFmts) {
+     if (format.fourcc == V4L2_PIX_FMT_NV12) {
+-        // The private rear driver enumerates only explicitly enabled modes,
++        // The private relay driver enumerates only explicitly enabled modes,
+         // independently of the USB camera limits in the vendor XML.
+         v4l2_capability cap{};
+         if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCAP, &cap)) == 0 &&
+                 !strcmp(reinterpret_cast<const char*>(cap.driver), "v4l2 loopback") &&
+-                !strcmp(reinterpret_cast<const char*>(cap.card), "AndroidRearCamera")) {
++                (!strcmp(reinterpret_cast<const char*>(cap.card), "AndroidRearCamera") ||
++                 !strcmp(reinterpret_cast<const char*>(cap.card), "AndroidFrontCamera"))) {
+             getFrameRateList(fd, 60.0, &format);
+             if (!format.frameRates.empty()) outFmts.push_back(format);
+         }

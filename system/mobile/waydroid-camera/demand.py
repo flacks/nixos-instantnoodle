@@ -14,17 +14,20 @@ async def follow_demand(events, start, stop):
     await follow_camera_demand(named(), selected, stop)
 
 
-PLANAR_MODES = {(1280, 960, 15), (1920, 1080, 30), (1920, 1080, 60),
-                (3840, 2160, 30), (3840, 2160, 60)}
+PLANAR_MODES = {
+    'rear': {(1280, 960, 15), (1920, 1080, 30), (1920, 1080, 60),
+             (3840, 2160, 30), (3840, 2160, 60)},
+    'front': {(640, 480, 15), (1280, 960, 15), (1920, 1080, 30), (2320, 1748, 30)},
+}
 
 
-def parse_demand(line, planar=False):
+def parse_demand(line, planar=False, side='rear'):
     if line == b'0\n':
         return 0
     if not planar and line == b'1\n':
         return 1
     if planar:
-        for mode in PLANAR_MODES:
+        for mode in PLANAR_MODES[side]:
             if line == ("1 %d %d %d\n" % mode).encode("ascii"):
                 return mode
     raise ValueError('Invalid camera demand event')
@@ -37,7 +40,7 @@ async def follow_camera_demand(events, start, stop):
     try:
         async for side, demand in events:
             plain = type(demand) is int and demand in (0, 1)
-            video = side == 'rear' and type(demand) is tuple and demand in PLANAR_MODES
+            video = type(demand) is tuple and demand in PLANAR_MODES.get(side, ())
             if side not in ('rear', 'front') or not (plain or video):
                 raise ValueError('Invalid camera demand event')
             if demand == 0:
@@ -122,10 +125,12 @@ async def serve(args):
         devices['front'] = args.front_device
         feeds['front'] = args.front_feed
 
+    planar_for = {'rear': args.planar_rear, 'front': args.planar_front}
+
     async def read(side, watcher):
         try:
             while line := await watcher.stdout.readline():
-                await queue.put((side, parse_demand(line, args.planar_rear and side == 'rear')))
+                await queue.put((side, parse_demand(line, planar_for[side], side)))
             raise RuntimeError('Camera demand watcher ended')
         except asyncio.CancelledError:
             raise
@@ -161,7 +166,7 @@ async def serve(args):
         loop.add_signal_handler(sig, stop_requested.set)
     try:
         for side, device in devices.items():
-            options = ['--planar'] if args.planar_rear and side == 'rear' else []
+            options = ['--planar'] if planar_for[side] else []
             watcher = await asyncio.create_subprocess_exec(args.watcher, device, *options,
                 stdout=asyncio.subprocess.PIPE, limit=64, start_new_session=True)
             watchers.append(watcher)
@@ -187,6 +192,7 @@ if __name__ == '__main__':
     parser.add_argument('--device', default='/dev/video42')
     parser.add_argument('--feed', required=True)
     parser.add_argument('--planar-rear', action='store_true')
+    parser.add_argument('--planar-front', action='store_true')
     parser.add_argument('--front-device')
     parser.add_argument('--front-feed')
     args = parser.parse_args()

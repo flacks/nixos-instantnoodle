@@ -62,6 +62,24 @@ class LifetimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions, [('rear',1920,1080,30), 'stop', ('rear',1920,1080,60),
                                    'stop', ('rear',3840,2160,60), 'stop'])
 
+    async def test_front_modes_reopen_and_reject_rear_only_rates(self):
+        modes = [(640, 480, 15), (1280, 960, 15), (1920, 1080, 30), (2320, 1748, 30)]
+        actions = []
+        async def events():
+            for mode in modes:
+                line = ('1 %d %d %d\n' % mode).encode()
+                yield 'front', module.parse_demand(line, planar=True, side='front')
+            yield 'front', 0
+        async def start(side, *mode):
+            actions.append((side, *mode))
+        async def stop():
+            actions.append('stop')
+        await module.follow_camera_demand(events(), start, stop)
+        self.assertEqual(actions, [item for mode in modes for item in [('front', *mode), 'stop']])
+        for side, line in [('front', b'1 1920 1080 60\n'), ('rear', b'1 2320 1748 30\n')]:
+            with self.assertRaises(ValueError):
+                module.parse_demand(line, planar=True, side=side)
+
     def test_planar_mode_events_are_distinct_from_legacy_demand(self):
         self.assertEqual(module.parse_demand(b'1\n'), 1)
         self.assertEqual(module.parse_demand(b'1 1280 960 15\n', planar=True), (1280,960,15))

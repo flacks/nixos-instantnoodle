@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <application android:label="Camera diagnostic" android:allowBackup="false">
         <activity android:name=".CameraProbe" android:exported="true" />
+        <activity android:name=".StillProbe" android:exported="true" />
         <activity android:name=".RecorderProbe" android:exported="true" />
     </application>
 </manifest>
