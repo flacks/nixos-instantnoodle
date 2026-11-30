@@ -46,6 +46,7 @@ let
         ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
         ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
         ../../../pkgs/libcamera-patches/native-range-size.patch
+        ../../../pkgs/libcamera-patches/uhd-viewfinder-size.patch
         ../../../pkgs/libcamera-patches/simple-frame-controls.patch
         ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
       ]

@@ -1,0 +1,46 @@
+Subject: [PATCH] libcamera: enumerate a 4:3 viewfinder at UHD width
+
+With the GPU software ISP this size gives the rear camera a packed NV12
+output and preserves a 4:3 preview. A recorder can take its central
+3840x2160 rows without horizontal resampling.
+
+diff --git a/src/libcamera/stream.cpp b/src/libcamera/stream.cpp
+index 137613d..f669037 100644
+--- a/src/libcamera/stream.cpp
++++ b/src/libcamera/stream.cpp
+@@ -137,7 +137,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 	 * from v4l2 documentation and source code as well as lists of
+ 	 * common frame sizes.
+ 	 */
+-	static const std::array<Size, 53> rangeDiscreteSizes = {
++	static const std::array<Size, 54> rangeDiscreteSizes = {
+ 		Size(160, 120),
+ 		Size(240, 160),
+ 		Size(320, 240),
+@@ -187,6 +187,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		Size(3840, 1600),
+ 		Size(3840, 2160),
+ 		Size(3840, 2400),
++		Size(3840, 2880),
+ 		Size(4096, 2160),
+ 		Size(5120, 2160),
+ 		Size(5120, 2880),
+diff --git a/test/stream/stream_formats.cpp b/test/stream/stream_formats.cpp
+index 76818eb..e9886f8 100644
+--- a/test/stream/stream_formats.cpp
++++ b/test/stream/stream_formats.cpp
+@@ -120,6 +120,14 @@ protected:
+ 			return TestFail;
+ 		}
+ 
++		StreamFormats movie({ { PixelFormat(1), {
++			SizeRange({ 3840, 2160 }, { 3992, 3000 }, 8, 2) } } });
++		const auto movieSizes = movie.sizes(PixelFormat(1));
++		if (std::count(movieSizes.begin(), movieSizes.end(), Size(3840, 2880)) != 1) {
++			cerr << "Missing or duplicate 4:3 UHD viewfinder size" << endl;
++			return TestFail;
++		}
++
+ 		return TestPass;
+ 	}
+ };

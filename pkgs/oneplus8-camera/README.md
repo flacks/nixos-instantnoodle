@@ -17,6 +17,11 @@ On a OnePlus 8, PipeWire delivered 3992 × 3000 NV12 at 30.01, 60.02, and
 measure the native camera source. Android recording also depends on the
 streams selected by the app and camera provider.
 
+For simultaneous 4:3 preview and UHD video, the native source also offers
+3840 × 2880. On the GPU ISP its NV12 rows have a 3840-byte stride. A
+consumer can extract a centered 3840 × 2160 frame from this view without
+resizing it. Use 3992 × 3000 for the widest processed image.
+
 ## Auxiliary sensor identification
 
 Two optional diagnostics read an auxiliary sensor ID once and release its
