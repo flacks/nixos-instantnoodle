@@ -8,10 +8,11 @@
 #include <optional>
 
 namespace mobile_camera {
-struct Profile { int video; bool front; bool autofocus; int orientation; };
+struct Profile { int video; bool front; bool autofocus; int orientation; float focal_length_mm; float f_number; };
 inline std::optional<Profile> profile(int video) {
-    if (video == 42) return Profile{42, false, true, 90};
-    if (video == 43) return Profile{43, true, false, 90};
+    // Fixed optics from the Semco IMX586 and Truly IMX471 module configurations.
+    if (video == 42) return Profile{42, false, true, 90, 4.745f, 1.75f};
+    if (video == 43) return Profile{43, true, false, 90, 3.74f, 2.45f};
     return std::nullopt;
 }
 // The private front MJPEG relay captures at 1280x960; Camera2 can scale that

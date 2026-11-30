@@ -52,6 +52,10 @@ generations acknowledge focus. Continuous START maps to native Auto for a real
 focus lock; CANCEL restores continuous AF. The front camera is fixed-focus and
 advertises OFF only. No success is fabricated for an unacknowledged request.
 
+Camera2 characteristics, capture results, and JPEG EXIF report the fixed optics
+from the OnePlus 8 module configuration. The main lens is 4.745 mm at f/1.75
+and the front lens is 3.74 mm at f/2.45.
+
 With rear video modes enabled, Camera2 supports centered digital zoom from 1×
 to 4×. Pinch the stock Camera viewfinder to adjust it. The persistent 1×
 button identifies the rear lens. At 4×, a 1280×960 rear JPEG captured from a

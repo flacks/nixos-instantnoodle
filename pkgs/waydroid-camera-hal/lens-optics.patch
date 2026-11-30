@@ -1,0 +1,50 @@
+Subject: [PATCH] report the physical OnePlus 8 lenses to Camera2 clients
+
+--- a/camera/device/3.4/default/ExternalCameraDevice.cpp
++++ b/camera/device/3.4/default/ExternalCameraDevice.cpp
+@@ -379,4 +379,8 @@
+                                   : ANDROID_LENS_FACING_EXTERNAL;
+     UPDATE(ANDROID_LENS_FACING, &facing, 1);
++    if (mobile) {
++        UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &mobile->focal_length_mm, 1);
++        UPDATE(ANDROID_LENS_INFO_AVAILABLE_APERTURES, &mobile->f_number, 1);
++    }
+ 
+     // android.noiseReduction
+@@ -543,10 +547,18 @@
+     std::vector<int32_t> mobileKeys(availableResultKeys, availableResultKeys + ARRAY_SIZE(availableResultKeys));
+     if (mDevicePath == "/dev/video42") mobileKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
++    if (mobile) {
++        mobileKeys.push_back(ANDROID_LENS_FOCAL_LENGTH);
++        mobileKeys.push_back(ANDROID_LENS_APERTURE);
++    }
+     UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, mobileKeys.data(), mobileKeys.size());
+     }
+ 
++    auto characteristicsKeys = AVAILABLE_CHARACTERISTICS_KEYS_3_4;
++    if (mobile) {
++        characteristicsKeys.push_back(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
++        characteristicsKeys.push_back(ANDROID_LENS_INFO_AVAILABLE_APERTURES);
++    }
+     UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+-           AVAILABLE_CHARACTERISTICS_KEYS_3_4.data(),
+-           AVAILABLE_CHARACTERISTICS_KEYS_3_4.size());
++           characteristicsKeys.data(), characteristicsKeys.size());
+ 
+     return OK;
+--- a/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/3.4/default/ExternalCameraDeviceSession.cpp
+@@ -640,4 +640,13 @@
+     if (converted && rawSettings != nullptr) {
+         mLatestReqSetting = rawSettings;
++        // Results and JPEG EXIF share these settings. Both lenses have fixed optics.
++        const auto focal = mCameraCharacteristics.find(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
++        const auto aperture = mCameraCharacteristics.find(ANDROID_LENS_INFO_AVAILABLE_APERTURES);
++        if (focal.count == 1 && aperture.count == 1 &&
++                (mLatestReqSetting.update(ANDROID_LENS_FOCAL_LENGTH, focal.data.f, 1) != OK ||
++                 mLatestReqSetting.update(ANDROID_LENS_APERTURE, aperture.data.f, 1) != OK)) {
++            ALOGE("%s: could not report fixed lens optics", __FUNCTION__);
++            return Status::INTERNAL_ERROR;
++        }
+     }
+ 

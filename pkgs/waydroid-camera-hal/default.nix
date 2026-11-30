@@ -126,6 +126,7 @@ stdenv.mkDerivation {
     ${lib.optionalString hardwareEncoding "patch --fuzz=0 -d source -p1 < ${./front-recording.patch}"}
     ${lib.optionalString frontVideo "patch --fuzz=0 -d source -p1 < ${./front-planar.patch}"}
     ${lib.optionalString rearStill "patch --fuzz=0 -d source -p1 < ${./rear-still.patch}"}
+    patch --fuzz=0 -d source -p1 < ${./lens-optics.patch}
     cp ${./profile.h} source/camera/device/3.4/default/profile.h
     cp ${./control.h} source/camera/device/3.4/default/control.h
     cp ${./focus-client.h} source/camera/device/3.4/default/focus-client.h

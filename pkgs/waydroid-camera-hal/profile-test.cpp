@@ -8,6 +8,8 @@ int main() {
     auto front = mobile_camera::profile(43);
     assert(rear && !rear->front && rear->autofocus && rear->orientation == 90);
     assert(front && front->front && !front->autofocus && front->orientation == 90);
+    assert(rear->focal_length_mm == 4.745f && rear->f_number == 1.75f);
+    assert(front->focal_length_mm == 3.74f && front->f_number == 2.45f);
     assert(!mobile_camera::profile(0));
     struct Rate { uint32_t durationNumerator, durationDenominator; };
     struct Format { uint32_t fourcc, width, height; std::vector<Rate> frameRates; };
