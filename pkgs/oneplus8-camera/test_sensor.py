@@ -51,6 +51,16 @@ def check(path):
         assert regs[0x0112] == regs[0x0113] == 10
         assert regs[0x0900] == 1 and regs[0x0901] == binning * 0x11
         assert regs[0x0114] == 2  # Three trios.
+    # Compare the effective ordered register values with factory mode 3.
+    crop_table = source.split("full_field_crop_regs[] = {", 1)[1].split("};", 1)[0]
+    wide_table = source.split("mode_4000x2256_regs[] = {", 1)[1].split("};", 1)[0]
+    pairs = r"\{ (0x[0-9a-f]+), (0x[0-9a-f]+) \}"
+    crop = dict(re.findall(pairs, crop_table))
+    wide = re.findall(pairs, wide_table)
+    assert len(crop) == 6 and crop.keys() <= dict(wide).keys()
+    full = b"".join(int(a, 16).to_bytes(2, "big") + bytes([int(crop.get(a, v), 16)])
+                    for a, v in wide)
+    assert sha256(full).hexdigest() == "8cd7fa7d6d47781cd0dd3d7c0f683be475c9df84a3ac1923e4dd57a7704ffa78"
     timing_types = source[
         source.index("struct imx586_reg {") : source.index("enum imx586_supply")
     ]
@@ -138,6 +148,20 @@ static void check_intervals(void)
     };
     const u64 output_rates[] = { 577650000, 975360000, 724110000 };
     assert(ARRAY_SIZE(supported_modes) == ARRAY_SIZE(expected));
+    const struct imx586_mode *base = &supported_modes[0];
+    struct imx586_mode legacy = *base;
+    legacy.fast_mode = NULL;
+    assert(imx586_mode_for_interval(&legacy, (struct v4l2_fract){1, 60}) == &legacy);
+    assert(imx586_mode_for_interval(base, (struct v4l2_fract){1, 30}) == base);
+    assert(imx586_mode_for_interval(base, imx586_interval(base, base->frame_length)) == base);
+    assert(imx586_mode_for_interval(base, (struct v4l2_fract){1, 60}) == &full_field_60);
+    assert(imx586_frame_length(&full_field_60, (struct v4l2_fract){1, 60}) == 3073);
+    assert(full_field_60.reg_list.regs == supported_modes[1].reg_list.regs);
+    assert(full_field_60.crop_regs.regs == full_field_crop_regs);
+    assert(full_field_60.crop_regs.num_of_regs == 6);
+    assert(full_field_60.width == 4000 && full_field_60.height == 3000);
+    assert(full_field_60.link_freq_idx == 1 && full_field_60.max_fps == 60);
+
     for (unsigned m = 0; m < ARRAY_SIZE(supported_modes); ++m) {
         const struct imx586_mode *mode = &supported_modes[m];
         assert(link_freq[mode->link_freq_idx] == output_rates[m] * 70 / 96);

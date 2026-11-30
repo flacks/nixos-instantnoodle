@@ -94,6 +94,8 @@ struct imx586_mode {
 	u32 link_freq_idx;
 	u32 max_fps;
 	struct imx586_reg_list reg_list;
+	struct imx586_reg_list crop_regs;
+	const struct imx586_mode *fast_mode;
 };
 
 /* Stock output pixel rate * 10 bits * 7 / (32 * 3 C-PHY trios). */
@@ -2332,6 +2334,28 @@ static const struct imx586_reg mode_2000x1128_regs[] = {
 	{ 0xa678, 0x20 },
 };
 
+/* Mode 3 uses the same clocks and binning across both aspect ratios.
+ * Restore the stock full height and zero digital Y offset before stream-on.
+ */
+static const struct imx586_reg full_field_crop_regs[] = {
+	{ 0x040a, 0x00 }, { 0x040b, 0x00 },
+	{ 0x040e, 0x0b }, { 0x040f, 0xb8 },
+	{ 0x034e, 0x0b }, { 0x034f, 0xb8 },
+};
+
+static const struct imx586_mode full_field_60 = {
+	.width = 4000,
+	.height = 3000,
+	.crop = { 0, 0, 8000, 6000 },
+	.line_length = 7872,
+	.frame_length = 3072,
+	.pclk = 1451520000,
+	.link_freq_idx = 1,
+	.max_fps = 60,
+	.reg_list = { ARRAY_SIZE(mode_4000x2256_regs), mode_4000x2256_regs },
+	.crop_regs = { ARRAY_SIZE(full_field_crop_regs), full_field_crop_regs },
+};
+
 /* The legacy still mode is the default. For 4x4 video, cap the stock
  * 240 fps readout at 60 fps with vertical blanking before stream-on.
  */
@@ -2346,6 +2370,7 @@ static const struct imx586_mode supported_modes[] = {
 		.link_freq_idx = 0,
 		.max_fps = 30,
 		.reg_list = { ARRAY_SIZE(mode_4000x3000_regs), mode_4000x3000_regs },
+		.fast_mode = &full_field_60,
 	},
 	{
 		.width = 4000,
@@ -2653,7 +2678,7 @@ static int imx586_enum_frame_interval(struct v4l2_subdev *sd,
 	unsigned int first;
 
 	mode = imx586_find_mode(to_imx586(sd), fie->width, fie->height);
-	first = mode->max_fps == 30 ? 1 : 0;
+	first = !mode->fast_mode && mode->max_fps == 30 ? 1 : 0;
 	if (fie->code != MEDIA_BUS_FMT_SRGGB10_1X10 || fie->width != mode->width ||
 	    fie->height != mode->height || fie->index >= ARRAY_SIZE(fps) - first)
 		return -EINVAL;
@@ -2678,6 +2703,17 @@ static u32 imx586_frame_length(const struct imx586_mode *mode, struct v4l2_fract
 
 	return clamp_t(u64, DIV64_U64_ROUND_CLOSEST(clocks, divisor),
 		       mode->frame_length, U16_MAX);
+}
+
+/* Select the lower clock whenever it can supply the requested interval. */
+static const struct imx586_mode *
+imx586_mode_for_interval(const struct imx586_mode *mode, struct v4l2_fract interval)
+{
+	if (mode->fast_mode &&
+	    (u64)mode->line_length * mode->frame_length * interval.denominator >
+	    (u64)mode->pclk * interval.numerator)
+		return mode->fast_mode;
+	return mode;
 }
 
 static int imx586_get_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
@@ -2712,14 +2748,36 @@ static int imx586_set_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_
 		const struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, fi->pad);
 
 		mode = imx586_find_mode(imx586, fmt->width, fmt->height);
+		mode = imx586_mode_for_interval(mode, fi->interval);
 		lines = imx586_frame_length(mode, fi->interval);
 		fi->interval = imx586_interval(mode, lines);
 		*v4l2_subdev_state_get_interval(state, fi->pad) = fi->interval;
 	} else {
-		mode = imx586->cur_mode;
+		const struct imx586_mode *old = imx586->cur_mode;
+		s32 old_vblank = imx586->vblank_ctrl->val;
+
+		mode = imx586_find_mode(imx586, old->width, old->height);
+		mode = imx586_mode_for_interval(mode, fi->interval);
+		if (imx586->streaming && mode != old) {
+			/* Lengthen frames without changing an active C-PHY link. */
+			if (mode->pclk > old->pclk)
+				ret = -EBUSY;
+			mode = old;
+		}
+		if (mode != old) {
+			imx586->cur_mode = mode;
+			ret = imx586_update_controls(imx586);
+		}
 		lines = imx586_frame_length(mode, fi->interval);
-		ret = __v4l2_ctrl_s_ctrl(imx586->vblank_ctrl, lines - mode->height);
-		fi->interval = imx586_interval(mode, mode->height + imx586->vblank_ctrl->val);
+		if (!ret)
+			ret = __v4l2_ctrl_s_ctrl(imx586->vblank_ctrl, lines - mode->height);
+		if (ret && mode != old) {
+			imx586->cur_mode = old;
+			imx586_update_controls(imx586);
+			__v4l2_ctrl_s_ctrl(imx586->vblank_ctrl, old_vblank);
+		}
+		fi->interval = imx586_interval(imx586->cur_mode,
+				imx586->cur_mode->height + imx586->vblank_ctrl->val);
 	}
 	mutex_unlock(&imx586->mutex);
 	return ret;
@@ -2804,8 +2862,10 @@ static int imx586_set_pad_format(struct v4l2_subdev *sd,
 		*framefmt = fmt->format;
 		*v4l2_subdev_state_get_interval(sd_state, fmt->pad) =
 			imx586_interval(mode, mode->frame_length);
-	} else if (imx586->streaming && mode != imx586->cur_mode) {
-		ret = -EBUSY;
+	} else if (imx586->streaming) {
+		if (mode->width != imx586->cur_mode->width ||
+		    mode->height != imx586->cur_mode->height)
+			ret = -EBUSY;
 	} else if (mode != imx586->cur_mode) {
 		imx586->cur_mode = mode;
 		ret = imx586_update_controls(imx586);
@@ -2885,6 +2945,9 @@ static int imx586_start_streaming(struct imx586 *imx586)
 	reg_list = &imx586->cur_mode->reg_list;
 	ret = imx586_write_regs(imx586, reg_list->regs,
 				reg_list->num_of_regs);
+	if (!ret && imx586->cur_mode->crop_regs.num_of_regs)
+		ret = imx586_write_regs(imx586, imx586->cur_mode->crop_regs.regs,
+					imx586->cur_mode->crop_regs.num_of_regs);
 	if (ret) {
 		dev_err(imx586->dev, "failed to write mode registers\n");
 		return ret;
@@ -3081,9 +3144,18 @@ static int imx586_parse_hw_config(struct imx586 *imx586)
 		ret = -ENOMEM;
 		goto done_endpoint_free;
 	}
-	for (i = 0; i < ARRAY_SIZE(supported_modes); ++i)
-		if (available & BIT(supported_modes[i].link_freq_idx))
-			imx586->modes[imx586->num_modes++] = supported_modes[i];
+	for (i = 0; i < ARRAY_SIZE(supported_modes); ++i) {
+		struct imx586_mode mode = supported_modes[i];
+
+		if (mode.fast_mode && !(available & BIT(mode.fast_mode->link_freq_idx)))
+			mode.fast_mode = NULL;
+		if (!(available & BIT(mode.link_freq_idx))) {
+			if (!mode.fast_mode)
+				continue;
+			mode = *mode.fast_mode;
+		}
+		imx586->modes[imx586->num_modes++] = mode;
+	}
 
 done_endpoint_free:
 	v4l2_fwnode_endpoint_free(&bus_cfg);

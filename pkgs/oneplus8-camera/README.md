@@ -4,6 +4,19 @@ The first bring-up targeted the Truly IMX471 front module on `instantnoodle`,
 using CCI1 bus 0 at Linux I2C address `0x10` and CSIPHY2. The current camera
 profile also supports the IMX586 main rear sensor.
 
+## Main rear camera frame rate
+
+The IMX586 can capture its full 4000 × 3000 binned field at 30 or 60 fps.
+The driver defaults to the lower sensor clock for photos and 30 fps video.
+Request 60 fps before starting a stream to select the faster clock. Boards
+that describe only the lower link frequency continue to expose up to 30 fps
+at this size.
+
+On a OnePlus 8, PipeWire delivered 3992 × 3000 NV12 at 30.01, 60.02, and
+30.01 fps across three successive sessions of 150 frames each. These rates
+measure the native camera source. Android recording also depends on the
+streams selected by the app and camera provider.
+
 ## Auxiliary sensor identification
 
 Two optional diagnostics read an auxiliary sensor ID once and release its
