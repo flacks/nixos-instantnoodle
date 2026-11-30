@@ -40,13 +40,16 @@ let
     h264Level52 = true;
   };
   baseLibcamera = pkgs.libcamera.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [
-      ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
-      ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
-      ../../../pkgs/libcamera-patches/native-range-size.patch
-      ../../../pkgs/libcamera-patches/simple-frame-controls.patch
-      ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
-    ];
+    patches =
+      (old.patches or [ ])
+      ++ [
+        ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
+        ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
+        ../../../pkgs/libcamera-patches/native-range-size.patch
+        ../../../pkgs/libcamera-patches/simple-frame-controls.patch
+        ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
+      ]
+      ++ lib.optional cfg.ultrawideStream.enable ../../../pkgs/oneplus8-camera/libcamera-imx481-gain.patch;
     doCheck = true;
     checkPhase = ''
       runHook preCheck
@@ -249,6 +252,7 @@ let
       ../../../pkgs/oneplus8-camera-tuning/imx586.yaml;
   cameraTuning = pkgs.callPackage ../../../pkgs/oneplus8-camera-tuning {
     inherit rearTuning;
+    ultrawide = cfg.ultrawideStream.enable;
     lensShadingCalibration = if cfg.lensShading.enable then cfg.lensShading.calibration else null;
   };
   cameraSpa = pkgs.linkFarm "oneplus8-camera-spa" [
@@ -484,6 +488,23 @@ in
             LIBCAMERA_SOFTISP_MODE = lib.mkDefault "gpu";
           }
         );
+    # Snapshot uses the PipeWire node description both in its lens menu and
+    # to remember the selection. Keep the existing main and front labels.
+    services.pipewire.wireplumber.extraConfig = lib.mkIf cfg.ultrawideStream.enable {
+      "60-oneplus8-ultrawide" = {
+        "monitor.libcamera.rules" = [
+          {
+            matches = [
+              {
+                "factory.name" = "api.libcamera.source";
+                "device.product.name" = "imx481";
+              }
+            ];
+            actions.update-props."node.description" = "Built-in Ultrawide Camera";
+          }
+        ];
+      };
+    };
     environment.sessionVariables.LIBCAMERA_IPA_CONFIG_PATH = cameraTuning;
     # Unqualified kernels keep hardware encoding disabled. Qualified profiles
     # default to Venus while allowing the user to select software encoding.

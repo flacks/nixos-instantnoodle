@@ -1,0 +1,14 @@
+Register the IMX481 with the Sony reciprocal gain model shared by IMX477.
+The kernel exposes codes 0 through 960, corresponding to 1x through 16x.
+The board-specific RAW10 pedestal is supplied by the simple IPA profile.
+
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -643 +643,6 @@
+-REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
++REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
++
++class CameraSensorHelperImx481 : public CameraSensorHelperImx477
++{
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx481", CameraSensorHelperImx481)
