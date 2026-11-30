@@ -39,6 +39,27 @@ RAW10 frames at 30.14 fps. A second capture also delivered image data.
 After each stop the sensor released its clock and regulator votes. The
 Waydroid camera provider currently exposes the main and front cameras.
 
+With the streaming driver enabled, the simple IPA uses the IMX481
+analogue gain curve (1× through 16×) and the Ofilm module's RAW10 black
+level of 64 on all four Bayer channels. It runs automatic white balance
+and exposure. Ultrawide color matrices and lens shading require separate
+calibration.
+
+With `rearStream.enable` also set, GNOME Camera uses its three-camera
+selection menu. A WirePlumber rule names the IMX481 source **Built-in
+Ultrawide Camera** and keeps the existing main and front names so saved
+selections still match. Camera requests the largest processed photo source
+and scales it for the viewfinder.
+
+On one OnePlus 8, the GPU software ISP delivered 16 consecutive
+4648 × 3496 XRGB8888 frames from the ultrawide. Each PipeWire source
+produced changing frames at its maximum processed size, 3992 × 3000 (main),
+2320 × 1748 (front) and 4648 × 3496 (ultrawide). Switching from ultrawide
+to main to front and back in GNOME Camera delivered fresh frames to its GTK
+preview for every selection. Closing and reopening Camera restored the
+ultrawide and resumed the preview. Field of view, orientation against a
+reference target and optical color accuracy still need physical measurements.
+
 ## Initial front-camera bring-up
 
 The driver comes from upstream Linux commit

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: CC0-1.0
+# Ofilm IMX481 on OnePlus 8. The stock sensor module gives 64 for all
+# four RAW10 black levels. The simple IPA expects the 16-bit equivalent.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+  - Agc:
+...
