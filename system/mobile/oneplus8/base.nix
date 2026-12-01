@@ -84,7 +84,31 @@ in
     # partition should be resized automatically during boot.
     boot.growPartition = lib.mkForce false;
 
+    boot.consoleLogLevel = lib.mkIf (!config.mobile.beautification.silentBoot) (lib.mkDefault 7);
+
     mobile.boot.stage-1 = {
+      earlyInitScripts =
+        lib.mkIf (!config.mobile.beautification.silentBoot && config.boot.consoleLogLevel >= 7)
+          (
+            lib.mkMerge [
+              (lib.mkBefore ''
+                stage1_notice() {
+                  if [ -c /dev/kmsg ]; then
+                    { printf '<6>mobile-stage1: %s\n' "$1" > /dev/kmsg; } 2>/dev/null && return 0
+                  fi
+                  # Before devtmpfs is mounted, stdout is the inherited init console.
+                  printf 'mobile-stage1: %s\n' "$1" || :
+                }
+                stage1_notice 'Starting the initramfs'
+              '')
+              (lib.mkIf config.mobile.boot.stage-1.bootlog.enable (
+                lib.mkAfter ''
+                  stage1_notice 'Boot logging ready; starting device discovery'
+                ''
+              ))
+            ]
+          );
+
       tasks = lib.optional config.mobile.oneplus8.networkRootfs.enable ../../oneplus8-stage2/network-rootfs-task.rb;
       contents = lib.optionals config.mobile.oneplus8.networkRootfs.enable [
         {
@@ -106,6 +130,6 @@ in
       bootConfig.log.level = "DEBUG";
     };
 
-    mobile.beautification.silentBoot = false;
+    mobile.beautification.silentBoot = lib.mkDefault false;
   };
 }

@@ -68,6 +68,28 @@ in
         python3 -B ${../firmware}/test_bundle.py
         touch "$out"
       '';
+  early-boot-console =
+    let
+      inherit (pkgs.lib) hasInfix hasPrefix splitString;
+      stage = config: config.mobile.boot.stage-1.earlyInitScripts;
+      extend = module: (base.eval.extendModules { modules = [ module ]; }).config;
+      kernelLevels = config: builtins.filter (hasPrefix "loglevel=") config.boot.kernelParams;
+      before = "stage1_notice 'Starting the initramfs'";
+      after = "stage1_notice 'Boot logging ready; starting device discovery'";
+      aroundLogger = splitString "bootlogd &" (stage c);
+      quieter = extend { boot.consoleLogLevel = 4; };
+      silent = extend { mobile.beautification.silentBoot = true; };
+      withoutLogger = extend { mobile.boot.stage-1.bootlog.enable = false; };
+    in
+    assert kernelLevels c == [ "loglevel=7" ];
+    assert builtins.length aroundLogger == 2;
+    assert hasInfix before (builtins.head aroundLogger);
+    assert hasInfix after (builtins.elemAt aroundLogger 1);
+    assert kernelLevels quieter == [ "loglevel=4" ];
+    assert !(hasInfix "stage1_notice" (stage quieter));
+    assert !(hasInfix "stage1_notice" (stage silent));
+    assert hasInfix before (stage withoutLogger) && !(hasInfix after (stage withoutLogger));
+    pkgs.writeText "oneplus8-early-boot-console" "pass\n";
   module-contract =
     assert contract.user == "mobile";
     assert contract.system == "aarch64-linux";
