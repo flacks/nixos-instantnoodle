@@ -117,6 +117,7 @@ stdenv.mkDerivation {
     patch -d source -p1 < ${./configure-size-change.patch}
     patch --fuzz=0 -d source -p1 < ${./calibrate-before-dispatch.patch}
     patch --fuzz=0 -d source -p1 < ${./follow-display-scale.patch}
+    patch --fuzz=0 -d source -p1 < ${./retain-host-hidl-pool.patch}
     mkdir prereqs dependency-sources
     ${lib.concatStringsSep "\n" (
       lib.mapAttrsToList (
