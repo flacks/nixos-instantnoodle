@@ -1,0 +1,103 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -327,6 +327,7 @@
+ 	struct gpio_desc *reset;
+ 	int global_irq;
+ 	bool fast_link_on_active;
++	bool wifi_root_d3_test_active;
+ 	/* One-shot offline diagnostic: no transport rearm until reboot. */
+ 	bool retained_owned;
+ 	bool retained_core_on;
+@@ -1485,6 +1486,52 @@
+ 		dw_pcie_program_t_power_on(pcie->pci, port->l1ss_t_power_on);
+ }
+ 
++static bool qcom_pcie_wifi_root_d3_test(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++
++	return of_machine_is_compatible("oneplus,instantnoodle") &&
++		of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250") &&
++		pcie->pci->dbi_phys_addr == 0x60000000 &&
++		device_property_read_bool(dev, "oneplus,wifi-root-d3-test");
++}
++
++/* Correct the fixed connection before the PCI core classifies this port. */
++static int qcom_pcie_wifi_root_d3_prepare(struct qcom_pcie *pcie)
++{
++	struct dw_pcie *pci = pcie->pci;
++	u32 value, fixed;
++	u16 flags;
++	u8 offset;
++
++	if (!qcom_pcie_wifi_root_d3_test(pcie))
++		return 0;
++	if (dw_pcie_readl_dbi(pci, PCI_VENDOR_ID) !=
++	    ((0x010bU << 16) | PCI_VENDOR_ID_QCOM))
++		return -ENODEV;
++	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
++	if (!offset)
++		return -EINVAL;
++	flags = dw_pcie_readw_dbi(pci, offset + PCI_EXP_FLAGS);
++	if (FIELD_GET(PCI_EXP_FLAGS_TYPE, flags) != PCI_EXP_TYPE_ROOT_PORT ||
++	    !(flags & PCI_EXP_FLAGS_SLOT))
++		return -EINVAL;
++	value = dw_pcie_readl_dbi(pci, offset + PCI_EXP_SLTCAP);
++	if (value == ~0U)
++		return -EIO;
++	fixed = value & ~PCI_EXP_SLTCAP_HPC;
++	if (fixed == value)
++		return 0;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++	dw_pcie_writel_dbi(pci, offset + PCI_EXP_SLTCAP, fixed);
++	dw_pcie_dbi_ro_wr_dis(pci);
++	if (dw_pcie_readl_dbi(pci, offset + PCI_EXP_SLTCAP) != fixed)
++		return -EIO;
++
++	return 0;
++}
++
+ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+@@ -1518,6 +1565,10 @@
+ 		if (ret)
+ 			goto err_pwrctrl_power_off;
+ 	}
++
++	ret = qcom_pcie_wifi_root_d3_prepare(pcie);
++	if (ret)
++		goto err_pwrctrl_power_off;
+ 
+ 	qcom_pcie_clear_aspm_l0s(pcie->pci);
+ 	dw_pcie_remove_capability(pcie->pci, PCI_CAP_ID_MSIX);
+@@ -3566,6 +3617,16 @@
+ 	if (READ_ONCE(pcie->retained_owned))
+ 		return -EBUSY;
+ 
++	/* Qualify root D3 first, with all controller references retained. */
++	if (qcom_pcie_wifi_root_d3_test(pcie)) {
++		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++			return -EOPNOTSUPP;
++		if (pcie->wifi_root_d3_test_active)
++			return -EBUSY;
++		pcie->wifi_root_d3_test_active = true;
++		return 0;
++	}
++
+ 	/* Paired with host-only MHI sleep; ADSP never owns this controller. */
+ 	if (qcom_pcie_fast_link_on(pcie)) {
+ 		if (!dw_pcie_link_up(pcie->pci))
+@@ -3639,6 +3700,11 @@
+ 
+ 	if (READ_ONCE(pcie->retained_owned))
+ 		return -EBUSY;
++
++	if (pcie->wifi_root_d3_test_active) {
++		pcie->wifi_root_d3_test_active = false;
++		return 0;
++	}
+ 
+ 	if (pcie->fast_link_on_active) {
+ 		pcie->fast_link_on_active = false;

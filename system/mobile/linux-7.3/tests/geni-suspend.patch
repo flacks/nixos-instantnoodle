@@ -1,0 +1,54 @@
+--- a/geni-suspend-irq.c
++++ b/geni-suspend-irq.c
+@@ -21,7 +21,7 @@
+ struct ktermios { unsigned int c_cflag, c_ispeed, c_ospeed; };
+ struct tty_struct { struct ktermios termios; };
+ struct console { unsigned int cflag, ispeed, ospeed; };
+-struct tty_port { int mutex; bool initialized, suspended; struct tty_struct *tty; };
++struct tty_port { unsigned int closing_wait; int mutex; bool initialized, suspended; struct tty_struct *tty; };
+ struct uart_state { struct tty_port port; int pm_state; };
+ struct uart_driver { struct uart_state *state; };
+ struct uart_match { struct uart_port *port; struct uart_driver *drv; };
+@@ -48,7 +48,7 @@
+     void (*set_termios)(struct uart_port *, struct ktermios *, void *);
+ };
+ struct qcom_geni_private_data { struct uart_driver *drv; };
+-struct qcom_geni_serial_port { struct uart_port uport; bool setup; int se; };
++struct qcom_geni_serial_port { struct uart_port uport; bool setup, tx_kick_enabled; int se, tx_kick; };
+ 
+ static struct qcom_geni_serial_port target;
+ static struct uart_state state;
+@@ -123,7 +123,7 @@
+ /* REAL GENI PM */
+ static void uart_change_pm(struct uart_state *s, int pm) {
+     if (s->pm_state == pm) return;
+-    qcom_geni_serial_pm(&target.uport, pm, s->pm_state); s->pm_state = pm;
++    s->pm_state = pm; /* 7.3 uses startup/shutdown PM ownership. */
+ }
+ static bool tty_port_suspended(struct tty_port *port) { return port->suspended; }
+ static void console_resume(void *cons) { }
+@@ -170,6 +170,13 @@
+ static void qcom_geni_serial_stop_rx(struct uart_port *port) { port->ops->stop_rx(port); }
+ static void qcom_geni_serial_start_rx(struct uart_port *port) { port->ops->start_rx(port); }
+ 
++#define WRITE_ONCE(p, v) ((p) = (v))
++#define ASYNC_CLOSING_WAIT_NONE 65535
++static void irq_work_sync(int *work) { }
++static int pm_runtime_resume(struct device *dev) {
++    if (dev->power.suspended) { int ret = runtime_resume(dev); if (ret) return ret; dev->power.suspended = false; }
++    return 0;
++}
+ /* REAL GENI SHUTDOWN */
+ /* REAL GENI STARTUP */
+ static const struct uart_ops ops = {
+--- a/geni-suspend-irq.py
++++ b/geni-suspend-irq.py
+@@ -27,7 +27,7 @@
+     for marker, source, name in (
+         ("REAL CORE SUSPEND", core, "uart_suspend_port"),
+         ("REAL CORE RESUME", core, "uart_resume_port"),
+-        ("REAL GENI PM", geni, "qcom_geni_serial_pm"),
++
+         ("REAL GENI RESUME", geni, "qcom_geni_serial_resume"),
+         ("REAL GENI SUSPEND", geni, "qcom_geni_serial_suspend"),
+         ("REAL GENI SHUTDOWN", geni, "qcom_geni_serial_shutdown"),

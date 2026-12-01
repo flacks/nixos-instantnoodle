@@ -76,6 +76,7 @@ let
     };
   mkOnePlus8VenusIova =
     base:
+    if base.config.mobile.boot.stage-1.kernel.package.version == "7.3.7" then base else
     base.extendModules {
       modules = [
         ({ lib, ... }: {
@@ -91,6 +92,7 @@ let
     };
   mkOnePlus8VenusPower =
     base:
+    if base.config.mobile.boot.stage-1.kernel.package.version == "7.3.7" then base else
     base.extendModules {
       modules = [
         ({ lib, ... }: {

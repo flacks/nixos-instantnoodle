@@ -1,0 +1,53 @@
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -2114,14 +2114,20 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * When no_console_suspend is set the console must remain active
+-	 * across system sleep, so skip the force suspend path.
+-	 */
+-	if (!console_suspend_enabled && uart_console(uport))
++	/* Serial core leaves wake-enabled ports and live consoles running. */
++	if (!uport->suspended)
+ 		return 0;
+ 
+-	return pm_runtime_force_suspend(dev);
++	ret = pm_runtime_force_suspend(dev);
++	if (ret) {
++		/* A failed device suspend gets no matching system resume. */
++		uart_resume_port(private_data->drv, uport);
++		if (uart_console(uport)) {
++			geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
++			geni_icc_set_bw(&port->se);
++		}
++	}
++	return ret;
+ }
+ 
+ static int qcom_geni_serial_resume(struct device *dev)
+@@ -2131,16 +2137,16 @@
+ 	struct uart_port *uport = &port->uport;
+ 	struct qcom_geni_private_data *private_data = uport->private_data;
+ 
+-	if (console_suspend_enabled || !uart_console(uport)) {
++	/* Pair only the force suspend that serial core allowed above. */
++	if (uport->suspended) {
+ 		ret = pm_runtime_force_resume(dev);
+ 		if (ret)
+ 			return ret;
+-	}
+-
+-	if (console_suspend_enabled && uart_console(uport)) {
+-		ret = pm_runtime_resume(dev);
+-		if (ret < 0)
+-			return ret;
++		if (console_suspend_enabled && uart_console(uport)) {
++			ret = pm_runtime_resume(dev);
++			if (ret < 0)
++				return ret;
++		}
+ 	}
+ 
+ 	ret = uart_resume_port(private_data->drv, uport);

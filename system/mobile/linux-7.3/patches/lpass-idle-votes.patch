@@ -1,0 +1,1026 @@
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -16,7 +16,6 @@
+ #include <linux/pinctrl/pinconf-generic.h>
+ #include <linux/pinctrl/pinconf.h>
+ #include <linux/pinctrl/pinmux.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "../pinctrl-utils.h"
+@@ -25,6 +24,7 @@
+ 
+ #define MAX_NR_GPIO		32
+ #define GPIO_FUNC		0
++#define MAX_LPI_NUM_CLKS	2
+ 
+ struct lpi_pinctrl {
+ 	struct device *dev;
+@@ -33,11 +33,45 @@
+ 	struct pinctrl_desc desc;
+ 	char __iomem *tlmm_base;
+ 	char __iomem *slew_base;
++	struct clk_bulk_data clks[MAX_LPI_NUM_CLKS];
+ 	/* Protects from concurrent register updates */
+ 	struct mutex lock;
+ 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+ 	const struct lpi_pinctrl_variant_data *data;
+ };
++
++static int lpass_lpi_runtime_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
++	return 0;
++}
++
++static int lpass_lpi_runtime_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	/* Propagate a DSP vote failure before any register access. */
++	return clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
++}
++
++const struct dev_pm_ops lpass_lpi_pm_ops = {
++	RUNTIME_PM_OPS(lpass_lpi_runtime_suspend, lpass_lpi_runtime_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++};
++EXPORT_SYMBOL_GPL(lpass_lpi_pm_ops);
++
++static void lpass_lpi_pm_disable(void *data)
++{
++	struct device *dev = data;
++
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		lpass_lpi_runtime_suspend(dev);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++}
+ 
+ static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
+ 				  unsigned int pin, unsigned int addr)
+@@ -501,7 +535,7 @@
+ 	const struct lpi_pinctrl_variant_data *data;
+ 	struct device *dev = &pdev->dev;
+ 	struct lpi_pinctrl *pctrl;
+-	int ret;
++	int ret, rpm_ret;
+ 
+ 	pctrl = devm_kzalloc(dev, sizeof(*pctrl), GFP_KERNEL);
+ 	if (!pctrl)
+@@ -531,19 +565,23 @@
+ 					     "Slew resource not provided\n");
+ 	}
+ 
+-	ret = devm_pm_clk_create(dev);
++	pctrl->clks[0].id = "core";
++	pctrl->clks[1].id = "audio";
++	ret = devm_clk_bulk_get_optional(dev, MAX_LPI_NUM_CLKS, pctrl->clks);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0 && ret != -ENODEV)
+-		return ret;
+-
+-	pm_runtime_set_autosuspend_delay(dev, 100);
++	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+-	ret = devm_pm_runtime_enable(dev);
++	pm_runtime_enable(dev);
++	ret = devm_add_action_or_reset(dev, lpass_lpi_pm_disable, dev);
+ 	if (ret)
+ 		return ret;
++
++	/* Verify clock suppliers before consumers can select pin states. */
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Cannot enable LPASS clocks\n");
+ 
+ 	pctrl->desc.pctlops = &lpi_gpio_pinctrl_ops;
+ 	pctrl->desc.pmxops = &lpi_gpio_pinmux_ops;
+@@ -578,10 +616,18 @@
+ 		goto err_pinctrl;
+ 	}
+ 
++	rpm_ret = pm_runtime_put_autosuspend(dev);
++	if (rpm_ret < 0)
++		dev_warn(dev, "runtime PM put failed after probe: %d\n", rpm_ret);
++
+ 	return 0;
+ 
+ err_pinctrl:
+ 	mutex_destroy(&pctrl->lock);
++	rpm_ret = pm_runtime_put_sync_suspend(dev);
++	if (rpm_ret < 0)
++		dev_warn(dev, "runtime PM suspend failed in probe unwind: %d\n",
++			 rpm_ret);
+ 
+ 	return ret;
+ }
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+@@ -125,6 +125,8 @@
+ 	unsigned int flags;
+ };
+ 
++extern const struct dev_pm_ops lpass_lpi_pm_ops;
++
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
+ 
+--- a/drivers/pinctrl/qcom/pinctrl-milos-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-milos-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -245,15 +244,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-milos-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sc7280-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sc7280-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -141,15 +140,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sc7280-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sc8280xp-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sc8280xp-lpass-lpi.c
+@@ -6,7 +6,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -175,15 +174,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sc8280xp-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sdm660-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sdm660-lpass-lpi.c
+@@ -10,7 +10,6 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pinctrl/pinctrl.h>
+ 
+@@ -147,15 +146,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, sdm660_lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver sdm660_lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sdm660-lpass-lpi-pinctrl",
+ 		.of_match_table = sdm660_lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sdm670-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sdm670-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pinctrl/pinctrl.h>
+ 
+@@ -153,15 +152,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, sdm670_lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver sdm670_lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sdm670-lpass-lpi-pinctrl",
+ 		.of_match_table = sdm670_lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm4250-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm4250-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -223,15 +222,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm4250-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm6115-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm6115-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -143,15 +142,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm6115-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+@@ -7,7 +7,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -136,15 +135,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm8250-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm8450-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8450-lpass-lpi.c
+@@ -6,7 +6,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -204,15 +203,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm8450-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm8550-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8550-lpass-lpi.c
+@@ -6,7 +6,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -212,15 +211,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm8550-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+@@ -6,7 +6,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -219,15 +218,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm8650-lpass-lpi-pinctrl",
+ 		.of_match_table = lpi_pinctrl_of_match,
+-		.pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		.pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -6,7 +6,6 @@
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/clk.h>
+ #include <sound/soc.h>
+@@ -670,6 +669,69 @@
+ };
+ #define to_rx_macro(_hw) container_of(_hw, struct rx_macro, hw)
+ 
++static void rx_macro_disable_clocks(struct rx_macro *rx)
++{
++	clk_disable_unprepare(rx->fsgen);
++	clk_disable_unprepare(rx->npl);
++	clk_disable_unprepare(rx->mclk);
++	clk_disable_unprepare(rx->dcodec);
++	clk_disable_unprepare(rx->macro);
++}
++
++static int rx_macro_enable_clocks(struct rx_macro *rx)
++{
++	int ret;
++
++	ret = clk_prepare_enable(rx->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(rx->dcodec);
++	if (ret)
++		goto err_dcodec;
++
++	ret = clk_prepare_enable(rx->mclk);
++	if (ret)
++		goto err_mclk;
++
++	ret = clk_prepare_enable(rx->npl);
++	if (ret)
++		goto err_npl;
++
++	ret = clk_prepare_enable(rx->fsgen);
++	if (ret)
++		goto err_fsgen;
++
++	return 0;
++
++err_fsgen:
++	clk_disable_unprepare(rx->npl);
++err_npl:
++	clk_disable_unprepare(rx->mclk);
++err_mclk:
++	clk_disable_unprepare(rx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(rx->macro);
++
++	return ret;
++}
++
++/* Run after the managed component/provider teardown, before clocks are put. */
++static void rx_macro_pm_disable(void *data)
++{
++	struct device *dev = data;
++	struct rx_macro *rx = dev_get_drvdata(dev);
++
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		regcache_cache_only(rx->regmap, true);
++		regcache_mark_dirty(rx->regmap);
++		rx_macro_disable_clocks(rx);
++	}
++	pm_runtime_set_suspended(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++}
++
+ struct wcd_iir_filter_ctl {
+ 	unsigned int iir_idx;
+ 	unsigned int band_idx;
+@@ -3878,17 +3940,10 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		return ret;
+-
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		return ret;
+-
+-	pm_runtime_set_autosuspend_delay(dev, 100);
++	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+-	ret = devm_pm_runtime_enable(dev);
++	pm_runtime_enable(dev);
++	ret = devm_add_action_or_reset(dev, rx_macro_pm_disable, dev);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3957,16 +4012,9 @@
+ static int rx_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+-	int ret;
+ 
+ 	regcache_cache_only(rx->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(rx->regmap, false);
+-		return ret;
+-	}
+-
++	rx_macro_disable_clocks(rx);
+ 	regcache_mark_dirty(rx->regmap);
+ 
+ 	return 0;
+@@ -3977,7 +4025,7 @@
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = rx_macro_enable_clocks(rx);
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, true);
+ 		regcache_mark_dirty(rx->regmap);
+@@ -3989,16 +4037,15 @@
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, true);
+ 		regcache_mark_dirty(rx->regmap);
+-		pm_clk_suspend(dev);
++		rx_macro_disable_clocks(rx);
+ 		return ret;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-static const struct dev_pm_ops rx_macro_pm_ops = {
+-	RUNTIME_PM_OPS(rx_macro_runtime_suspend, rx_macro_runtime_resume, NULL)
+-};
++static DEFINE_RUNTIME_DEV_PM_OPS(rx_macro_pm_ops, rx_macro_runtime_suspend,
++				 rx_macro_runtime_resume, NULL);
+ 
+ static struct platform_driver rx_macro_driver = {
+ 	.driver = {
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -6,7 +6,6 @@
+ #include <linux/clk.h>
+ #include <linux/io.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <sound/soc.h>
+@@ -289,6 +288,69 @@
+ };
+ #define to_tx_macro(_hw) container_of(_hw, struct tx_macro, hw)
+ 
++static void tx_macro_disable_clocks(struct tx_macro *tx)
++{
++	clk_disable_unprepare(tx->fsgen);
++	clk_disable_unprepare(tx->npl);
++	clk_disable_unprepare(tx->mclk);
++	clk_disable_unprepare(tx->dcodec);
++	clk_disable_unprepare(tx->macro);
++}
++
++static int tx_macro_enable_clocks(struct tx_macro *tx)
++{
++	int ret;
++
++	ret = clk_prepare_enable(tx->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(tx->dcodec);
++	if (ret)
++		goto err_dcodec;
++
++	ret = clk_prepare_enable(tx->mclk);
++	if (ret)
++		goto err_mclk;
++
++	ret = clk_prepare_enable(tx->npl);
++	if (ret)
++		goto err_npl;
++
++	ret = clk_prepare_enable(tx->fsgen);
++	if (ret)
++		goto err_fsgen;
++
++	return 0;
++
++err_fsgen:
++	clk_disable_unprepare(tx->npl);
++err_npl:
++	clk_disable_unprepare(tx->mclk);
++err_mclk:
++	clk_disable_unprepare(tx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(tx->macro);
++
++	return ret;
++}
++
++/* Run after the managed component/provider teardown, before clocks are put. */
++static void tx_macro_pm_disable(void *data)
++{
++	struct device *dev = data;
++	struct tx_macro *tx = dev_get_drvdata(dev);
++
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		regcache_cache_only(tx->regmap, true);
++		regcache_mark_dirty(tx->regmap);
++		tx_macro_disable_clocks(tx);
++	}
++	pm_runtime_set_suspended(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++}
++
+ static const DECLARE_TLV_DB_SCALE(digital_gain, -8400, 100, -8400);
+ 
+ static struct reg_default tx_defaults[] = {
+@@ -2253,6 +2315,11 @@
+ 	.num_dapm_routes = ARRAY_SIZE(tx_audio_map),
+ };
+ 
++static void tx_macro_pds_exit(void *data)
++{
++	lpass_macro_pds_exit(data);
++}
++
+ static int tx_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2292,6 +2359,11 @@
+ 	tx->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(tx->pds))
+ 		return PTR_ERR(tx->pds);
++
++	/* Detach domains only after component/provider and clock cleanup. */
++	ret = devm_add_action_or_reset(dev, tx_macro_pds_exit, tx->pds);
++	if (ret)
++		return ret;
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base)) {
+@@ -2337,24 +2409,16 @@
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		goto err;
+-
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		goto err;
+-
+-	pm_runtime_set_autosuspend_delay(dev, 100);
++	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+-	ret = devm_pm_runtime_enable(dev);
++	pm_runtime_enable(dev);
++	ret = devm_add_action_or_reset(dev, tx_macro_pm_disable, dev);
+ 	if (ret)
+ 		goto err;
+ 
+ 	ret = pm_runtime_resume_and_get(dev);
+ 	if (ret < 0)
+ 		goto err;
+-
+ 
+ 	/* reset soundwire block */
+ 	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
+@@ -2389,42 +2453,26 @@
+ 	if (pm_runtime_put_sync_suspend(dev) < 0)
+ 		dev_warn(dev, "runtime PM sync suspend failed in probe unwind\n");
+ err:
+-	lpass_macro_pds_exit(tx->pds);
+-
+ 	return ret;
+ }
+ 
+-static void tx_macro_remove(struct platform_device *pdev)
+-{
+-	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
+-
+-	lpass_macro_pds_exit(tx->pds);
+-}
+-
+ static int tx_macro_runtime_suspend(struct device *dev)
++{
++	struct tx_macro *tx = dev_get_drvdata(dev);
++
++	regcache_cache_only(tx->regmap, true);
++	tx_macro_disable_clocks(tx);
++	regcache_mark_dirty(tx->regmap);
++
++	return 0;
++}
++
++static int tx_macro_runtime_resume(struct device *dev)
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	regcache_cache_only(tx->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(tx->regmap, false);
+-		return ret;
+-	}
+-
+-	regcache_mark_dirty(tx->regmap);
+-
+-	return 0;
+-}
+-
+-static int tx_macro_runtime_resume(struct device *dev)
+-{
+-	struct tx_macro *tx = dev_get_drvdata(dev);
+-	int ret;
+-
+-	ret = pm_clk_resume(dev);
++	ret = tx_macro_enable_clocks(tx);
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, true);
+ 		regcache_mark_dirty(tx->regmap);
+@@ -2436,16 +2484,15 @@
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, true);
+ 		regcache_mark_dirty(tx->regmap);
+-		pm_clk_suspend(dev);
++		tx_macro_disable_clocks(tx);
+ 		return ret;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-static const struct dev_pm_ops tx_macro_pm_ops = {
+-	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+-};
++static DEFINE_RUNTIME_DEV_PM_OPS(tx_macro_pm_ops, tx_macro_runtime_suspend,
++				 tx_macro_runtime_resume, NULL);
+ 
+ static const struct tx_macro_data lpass_ver_9 = {
+ 	.flags			= LPASS_MACRO_FLAG_HAS_NPL_CLOCK |
+@@ -2529,7 +2576,6 @@
+ 		.pm = pm_ptr(&tx_macro_pm_ops),
+ 	},
+ 	.probe = tx_macro_probe,
+-	.remove = tx_macro_remove,
+ };
+ 
+ module_platform_driver(tx_macro_driver);
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -10,7 +10,6 @@
+ #include <linux/of_clk.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -260,6 +259,62 @@
+ 	.has_npl_clk = false,
+ };
+ 
++static void va_macro_disable_clocks(struct va_macro *va)
++{
++	clk_disable_unprepare(va->npl);
++	clk_disable_unprepare(va->mclk);
++	clk_disable_unprepare(va->dcodec);
++	clk_disable_unprepare(va->macro);
++}
++
++static int va_macro_enable_clocks(struct va_macro *va)
++{
++	int ret;
++
++	ret = clk_prepare_enable(va->macro);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(va->dcodec);
++	if (ret)
++		goto err_dcodec;
++
++	ret = clk_prepare_enable(va->mclk);
++	if (ret)
++		goto err_mclk;
++
++	ret = clk_prepare_enable(va->npl);
++	if (ret)
++		goto err_npl;
++
++	return 0;
++
++err_npl:
++	clk_disable_unprepare(va->mclk);
++err_mclk:
++	clk_disable_unprepare(va->dcodec);
++err_dcodec:
++	clk_disable_unprepare(va->macro);
++
++	return ret;
++}
++
++/* Run after the managed component/provider teardown, before clocks are put. */
++static void va_macro_pm_disable(void *data)
++{
++	struct device *dev = data;
++	struct va_macro *va = dev_get_drvdata(dev);
++
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		regcache_cache_only(va->regmap, true);
++		regcache_mark_dirty(va->regmap);
++		va_macro_disable_clocks(va);
++	}
++	pm_runtime_set_suspended(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++}
++
+ static bool va_is_volatile_register(struct device *dev, unsigned int reg)
+ {
+ 	switch (reg) {
+@@ -1541,6 +1596,11 @@
+ 	return 0;
+ }
+ 
++static void va_macro_pds_exit(void *data)
++{
++	lpass_macro_pds_exit(data);
++}
++
+ static int va_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1572,6 +1632,10 @@
+ 	va->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(va->pds))
+ 		return PTR_ERR(va->pds);
++
++	ret = devm_add_action_or_reset(dev, va_macro_pds_exit, va->pds);
++	if (ret)
++		return ret;
+ 
+ 	ret = of_property_read_u32(dev->of_node, "qcom,dmic-sample-rate",
+ 				   &sample_rate);
+@@ -1621,17 +1685,10 @@
+ 			goto err;
+ 	}
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		goto err;
+-
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		goto err;
+-
+-	pm_runtime_set_autosuspend_delay(dev, 100);
++	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+-	ret = devm_pm_runtime_enable(dev);
++	pm_runtime_enable(dev);
++	ret = devm_add_action_or_reset(dev, va_macro_pm_disable, dev);
+ 	if (ret)
+ 		goto err;
+ 
+@@ -1704,42 +1761,27 @@
+ 	if (rpm_ret < 0)
+ 		dev_warn(dev, "runtime PM sync suspend failed in probe unwind: %d\n", rpm_ret);
+ err:
+-	lpass_macro_pds_exit(va->pds);
+-
+ 	return ret;
+ }
+ 
+-static void va_macro_remove(struct platform_device *pdev)
+-{
+-	struct va_macro *va = dev_get_drvdata(&pdev->dev);
+-
+-	lpass_macro_pds_exit(va->pds);
+-}
+ 
+ static int va_macro_runtime_suspend(struct device *dev)
++{
++	struct va_macro *va = dev_get_drvdata(dev);
++
++	regcache_cache_only(va->regmap, true);
++	va_macro_disable_clocks(va);
++	regcache_mark_dirty(va->regmap);
++
++	return 0;
++}
++
++static int va_macro_runtime_resume(struct device *dev)
+ {
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	regcache_cache_only(va->regmap, true);
+-
+-	ret = pm_clk_suspend(dev);
+-	if (ret) {
+-		regcache_cache_only(va->regmap, false);
+-		return ret;
+-	}
+-
+-	regcache_mark_dirty(va->regmap);
+-
+-	return 0;
+-}
+-
+-static int va_macro_runtime_resume(struct device *dev)
+-{
+-	struct va_macro *va = dev_get_drvdata(dev);
+-	int ret, sret;
+-
+-	ret = pm_clk_resume(dev);
++	ret = va_macro_enable_clocks(va);
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, true);
+ 		regcache_mark_dirty(va->regmap);
+@@ -1752,21 +1794,15 @@
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, true);
+ 		regcache_mark_dirty(va->regmap);
+-		sret = pm_clk_suspend(dev);
+-		if (sret)
+-			dev_err(va->dev,
+-				"failed to suspend clocks after regcache sync failure: %d\n",
+-				sret);
++		va_macro_disable_clocks(va);
+ 		return ret;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-
+-static const struct dev_pm_ops va_macro_pm_ops = {
+-	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
+-};
++static DEFINE_RUNTIME_DEV_PM_OPS(va_macro_pm_ops, va_macro_runtime_suspend,
++				 va_macro_runtime_resume, NULL);
+ 
+ static const struct of_device_id va_macro_dt_match[] = {
+ 	{ .compatible = "qcom,sc7280-lpass-va-macro", .data = &sc7280_va_data },
+@@ -1787,7 +1823,6 @@
+ 		.pm = pm_ptr(&va_macro_pm_ops),
+ 	},
+ 	.probe = va_macro_probe,
+-	.remove = va_macro_remove,
+ };
+ 
+ module_platform_driver(va_macro_driver);
+--- a/drivers/pinctrl/qcom/pinctrl-sm6350-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm6350-lpass-lpi.c
+@@ -6,7 +6,6 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+@@ -137,15 +136,11 @@
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		   .name = "qcom-sm6350-lpass-lpi-pinctrl",
+ 		   .of_match_table = lpi_pinctrl_of_match,
+-		   .pm = pm_ptr(&lpi_pinctrl_pm_ops),
++		   .pm = pm_ptr(&lpass_lpi_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,

@@ -1,0 +1,383 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -264,7 +264,7 @@
+ 	int (*post_init)(struct qcom_pcie *pcie);
+ 	void (*host_post_init)(struct qcom_pcie *pcie);
+ 	void (*deinit)(struct qcom_pcie *pcie);
+-	void (*ltssm_enable)(struct qcom_pcie *pcie);
++	void (*ltssm_enable)(struct qcom_pcie *pcie, bool enable);
+ 	int (*config_sid)(struct qcom_pcie *pcie);
+ 	enum dw_pcie_ltssm (*get_ltssm)(struct qcom_pcie *pcie);
+ };
+@@ -297,6 +297,7 @@
+ 
+ struct qcom_pcie {
+ 	struct dw_pcie *pci;
++	struct pci_host_bridge *bridge;
+ 	void __iomem *parf;			/* DT parf */
+ 	void __iomem *mhi;
+ 	union qcom_pcie_resources res;
+@@ -351,9 +352,17 @@
+ 
+ 	/* Enable Link Training state machine */
+ 	if (pcie->cfg->ops->ltssm_enable)
+-		pcie->cfg->ops->ltssm_enable(pcie);
+-
+-	return 0;
++		pcie->cfg->ops->ltssm_enable(pcie, true);
++
++	return 0;
++}
++
++static void qcom_pcie_stop_link(struct dw_pcie *pci)
++{
++	struct qcom_pcie *pcie = to_qcom_pcie(pci);
++
++	if (pcie->cfg->ops->ltssm_enable)
++		pcie->cfg->ops->ltssm_enable(pcie, false);
+ }
+ 
+ static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
+@@ -445,7 +454,7 @@
+ 	}
+ }
+ 
+-static void qcom_pcie_2_1_0_ltssm_enable(struct qcom_pcie *pcie)
++static void qcom_pcie_2_1_0_ltssm_enable(struct qcom_pcie *pcie, bool enable)
+ {
+ 	struct dw_pcie *pci = pcie->pci;
+ 	u32 val;
+@@ -454,9 +463,11 @@
+ 		dev_err(pci->dev, "ELBI is not present\n");
+ 		return;
+ 	}
+-	/* enable link training */
+ 	val = readl(pci->elbi_base + ELBI_SYS_CTRL);
+-	val |= ELBI_SYS_CTRL_LT_ENABLE;
++	if (enable)
++		val |= ELBI_SYS_CTRL_LT_ENABLE;
++	else
++		val &= ~ELBI_SYS_CTRL_LT_ENABLE;
+ 	writel(val, pci->elbi_base + ELBI_SYS_CTRL);
+ }
+ 
+@@ -689,13 +700,15 @@
+ 	return 0;
+ }
+ 
+-static void qcom_pcie_2_3_2_ltssm_enable(struct qcom_pcie *pcie)
++static void qcom_pcie_2_3_2_ltssm_enable(struct qcom_pcie *pcie, bool enable)
+ {
+ 	u32 val;
+ 
+-	/* enable link training */
+ 	val = readl(pcie->parf + PARF_LTSSM);
+-	val |= LTSSM_EN;
++	if (enable)
++		val |= LTSSM_EN;
++	else
++		val &= ~LTSSM_EN;
+ 	writel(val, pcie->parf + PARF_LTSSM);
+ }
+ 
+@@ -1495,13 +1508,9 @@
+ 
+ 	qcom_pcie_perst_assert(pcie);
+ 
+-	if (!pci->pp.skip_pwrctrl_off) {
+-		/*
+-		 * No need to destroy pwrctrl devices as this function only
+-		 * gets called during system suspend as of now.
+-		 */
++	/* Removal destroys the devices after the bus has been stopped. */
++	if (!pp->skip_pwrctrl_off)
+ 		pci_pwrctrl_power_off_devices(pci->dev);
+-	}
+ 
+ 	qcom_pcie_phy_power_off(pcie);
+ 	pcie->cfg->ops->deinit(pcie);
+@@ -1681,6 +1690,7 @@
+ 	.link_up = qcom_pcie_link_up,
+ 	.start_link = qcom_pcie_start_link,
+ 	.get_ltssm = qcom_pcie_get_ltssm,
++	.stop_link = qcom_pcie_stop_link,
+ };
+ 
+ static int qcom_pcie_icc_init(struct qcom_pcie *pcie)
+@@ -1939,6 +1949,7 @@
+ static int qcom_pcie_ecam_host_init(struct pci_config_window *cfg)
+ {
+ 	struct device *dev = cfg->parent;
++	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+ 	struct dw_pcie_rp *pp;
+ 	struct dw_pcie *pci;
+ 	int ret;
+@@ -1965,11 +1976,15 @@
+ 	pp->use_imsi_rx = true;
+ 	dw_pcie_msi_init(pp);
+ 
+-	return devm_add_action_or_reset(dev, qcom_pci_free_msi, pp);
++	ret = devm_add_action_or_reset(dev, qcom_pci_free_msi, pp);
++	if (ret)
++		return ret;
++
++	pcie->pci = pci;
++	return 0;
+ }
+ 
+ static const struct pci_ecam_ops pci_qcom_ecam_ops = {
+-	.init		= qcom_pcie_ecam_host_init,
+ 	.pci_ops	= {
+ 		.map_bus	= pci_ecam_map_bus,
+ 		.read		= pci_generic_config_read,
+@@ -2086,18 +2101,18 @@
+ 	if (!port)
+ 		return -ENOMEM;
+ 
++	INIT_LIST_HEAD(&port->perst);
++
++	ret = qcom_pcie_parse_perst(pcie, port, node);
++	if (ret)
++		return ret;
++
++	/* TODO: Move to DWC core after multi Root Port support is added */
++	of_property_read_u32(node, "t-power-on-us", &port->l1ss_t_power_on);
++
+ 	ret = phy_init(phy);
+ 	if (ret)
+ 		return ret;
+-
+-	INIT_LIST_HEAD(&port->perst);
+-
+-	ret = qcom_pcie_parse_perst(pcie, port, node);
+-	if (ret)
+-		return ret;
+-
+-	/* TODO: Move to DWC core after multi Root Port support is added */
+-	of_property_read_u32(node, "t-power-on-us", &port->l1ss_t_power_on);
+ 
+ 	port->phy = phy;
+ 	INIT_LIST_HEAD(&port->list);
+@@ -2106,10 +2121,21 @@
+ 	return 0;
+ }
+ 
+-static int qcom_pcie_parse_ports(struct qcom_pcie *pcie)
++static void qcom_pcie_free_ports(struct qcom_pcie *pcie)
+ {
+ 	struct qcom_pcie_perst *perst, *tmp_perst;
+ 	struct qcom_pcie_port *port, *tmp_port;
++
++	list_for_each_entry_safe(port, tmp_port, &pcie->ports, list) {
++		list_for_each_entry_safe(perst, tmp_perst, &port->perst, list)
++			list_del(&perst->list);
++		phy_exit(port->phy);
++		list_del(&port->list);
++	}
++}
++
++static int qcom_pcie_parse_ports(struct qcom_pcie *pcie)
++{
+ 	struct device *dev = pcie->pci->dev;
+ 	int ret = -ENODEV;
+ 
+@@ -2131,12 +2157,7 @@
+ 	return ret;
+ 
+ err_port_del:
+-	list_for_each_entry_safe(port, tmp_port, &pcie->ports, list) {
+-		list_for_each_entry_safe(perst, tmp_perst, &port->perst, list)
+-			list_del(&perst->list);
+-		phy_exit(port->phy);
+-		list_del(&port->list);
+-	}
++	qcom_pcie_free_ports(pcie);
+ 
+ 	return ret;
+ }
+@@ -2153,10 +2174,6 @@
+ 	if (IS_ERR(phy))
+ 		return PTR_ERR(phy);
+ 
+-	ret = phy_init(phy);
+-	if (ret)
+-		return ret;
+-
+ 	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
+ 	if (!port)
+ 		return -ENOMEM;
+@@ -2164,6 +2181,10 @@
+ 	perst = devm_kzalloc(dev, sizeof(*perst), GFP_KERNEL);
+ 	if (!perst)
+ 		return -ENOMEM;
++
++	ret = phy_init(phy);
++	if (ret)
++		return ret;
+ 
+ 	port->phy = phy;
+ 	INIT_LIST_HEAD(&port->list);
+@@ -2179,8 +2200,6 @@
+ 
+ static int qcom_pcie_probe(struct platform_device *pdev)
+ {
+-	struct qcom_pcie_perst *perst, *tmp_perst;
+-	struct qcom_pcie_port *port, *tmp_port;
+ 	const struct qcom_pcie_cfg *pcie_cfg;
+ 	struct device *dev = &pdev->dev;
+ 	struct qcom_pcie *pcie;
+@@ -2200,6 +2219,14 @@
+ 		return -ENODATA;
+ 	}
+ 
++	pcie = devm_kzalloc(dev, sizeof(*pcie), GFP_KERNEL);
++	if (!pcie)
++		return -ENOMEM;
++
++	pcie->cfg = pcie_cfg;
++	INIT_LIST_HEAD(&pcie->ports);
++	platform_set_drvdata(pdev, pcie);
++
+ 	pm_runtime_enable(dev);
+ 	ret = pm_runtime_get_sync(dev);
+ 	if (ret < 0)
+@@ -2223,6 +2250,11 @@
+ 			goto err_pm_runtime_put;
+ 		}
+ 
++		/* Register MSI cleanup after ECAM cleanup to keep MMIO mapped. */
++		ret = qcom_pcie_ecam_host_init(cfg);
++		if (ret)
++			goto err_pm_runtime_put;
++
+ 		bridge->sysdata = cfg;
+ 		bridge->ops = (struct pci_ops *)&pci_qcom_ecam_ops.pci_ops;
+ 		bridge->msi_domain = true;
+@@ -2231,13 +2263,8 @@
+ 		if (ret)
+ 			goto err_pm_runtime_put;
+ 
++		pcie->bridge = bridge;
+ 		return 0;
+-	}
+-
+-	pcie = devm_kzalloc(dev, sizeof(*pcie), GFP_KERNEL);
+-	if (!pcie) {
+-		ret = -ENOMEM;
+-		goto err_pm_runtime_put;
+ 	}
+ 
+ 	pci = devm_kzalloc(dev, sizeof(*pci), GFP_KERNEL);
+@@ -2246,15 +2273,11 @@
+ 		goto err_pm_runtime_put;
+ 	}
+ 
+-	INIT_LIST_HEAD(&pcie->ports);
+-
+ 	pci->dev = dev;
+ 	pci->ops = &dw_pcie_ops;
+ 	pp = &pci->pp;
+ 
+ 	pcie->pci = pci;
+-
+-	pcie->cfg = pcie_cfg;
+ 
+ 	pcie->parf = devm_platform_ioremap_resource_byname(pdev, "parf");
+ 	if (IS_ERR(pcie->parf)) {
+@@ -2324,8 +2347,6 @@
+ 			goto err_pm_runtime_put;
+ 	}
+ 
+-	platform_set_drvdata(pdev, pcie);
+-
+ 	ret = dw_pcie_host_init(pp);
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "cannot initialize host\n");
+@@ -2368,26 +2389,60 @@
+ err_host_deinit:
+ 	dw_pcie_host_deinit(pp);
+ err_phy_exit:
+-	list_for_each_entry_safe(port, tmp_port, &pcie->ports, list) {
+-		list_for_each_entry_safe(perst, tmp_perst, &port->perst, list)
+-			list_del(&perst->list);
+-		phy_exit(port->phy);
+-		list_del(&port->list);
+-	}
++	if (ret != -EPROBE_DEFER)
++		pci_pwrctrl_destroy_devices(dev);
++	qcom_pcie_free_ports(pcie);
+ err_pm_runtime_put:
++	if (pcie->cfg->firmware_managed && pcie->pci)
++		devm_release_action(dev, qcom_pci_free_msi, &pcie->pci->pp);
++	if (pcie->use_pm_opp)
++		dev_pm_opp_set_opp(dev, NULL);
+ 	pm_runtime_put(dev);
+ 	pm_runtime_disable(dev);
+ 
+ 	return ret;
+ }
+ 
++static void qcom_pcie_remove(struct platform_device *pdev)
++{
++	struct qcom_pcie *pcie = platform_get_drvdata(pdev);
++	struct device *dev = &pdev->dev;
++
++	debugfs_remove_recursive(pcie->debugfs);
++
++	/* Drain the threaded PARF handler before dropping clocks and MMIO. */
++	if (pcie->global_irq)
++		devm_free_irq(dev, pcie->global_irq, pcie);
++
++	if (pcie->cfg->firmware_managed) {
++		pci_lock_rescan_remove();
++		pci_stop_root_bus(pcie->bridge->bus);
++		pci_remove_root_bus(pcie->bridge->bus);
++		pci_unlock_rescan_remove();
++	} else {
++		dw_pcie_host_deinit(&pcie->pci->pp);
++	}
++
++	if (pcie->cfg->firmware_managed) {
++		devm_release_action(dev, qcom_pci_free_msi, &pcie->pci->pp);
++	} else {
++		pci_pwrctrl_destroy_devices(dev);
++		qcom_pcie_free_ports(pcie);
++		if (pcie->use_pm_opp)
++			dev_pm_opp_set_opp(dev, NULL);
++	}
++
++	pm_runtime_put_sync(dev);
++	pm_runtime_disable(dev);
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+ 	int ret = 0;
+ 
+ 	pcie = dev_get_drvdata(dev);
+-	if (!pcie)
++	if (pcie->cfg->firmware_managed)
+ 		return 0;
+ 
+ 	ret = dw_pcie_suspend_noirq(pcie->pci);
+@@ -2445,7 +2500,7 @@
+ 	int ret;
+ 
+ 	pcie = dev_get_drvdata(dev);
+-	if (!pcie)
++	if (pcie->cfg->firmware_managed)
+ 		return 0;
+ 
+ 	if (pcie->pci->suspended) {
+@@ -2556,9 +2611,9 @@
+ 
+ static struct platform_driver qcom_pcie_driver = {
+ 	.probe = qcom_pcie_probe,
++	.remove = qcom_pcie_remove,
+ 	.driver = {
+ 		.name = "qcom-pcie",
+-		.suppress_bind_attrs = true,
+ 		.of_match_table = qcom_pcie_match,
+ 		.pm = &qcom_pcie_pm_ops,
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,

@@ -1,0 +1,112 @@
+--- a/ath11k-strict-suspend.c
++++ b/ath11k-strict-suspend.c
+@@ -103,8 +103,8 @@
+ { CHECK(ar != NULL, true); tx_calls++; return tx_error; }
+ static void ath11k_ce_stop_shadow_timers(struct ath11k_base *ab) { (void)ab; ce_stops++; }
+ static void ath11k_dp_stop_shadow_timers(struct ath11k_base *ab) { (void)ab; dp_stops++; }
+-static void ath11k_hif_irq_disable(struct ath11k_base *ab) { (void)ab; irq_stops++; }
+-static void ath11k_hif_ce_irq_disable(struct ath11k_base *ab) { (void)ab; ce_irq_stops++; }
++static __attribute__((unused)) void ath11k_hif_irq_disable(struct ath11k_base *ab) { (void)ab; irq_stops++; }
++static __attribute__((unused)) void ath11k_hif_ce_irq_disable(struct ath11k_base *ab) { (void)ab; ce_irq_stops++; }
+ static void ath11k_hif_power_down(struct ath11k_base *ab, bool suspend)
+ { (void)ab; CHECK(suspend, true); power_down_calls++; }
+ static int ath11k_hif_power_up(struct ath11k_base *ab)
+@@ -252,7 +252,8 @@
+                         CHECK(wow_calls, admitted && !expected && policies[p] == ATH11K_PM_WOW ? 1 : 0);
+                         check_no_late_work();
+                         CHECK(ath11k_core_suspend_late(&ab), expected);
+-                        CHECK(irq_stops, prepared ? 1 : 0); CHECK(ce_irq_stops, prepared ? 1 : 0);
++                        /* e90220cca3c7: recovery owns both IRQ masks, sleep must avoid double-disable. */
++                        CHECK(irq_stops, 0); CHECK(ce_irq_stops, 0);
+                         CHECK(power_down_calls, prepared ? 1 : 0);
+                         CHECK(ab.mon_reap_timer.starts, 0);
+                         /* Early resume retains its old admission and errors. */
+--- a/ath11k-strict-suspend.py
++++ b/ath11k-strict-suspend.py
+@@ -54,6 +54,11 @@
+             body += "\n" + "\n".join(function(sources["dp_rx.c"], name) for name in (
+                 "ath11k_dp_rx_pktlog_start", "ath11k_dp_rx_pktlog_stop"))
+             body += "\n" + "\n\n".join(function(sources["core.c"], name) for name in names[1:])
++        if layer == "core":
++            recovery = function(sources['core.c'], 'ath11k_core_reconfigure_on_crash')
++            assert recovery.count('ath11k_hif_irq_disable(ab);') == 1
++            assert recovery.count('ath11k_hif_ce_irq_disable(ab);') == 1
++            assert recovery.index('ath11k_hif_ce_irq_disable') < recovery.index('ath11k_dp_pdev_free')
+         defines = f"#define LAYER_{layer.upper()}\n"
+         if match:
+             defines += "#define HAVE_MATCH\n"
+--- a/dwc-config-quiesce.c
++++ b/dwc-config-quiesce.c
+@@ -22,9 +22,9 @@
+ #define PCIE_ATU_BUS(x) ((x) << 24)
+ #define PCIE_ATU_DEV(x) ((x) << 19)
+ #define PCIE_ATU_FUNC(x) ((x) << 16)
+-#define PCIE_ATU_TYPE_CFG0 4
+-#define PCIE_ATU_TYPE_CFG1 5
+-#define PCIE_ATU_TYPE_IO 2
++#define PCIE_TLP_TYPE_CFG0_RDWR 4
++#define PCIE_TLP_TYPE_CFG1_RDWR 5
++#define PCIE_TLP_TYPE_IO_RDWR 2
+ 
+ static atomic_int checks;
+ #define EQ(got, want) do { long long g = (got), w = (want); atomic_fetch_add(&checks, 1); \
+@@ -108,7 +108,7 @@
+ static int dw_pcie_prog_outbound_atu(struct dw_pcie *pci, struct dw_pcie_ob_atu_cfg *atu)
+ {
+  (void)pci;
+- if (atu->type == PCIE_ATU_TYPE_IO) { hardware(2); io_restores++; return fail_io ? -EIO : 0; }
++ if (atu->type == PCIE_TLP_TYPE_IO_RDWR) { hardware(2); io_restores++; return fail_io ? -EIO : 0; }
+  hardware(0); mappings++; return fail_cfg ? -EIO : 0;
+ }
+ static u32 rd(void *p, int bytes) { hardware(1); reads++; u32 v = 0; memcpy(&v, p, bytes); return v; }
+--- a/qcom-pcie-wifi-d3cold.c
++++ b/qcom-pcie-wifi-d3cold.c
+@@ -99,8 +99,8 @@
+ static int icc_set_bw(void *p,int a,int b) { (void)p;(void)a;(void)b;legacy++; return 0; }
+ static int icc_disable(void *p) { (void)p;legacy++;return 0; }
+ static int icc_enable(void *p) { (void)p;legacy++;return 0; }
+-static void qcom_pcie_host_deinit(struct dw_pcie_rp *p) { (void)p;legacy++; }
+-static int qcom_pcie_host_init(struct dw_pcie_rp *p) { (void)p;legacy++;return 0; }
++static int dw_pcie_suspend_noirq(struct dw_pcie *p) { (void)p;legacy++; return 0; }
++static int dw_pcie_resume_noirq(struct dw_pcie *p) { (void)p;legacy++;return 0; }
+ static int qcom_pcie_set_max_opp(struct device *p) { (void)p;legacy++;return 0; }
+ static void dev_pm_opp_set_opp(struct device *p,void *o) { (void)p;(void)o;legacy++; }
+ static void qcom_pcie_icc_opp_update(struct qcom_pcie *p) { (void)p;legacy++; }
+--- a/qcom-wifi-power-lifecycle.py
++++ b/qcom-wifi-power-lifecycle.py
+@@ -23,7 +23,7 @@
+                         "struct dw_pcie_ops { int unused; };\n"
+                         "static const struct dw_pcie_host_ops qcom_pcie_wifi_dw_ops={0};\n"
+                         "static const struct dw_pcie_ops dw_pcie_wifi_ops={0};\n"
+-                        "struct dw_pcie_rp { struct dw_pcie *pci; const struct dw_pcie_host_ops *ops; };")
++                        "struct fake_bridge { void (*reset_root_port)(void); }; struct dw_pcie_rp { struct dw_pcie *pci; const struct dw_pcie_host_ops *ops; struct fake_bridge *bridge; bool skip_pwrctrl_off; };")
+ prefix = prefix.replace("struct dw_pcie_rp pp; };",
+                         "struct dw_pcie_rp pp; bool suspended; const struct dw_pcie_ops *ops; };")
+ prefix = prefix.replace("bool wifi_root_d3_test_active;", "bool wifi_root_d3_test_active,retained_phy_on,retained_core_on; void *parf;")
+@@ -33,6 +33,9 @@
+ prefix = prefix.replace("slot_cap=post_slot_cap;return 0;", "slot_cap=post_slot_cap;return post_error;")
+ prefix = re.sub(r"static void qcom_pcie_host_deinit\([^\n]+\n", "", prefix)
+ prefix += """
++static struct fake_bridge bridge;
++static void qcom_pcie_reset_root_port(void) { }
++static void qcom_pcie_configure_ports(struct qcom_pcie *pcie) { (void)pcie; }
+ #define PARF_PHY_CTRL 0
+ #define PHY_TEST_PWR_DOWN 1U
+ static u32 readl(void *p) { (void)p;return phy_control; }
+@@ -43,6 +46,7 @@
+     "qcom_pcie_wifi_d3cold_test", "qcom_pcie_host_init", "qcom_pcie_host_deinit"))
+ reset = base[base.index("static void reset(void)"):base.index("static bool admitted(void)")]
+ reset = reset.replace("dev=(struct device){0};", "cold_property=true;post_error=0;phy_control=0;dev=(struct device){0};")
++reset = reset.replace("pci.pp.pci=&pci;", "pci.pp.pci=&pci;pci.pp.bridge=&bridge;")
+ main = """
+ int main(void) {
+     reset();assert(!qcom_pcie_host_init(&pci.pp));
+@@ -65,7 +69,7 @@
+     assert(!qcom_pcie_host_init(&pci.pp));pci.suspended=true;
+     qcom_pcie_host_deinit(&pci.pp);
+     assert(!(phy_control & PHY_TEST_PWR_DOWN));
+-    assert(!qcom_pcie_host_init(&pci.pp) && create==2);
++    assert(!qcom_pcie_host_init(&pci.pp) && create==1);
+     puts("PASS: Qcom Wi-Fi power-control registration, PHY ordering and resume unwind");
+ }
+ """

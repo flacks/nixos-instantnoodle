@@ -6,7 +6,8 @@
   buildPackages,
 }:
 let
-  patches = [
+  release = import ../../system/mobile/linux-7.3 { version = kernel.version; inherit lib buildPackages; };
+  patches = release.patches [
     ../../system/mobile/patches/qcom-pcie-wifi-root-d3-test.patch
     ../../system/mobile/patches/ath11k-oneplus8-strict-suspend.patch
     ../../system/mobile/patches/ath11k-oneplus8-resume-error.patch
@@ -15,7 +16,7 @@ let
     ../../system/mobile/patches/pci-host-common-d3cold.patch
     ../../system/mobile/patches/qcom-pcie-wifi-normal-d3cold.patch
   ];
-  tests = builtins.path {
+  tests = release.fixtures ../../system/mobile/linux-7.3/tests/wifi-suspend.patch (builtins.path {
     path = ../../system/mobile/tests;
     name = "oneplus8-wifi-suspend-tests";
     filter =
@@ -38,7 +39,7 @@ let
             "dwc-config-quiesce"
           ]
       );
-  };
+  });
 in
 assert kernel.system == "aarch64-linux";
 assert kernel.features.wwanCloseOwnership or false;

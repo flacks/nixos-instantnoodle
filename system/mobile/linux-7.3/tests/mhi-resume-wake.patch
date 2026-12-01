@@ -1,0 +1,49 @@
+--- a/mhi-resume-wake.c
++++ b/mhi-resume-wake.c
+@@ -25,7 +25,7 @@
+ 	struct mhi_device *mhi_dev;
+ 	enum mhi_pm_state pm_state;
+ 	int dev_state, hardware_state, pm_lock, timeout_ms, state_event, lpm_chans;
+-	bool resume_wake_vote;
++	bool resume_wake_vote, no_m3;
+ 	bool embedded_sbl;
+ 	void (*wake_get)(struct mhi_controller *, bool);
+ 	void (*wake_put)(struct mhi_controller *, bool);
+@@ -149,6 +149,12 @@
+ #define wait_event_timeout(queue, condition, timeout) \
+ 	({ (void)(queue); (void)(timeout); wait_for_event(mhi_cntrl); (condition) ? 1 : 0; })
+ 
++static int mhi_pm_m0_transition(struct mhi_controller *c)
++{
++    assert(!lock_mode && c->no_m3);
++    c->pm_state = MHI_PM_M0;
++    return 0;
++}
+ /* REAL RESUME */
+ 
+ int main(int argc, char **argv)
+@@ -167,6 +173,13 @@
+ 	name = argv[1];
+ 	cntrl.resume_wake_vote = strncmp(name, "generic-", 8) != 0;
+ 	cntrl.embedded_sbl = cntrl.resume_wake_vote;
++	if (!strcmp(name, "no-m3")) {
++		cntrl.no_m3 = true;
++		cntrl.hardware_state = MHI_STATE_MAX;
++		assert(!__mhi_pm_resume(&cntrl, false) && cntrl.pm_state == MHI_PM_M0);
++		assert(!state_reads && !requests && !wake_gets && !wake_puts && !waits);
++		return 0;
++	}
+ 	trace_enabled = strstr(name, "trace") != NULL;
+ 	require_hold = cntrl.resume_wake_vote;
+ 	timed_out = strstr(name, "timeout") != NULL;
+--- a/mhi-resume-wake.py
++++ b/mhi-resume-wake.py
+@@ -27,7 +27,7 @@
+         "modem-m0", "modem-m2", "modem-timeout", "modem-error", "modem-force",
+         "disabled", "initial-error", "non-m3", "invalid-transition",
+         "generic-m0", "generic-m2", "generic-timeout", "generic-error", "repeat",
+-        "modem-trace-m0", "modem-trace-timeout", "generic-trace-m0", "inaccessible", "inaccessible-force",
++        "modem-trace-m0", "modem-trace-timeout", "generic-trace-m0", "inaccessible", "inaccessible-force", "no-m3",
+     )
+     with tempfile.TemporaryDirectory(
+         prefix="oneplus8-mhi-wake-", dir=os.environ.get("NIX_BUILD_TOP", "/tmp")

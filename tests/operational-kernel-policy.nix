@@ -56,7 +56,20 @@ let
     diagnosticStillUsesExactIdentity = diagnostic (
       kernel // { src = "diagnostic-source-already-bound-by-its-build"; }
     ) kernel.drvPath;
-  };
+  }
+  //
+    pkgs.lib.optionalAttrs
+      (builtins.pathExists "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/linux-7.3/default.nix")
+      {
+        stableKernel = admits (
+          kernel
+          // {
+            version = "7.3.7";
+            src = "/nix/store/0vhcr475jcpl06s05nbxwbim3j9aajyi-source";
+          }
+        );
+        rejectsMixedSource = !admits (kernel // { version = "7.3.7"; });
+      };
 in
 {
   operational-kernel-policy =

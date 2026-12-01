@@ -1,0 +1,337 @@
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -1490,6 +1490,94 @@
+ 	return 0;
+ }
+ 
++/**
++ * dw_pcie_suspend_noirq_strict - power down an admitted, closed normal host
++ * @pci: initialized controller with paired config and integrated-MSI gates
++ *
++ * Negative returns precede PME/link/power changes, allowing local gate unwind.
++ * Wake-enabled devices require a separate auxiliary-supply qualification.
++ */
++int dw_pcie_suspend_noirq_strict(struct dw_pcie *pci)
++{
++	struct dw_pcie_rp *pp = &pci->pp;
++	bool pme_capable = false;
++	u32 val;
++	int ret;
++
++	if (pci->suspended || !pp->msi_quiesced || !pp->cfg_quiesced)
++		return -EBUSY;
++	if (!pp->ops->pme_turn_off || !pci->ops->get_ltssm)
++		return -EOPNOTSUPP;
++	/* Link-down does not bypass endpoint power and wake admission. */
++	if (!pp->bridge ||
++	    !pci_host_common_d3cold_possible(pp->bridge, &pme_capable))
++		return -EBUSY;
++	if (pme_capable)
++		return -EOPNOTSUPP;
++
++	if (dw_pcie_link_up(pci)) {
++		pp->ops->pme_turn_off(pp);
++		ret = read_poll_timeout(dw_pcie_get_ltssm, val,
++					val == DW_PCIE_LTSSM_L2_IDLE ||
++					val <= DW_PCIE_LTSSM_DETECT_WAIT,
++					PCIE_PME_TO_L2_TIMEOUT_US / 10,
++					PCIE_PME_TO_L2_TIMEOUT_US, false, pci);
++		/* PCIe permits proceeding after the bounded PME acknowledgment wait. */
++		if (ret)
++			dev_warn(pci->dev, "Strict sleep L2 wait expired: LTSSM %#x\n", val);
++		udelay(1);
++	}
++	dw_pcie_stop_link(pci);
++	if (pp->ops->deinit)
++		pp->ops->deinit(pp);
++	pci->suspended = true;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_suspend_noirq_strict);
++
++/**
++ * dw_pcie_resume_noirq_strict - restore hardware before reopening consumers
++ * @pci: controller powered down by dw_pcie_suspend_noirq_strict()
++ *
++ * Leave gates closed and suspended set on failure. The caller must reopen
++ * configuration before post_init, which may itself walk PCI configuration,
++ * then restore integrated MSI delivery.
++ */
++int dw_pcie_resume_noirq_strict(struct dw_pcie *pci)
++{
++	struct dw_pcie_rp *pp = &pci->pp;
++	int ret;
++
++	if (!pci->suspended || !pp->msi_quiesced || !pp->cfg_quiesced)
++		return -EINVAL;
++	if (pp->ops->init) {
++		ret = pp->ops->init(pp);
++		if (ret)
++			return ret;
++	}
++	ret = dw_pcie_setup_rc(pp);
++	if (ret)
++		goto deinit;
++	ret = dw_pcie_start_link(pci);
++	if (ret)
++		goto stop_link;
++	ret = dw_pcie_wait_for_link(pci);
++	if (ret)
++		goto stop_link;
++	pci->suspended = false;
++
++	return 0;
++
++stop_link:
++	dw_pcie_stop_link(pci);
++deinit:
++	if (pp->ops->deinit)
++		pp->ops->deinit(pp);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dw_pcie_resume_noirq_strict);
++
+ int dw_pcie_suspend_noirq(struct dw_pcie *pci)
+ {
+ 	bool pme_capable = false;
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -864,6 +864,8 @@
+ 
+ #ifdef CONFIG_PCIE_DW_HOST
+ int dw_pcie_suspend_noirq(struct dw_pcie *pci);
++int dw_pcie_suspend_noirq_strict(struct dw_pcie *pci);
++int dw_pcie_resume_noirq_strict(struct dw_pcie *pci);
+ int dw_pcie_resume_noirq(struct dw_pcie *pci);
+ void dw_handle_msi_irq(struct dw_pcie_rp *pp);
+ void dw_pcie_msi_init(struct dw_pcie_rp *pp);
+@@ -916,6 +918,16 @@
+ }
+ 
+ static inline int dw_pcie_config_restore(struct dw_pcie_rp *pp)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dw_pcie_suspend_noirq_strict(struct dw_pcie *pci)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dw_pcie_resume_noirq_strict(struct dw_pcie *pci)
+ {
+ 	return -EOPNOTSUPP;
+ }
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -328,6 +328,8 @@
+ 	int global_irq;
+ 	bool fast_link_on_active;
+ 	bool wifi_root_d3_test_active;
++	bool wifi_d3cold_active;
++	int wifi_d3cold_error;
+ 	/* One-shot offline diagnostic: no transport rearm until reboot. */
+ 	bool retained_owned;
+ 	bool retained_core_on;
+@@ -1532,11 +1534,25 @@
+ 	return 0;
+ }
+ 
++static bool qcom_pcie_wifi_d3cold_test(struct qcom_pcie *pcie)
++{
++	return qcom_pcie_wifi_root_d3_test(pcie) &&
++		device_property_read_bool(pcie->pci->dev, "oneplus,wifi-d3cold-test");
++}
++
++static const struct dw_pcie_host_ops qcom_pcie_wifi_dw_ops;
++static const struct dw_pcie_ops dw_pcie_wifi_ops;
++
+ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+ 	int ret;
++
++	if (qcom_pcie_wifi_d3cold_test(pcie)) {
++		pp->ops = &qcom_pcie_wifi_dw_ops;
++		pci->ops = &dw_pcie_wifi_ops;
++	}
+ 
+ 	qcom_pcie_perst_assert(pcie);
+ 
+@@ -1627,6 +1643,12 @@
+ 		pci_pwrctrl_power_off_devices(pci->dev);
+ 
+ 	qcom_pcie_phy_power_off(pcie);
++	if (qcom_pcie_wifi_d3cold_test(pcie)) {
++		u32 val = readl(pcie->parf + PARF_PHY_CTRL);
++
++		/* Upstream PHY power-down ordering, scoped to this Wi-Fi trial. */
++		writel(val | PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++	}
+ 	pcie->cfg->ops->deinit(pcie);
+ }
+ 
+@@ -1666,6 +1688,21 @@
+ 	.pme_turn_off	= qcom_pcie_host_pme_turn_off,
+ };
+ 
++static void qcom_pcie_wifi_pme_turn_off(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++
++	/* Same SM8250 ELBI PME_Turn_Off request as the pinned upstream driver. */
++	writel(BIT(4), pci->elbi_base + ELBI_SYS_CTRL);
++}
++
++static const struct dw_pcie_host_ops qcom_pcie_wifi_dw_ops = {
++	.init = qcom_pcie_host_init,
++	.deinit = qcom_pcie_host_deinit,
++	.post_init = qcom_pcie_host_post_init,
++	.pme_turn_off = qcom_pcie_wifi_pme_turn_off,
++};
++
+ /* Qcom IP rev.: 2.1.0	Synopsys IP rev.: 4.01a */
+ static const struct qcom_pcie_ops ops_2_1_0 = {
+ 	.get_resources = qcom_pcie_get_resources_2_1_0,
+@@ -1805,6 +1842,20 @@
+ 	.start_link = qcom_pcie_start_link,
+ 	.get_ltssm = qcom_pcie_get_ltssm,
+ 	.stop_link = qcom_pcie_stop_link,
++};
++
++static enum dw_pcie_ltssm qcom_pcie_wifi_get_ltssm(struct dw_pcie *pci)
++{
++	struct qcom_pcie *pcie = to_qcom_pcie(pci);
++
++	return (enum dw_pcie_ltssm)(readl(pcie->parf + PARF_LTSSM) & GENMASK(5, 0));
++}
++
++static const struct dw_pcie_ops dw_pcie_wifi_ops = {
++	.link_up = qcom_pcie_link_up,
++	.start_link = qcom_pcie_start_link,
++	.stop_link = qcom_pcie_stop_link,
++	.get_ltssm = qcom_pcie_wifi_get_ltssm,
+ };
+ 
+ static int qcom_pcie_icc_init(struct qcom_pcie *pcie)
+@@ -3561,6 +3612,94 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_pcie_recovery_abort);
+ 
++/* The strict endpoint callbacks are a required part of this opt-in pair. */
++static bool qcom_pcie_wifi_endpoint_ready(struct qcom_pcie *pcie)
++{
++	struct pci_dev *endpoint;
++	bool ready;
++
++	endpoint = pci_get_domain_bus_and_slot(0, 1, 0);
++	if (!endpoint)
++		return false;
++	ready = endpoint->vendor == PCI_VENDOR_ID_QCOM &&
++		endpoint->device == 0x1101 && endpoint->dev.driver &&
++		!strcmp(endpoint->dev.driver->name, "ath11k_pci") &&
++		pci_find_host_bridge(endpoint->bus) == pcie->pci->pp.bridge &&
++		device_property_read_bool(&endpoint->dev,
++					  "oneplus,strict-s2idle-suspend");
++	pci_dev_put(endpoint);
++
++	return ready;
++}
++
++static int qcom_pcie_wifi_suspend(struct qcom_pcie *pcie)
++{
++	struct dw_pcie_rp *pp = &pcie->pci->pp;
++	int ret, cleanup;
++
++	if (pcie->wifi_d3cold_active)
++		return -EBUSY;
++	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++		return -EOPNOTSUPP;
++	/* This bounded board trial has no PCIe ICC/OPP bindings. */
++	if (pcie->icc_mem || pcie->icc_cpu || pcie->use_pm_opp)
++		return -EOPNOTSUPP;
++	if (!qcom_pcie_wifi_endpoint_ready(pcie))
++		return -ENODEV;
++
++	ret = dw_pcie_msi_quiesce(pp);
++	if (ret)
++		return ret;
++	ret = dw_pcie_config_quiesce(pp);
++	if (ret)
++		goto restore_msi;
++	ret = dw_pcie_suspend_noirq_strict(pcie->pci);
++	if (ret)
++		goto restore_config;
++	pcie->wifi_d3cold_active = true;
++
++	return 0;
++
++restore_config:
++	cleanup = dw_pcie_config_restore(pp);
++	if (cleanup) {
++		pcie->wifi_d3cold_error = cleanup;
++		return ret;
++	}
++restore_msi:
++	cleanup = dw_pcie_msi_restore(pp);
++	if (cleanup)
++		pcie->wifi_d3cold_error = cleanup;
++	return ret;
++}
++
++static int qcom_pcie_wifi_resume(struct qcom_pcie *pcie)
++{
++	struct dw_pcie_rp *pp = &pcie->pci->pp;
++	int ret;
++
++	ret = dw_pcie_resume_noirq_strict(pcie->pci);
++	if (ret)
++		goto failed;
++	ret = dw_pcie_config_restore(pp);
++	if (ret)
++		goto failed;
++	/* This callback walks PCI config; hardware and config must be ready. */
++	if (pp->ops->post_init)
++		pp->ops->post_init(pp);
++	ret = dw_pcie_msi_restore(pp);
++	if (ret)
++		goto failed;
++	pcie->wifi_d3cold_active = false;
++
++	return 0;
++
++failed:
++	/* Keep closed gates closed and prevent a later PM retry from rearming. */
++	pcie->wifi_d3cold_error = ret;
++	return ret;
++}
++
+ static bool qcom_pcie_fast_link_on(struct qcom_pcie *pcie)
+ {
+ 	struct device *dev = pcie->pci->dev;
+@@ -3616,6 +3755,11 @@
+ 
+ 	if (READ_ONCE(pcie->retained_owned))
+ 		return -EBUSY;
++
++	if (pcie->wifi_d3cold_error)
++		return pcie->wifi_d3cold_error;
++	if (qcom_pcie_wifi_d3cold_test(pcie))
++		return qcom_pcie_wifi_suspend(pcie);
+ 
+ 	/* Qualify root D3 first, with all controller references retained. */
+ 	if (qcom_pcie_wifi_root_d3_test(pcie)) {
+@@ -3700,6 +3844,11 @@
+ 
+ 	if (READ_ONCE(pcie->retained_owned))
+ 		return -EBUSY;
++
++	if (pcie->wifi_d3cold_error)
++		return pcie->wifi_d3cold_error;
++	if (pcie->wifi_d3cold_active)
++		return qcom_pcie_wifi_resume(pcie);
+ 
+ 	if (pcie->wifi_root_d3_test_active) {
+ 		pcie->wifi_root_d3_test_active = false;

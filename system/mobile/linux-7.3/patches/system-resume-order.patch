@@ -1,0 +1,39 @@
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -651,23 +651,22 @@
+ static int s6sy761_resume(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+-	int err;
+-
+-	err = s6sy761_power_on(sdata);
+-	if (err)
+-		return err;
++	int ret;
+ 
+ 	WRITE_ONCE(sdata->gesture_mode, 0);
++	ret = s6sy761_power_on(sdata);
++	if (ret)
++		return ret;
++
++	mutex_lock(&sdata->mode_lock);
++	if (sdata->sensing_users)
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	mutex_unlock(&sdata->mode_lock);
++	if (ret)
++		return ret;
++
+ 	enable_irq(sdata->client->irq);
+-
+-	guard(mutex)(&sdata->input->mutex);
+-
+-	if (!input_device_enabled(sdata->input))
+-		return 0;
+-
+-	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+-
+-	return err;
++	return 0;
+ }
+ 
+ static const struct dev_pm_ops s6sy761_pm_ops = {

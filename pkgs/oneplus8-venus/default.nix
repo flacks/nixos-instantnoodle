@@ -19,7 +19,7 @@ kernel.overrideAttrs (old: {
       "oneplus8-venus-iova";
   postPatch =
     (old.postPatch or "")
-    + lib.optionalString (!h264Level52) ''
+    + lib.optionalString (!h264Level52 && kernel.version != "7.3.7") ''
       patch -p1 --fuzz=0 < ${./reserve-low-iova.patch}
     ''
     + lib.optionalString (validateControls && !h264Level52) ''

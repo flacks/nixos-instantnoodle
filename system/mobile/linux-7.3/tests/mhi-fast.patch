@@ -1,0 +1,65 @@
+--- a/mhi-fast-qrtr.c
++++ b/mhi-fast-qrtr.c
+@@ -16,7 +16,8 @@
+ } } while (0)
+ 
+ enum mhi_state { MHI_STATE_M0 = 2, MHI_STATE_M3 = 5, MHI_STATE_M3_FAST = 6, MHI_STATE_SYS_ERR = 255 };
+-struct qrtr_endpoint { int unused; };
++struct qrtr_endpoint { int hellos; };
++static void qrtr_endpoint_hello(struct qrtr_endpoint *ep) { ep->hellos++; }
+ struct mhi_controller { enum mhi_state state, dev_state; };
+ struct device { void *data; };
+ struct mhi_device {
+@@ -84,6 +85,7 @@
+ {
+ 	int prepares = f->mhi.prepares, unprepares = f->mhi.unprepares;
+ 	int queues = f->mhi.queues;
++	int hellos = f->qrtr.ep.hellos;
+ 
+ 	f->controller.state = retained ? MHI_STATE_M3 : MHI_STATE_M0;
+ 	CHECK(qcom_mhi_qrtr_pm_suspend_late(&f->mhi.dev) == 0);
+@@ -93,10 +95,12 @@
+ 	CHECK(f->mhi.prepares == prepares + !retained);
+ 	CHECK(f->mhi.unprepares == unprepares + !retained);
+ 	CHECK(f->mhi.queues == queues + !retained);
++	CHECK(f->qrtr.ep.hellos == hellos + !retained);
+ 	/* A duplicate resume must not allocate or queue a second time. */
+ 	CHECK(qcom_mhi_qrtr_pm_resume_early(&f->mhi.dev) == 0);
+ 	CHECK(f->mhi.prepares == prepares + !retained);
+ 	CHECK(f->mhi.queues == queues + !retained);
++	CHECK(f->qrtr.ep.hellos == hellos + !retained);
+ 	return 0;
+ }
+ 
+--- a/qcom-pcie-fast-sleep.c
++++ b/qcom-pcie-fast-sleep.c
+@@ -11,7 +11,7 @@
+ #define kBps_to_icc(x) (x)
+ struct device { void *data, *of_node; };
+ struct dw_pcie_rp { int unused; };
+-struct dw_pcie { struct device *dev; unsigned long dbi_phys_addr; struct dw_pcie_rp pp; };
++struct dw_pcie { bool suspended; struct device *dev; unsigned long dbi_phys_addr; struct dw_pcie_rp pp; };
+ struct cfg { bool firmware_managed; };
+ struct qcom_pcie {
+     struct dw_pcie *pci; struct cfg *cfg;
+@@ -32,8 +32,8 @@
+ static int icc_set_bw(void *p, int a, int b) { (void)p; (void)a; (void)b; return 0; }
+ static int icc_disable(void *p) { (void)p; disables++; return 0; }
+ static int icc_enable(void *p) { (void)p; enables++; return 0; }
+-static void qcom_pcie_host_deinit(struct dw_pcie_rp *p) { (void)p; deinits++; }
+-static int qcom_pcie_host_init(struct dw_pcie_rp *p) { (void)p; inits++; return 0; }
++static int dw_pcie_suspend_noirq(struct dw_pcie *p) { assert(p == &pci); if (p->suspended) deinits++; return 0; }
++static int dw_pcie_resume_noirq(struct dw_pcie *p) { assert(p == &pci && p->suspended); inits++; p->suspended = false; return 0; }
+ static void qcom_pcie_icc_opp_update(struct qcom_pcie *p) { (void)p; updates++; }
+ static int qcom_pcie_set_max_opp(struct device *d) { (void)d; return 0; }
+ static void dev_pm_opp_set_opp(struct device *d, void *o) { (void)d; (void)o; }
+@@ -75,6 +75,9 @@
+         assert(!qcom_pcie_resume_noirq(&dev));
+         assert(enables==(reason==4 ? 0 : 1) && updates==1);
+     }
++    reset(); property=false; pci.suspended=true;
++    assert(!qcom_pcie_suspend_noirq(&dev) && disables==2 && deinits==1);
++    assert(!qcom_pcie_resume_noirq(&dev) && enables==2 && inits==1 && !pci.suspended);
+     reset(); cfg.firmware_managed=true;
+     assert(!qcom_pcie_suspend_noirq(&dev)); assert(!qcom_pcie_resume_noirq(&dev));
+     assert(!pcie.fast_link_on_active && !disables && !enables);

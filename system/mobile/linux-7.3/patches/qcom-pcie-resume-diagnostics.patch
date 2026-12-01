@@ -1,0 +1,73 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] PCI: qcom: expose existing link samples across sleep
+
+Record suspend/resume stages and the link-status values already read by
+link detection and bandwidth restoration. Dynamic debug keeps these
+messages off unless requested for a bounded diagnostic. Do not introduce
+extra MMIO access, power votes, delays, retries or reset policy changes.
+
+The messages distinguish a root port retained through sleep from one
+whose resources were deinitialized, before endpoint MHI recovery removes
+its children. They do not establish that an endpoint or its firmware is
+healthy merely because the downstream link reports active.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+---
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1270,6 +1270,8 @@
+ 	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+ 	u16 val = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
+ 
++	dev_dbg(pci->dev, "link check: PCIe capability=%#x LNKSTA=%#x\n", offset, val);
++
+ 	return val & PCI_EXP_LNKSTA_DLLLA;
+ }
+ 
+@@ -1580,6 +1582,8 @@
+ 
+ 	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+ 	status = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
++	dev_dbg(pci->dev, "bandwidth update: PCIe capability=%#x LNKSTA=%#x\n",
++		offset, status);
+ 
+ 	/* Only update constraints if link is up. */
+ 	if (!(status & PCI_EXP_LNKSTA_DLLLA))
+@@ -2099,6 +2103,9 @@
+ 	pcie = dev_get_drvdata(dev);
+ 	if (pcie->cfg->firmware_managed)
+ 		return 0;
++
++	dev_dbg(dev, "suspend_noirq: begin target=%d suspended=%d\n",
++		pm_suspend_target_state, pcie->pci->suspended);
+ 
+ 	/*
+ 	 * Set minimum bandwidth required to keep data path functional during
+@@ -2148,6 +2155,8 @@
+ 		if (pcie->use_pm_opp)
+ 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+ 	}
++	dev_dbg(dev, "suspend_noirq: end suspended=%d ret=%d\n",
++		pcie->pci->suspended, ret);
+ 	return ret;
+ }
+ 
+@@ -2159,6 +2168,9 @@
+ 	pcie = dev_get_drvdata(dev);
+ 	if (pcie->cfg->firmware_managed)
+ 		return 0;
++
++	dev_dbg(dev, "resume_noirq: begin target=%d suspended=%d\n",
++		pm_suspend_target_state, pcie->pci->suspended);
+ 
+ 	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+ 		if (pcie->use_pm_opp) {
+@@ -2185,6 +2197,7 @@
+ 	}
+ 
+ 	qcom_pcie_icc_opp_update(pcie);
++	dev_dbg(dev, "resume_noirq: end suspended=%d\n", pcie->pci->suspended);
+ 
+ 	return 0;
+ }

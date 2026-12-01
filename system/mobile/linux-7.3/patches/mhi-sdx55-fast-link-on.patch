@@ -1,0 +1,488 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] mhi: retain host-owned SDX55 link during system sleep
+
+The embedded modem does not wake the host through its normal M3/D3 path.
+Pause host-side MHI processing while retaining PCI D0, link resources and
+QRTR signaling channels. Pending modem events request a hard system wake;
+resume restores host processing and reconciles the rings without an ADSP
+ownership transfer.
+
+Scope this candidate to the opted-in OnePlus 8 controller and s2idle.
+Runtime PM and other controllers keep their existing behavior. The PME
+snapshot diagnostic is independent and is not required by this path.
+Incoming-call/SMS delivery and power savings still require qualification.
+
+Signed-off-by: Jean Lucas <jean@4ray.co>
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts b/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodle.dts
+@@ -1044,6 +1044,8 @@
+ };
+ 
+ &pcie2 {
++	/* Host-owned MHI sleep; the controller remains powered. */
++	oneplus,modem-fast-link-on;
+ 	vdda-supply = <&vreg_l9a_1p2>;
+ 	vddpe-3v3-supply = <&vreg_l11c_3p3>;
+ 	status = "okay";
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -442,6 +442,17 @@
+ 	}
+ }
+ 
++static bool mhi_fast_resume_pending(struct mhi_controller *mhi_cntrl)
++{
++	if (READ_ONCE(mhi_cntrl->dev_state) != MHI_STATE_M3_FAST)
++		return false;
++
++	/* NO_SUSPEND IRQs need an explicit hard wake to leave entered s2idle. */
++	if (device_may_wakeup(&mhi_cntrl->mhi_dev->dev))
++		pm_wakeup_hard_event(&mhi_cntrl->mhi_dev->dev);
++	return true;
++}
++
+ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
+ {
+ 	struct mhi_event *mhi_event = dev;
+@@ -475,6 +486,10 @@
+ 
+ 	/* Only proceed if event ring has pending events */
+ 	if (ev_ring->rp == dev_rp)
++		return IRQ_HANDLED;
++
++	/* Preserve pending data until the paired host resume has completed. */
++	if (mhi_fast_resume_pending(mhi_cntrl))
+ 		return IRQ_HANDLED;
+ 
+ 	/* For client managed event ring, notify pending data */
+@@ -574,6 +589,9 @@
+ {
+ 	struct mhi_controller *mhi_cntrl = dev;
+ 
++	if (mhi_fast_resume_pending(mhi_cntrl))
++		return IRQ_HANDLED;
++
+ 	/* Wake up events waiting for state change */
+ 	wake_up_all(&mhi_cntrl->state_event);
+ 
+@@ -875,6 +893,10 @@
+ 
+ 	dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 	local_rp = ev_ring->rp;
++
++	/* Also fence tasklets queued before fast-state publication. */
++	if (dev_rp != local_rp && mhi_fast_resume_pending(mhi_cntrl))
++		return 0;
+ 
+ 	while (dev_rp != local_rp) {
+ 		enum mhi_pkt_type type = MHI_TRE_GET_EV_TYPE(local_rp);
+@@ -1042,6 +1064,10 @@
+ 
+ 	dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 	local_rp = ev_ring->rp;
++
++	/* Also fence tasklets queued before fast-state publication. */
++	if (dev_rp != local_rp && mhi_fast_resume_pending(mhi_cntrl))
++		return 0;
+ 
+ 	while (dev_rp != local_rp && event_quota > 0) {
+ 		enum mhi_pkt_type type = MHI_TRE_GET_EV_TYPE(local_rp);
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -12,8 +12,11 @@
+ #include <linux/device.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
++#include <linux/suspend.h>
+ #include <linux/timer.h>
+ #include <linux/workqueue.h>
+ #include "internal.h"
+@@ -1193,6 +1196,9 @@
+ 
+ struct mhi_pci_device {
+ 	struct mhi_controller mhi_cntrl;
++	struct mhi_fast_suspend_state fast_state;
++	bool fast_poll_was_enabled;
++	bool fast_health_was_pending;
+ 	struct pci_saved_state *pci_state;
+ 	struct work_struct recovery_work;
+ 	struct timer_list health_check_timer;
+@@ -1347,6 +1353,11 @@
+ 	/* The runtime_get() MHI callback means:
+ 	 *    Do whatever is requested to leave M3.
+ 	 */
++	/* Runtime PM is disabled during the fast system-sleep transaction. */
++	if (READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M3_FAST &&
++	    device_may_wakeup(&mhi_cntrl->mhi_dev->dev))
++		pm_wakeup_hard_event(&mhi_cntrl->mhi_dev->dev);
++
+ 	return pm_runtime_get(mhi_cntrl->cntrl_dev);
+ }
+ 
+@@ -2002,20 +2013,124 @@
+ 	return 0;
+ }
+ 
++static bool mhi_pci_fast_link_on(struct pci_dev *pdev)
++{
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(&pdev->dev);
++	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
++
++	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++		mhi_pdev->info == &mhi_embedded_sdx55_info &&
++		of_machine_is_compatible("oneplus,instantnoodle") &&
++		bridge->dev.parent &&
++		device_property_read_bool(bridge->dev.parent, "oneplus,modem-fast-link-on");
++}
++
++static void mhi_pci_fast_restore_workers(struct mhi_pci_device *mhi_pdev)
++{
++	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
++		return;
++	if (mhi_pdev->fast_poll_was_enabled)
++		mhi_pci_poll_start(mhi_pdev);
++	if (mhi_pdev->fast_health_was_pending)
++		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
++}
++
++static int mhi_pci_fast_suspend(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++	int ret;
++
++	if (pdev->current_state != PCI_D0 ||
++	    !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
++	    mhi_cntrl->ee != MHI_EE_AMSS ||
++	    test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
++		return -EBUSY;
++
++	/* Stop both producers, including a recovery already running at entry. */
++	mhi_pdev->fast_health_was_pending = timer_delete_sync(&mhi_pdev->health_check_timer);
++	cancel_work_sync(&mhi_pdev->recovery_work);
++	mhi_pdev->fast_health_was_pending |= timer_delete_sync(&mhi_pdev->health_check_timer);
++	mhi_pdev->fast_poll_was_enabled = test_bit(MHI_PCI_DEV_POLL_ENABLED, &mhi_pdev->status);
++	mhi_pci_poll_stop(mhi_pdev);
++
++	ret = -EIO;
++	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
++	    mhi_cntrl->ee != MHI_EE_AMSS || !pci_device_is_present(pdev))
++		goto fail;
++
++	/* PCI core must see an already-saved D0 device and skip D3 preparation. */
++	ret = pci_save_state(pdev);
++	if (ret)
++		goto fail;
++	ret = mhi_pm_fast_suspend(mhi_cntrl, &mhi_pdev->fast_state);
++	if (ret)
++		goto fail;
++	dev_info(dev, "fast-link-on suspend: host-only MHI sleep, PCI D0 retained\n");
++	return 0;
++fail:
++	clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
++	mhi_pci_fast_restore_workers(mhi_pdev);
++	return ret;
++}
++
++static int mhi_pci_fast_resume(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++	int ret = -EIO;
++
++	clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
++	if (!pci_device_is_present(pdev)) {
++		mhi_pdev->fast_state.active = false;
++		goto recover;
++	}
++	/* Lost MSI must not prevent the restored M2 state from progressing. */
++	if (mhi_pdev->fast_poll_was_enabled)
++		mhi_pci_poll_start(mhi_pdev);
++	ret = mhi_pm_fast_resume(&mhi_pdev->mhi_cntrl, &mhi_pdev->fast_state);
++	if (ret)
++		goto recover;
++	mhi_pci_fast_restore_workers(mhi_pdev);
++	pm_runtime_mark_last_busy(dev);
++	dev_info(dev, "fast-link-on resume: host state restored, pending events reconciled\n");
++	return 0;
++recover:
++	mhi_pci_poll_stop(mhi_pdev);
++	dev_err(dev, "fast-link-on resume failed (%d), deferring recovery\n", ret);
++	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++	pm_runtime_mark_last_busy(dev);
++	return 0;
++}
++
+ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ {
++	int ret;
++
+ 	pm_runtime_disable(dev);
+-	return mhi_pci_runtime_suspend(dev);
++	if (mhi_pci_fast_link_on(to_pci_dev(dev)))
++		ret = mhi_pci_fast_suspend(dev);
++	else
++		ret = mhi_pci_runtime_suspend(dev);
++	/* A failed suspend callback is not guaranteed a matching resume. */
++	if (ret)
++		pm_runtime_enable(dev);
++	return ret;
+ }
+ 
+ static int __maybe_unused mhi_pci_resume(struct device *dev)
+ {
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+ 	int ret;
+ 
+ 	/* Depending the platform, device may have lost power (d3cold), we need
+ 	 * to resume it now to check its state and recover when necessary.
+ 	 */
+-	ret = mhi_pci_runtime_resume(dev);
++	if (mhi_pdev->fast_state.active)
++		ret = mhi_pci_fast_resume(dev);
++	else
++		ret = mhi_pci_runtime_resume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	return ret;
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -1136,6 +1136,128 @@
+ }
+ EXPORT_SYMBOL_GPL(mhi_pm_suspend);
+ 
++static void mhi_fast_event_tasklets(struct mhi_controller *mhi_cntrl, bool disable)
++{
++	struct mhi_event *event;
++	unsigned int i;
++
++	/* Tasklets acquire pm_lock: never wait for one while holding that lock. */
++	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
++		event = &mhi_cntrl->mhi_event[i];
++		if (event->offload_ev)
++			continue;
++		if (disable)
++			tasklet_disable(&event->task);
++		else
++			tasklet_enable(&event->task);
++	}
++}
++
++static void mhi_fast_pending_events(struct mhi_controller *mhi_cntrl)
++{
++	unsigned int i;
++
++	/* Reconcile interrupts received before publication or while asleep. */
++	for (i = 0; i < mhi_cntrl->total_ev_rings; i++)
++		if (!mhi_cntrl->mhi_event[i].offload_ev)
++			mhi_irq_handler(0, &mhi_cntrl->mhi_event[i]);
++}
++
++int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl,
++			struct mhi_fast_suspend_state *saved)
++{
++	u32 pm;
++	int ret = -EBUSY;
++
++	if (saved->active)
++		return -EBUSY;
++
++	mhi_fast_event_tasklets(mhi_cntrl, true);
++	write_lock_irq(&mhi_cntrl->pm_lock);
++	pm = mhi_cntrl->pm_state;
++	if (MHI_PM_IN_ERROR_STATE(pm)) {
++		ret = -EIO;
++		goto out;
++	}
++	if (mhi_cntrl->ee != MHI_EE_AMSS ||
++	    (pm != MHI_PM_M0 && pm != MHI_PM_M2) ||
++	    (mhi_cntrl->dev_state != MHI_STATE_M0 &&
++	     mhi_cntrl->dev_state != MHI_STATE_M1 &&
++	     mhi_cntrl->dev_state != MHI_STATE_M2) ||
++	    atomic_read(&mhi_cntrl->dev_wake) ||
++	    atomic_read(&mhi_cntrl->pending_pkts))
++		goto out;
++
++	/* Stock fast-link-on semantics: no MHICTRL M3 write or PCI power change. */
++	if ((pm == MHI_PM_M2 &&
++	     mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0) != MHI_PM_M0) ||
++	    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_ENTER) != MHI_PM_M3_ENTER ||
++	    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3) != MHI_PM_M3) {
++		/* All transitions are under the same lock; do not leave a partial pair. */
++		mhi_cntrl->pm_state = pm;
++		ret = -EIO;
++		goto out;
++	}
++	saved->pm_state = pm;
++	saved->dev_state = mhi_cntrl->dev_state;
++	WRITE_ONCE(mhi_cntrl->dev_state, MHI_STATE_M3_FAST);
++	saved->active = true;
++	ret = 0;
++out:
++	write_unlock_irq(&mhi_cntrl->pm_lock);
++	mhi_fast_event_tasklets(mhi_cntrl, false);
++	mhi_fast_pending_events(mhi_cntrl);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mhi_pm_fast_suspend);
++
++int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl,
++		       struct mhi_fast_suspend_state *saved)
++{
++	enum mhi_state state;
++	int ret = -EIO;
++
++	if (!saved->active)
++		return -EINVAL;
++
++	mhi_fast_event_tasklets(mhi_cntrl, true);
++	write_lock_irq(&mhi_cntrl->pm_lock);
++	saved->active = false;
++	if (mhi_cntrl->pm_state != MHI_PM_M3 ||
++	    mhi_cntrl->dev_state != MHI_STATE_M3_FAST ||
++	    mhi_cntrl->ee != MHI_EE_AMSS)
++		goto out;
++
++	/* Caller has checked PCI presence and retained/restored root resources. */
++	state = mhi_get_mhi_state(mhi_cntrl);
++	if (mhi_get_exec_env(mhi_cntrl) != MHI_EE_AMSS ||
++	    (state != MHI_STATE_M0 && state != MHI_STATE_M1 && state != MHI_STATE_M2))
++		goto out;
++
++	mhi_cntrl->pm_state = saved->pm_state;
++	WRITE_ONCE(mhi_cntrl->dev_state, saved->dev_state);
++	ret = 0;
++out:
++	write_unlock_irq(&mhi_cntrl->pm_lock);
++	if (!ret) {
++		if (saved->pm_state == MHI_PM_M0) {
++			ret = mhi_pm_m0_transition(mhi_cntrl);
++		} else {
++			read_lock_bh(&mhi_cntrl->pm_lock);
++			mhi_cntrl->wake_get(mhi_cntrl, true);
++			mhi_cntrl->wake_put(mhi_cntrl, true);
++			read_unlock_bh(&mhi_cntrl->pm_lock);
++		}
++	}
++	mhi_fast_event_tasklets(mhi_cntrl, false);
++	if (!ret) {
++		mhi_fast_pending_events(mhi_cntrl);
++		wake_up_all(&mhi_cntrl->state_event);
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mhi_pm_fast_resume);
++
+ /*
+  * Caller holds pm_lock. This is restricted to active embedded PCI resume:
+  * that driver's teardown enters an error/shutdown state before freeing the
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -27,6 +27,7 @@
+ #include <linux/pci-pwrctrl.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/pcie.h>
+ #include <linux/phy/phy.h>
+@@ -308,6 +309,7 @@
+ 	struct list_head ports;
+ 	struct gpio_desc *reset;
+ 	int global_irq;
++	bool fast_link_on_active;
+ 	bool use_pm_opp;
+ };
+ 
+@@ -2407,6 +2409,17 @@
+ 	return ret;
+ }
+ 
++static bool qcom_pcie_fast_link_on(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++
++	return pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++		of_machine_is_compatible("oneplus,instantnoodle") &&
++		of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250") &&
++		pcie->pci->dbi_phys_addr == 0x64000000 &&
++		device_property_read_bool(dev, "oneplus,modem-fast-link-on");
++}
++
+ static void qcom_pcie_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_pcie *pcie = platform_get_drvdata(pdev);
+@@ -2448,6 +2461,14 @@
+ 	pcie = dev_get_drvdata(dev);
+ 	if (pcie->cfg->firmware_managed)
+ 		return 0;
++
++	/* Paired with host-only MHI sleep; ADSP never owns this controller. */
++	if (qcom_pcie_fast_link_on(pcie)) {
++		if (!dw_pcie_link_up(pcie->pci))
++			return -ENOLINK;
++		pcie->fast_link_on_active = true;
++		return 0;
++	}
+ 
+ 	dev_dbg(dev, "suspend_noirq: begin target=%d suspended=%d\n",
+ 		pm_suspend_target_state, pcie->pci->suspended);
+@@ -2511,6 +2532,11 @@
+ 	pcie = dev_get_drvdata(dev);
+ 	if (pcie->cfg->firmware_managed)
+ 		return 0;
++
++	if (pcie->fast_link_on_active) {
++		pcie->fast_link_on_active = false;
++		return 0;
++	}
+ 
+ 	dev_dbg(dev, "resume_noirq: begin target=%d suspended=%d\n",
+ 		pm_suspend_target_state, pcie->pci->suspended);
+diff --git a/include/linux/mhi.h b/include/linux/mhi.h
+--- a/include/linux/mhi.h
++++ b/include/linux/mhi.h
+@@ -708,6 +708,18 @@
+  */
+ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl);
+ 
++/* Host-only sleep. Caller retains PCI D0, link resources and host ownership. */
++struct mhi_fast_suspend_state {
++	u32 pm_state;
++	enum mhi_state dev_state;
++	bool active;
++};
++
++int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl,
++			struct mhi_fast_suspend_state *saved);
++int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl,
++		       struct mhi_fast_suspend_state *saved);
++
+ /**
+  * mhi_pm_resume - Resume MHI from suspended state
+  * @mhi_cntrl: MHI controller
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -170,6 +170,10 @@
+ 	enum mhi_state state;
+ 
+ 	if (qdev->needs_prepare)
++		return 0;
++
++	/* Host-only fast sleep keeps the modem and IPCR channels running. */
++	if (READ_ONCE(mhi_dev->mhi_cntrl->dev_state) == MHI_STATE_M3_FAST)
+ 		return 0;
+ 
+ 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);

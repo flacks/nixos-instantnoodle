@@ -6,6 +6,11 @@
 }:
 
 let
+  release = import ./linux-7.3 {
+    version = config.mobile.development.sm8250KernelVersion or "7.1.9";
+    inherit lib;
+    inherit (pkgs) buildPackages;
+  };
   chargingKernel =
     kernel:
     if
@@ -39,13 +44,13 @@ let
       ./tests/lpass-pinctrl-clocks.c
     ];
   };
-  camccTests = lib.fileset.toSource {
+  camccTests = release.fixtures ./linux-7.3/tests/camcc.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/camcc-runtime.py
       ./tests/camcc-runtime.c
     ];
-  };
+  });
   cpuMemoryTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -67,13 +72,13 @@ let
       ./tests/dsi-phy-sleep.c
     ];
   };
-  ufsClockTests = lib.fileset.toSource {
+  ufsClockTests = release.fixtures ./linux-7.3/tests/ufs-clock.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/ufs-clock-order.py
       ./tests/ufs-clock-order.c
     ];
-  };
+  });
   ufsLaneClockTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -100,13 +105,13 @@ let
       ./tests/mhi-state-read.c
     ];
   };
-  qrtrResumeTests = lib.fileset.toSource {
+  qrtrResumeTests = release.fixtures ./linux-7.3/tests/qrtr-resume.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/qrtr-mhi-resume.py
       ./tests/qrtr-mhi-resume.c
     ];
-  };
+  });
   mbiWakeTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -114,14 +119,14 @@ let
       ./tests/gic-mbi-wake.c
     ];
   };
-  mhiResumeWakeTests = lib.fileset.toSource {
+  mhiResumeWakeTests = release.fixtures ./linux-7.3/tests/mhi-resume-wake.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/mhi-resume-wake.py
       ./tests/mhi-resume-wake.c
     ];
-  };
-  mhiFastTests = lib.fileset.toSource {
+  });
+  mhiFastTests = release.fixtures ./linux-7.3/tests/mhi-fast.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/mhi-fast-link-on.py
@@ -136,28 +141,28 @@ let
       ./tests/qcom-pcie-fast-sleep.py
       ./tests/qcom-pcie-fast-sleep.c
     ];
-  };
-  pcieLifecycleTests = lib.fileset.toSource {
+  });
+  pcieLifecycleTests = release.fixtures ./linux-7.3/tests/pcie-lifecycle.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/qcom-pcie-lifecycle.py
       ./tests/qcom-pcie-lifecycle.c
     ];
-  };
-  mhiShutdownTests = lib.fileset.toSource {
+  });
+  mhiShutdownTests = release.fixtures ./linux-7.3/tests/mhi-shutdown.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/mhi-pci-shutdown.py
       ./tests/mhi-pci-shutdown.c
     ];
-  };
-  geniSuspendTests = lib.fileset.toSource {
+  });
+  geniSuspendTests = release.fixtures ./linux-7.3/tests/geni-suspend.patch (lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
       ./tests/geni-suspend-irq.py
       ./tests/geni-suspend-irq.c
     ];
-  };
+  });
   modemResetTests = lib.fileset.toSource {
     root = ./tests;
     fileset = lib.fileset.unions [
@@ -217,7 +222,7 @@ in
           };
           patches = lib.unique (
             (old.patches or [ ])
-            ++ [
+            ++ release.patches ([
               ./patches/sm8250-display-handoff-recovery.patch
               ./patches/qcom-smp2p-reset-only-on-restart.patch
               ./patches/ufs-clock-query-order.patch
@@ -263,7 +268,7 @@ in
             ]
             ++ lib.optional (
               config.mobile.development.q6afeClockVoteTransactions || config.mobile.development.lpassIdleVotes
-            ) ./patches/q6afe-clock-vote-transactions.patch
+            ) ./patches/q6afe-clock-vote-transactions.patch)
           );
           nativeBuildInputs = lib.unique (
             (old.nativeBuildInputs or [ ])
@@ -293,7 +298,7 @@ in
                     ${../../pkgs/oneplus8-tap-wake/test-pm.py} drivers/input/touchscreen/s6sy761.c \
                     ${../../pkgs/oneplus8-tap-wake/test-driver.py}
                   CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                    ${../../pkgs/oneplus8-tap-wake/test-system-resume.py} \
+                    ${if release.stable then ./linux-7.3/tests/test-system-resume.py else ../../pkgs/oneplus8-tap-wake/test-system-resume.py} \
                     drivers/input/touchscreen/s6sy761.c \
                     ${../../pkgs/oneplus8-tap-wake/test-driver.py}
                 ''
@@ -303,7 +308,7 @@ in
             + lib.optionalString (!(lib.hasInfix "sm8250-mi2s-clock-shutdown.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_sm8250.o += -Werror' >> sound/soc/qcom/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
-                ${./tests/sm8250-mi2s-clock-shutdown.py} sound/soc/qcom/sm8250.c
+                ${if release.stable then ./linux-7.3/tests/sm8250-mi2s-clock-shutdown.py else ./tests/sm8250-mi2s-clock-shutdown.py} sound/soc/qcom/sm8250.c
             ''
             +
               lib.optionalString

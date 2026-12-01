@@ -1,0 +1,19 @@
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -2101,7 +2101,16 @@
+ 		geni_icc_set_bw(&port->se);
+ 	}
+ 
++	/*
++	 * Serial core marks the port suspended before calling shutdown().
++	 * Mask pending interrupts first: the ISR cannot acknowledge them
++	 * while suspended, and a level interrupt can otherwise be disabled
++	 * permanently by the spurious-IRQ detector. Balance only this mask;
++	 * shutdown/startup retain ownership of their own IRQ disable depth.
++	 */
++	disable_irq(uport->irq);
+ 	ret = uart_suspend_port(private_data->drv, uport);
++	enable_irq(uport->irq);
+ 	if (ret)
+ 		return ret;
+ 

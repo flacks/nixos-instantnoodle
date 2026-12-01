@@ -1,0 +1,187 @@
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -3,6 +3,7 @@
+ // Copyright (c) 2018, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/completion.h>
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/uaccess.h>
+@@ -393,7 +394,13 @@
+ 	struct q6core_svc_api_info ainfo;
+ 	struct mutex lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+-	uint32_t vote_result;
++	/* LPASS clock transactions share lock, but have distinct replies. */
++	spinlock_t vote_lock;
++	struct completion vote_done;
++	u32 vote_token;
++	u32 vote_opcode;
++	u32 vote_handle;
++	int vote_status;
+ 	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
+@@ -1005,25 +1012,49 @@
+ 	return ret;
+ }
+ 
++static void q6afe_lpass_vote_complete(struct q6afe *afe, u32 token, u32 opcode,
++				      int status, u32 handle)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&afe->vote_lock, flags);
++	if (afe->vote_opcode == opcode && afe->vote_token == token) {
++		afe->vote_status = status;
++		afe->vote_handle = handle;
++		/* Ignore duplicates and replies arriving after the transaction ends. */
++		afe->vote_opcode = 0;
++		complete(&afe->vote_done);
++	}
++	spin_unlock_irqrestore(&afe->vote_lock, flags);
++}
++
+ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
+ {
+ 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
+ 	const struct aprv2_ibasic_rsp_result_t *res;
+ 	const struct apr_hdr *hdr = &data->hdr;
+ 	struct q6afe_port *port;
+-	uint32_t *vote_res;
+-
+-	if (!data->payload_size)
+-		return 0;
++	u32 handle;
+ 
+ 	switch (hdr->opcode) {
+ 	case APR_BASIC_RSP_RESULT: {
++		if (data->payload_size < sizeof(*res))
++			return -EINVAL;
+ 		res = data->payload;
+ 		if (res->status) {
+ 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+ 				res->opcode, res->status);
+ 		}
+ 		switch (res->opcode) {
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
++			/* A basic success is not the reply carrying the vote handle. */
++			if (!res->status)
++				break;
++			fallthrough;
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
++			q6afe_lpass_vote_complete(afe, hdr->token, res->opcode,
++						  res->status ? -EINVAL : 0, 0);
++			break;
+ 		case AFE_PORT_CMD_SET_PARAM_V2:
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+@@ -1045,11 +1076,13 @@
+ 	}
+ 		break;
+ 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+-		vote_res = data->payload;
+-		afe->result.opcode = hdr->opcode;
+-		afe->result.status = 0;
+-		afe->vote_result = *vote_res;
+-		wake_up(&afe->wait);
++		/* Unlike a basic response, this payload is one client-handle word. */
++		handle = 0;
++		if (data->payload_size >= sizeof(handle))
++			memcpy(&handle, data->payload, sizeof(handle));
++		q6afe_lpass_vote_complete(afe, hdr->token,
++					  AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST,
++					  handle ? 0 : -EPROTO, handle);
+ 		break;
+ 	default:
+ 		break;
+@@ -1892,6 +1925,45 @@
+ }
+ EXPORT_SYMBOL_GPL(q6afe_port_put);
+ 
++static int q6afe_lpass_vote_send(struct q6afe *afe, struct apr_pkt *pkt,
++				 u32 *client_handle)
++{
++	unsigned long flags;
++	int ret;
++
++	mutex_lock(&afe->lock);
++	reinit_completion(&afe->vote_done);
++	spin_lock_irqsave(&afe->vote_lock, flags);
++	/* Port and ordinary clock commands use small, fixed tokens. */
++	afe->vote_token = (afe->vote_token + 1) | BIT(31);
++	pkt->hdr.token = afe->vote_token;
++	afe->vote_opcode = pkt->hdr.opcode;
++	afe->vote_handle = 0;
++	afe->vote_status = -ETIMEDOUT;
++	spin_unlock_irqrestore(&afe->vote_lock, flags);
++
++	ret = apr_send_pkt(afe->apr, pkt);
++	if (ret < 0)
++		goto done;
++
++	ret = wait_for_completion_timeout(&afe->vote_done,
++					  msecs_to_jiffies(TIMEOUT_MS));
++	ret = ret ? 0 : -ETIMEDOUT;
++done:
++	spin_lock_irqsave(&afe->vote_lock, flags);
++	if (!ret) {
++		ret = afe->vote_status;
++		if (!ret && client_handle)
++			*client_handle = afe->vote_handle;
++	}
++	afe->vote_opcode = 0;
++	spin_unlock_irqrestore(&afe->vote_lock, flags);
++	/* Copy the handle before another clock can acquire the shared mutex. */
++	mutex_unlock(&afe->lock);
++
++	return ret;
++}
++
+ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 			       uint32_t client_handle)
+ {
+@@ -1914,12 +1986,11 @@
+ 	pkt->hdr.pkt_size = pkt_size;
+ 	pkt->hdr.src_port = 0;
+ 	pkt->hdr.dest_port = 0;
+-	pkt->hdr.token = hw_block_id;
+ 	pkt->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST;
+ 	vote_cfg->hw_block_id = hw_block_id;
+ 	vote_cfg->client_handle = client_handle;
+ 
+-	ret = apr_send_pkt(afe->apr, pkt);
++	ret = q6afe_lpass_vote_send(afe, pkt, NULL);
+ 	if (ret < 0)
+ 		dev_err(afe->dev, "AFE failed to unvote (%d)\n", hw_block_id);
+ 
+@@ -1949,18 +2020,14 @@
+ 	pkt->hdr.pkt_size = pkt_size;
+ 	pkt->hdr.src_port = 0;
+ 	pkt->hdr.dest_port = 0;
+-	pkt->hdr.token = hw_block_id;
+ 	pkt->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+ 	vote_cfg->hw_block_id = hw_block_id;
+ 	strscpy(vote_cfg->client_name, client_name,
+ 			sizeof(vote_cfg->client_name));
+ 
+-	ret = afe_apr_send_pkt(afe, pkt, NULL,
+-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
++	ret = q6afe_lpass_vote_send(afe, pkt, client_handle);
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+-	else
+-		*client_handle = afe->vote_result;
+ 
+ 	return ret;
+ }
+@@ -1978,6 +2045,8 @@
+ 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
+ 	afe->apr = adev;
+ 	mutex_init(&afe->lock);
++	spin_lock_init(&afe->vote_lock);
++	init_completion(&afe->vote_done);
+ 	init_waitqueue_head(&afe->wait);
+ 	afe->dev = dev;
+ 	INIT_LIST_HEAD(&afe->port_list);

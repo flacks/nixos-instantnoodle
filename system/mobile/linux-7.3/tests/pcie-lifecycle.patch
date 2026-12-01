@@ -1,0 +1,54 @@
+--- a/qcom-pcie-lifecycle.c
++++ b/qcom-pcie-lifecycle.c
+@@ -76,6 +76,7 @@
+ 	const struct qcom_pcie_ops *ops;
+ };
+ struct qcom_pcie_port {
++	unsigned int l1ss_t_power_on;
+ 	struct phy *phy;
+ 	struct list_head perst, list;
+ };
+@@ -89,7 +90,7 @@
+ 	const struct qcom_pcie_cfg *cfg;
+ 	struct list_head ports;
+ 	void *debugfs, *parf;
+-	bool use_pm_opp;
++	bool use_pm_opp; struct gpio_desc *reset; int global_irq;
+ };
+ struct platform_device {
+ 	struct device dev;
+@@ -207,6 +208,8 @@
+ {
+ 	return perst_error;
+ }
++static int of_property_read_u32(struct device_node *node, const char *prop, unsigned int *value) { *value = 12; return 0; }
++static void devm_free_irq(struct device *dev, int irq, void *owner) { assert(irq == 44 && owner == current); event('I'); }
+ static void debugfs_remove_recursive(void *p)
+ {
+ 	assert(!locked);
+@@ -236,8 +239,9 @@
+ }
+ static void dw_pcie_host_deinit(struct dw_pcie_rp *pp)
+ {
+-	assert(locked);
++	pci_lock_rescan_remove();
+ 	event('H');
++	pci_unlock_rescan_remove();
+ }
+ static void pci_pwrctrl_destroy_devices(struct device *dev)
+ {
+@@ -324,11 +328,13 @@
+ 	/* Remove all child/PHY owners before dropping the PM reference. */
+ 	assert(!qcom_pcie_parse_port(&pcie, NULL));
+ 	assert(!qcom_pcie_parse_legacy_binding(&pcie));
++	pcie.global_irq = 44;
+ 	pcie.use_pm_opp = true;
+ 	qcom_pcie_remove(&pdev);
+-	assert(!strcmp(events, "DLHUPYYOMX"));
++	assert(!strcmp(events, "DILHUPYYOMX"));
+ 	assert(!phy_refs && pcie.ports.next == &pcie.ports);
+ 	reset(&pcie);
++	pcie.global_irq = 0;
+ 	pcie.use_pm_opp = false;
+ 	qcom_pcie_remove(&pdev);
+ 	assert(!strcmp(events, "DLHUPMX"));

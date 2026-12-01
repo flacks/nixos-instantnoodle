@@ -1,0 +1,10 @@
+--- a/camcc-runtime.c
++++ b/camcc-runtime.c
+@@ -55,6 +55,7 @@
+     pm_gets++; refs++; return 0;
+ }
+ static void pm_runtime_put(struct device *d) { pm_puts++; refs--; }
++static int pm_runtime_put_sync(struct device *d) { pm_runtime_put(d); return 0; }
+ static void qcom_clk_alpha_pll_configure(struct clk_alpha_pll *p, struct regmap *r) { access_mmio(); pll_writes++; }
+ static void clk_lucid_pll_configure(struct clk_alpha_pll *p, struct regmap *r, void *c) { access_mmio(); pll_writes++; }
+ static void clk_zonda_pll_configure(struct clk_alpha_pll *p, struct regmap *r, void *c) { access_mmio(); pll_writes++; }
