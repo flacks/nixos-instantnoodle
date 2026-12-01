@@ -5,12 +5,15 @@
   python3,
 }:
 
+let
+  release = import ../../system/mobile/linux-7.3 { version = kernel.version; inherit lib; };
+in
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname = "oneplus8-camera-rear-stream";
   nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 ];
   postPatch = (old.postPatch or "") + ''
-    patch -p1 --fuzz=0 < ${./camss-cphy-upstream.patch}
+    patch -p1 --fuzz=0 < ${release.patch ./camss-cphy-upstream.patch}
     patch -p1 --fuzz=0 < ${./camss-sm8250-cphy.patch}
     patch -p1 --fuzz=0 < ${./camss-stream-diagnostics.patch}
     patch -p1 --fuzz=0 < ${./camss-camnoc-clock.patch}

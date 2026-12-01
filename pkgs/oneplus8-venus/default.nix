@@ -8,6 +8,9 @@
 
 # The level extension uses the fully patched camera kernel. The earlier
 # diagnostic variants apply their IOVA and control patches to a base kernel.
+let
+  release = import ../../system/mobile/linux-7.3 { version = kernel.version; inherit lib; };
+in
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname =
@@ -27,7 +30,11 @@ kernel.overrideAttrs (old: {
     ''
     + lib.optionalString h264Level52 ''
       patch -p1 --fuzz=0 < ${./h264-level-52.patch}
-      patch -p1 --fuzz=0 < ${./sm8250-encoder-work-route.patch}
+      patch -p1 --fuzz=0 < ${release.patch ./sm8250-encoder-work-route.patch}
+    ''
+    + lib.optionalString (h264Level52 && release.stable) ''
+      python3 -B ${./test-level.py} drivers/media/platform/qcom/venus
+      python3 -B ${./test-work-route.py} drivers/media/platform/qcom/venus
     '';
   postConfigure = (old.postConfigure or "") + ''
     cmp "$buildRoot/.config" ${kernel}/build.config

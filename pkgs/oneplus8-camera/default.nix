@@ -14,9 +14,10 @@ let
 in
 kernel.overrideAttrs (old: {
   pname = "oneplus8-camera-imx471";
-  postPatch = (old.postPatch or "") + ''
+  postPatch = (old.postPatch or "") + lib.optionalString (kernel.version != "7.3.7") ''
     test ! -e drivers/media/i2c/imx471.c
     cp ${sensorSource} drivers/media/i2c/imx471.c
+  '' + ''
     patch -p1 --fuzz=0 < ${./imx471-of-supplies.patch}
     patch -p1 --fuzz=0 < ${./imx471-test-pattern-width.patch}
     patch -p1 --fuzz=0 < ${./imx471-crop.patch}

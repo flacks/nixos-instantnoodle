@@ -44,8 +44,8 @@ typedef uint64_t u64;
 #define VENUS_LOW_POWER 1
 #define VIDC_SESSION_TYPE_ENC 1
 #define INST_START 3
-struct res { unsigned int num_vpp_pipes; };
-struct venus_core { bool iris2; struct res *res; void *dev, *vcodec0_clks[1], *vcodec1_clks[1]; };
+struct venus_resources { unsigned int num_vpp_pipes, vcodec_clks_num; };
+struct venus_core { bool iris2; struct venus_resources *res; void *dev, *vcodec_clks[2], *vcodec0_clks[1], *vcodec1_clks[1]; };
 struct hfi_video_work_route { u32 video_work_route; };
 struct venc_controls { u32 multi_slice_mode, rc_enable, bitrate_mode, num_b_frames, bitrate; };
 struct fmt { u32 pixfmt; };
@@ -76,7 +76,7 @@ program += route + load + frequency + clock
 program += r"""
 int main(void)
 {
-    struct res res = { 4 };
+    struct venus_resources res = { .num_vpp_pipes = 4 };
     struct venus_core core = { .iris2 = true, .res = &res };
     struct fmt fmt = { V4L2_PIX_FMT_H264 };
     struct venus_inst inst = { .core = &core, .fmt_cap = &fmt, .width = 3840, .height = 2160,

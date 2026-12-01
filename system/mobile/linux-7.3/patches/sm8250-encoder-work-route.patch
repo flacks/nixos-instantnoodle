@@ -1,0 +1,224 @@
+Subject: [PATCH] media: venus: account for SM8250 VPP pipes and codec OPP clock
+
+SM8250's OPPs describe the MVS0 clock (source / 3). The Venus core
+clock is a sibling (source / 2); rounding 366 MHz there gives 507 MHz,
+which is outside the OPP table. Let the codec OPP clock set their shared
+parent at startup and during frequency scaling.
+
+Program the encoder's IRIS2 work route before core admission and use
+that route for the per-macroblock VPP cost. Preserve full VSP, bandwidth
+and firmware costs. The Kona encoder uses four pipes for regular H.264
+and HEVC, and selects power-save mode above its HQ workload ceiling.
+See OnePlusOSS/android_kernel_oneplus_sm8250, cad09e061ef6, in
+techpack/video/msm/vidc/msm_vidc_{clocks,platform}.c.
+
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -355,6 +355,7 @@
+ 
+ struct clock_data {
+ 	u32 core_id;
++	u32 work_route;
+ 	unsigned long freq;
+ 	unsigned long vpp_freq;
+ 	unsigned long vsp_freq;
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -60,7 +60,10 @@
+ 
+ 	for (i = 0; i < res->clks_num; i++) {
+ 		if (IS_V6(core) || (IS_V4(core) && is_lite(core))) {
+-			ret = clk_set_rate(core->clks[i], freq);
++			if (IS_IRIS2(core) && !strcmp(res->clks[i], "core"))
++				ret = dev_pm_opp_set_rate(dev, freq);
++			else
++				ret = clk_set_rate(core->clks[i], freq);
+ 			if (ret)
+ 				goto err;
+ 		}
+@@ -74,6 +77,8 @@
+ err:
+ 	while (i--)
+ 		clk_disable_unprepare(core->clks[i]);
++	if (IS_IRIS2(core))
++		dev_pm_opp_set_rate(dev, 0);
+ 
+ 	return ret;
+ }
+@@ -93,7 +98,8 @@
+ 	int ret, i;
+ 
+ 	ret = dev_pm_opp_set_rate(core->dev, freq);
+-	if (ret)
++	/* MVS0 and MVS0C share a parent and have different fixed dividers. */
++	if (ret || IS_IRIS2(core))
+ 		return ret;
+ 
+ 	if (!res->vcodec_clks_num)
+@@ -717,10 +723,16 @@
+ 	return 0;
+ }
+ 
++static u64 vpp_load(struct venus_inst *inst, u32 mbs_per_sec, unsigned long cycles)
++{
++	return DIV_ROUND_UP_ULL((u64)mbs_per_sec * cycles, inst->clk_data.work_route ?: 1);
++}
++
+ static void
+-min_loaded_core(struct venus_inst *inst, u32 *min_coreid, u32 *min_load, bool low_power)
+-{
+-	u32 mbs_per_sec, load, core1_load = 0, core2_load = 0;
++min_loaded_core(struct venus_inst *inst, u32 *min_coreid, u64 *min_load, bool low_power)
++{
++	u32 mbs_per_sec;
++	u64 load, core1_load = 0, core2_load = 0;
+ 	u32 cores_max = core_num_max(inst);
+ 	struct venus_core *core = inst->core;
+ 	struct venus_inst *inst_pos;
+@@ -736,10 +748,10 @@
+ 		if (inst_pos->state != INST_START)
+ 			continue;
+ 
+-		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
++		if (inst_pos->session_type == VIDC_SESSION_TYPE_DEC)
+ 			vpp_freq = inst_pos->clk_data.vpp_freq;
+-		else if (inst->session_type == VIDC_SESSION_TYPE_ENC)
+-			vpp_freq = low_power ? inst_pos->clk_data.low_power_freq :
++		else if (inst_pos->session_type == VIDC_SESSION_TYPE_ENC)
++			vpp_freq = (low_power || (inst_pos->flags & VENUS_LOW_POWER)) ? inst_pos->clk_data.low_power_freq :
+ 				inst_pos->clk_data.vpp_freq;
+ 		else
+ 			continue;
+@@ -747,7 +759,7 @@
+ 		coreid = inst_pos->clk_data.core_id;
+ 
+ 		mbs_per_sec = load_per_instance(inst_pos);
+-		load = mbs_per_sec * vpp_freq;
++		load = vpp_load(inst_pos, mbs_per_sec, vpp_freq);
+ 
+ 		if ((coreid & VIDC_CORE_ID_3) == VIDC_CORE_ID_3) {
+ 			core1_load += load / 2;
+@@ -775,8 +787,8 @@
+ {
+ 	const u32 ptype = HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE;
+ 	struct venus_core *core = inst->core;
+-	u32 min_coreid, min_load, cur_inst_load;
+-	u32 min_lp_coreid, min_lp_load, cur_inst_lp_load;
++	u32 min_coreid, min_lp_coreid, mbs_per_sec;
++	u64 min_load, cur_inst_load, min_lp_load, cur_inst_lp_load;
+ 	struct hfi_videocores_usage_type cu;
+ 	unsigned long max_freq = ULONG_MAX;
+ 	struct device *dev = core->dev;
+@@ -794,19 +806,32 @@
+ 	if (inst->clk_data.core_id != VIDC_CORE_ID_DEFAULT)
+ 		return 0;
+ 
+-	cur_inst_load = load_per_instance(inst);
+-	cur_inst_load *= inst->clk_data.vpp_freq;
+-	/*TODO : divide this inst->load by work_route */
+-
+-	cur_inst_lp_load = load_per_instance(inst);
+-	cur_inst_lp_load *= inst->clk_data.low_power_freq;
+-	/*TODO : divide this inst->load by work_route */
++	mbs_per_sec = load_per_instance(inst);
++	cur_inst_load = vpp_load(inst, mbs_per_sec, inst->clk_data.vpp_freq);
++	cur_inst_lp_load = vpp_load(inst, mbs_per_sec, inst->clk_data.low_power_freq);
+ 
+ 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+ 	if (!IS_ERR(opp))
+ 		dev_pm_opp_put(opp);
+ 
+ 	min_loaded_core(inst, &min_coreid, &min_load, false);
++	if (IS_IRIS2(core) && inst->session_type == VIDC_SESSION_TYPE_ENC) {
++		const struct venc_controls *ctrl = &inst->controls.enc;
++		u32 mbpf = DIV_ROUND_UP(inst->width, 16) * DIV_ROUND_UP(inst->height, 16);
++		bool low_power = ctrl->bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ &&
++			(ctrl->num_p_frames || ctrl->num_b_frames) &&
++			(mbpf > 34816 || mbs_per_sec > 1044480);
++		int ret;
++
++		if (min_load + (low_power ? cur_inst_lp_load : cur_inst_load) > max_freq)
++			return -EINVAL;
++		ret = power_save_mode_enable(inst, low_power);
++		if (ret)
++			return ret;
++		inst->clk_data.core_id = min_coreid;
++		cu.video_core_enable_mask = min_coreid;
++		goto done;
++	}
+ 	min_loaded_core(inst, &min_lp_coreid, &min_lp_load, true);
+ 
+ 	if (cur_inst_load + min_load <= max_freq) {
+@@ -1126,7 +1151,7 @@
+ 	if (legacy_binding)
+ 		return 0;
+ 
+-	ret = devm_pm_opp_set_clkname(dev, "core");
++	ret = devm_pm_opp_set_clkname(dev, IS_IRIS2(core) ? "vcodec0_core" : "core");
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1215,13 +1240,17 @@
+ 			inst->clk_data.low_power_freq :
+ 			inst->clk_data.vpp_freq;
+ 
+-		vpp_freq = mbs_per_sec * vpp_freq_per_mb;
++		vpp_freq = vpp_load(inst, mbs_per_sec, vpp_freq_per_mb);
++		if (inst->clk_data.work_route > 1 && inst->controls.enc.num_b_frames)
++			vpp_freq += vpp_freq / 4;
+ 	} else {
+ 		vpp_freq = mbs_per_sec * inst->clk_data.vpp_freq;
+ 	}
+ 
+ 	/* 21 / 20 is overhead factor */
+ 	vpp_freq += vpp_freq / 20;
++	if (inst->clk_data.work_route > 1)
++		vpp_freq += vpp_freq / 100;
+ 	vsp_freq = mbs_per_sec * inst->clk_data.vsp_freq;
+ 
+ 	/* 10 / 7 is overhead factor */
+diff --git a/drivers/media/platform/qcom/venus/venc.c b/drivers/media/platform/qcom/venus/venc.c
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -1259,6 +1259,28 @@
+ 	return 0;
+ }
+ 
++static int venc_set_work_route(struct venus_inst *inst)
++{
++	const struct venc_controls *ctrl = &inst->controls.enc;
++	struct hfi_video_work_route route;
++	int ret;
++
++	if (!IS_IRIS2(inst->core))
++		return 0;
++
++	route.video_work_route = inst->core->res->num_vpp_pipes;
++	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_VP8 ||
++	    ctrl->multi_slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES ||
++	    (ctrl->rc_enable && ctrl->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
++	     inst->width * inst->height < 1280 * 720))
++		route.video_work_route = 1;
++
++	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_WORK_ROUTE, &route);
++	if (!ret)
++		inst->clk_data.work_route = route.video_work_route;
++	return ret;
++}
++
+ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+@@ -1284,6 +1306,10 @@
+ 	ret = venc_pm_get(inst);
+ 	if (ret)
+ 		goto error;
++
++	ret = venc_set_work_route(inst);
++	if (ret)
++		goto put_power;
+ 
+ 	ret = venus_pm_acquire_core(inst);
+ 	if (ret)
