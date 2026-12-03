@@ -46,7 +46,7 @@ let
       ./patches/modemmanager-count-multiplexed-on-sleep.patch
       ./patches/modemmanager-discard-stale-udev-ports.patch
       ./patches/modemmanager-disable-unused-wds-reports.patch
-    ];
+    ] ++ lib.optional (old.version == "1.24.2") ./patches/modemmanager-netlink-completion-lifetime.patch;
     postInstallCheck = (old.postInstallCheck or "") + ''
       ${pkgs.python3}/bin/python ${../tests/modemmanager-uim-startup-budget.py} "$NIX_BUILD_TOP/$sourceRoot"
       ${pkgs.python3}/bin/python ${../tests/modemmanager-sms-ims.py} "$NIX_BUILD_TOP/$sourceRoot"
