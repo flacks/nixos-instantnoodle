@@ -1,0 +1,109 @@
+Subject: [PATCH] net: qrtr: mhi: complete service discovery on the embedded SDX55
+
+The SDX55 can answer the initial broadcast-address HELLO and register
+only its ten early services. DMS, NAS and WDS then remain undiscoverable
+even though the firmware transfer and the QRTR data channel work.
+Sending a HELLO to the learned router address restores its full service
+directory on the same link.
+
+For the embedded SDX55 controller, request one handshake after QRTR
+accepts its first incoming packet and MHI completes the initial send. Use a
+worker because the MHI completion callback can run in interrupt context.
+Disable the worker before unregistering the endpoint on all teardown paths.
+
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -6,16 +6,43 @@
+ #include <linux/mhi.h>
+ #include <linux/module.h>
+ #include <linux/skbuff.h>
++#include <linux/workqueue.h>
+ #include <net/sock.h>
+ 
+ #include "qrtr.h"
++
++enum {
++	QRTR_HELLO_WAIT_RX = BIT(0),
++	QRTR_HELLO_WAIT_TX = BIT(1),
++};
+ 
+ struct qrtr_mhi_dev {
+ 	struct qrtr_endpoint ep;
+ 	struct mhi_device *mhi_dev;
+ 	struct device *dev;
+ 	bool needs_prepare;
+-};
++	atomic_t hello_pending;
++	struct work_struct addressed_hello;
++};
++
++static void qcom_mhi_qrtr_addressed_hello(struct work_struct *work)
++{
++	struct qrtr_mhi_dev *qdev = container_of(work, struct qrtr_mhi_dev,
++						addressed_hello);
++
++	qrtr_endpoint_hello(&qdev->ep);
++}
++
++/* QRTR submits HELLO first while holding the endpoint lock. Waiting for
++ * its MHI completion prevents the initial send from overwriting a new
++ * handshake request. The first accepted RX supplies the peer address.
++ */
++static void qcom_mhi_qrtr_hello_progress(struct qrtr_mhi_dev *qdev, int bit)
++{
++	if (unlikely(atomic_read(&qdev->hello_pending) & bit) &&
++	    atomic_fetch_andnot(bit, &qdev->hello_pending) == bit)
++		schedule_work(&qdev->addressed_hello);
++}
+ 
+ /* From MHI to QRTR */
+ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
+@@ -38,6 +65,9 @@
+ 	if (rc == -EINVAL)
+ 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
+ 
++	if (!rc)
++		qcom_mhi_qrtr_hello_progress(qdev, QRTR_HELLO_WAIT_RX);
++
+ 	/* Done with the buffer, now recycle it for future use */
+ 	rc = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, mhi_res->buf_addr,
+ 			   mhi_dev->mhi_cntrl->buffer_len, MHI_EOT);
+@@ -49,8 +79,11 @@
+ static void qcom_mhi_qrtr_ul_callback(struct mhi_device *mhi_dev,
+ 				      struct mhi_result *mhi_res)
+ {
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
+ 	struct sk_buff *skb = mhi_res->buf_addr;
+ 
++	if (qdev && !mhi_res->transaction_status)
++		qcom_mhi_qrtr_hello_progress(qdev, QRTR_HELLO_WAIT_TX);
+ 	if (skb->sk)
+ 		sock_put(skb->sk);
+ 	consume_skb(skb);
+@@ -120,6 +153,10 @@
+ 	qdev->mhi_dev = mhi_dev;
+ 	qdev->dev = &mhi_dev->dev;
+ 	qdev->ep.xmit = qcom_mhi_qrtr_send;
++	INIT_WORK(&qdev->addressed_hello, qcom_mhi_qrtr_addressed_hello);
++	if (mhi_dev->mhi_cntrl->name &&
++	    !strcmp(mhi_dev->mhi_cntrl->name, "embedded-sdx55m"))
++		atomic_set(&qdev->hello_pending, QRTR_HELLO_WAIT_RX | QRTR_HELLO_WAIT_TX);
+ 
+ 	dev_set_drvdata(&mhi_dev->dev, qdev);
+ 
+@@ -141,6 +178,7 @@
+ 	return 0;
+ 
+ err_unregister:
++	disable_work_sync(&qdev->addressed_hello);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ err_unprepare:
+ 	mhi_unprepare_from_transfer(mhi_dev);
+@@ -152,6 +190,7 @@
+ {
+ 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
+ 
++	disable_work_sync(&qdev->addressed_hello);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ 	mhi_unprepare_from_transfer(mhi_dev);
+ 	dev_set_drvdata(&mhi_dev->dev, NULL);

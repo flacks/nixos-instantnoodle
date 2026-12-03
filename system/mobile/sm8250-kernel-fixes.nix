@@ -235,6 +235,7 @@ in
               ./patches/gic-v3-mbi-wake-forwarding.patch
               ./patches/sm8250-mi2s-clock-shutdown.patch
             ]
+            ++ lib.optional release.stable ./linux-7.3/patches/qrtr-mhi-sdx55-addressed-hello.patch
             ++ lib.optionals config.mobile.oneplus8.touchWake.enable [
               ./patches/instantnoodle-touch-interrupt-polarity.patch
               ../../pkgs/oneplus8-tap-wake/gesture-mode.patch
