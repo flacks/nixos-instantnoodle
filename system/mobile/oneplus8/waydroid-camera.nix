@@ -176,6 +176,15 @@ in
       description = "Prepare the Android rear and front camera relays";
       before = [ "waydroid-container.service" ];
       partOf = [ "waydroid-container.service" ];
+      # ExecStopPost also runs after a later ExecStart step fails. Each owner
+      # must get a cleanup attempt even if another detects an unmanaged file.
+      postStop = ''
+        result=0
+        ${encoderNode} || result=1
+        ${overlay} --encoder --disable || result=1
+        ${overlay} --disable || result=1
+        exit "$result"
+      '';
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -189,11 +198,6 @@ in
               "${overlay} --encoder --disable"
           )
           "${encoderNode} --state /var/lib/waydroid/.mobile-venus-encoder/state.json"
-        ];
-        ExecStop = [
-          encoderNode
-          "${overlay} --encoder --disable"
-          "${overlay} --disable"
         ];
         TimeoutStartSec = 120;
       };
