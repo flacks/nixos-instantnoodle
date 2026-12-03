@@ -65,6 +65,11 @@ kernel.overrideAttrs (old: {
       cmp "$buildRoot/$name-baseline-exports" "$buildRoot/$name-rebuilt-exports"
     done
     cmp "$buildRoot/.config" ${kernel}/build.config
+  '' + lib.optionalString (h264Level52 && lib.versionAtLeast kernel.version "7.2") ''
+    # Verify the SM8250 parent alias on the actual module udev will load.
+    grep -Fxq '# CONFIG_VIDEO_QCOM_IRIS is not set' "$buildRoot/.config"
+    readelf -p .modinfo "$buildRoot/venus/venus-core.ko" > "$buildRoot/venus-core.modinfo"
+    grep -Fq 'alias=of:N*T*Cqcom,sm8250-venus' "$buildRoot/venus-core.modinfo"
   '';
   preInstall = "";
   postInstall = "";
