@@ -83,6 +83,32 @@ spin (guint milliseconds)
     g_usleep (1000);
   } while (g_get_monotonic_time () < until);
 }
+static void
+wait_for_scan_end (PhoshFingerprint *self)
+{
+  gint64 deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+
+  while (self->scan_active && g_get_monotonic_time () < deadline)
+    spin (5);
+  assert_scan_active (self, FALSE);
+}
+
+/* Let the parent inspect the widget while the simulated hardware cleanup is pending. */
+static void
+wait_for_helper_state (const char *path, const char *expected)
+{
+  gint64 deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+
+  do {
+    g_autofree char *state = NULL;
+
+    if (g_file_get_contents (path, &state, NULL, NULL) && g_str_equal (state, expected))
+      return;
+    spin (5);
+  } while (g_get_monotonic_time () < deadline);
+  g_error ("Timed out waiting for fingerprint test helper state '%s'", expected);
+}
+
 static PhoshFingerprint *
 window (GtkWidget **toplevel)
 {
@@ -284,20 +310,24 @@ int
 main (int argc, char **argv)
 {
   const char *scenario = g_getenv ("PHOSH_FINGERPRINT_TEST_CHILD");
+  g_autofree char *helper_state = NULL;
   GtkWidget *top;
   PhoshFingerprint *self;
   GtkAllocation position;
 
   if (scenario) {
     if (!strcmp (scenario, "graceful")) {
+      const char *state = g_getenv ("PHOSH_FINGERPRINT_TEST_STATE");
       sigset_t signals;
       int received;
       sigemptyset (&signals);
       sigaddset (&signals, SIGINT);
       g_assert_cmpint (sigprocmask (SIG_BLOCK, &signals, NULL), ==, 0);
+      g_assert_true (g_file_set_contents (state, "ready", -1, NULL));
       g_assert_cmpint (sigwait (&signals, &received), ==, 0);
       g_assert_cmpint (received, ==, SIGINT);
-      g_usleep (250000); /* Synchronous service cleanup after cancellation. */
+      g_assert_true (g_file_set_contents (state, "cleaning", -1, NULL));
+      wait_for_helper_state (state, "release");
       return 1;
     }
     if (!strcmp (scenario, "slow")) {
@@ -351,8 +381,7 @@ main (int argc, char **argv)
   g_signal_emit_by_name (self, "pressed");
   assert_scan_active (self, TRUE);
   g_assert_cmpuint (scan_started, ==, 1);
-  spin (400);
-  assert_scan_active (self, FALSE);
+  wait_for_scan_end (self);
   g_assert_cmpuint (scan_stopped, ==, 1);
   g_assert_cmpuint (accepted, ==, 1);
   g_assert_null (self->child);
@@ -370,19 +399,25 @@ main (int argc, char **argv)
   gtk_widget_destroy (top);
 
   self = window (&top);
+  int state_fd = g_file_open_tmp ("phosh-fingerprint-state-XXXXXX", &helper_state, NULL);
+  g_assert_cmpint (state_fd, >=, 0);
+  close (state_fd);
+  g_setenv ("PHOSH_FINGERPRINT_TEST_STATE", helper_state, TRUE);
   g_setenv ("PHOSH_FINGERPRINT_TEST_CHILD", "graceful", TRUE);
   g_signal_emit_by_name (self, "pressed");
-  spin (250);
+  wait_for_helper_state (helper_state, "ready");
   g_assert_nonnull (self->child);
   phosh_fingerprint_cancel (self);
   assert_scan_active (self, TRUE); /* The top bar must wait for hardware cleanup. */
   guint stopped_before_cleanup = scan_stopped;
-  spin (100);
+  wait_for_helper_state (helper_state, "cleaning");
   g_assert_nonnull (self->child);
   g_assert_true (gtk_widget_get_visible (self->mask));
   g_assert_cmpuint (scan_stopped, ==, stopped_before_cleanup);
-  spin (300);
-  assert_scan_active (self, FALSE);
+  g_assert_true (g_file_set_contents (helper_state, "release", -1, NULL));
+  wait_for_scan_end (self);
+  g_assert_cmpint (unlink (helper_state), ==, 0);
+  g_unsetenv ("PHOSH_FINGERPRINT_TEST_STATE");
   g_assert_cmpuint (scan_stopped, ==, stopped_before_cleanup + 1);
   g_assert_null (self->child);
   g_assert_false (gtk_widget_get_visible (self->mask));
@@ -424,7 +459,7 @@ main (int argc, char **argv)
   self = window (&top);
   g_setenv ("PHOSH_FINGERPRINT_TEST_CHILD", "reject", TRUE);
   g_signal_emit_by_name (self, "pressed");
-  spin (400);
+  wait_for_scan_end (self);
   g_assert_null (self->child);
   g_assert_true (has_label (self->label, "Try again"));
   save_preview (GTK_WIDGET (self), "oneplus8-fingerprint-polish-retry.png");
@@ -442,7 +477,7 @@ main (int argc, char **argv)
   for (guint i = 0; i < MAX_ATTEMPTS; i++) {
     self->retry_after = 0;
     g_signal_emit_by_name (self, "pressed");
-    spin (400);
+    wait_for_scan_end (self);
     g_assert_null (self->child);
   }
   self->retry_after = 0;
