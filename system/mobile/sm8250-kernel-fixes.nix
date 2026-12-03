@@ -306,6 +306,10 @@ in
             + lib.optionalString (!(lib.hasInfix "CFLAGS_smp2p.o" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_smp2p.o += -Werror' >> drivers/soc/qcom/Makefile
             ''
+            + lib.optionalString (release.stable && !(lib.hasInfix "qrtr-mhi-discovery.py" (old.postPatch or ""))) ''
+              CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
+                ${./linux-7.3/tests/qrtr-mhi-discovery.py} net/qrtr/mhi.c
+            ''
             + lib.optionalString (!(lib.hasInfix "sm8250-mi2s-clock-shutdown.py" (old.postPatch or ""))) ''
               printf '%s\n' 'CFLAGS_sm8250.o += -Werror' >> sound/soc/qcom/Makefile
               CC=${pkgs.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 \
