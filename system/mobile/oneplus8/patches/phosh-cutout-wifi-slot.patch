@@ -1,5 +1,5 @@
 diff --git a/src/layout-manager.c b/src/layout-manager.c
-index 90e1467..69e7143 100644
+index 90e1467..e2a91a8 100644
 --- a/src/layout-manager.c
 +++ b/src/layout-manager.c
 @@ -48,6 +48,7 @@ struct _PhoshLayoutManager {
@@ -142,10 +142,19 @@ index 90e1467..69e7143 100644
    self->indicators_box_shift = indicators_box_shift;
  
    g_signal_emit (self, signals[LAYOUT_CHANGED], 0);
-@@ -491,6 +539,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
+@@ -491,6 +539,21 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
    return self->clock_box_shift;
  }
  
++gboolean
++phosh_layout_manager_has_compact_camera_slot (PhoshLayoutManager *self)
++{
++  return self->leading_icon_width > 0 && self->panel && self->builtin &&
++    g_strcmp0 (gm_display_panel_get_name (self->panel), "OnePlus 8") == 0 &&
++    phosh_monitor_get_transform (self->builtin) == PHOSH_MONITOR_TRANSFORM_NORMAL &&
++    phosh_monitor_get_fractional_scale (self->builtin) == 2.0f;
++}
++
 +guint
 +phosh_layout_manager_get_leading_icon_width (PhoshLayoutManager *self)
 +{
@@ -156,38 +165,70 @@ index 90e1467..69e7143 100644
   * phosh_layout_manager_get_box_shifts:
   * @self: The layout manager
 diff --git a/src/layout-manager.h b/src/layout-manager.h
-index 36c9a91..9f8a0c6 100644
+index 36c9a91..531889c 100644
 --- a/src/layout-manager.h
 +++ b/src/layout-manager.h
-@@ -21,6 +21,7 @@ G_DECLARE_FINAL_TYPE (PhoshLayoutManager, phosh_layout_manager, PHOSH, LAYOUT_MA
+@@ -21,6 +21,8 @@ G_DECLARE_FINAL_TYPE (PhoshLayoutManager, phosh_layout_manager, PHOSH, LAYOUT_MA
  PhoshLayoutManager          *phosh_layout_manager_new (void);
  PhoshLayoutClockPosition     phosh_layout_manager_get_clock_pos        (PhoshLayoutManager *self);
  guint                        phosh_layout_manager_get_clock_box_shift  (PhoshLayoutManager *self);
 +guint                        phosh_layout_manager_get_leading_icon_width (PhoshLayoutManager *self);
++gboolean                     phosh_layout_manager_has_compact_camera_slot (PhoshLayoutManager *self);
  void                         phosh_layout_manager_get_box_shifts       (PhoshLayoutManager *self,
                                                                          guint *network_shift,
                                                                          guint *indicators_shift,
 diff --git a/src/top-panel.c b/src/top-panel.c
-index 290e260..ada224c 100644
+index 290e260..c99a550 100644
 --- a/src/top-panel.c
 +++ b/src/top-panel.c
-@@ -90,6 +90,7 @@ typedef struct _PhoshTopPanel {
+@@ -22,6 +22,7 @@
+ #include "shell-priv.h"
+ #include "session-manager.h"
+ #include "settings.h"
++#include "status-icon.h"
+ #include "status-icons-box.h"
+ #include "top-panel.h"
+ #include "top-panel-bg.h"
+@@ -90,6 +91,9 @@ typedef struct _PhoshTopPanel {
  
    GtkWidget *top_bar_bin;
    GtkWidget *box_top_bar;
 +  GtkWidget *wifi_revealer;
++  PhoshStatusIcon *wifiinfo;
++  gboolean compact_camera_slot;
    GtkWidget *lbl_clock;      /* top-bar clock */
    GtkWidget *lbl_lang;
    PhoshStatusIconsBox *status_icons_box;
-@@ -954,6 +955,7 @@ phosh_top_panel_class_init (PhoshTopPanelClass *klass)
+@@ -954,6 +958,8 @@ phosh_top_panel_class_init (PhoshTopPanelClass *klass)
    gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, stack);
    gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, status_icons_box);
    gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, top_bar_bin);
 +  gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, wifi_revealer);
++  gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, wifiinfo);
    gtk_widget_class_bind_template_callback (widget_class, on_settings_drag_handle_offset_changed);
    gtk_widget_class_bind_template_callback (widget_class, phosh_top_panel_fold);
    gtk_widget_class_bind_template_callback (widget_class, released_cb);
-@@ -1039,6 +1041,8 @@ static void
+@@ -1035,10 +1041,28 @@ set_clock_position (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
+ }
+ 
+ 
++/* The signal arcs clear the round camera at this inset. Wider symbols such
++ * as the offline or hotspot indicator need the full clearance of the slot. */
++static void
++update_wifi_inset (PhoshTopPanel *self)
++{
++  g_autofree char *name = phosh_status_icon_get_icon_name (self->wifiinfo);
++  gboolean inset = self->compact_camera_slot && name &&
++    (g_str_has_prefix (name, "network-wireless-signal-") ||
++     g_str_equal (name, "network-wireless-connected-symbolic") ||
++     g_str_equal (name, "network-wireless-acquiring-symbolic") ||
++     g_str_equal (name, "network-wireless-no-route-symbolic"));
++
++  gtk_widget_set_margin_start (GTK_WIDGET (self->wifiinfo), inset ? 3 : 0);
++}
++
++
+ static void
  set_margin (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
  {
    guint network_box_shift = 0, indicators_box_shift = 0, launch_settings_revealer_shift = 0;
@@ -196,7 +237,7 @@ index 290e260..ada224c 100644
    g_autofree char *css = NULL;
    g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
  
-@@ -1047,6 +1051,15 @@ set_margin (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
+@@ -1047,6 +1071,20 @@ set_margin (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
                                         &indicators_box_shift,
                                         &launch_settings_revealer_shift);
  
@@ -207,11 +248,25 @@ index 290e260..ada224c 100644
 +  /* Leave one logical pixel beyond the hole before Bluetooth and cellular. */
 +  if (leading_width)
 +    leading_width -= PHOSH_TOP_BAR_CUTOUT_MIN_PADDING - 1;
++  self->compact_camera_slot = leading_width >= PHOSH_TOP_BAR_ICON_PIXEL_SIZE + 8 + 3 + 6 &&
++    phosh_layout_manager_has_compact_camera_slot (layout_manager);
++  if (self->compact_camera_slot)
++    leading_width -= 6;
++  update_wifi_inset (self);
 +  gtk_widget_set_size_request (self->wifi_revealer, leading_width ? (int) leading_width : -1, -1);
 +
    g_debug ("Shifting UI elements %u,%u pixels to center ",
             network_box_shift,
             indicators_box_shift);
+@@ -1099,6 +1137,8 @@ phosh_top_panel_init (PhoshTopPanel *self)
+                            G_CALLBACK (on_layout_changed),
+                            self,
+                            G_CONNECT_SWAPPED);
++  g_signal_connect_object (self->wifiinfo, "notify::icon-name",
++                           G_CALLBACK (update_wifi_inset), self, G_CONNECT_SWAPPED);
+   on_layout_changed (self, layout_manager);
+ 
+   self->custom_status_icons_settings = g_settings_new (CUSTOM_STATUS_ICONS_SCHEMA);
 diff --git a/src/ui/top-panel.ui b/src/ui/top-panel.ui
 index 2b45e03..02dabc9 100644
 --- a/src/ui/top-panel.ui
