@@ -1,0 +1,175 @@
+diff --git a/src/layout-manager.c b/src/layout-manager.c
+index 90e1467..c357302 100644
+--- a/src/layout-manager.c
++++ b/src/layout-manager.c
+@@ -48,6 +48,7 @@ struct _PhoshLayoutManager {
+   guint                       clock_box_shift;
+   guint                       corner_shift;
+   guint                       network_box_shift;
++  guint                       leading_icon_width;
+   guint                       indicators_box_shift;
+ 
+   PhoshMonitor               *builtin;
+@@ -203,13 +204,13 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+  * display having a notch shift it to the right. Similar for the
+  * indicators but shift them to the left.
+  */
+-static void
+-get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
++static guint
++get_cutout_shifts (PhoshLayoutManager *self, guint corner_shift, guint *network, guint *indicators)
+ {
+   GListModel *cutouts;
+   GdkRectangle indicators_box = indicators_box_rect;
+   GdkRectangle network_box = network_box_rect;
+-  guint width;
++  guint width, first_cutout_x = G_MAXUINT;
+ 
+   if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
+     goto out;
+@@ -233,8 +234,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+ 
+     available_space = ((width - center_clock_rect.width) / 2) - (bounds.x + bounds.width) -
+       CORNER_CUTOUT_SHIFT_THRESHOLD;
+-    if (gdk_rectangle_intersect (&bounds, &network_box, NULL) && available_space > 0)
+-      *network = bounds.x + bounds.width + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
++    if (gdk_rectangle_intersect (&bounds, &network_box, NULL)) {
++      first_cutout_x = MIN (first_cutout_x, (guint) MAX (0, bounds.x));
++      if (available_space > 0)
++        *network = MAX (*network, (guint) (bounds.x + bounds.width + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING));
++    }
+ 
+     available_space = ((width - center_clock_rect.width) / 2) - (width - bounds.x) -
+       CORNER_CUTOUT_SHIFT_THRESHOLD;
+@@ -247,6 +251,14 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+   *indicators = MAX (*indicators, PHOSH_TOP_BAR_MIN_PADDING);
+ 
+   g_debug ("Network box: %d, indicators shift: %d", *network, *indicators);
++
++  /* Keep the cellular group together beyond the hole. Use the space before
++   * it only when a complete icon and its clearance fit beside the corner. */
++  if (*network > corner_shift && first_cutout_x != G_MAXUINT &&
++      first_cutout_x >= corner_shift + PHOSH_TOP_BAR_ICON_PIXEL_SIZE + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING)
++    return *network - corner_shift;
++
++  return 0;
+ }
+ 
+ /**
+@@ -306,10 +318,10 @@ update_layout (PhoshLayoutManager *self)
+ {
+   PhoshLayoutClockPosition pos;
+   guint corner_shift, clock_box_shift = 0;
+-  guint network_box_shift = 0, indicators_box_shift = 0;
++  guint network_box_shift = 0, indicators_box_shift = 0, leading_icon_width;
+ 
+   corner_shift = get_corner_shift (self);
+-  get_cutout_shifts (self, &network_box_shift, &indicators_box_shift);
++  leading_icon_width = get_cutout_shifts (self, corner_shift, &network_box_shift, &indicators_box_shift);
+   pos = get_clock_pos (self, &clock_box_shift);
+ 
+   indicators_box_shift = MAX (indicators_box_shift, corner_shift);
+@@ -317,6 +329,7 @@ update_layout (PhoshLayoutManager *self)
+ 
+   if (self->corner_shift == corner_shift &&
+       self->network_box_shift == network_box_shift &&
++      self->leading_icon_width == leading_icon_width &&
+       self->indicators_box_shift == indicators_box_shift &&
+       self->clock_pos == pos &&
+       self->clock_box_shift == clock_box_shift) {
+@@ -327,6 +340,7 @@ update_layout (PhoshLayoutManager *self)
+   self->clock_box_shift = clock_box_shift;
+   self->corner_shift = corner_shift;
+   self->network_box_shift = network_box_shift;
++  self->leading_icon_width = leading_icon_width;
+   self->indicators_box_shift = indicators_box_shift;
+ 
+   g_signal_emit (self, signals[LAYOUT_CHANGED], 0);
+@@ -491,6 +505,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
+   return self->clock_box_shift;
+ }
+ 
++guint
++phosh_layout_manager_get_leading_icon_width (PhoshLayoutManager *self)
++{
++  return self->leading_icon_width;
++}
++
+ /**
+  * phosh_layout_manager_get_box_shifts:
+  * @self: The layout manager
+diff --git a/src/layout-manager.h b/src/layout-manager.h
+index 36c9a91..9f8a0c6 100644
+--- a/src/layout-manager.h
++++ b/src/layout-manager.h
+@@ -21,6 +21,7 @@ G_DECLARE_FINAL_TYPE (PhoshLayoutManager, phosh_layout_manager, PHOSH, LAYOUT_MA
+ PhoshLayoutManager          *phosh_layout_manager_new (void);
+ PhoshLayoutClockPosition     phosh_layout_manager_get_clock_pos        (PhoshLayoutManager *self);
+ guint                        phosh_layout_manager_get_clock_box_shift  (PhoshLayoutManager *self);
++guint                        phosh_layout_manager_get_leading_icon_width (PhoshLayoutManager *self);
+ void                         phosh_layout_manager_get_box_shifts       (PhoshLayoutManager *self,
+                                                                         guint *network_shift,
+                                                                         guint *indicators_shift,
+diff --git a/src/top-panel.c b/src/top-panel.c
+index 290e260..c9e9f26 100644
+--- a/src/top-panel.c
++++ b/src/top-panel.c
+@@ -90,6 +90,7 @@ typedef struct _PhoshTopPanel {
+ 
+   GtkWidget *top_bar_bin;
+   GtkWidget *box_top_bar;
++  GtkWidget *wifi_revealer;
+   GtkWidget *lbl_clock;      /* top-bar clock */
+   GtkWidget *lbl_lang;
+   PhoshStatusIconsBox *status_icons_box;
+@@ -954,6 +955,7 @@ phosh_top_panel_class_init (PhoshTopPanelClass *klass)
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, stack);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, status_icons_box);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, top_bar_bin);
++  gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, wifi_revealer);
+   gtk_widget_class_bind_template_callback (widget_class, on_settings_drag_handle_offset_changed);
+   gtk_widget_class_bind_template_callback (widget_class, phosh_top_panel_fold);
+   gtk_widget_class_bind_template_callback (widget_class, released_cb);
+@@ -1039,6 +1041,8 @@ static void
+ set_margin (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
+ {
+   guint network_box_shift = 0, indicators_box_shift = 0, launch_settings_revealer_shift = 0;
++  guint leading_width = phosh_layout_manager_get_leading_icon_width (layout_manager);
++  GtkBox *network = GTK_BOX (gtk_widget_get_parent (self->wifi_revealer));
+   g_autofree char *css = NULL;
+   g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
+ 
+@@ -1047,6 +1051,12 @@ set_margin (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
+                                        &indicators_box_shift,
+                                        &launch_settings_revealer_shift);
+ 
++  if (gtk_widget_get_direction (GTK_WIDGET (network)) != GTK_TEXT_DIR_LTR)
++    leading_width = 0;
++  gtk_box_reorder_child (network, self->wifi_revealer, leading_width ? 0 : 1);
++  gtk_widget_set_size_request (self->wifi_revealer, leading_width ? (int) leading_width : -1, -1);
++  network_box_shift -= leading_width;
++
+   g_debug ("Shifting UI elements %u,%u pixels to center ",
+            network_box_shift,
+            indicators_box_shift);
+diff --git a/src/ui/top-panel.ui b/src/ui/top-panel.ui
+index 2b45e03..ff57939 100644
+--- a/src/ui/top-panel.ui
++++ b/src/ui/top-panel.ui
+@@ -229,7 +229,7 @@
+                           </object>
+                         </child>
+                         <child>
+-                          <object class="PhoshRevealer">
++                          <object class="PhoshRevealer" id="wifi_revealer">
+                             <property name="visible">1</property>
+                             <property name="show-child" bind-source="wifiinfo" bind-property="present" bind-flags="sync-create"/>
+                             <property name="child">wifiinfo</property>
+@@ -406,6 +406,7 @@
+     </style>
+   </object>
+   <object class="PhoshWifiInfo" id="wifiinfo">
++    <property name="halign">start</property>
+     <property name="pixel-size">16</property>
+     <property name="margin-end">8</property>
+   </object>

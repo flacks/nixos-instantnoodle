@@ -22,7 +22,10 @@ in
         patches = (old.patches or [ ]) ++ [ ./patches/gmobile-oneplus8-display-cutout.patch ];
       });
       phosh = previous.phosh.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [ ./patches/phosh-rotated-display-cutout.patch ];
+        patches = (old.patches or [ ]) ++ [
+          ./patches/phosh-rotated-display-cutout.patch
+          ./patches/phosh-cutout-wifi-slot.patch
+        ];
       });
     })
   ];
