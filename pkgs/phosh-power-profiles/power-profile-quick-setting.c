@@ -81,9 +81,8 @@ refresh (PhoshPowerProfileQuickSetting *self)
     g_strcmp0 (selected, "power-saver") == 0 ? "power-profile-power-saver-symbolic" :
     g_strcmp0 (selected, "performance") == 0 ? "power-profile-performance-symbolic" :
     "power-profile-balanced-symbolic");
-  /* This selects among modes rather than toggling a feature on or off.
-   * The label/icon and row checkmark identify the confirmed selection. */
-  phosh_quick_setting_set_active (PHOSH_QUICK_SETTING (self), FALSE);
+  phosh_quick_setting_set_active (PHOSH_QUICK_SETTING (self),
+                                  available && !g_str_equal (selected, "balanced"));
   for (GList *item = children; item; item = item->next)
     gtk_container_remove (GTK_CONTAINER (self->list_box), item->data);
   if (!available)
