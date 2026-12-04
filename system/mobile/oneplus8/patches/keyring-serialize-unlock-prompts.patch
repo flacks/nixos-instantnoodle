@@ -1,0 +1,195 @@
+diff --git a/daemon/dbus/gkd-secret-unlock.c b/daemon/dbus/gkd-secret-unlock.c
+index b04689f5..c3b8ac86 100644
+--- a/daemon/dbus/gkd-secret-unlock.c
++++ b/daemon/dbus/gkd-secret-unlock.c
+@@ -142,10 +142,42 @@ common_unlock_attributes (GckBuilder *builder,
+ 	gck_builder_add_ulong (builder, CKA_G_OBJECT, gck_object_get_handle (collection));
+ }
+ 
++/* The queue owns one reference per Prompt call. Only the head can have an
++ * outstanding credential operation. Dispatch on the next main-loop turn so
++ * that a client disconnect can finish disposing all its prompts first. */
++static guint queue_source;
++
++static gboolean
++dispatch_unlock_queue (gpointer unused)
++{
++	GkdSecretUnlock *head = g_queue_peek_head (&unlock_prompt_queue);
++
++	queue_source = 0;
++	if (head && !head->current)
++		perform_next_unlock (head);
++
++	return G_SOURCE_REMOVE;
++}
++
++static void
++schedule_unlock_queue (void)
++{
++	if (!queue_source && !g_queue_is_empty (&unlock_prompt_queue))
++		queue_source = g_idle_add (dispatch_unlock_queue, NULL);
++}
++
++static void
++unqueue_unlock (GkdSecretUnlock *self)
++{
++	if (g_queue_remove (&unlock_prompt_queue, self)) {
++		schedule_unlock_queue ();
++		g_object_unref (self);
++	}
++}
++
+ static gboolean
+ mark_as_complete (GkdSecretUnlock *self, gboolean dismissed)
+ {
+-	GkdSecretUnlock *other;
+ 	const char *value;
+ 	gint i;
+ 	GVariantBuilder builder;
+@@ -173,12 +205,7 @@ mark_as_complete (GkdSecretUnlock *self, gboolean dismissed)
+ 				       g_variant_new ("(b@v)", dismissed, variant),
+ 				       NULL);
+ 
+-	/* Fire off the next item in the unlock prompt queue */
+-	other = g_queue_pop_head (&unlock_prompt_queue);
+-	if (other != NULL) {
+-		perform_next_unlock (other);
+-		g_object_unref (other);
+-	}
++	unqueue_unlock (self);
+ 
+ 	return TRUE;
+ }
+@@ -187,41 +214,31 @@ static void
+ on_unlock_complete (GObject *object, GAsyncResult *res, gpointer user_data)
+ {
+ 	GkdSecretUnlock *self = GKD_SECRET_UNLOCK (user_data);
+-	GkdSecretUnlock *other;
+ 	GckObject *cred;
+ 	GError *error = NULL;
+ 
+-	/* We should be at the front of the unlock queue, pop ourselves */
+-	other = g_queue_pop_head (&unlock_prompt_queue);
+-	if (other == self)
+-		g_object_unref (other);
+-	else
+-		g_warning ("unlock prompt queue is out of sync with prompts");
+-
+ 	/* Now process the results */
+ 	cred = gck_session_create_object_finish (GCK_SESSION (object), res, &error);
+ 
+-	/* Successfully authentication */
+-	if (cred) {
++	/* A dismissed prompt or a disconnected client may still get a callback. */
++	if (self->completed) {
++		g_clear_object (&cred);
++
++	} else if (cred) {
+ 		g_object_unref (cred);
+ 		emit_collection_unlocked (self, self->current);
+ 		g_array_append_val (self->results, self->current);
+ 		self->current = NULL;
+-		perform_next_unlock (self);
++		schedule_unlock_queue ();
+ 
+ 	/* The user cancelled the protected auth prompt */
+ 	} else if (g_error_matches (error, GCK_ERROR, CKR_PIN_INCORRECT)) {
+ 		mark_as_complete (self, TRUE);
+ 
+-	/* The operation was cancelled via Dismiss call */
+-	} else if (g_error_matches (error, GCK_ERROR, CKR_CANCEL)) {
+-		/* Should have been the result of a dismiss */
+-		g_return_if_fail (self->completed);
+-
+-	/* Another error, something's broken */
+ 	} else {
+ 		g_warning ("couldn't create credential for collection: %s",
+-			   egg_error_message (error));
++		           egg_error_message (error));
++		mark_as_complete (self, TRUE);
+ 	}
+ 
+ 	g_clear_error (&error);
+@@ -237,7 +254,6 @@ perform_next_unlock (GkdSecretUnlock *self)
+ 	GckObject *collection;
+ 	GckSession *session;
+ 	gboolean locked;
+-	gboolean proceed;
+ 	gchar *objpath;
+ 
+ 	for (;;) {
+@@ -268,37 +284,24 @@ perform_next_unlock (GkdSecretUnlock *self)
+ 			continue;
+ 		}
+ 
+-		/* Add ourselves to the unlock prompt queue */
+-		proceed = g_queue_is_empty (&unlock_prompt_queue);
+-		g_queue_push_tail (&unlock_prompt_queue, g_object_ref (self));
+-
+-		/*
+-		 * Proceed with this unlock request. The on_unlock_complete callback
+-		 * pops us back off the unlock prompt queue
+-		 */
+-		if (proceed) {
+-			common_unlock_attributes (&builder, collection);
+-			gck_builder_add_boolean (&builder, CKA_GNOME_TRANSIENT, TRUE);
+-			gck_builder_add_data (&builder, CKA_VALUE, NULL, 0);
+-
+-			session = gkd_secret_service_get_pkcs11_session (self->service, self->caller);
+-			gck_session_create_object_async (session, gck_builder_end (&builder),
+-							 self->cancellable, on_unlock_complete,
+-							 g_object_ref (self));
+-			self->current = objpath;
+-			break;
+-		}
+-
++		common_unlock_attributes (&builder, collection);
++		gck_builder_add_boolean (&builder, CKA_GNOME_TRANSIENT, TRUE);
++		gck_builder_add_data (&builder, CKA_VALUE, NULL, 0);
+ 		g_object_unref (collection);
+ 
+-		/*
+-		 * Already have one unlock request going on. Just wait around
+-		 * and this function will be called again later.
+-		 */
+-		if (!proceed) {
+-			g_queue_push_head (self->queued, objpath);
++		session = gkd_secret_service_get_pkcs11_session (self->service, self->caller);
++		if (!session) {
++			gck_builder_clear (&builder);
++			g_free (objpath);
++			mark_as_complete (self, TRUE);
+ 			break;
+ 		}
++
++		self->current = objpath;
++		gck_session_create_object_async (session, gck_builder_end (&builder),
++		                                 self->cancellable, on_unlock_complete,
++		                                 g_object_ref (self));
++		break;
+ 	}
+ }
+ 
+@@ -402,6 +405,12 @@ gkd_secret_unlock_dispose (GObject *obj)
+ {
+ 	GkdSecretUnlock *self = GKD_SECRET_UNLOCK (obj);
+ 
++	if (!self->completed) {
++		self->completed = TRUE;
++		g_cancellable_cancel (self->cancellable);
++		unqueue_unlock (self);
++	}
++
+ 	if (self->skeleton) {
+ 		g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (self->skeleton));
+ 		g_clear_object (&self->skeleton);
+@@ -620,7 +629,8 @@ gkd_secret_unlock_call_prompt (GkdSecretUnlock *self, const gchar *window_id)
+ 	self->window_id = g_strdup (window_id);
+ 
+ 	self->prompted = TRUE;
+-	perform_next_unlock (self);
++	g_queue_push_tail (&unlock_prompt_queue, g_object_ref (self));
++	schedule_unlock_queue ();
+ }
+ 
+ gboolean

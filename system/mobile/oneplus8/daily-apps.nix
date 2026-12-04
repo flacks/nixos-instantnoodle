@@ -107,18 +107,19 @@ in
       services.gnome.gnome-online-accounts.enable = true;
       nixpkgs.overlays = [
         (_: previous: {
-          # GNOME Keyring 51 fixes a daemon crash when an unlock prompt is dismissed.
-          gnome-keyring =
-            if lib.versionOlder previous.gnome-keyring.version "51.1" then
-              previous.gnome-keyring.overrideAttrs {
-                version = "51.1";
-                src = previous.fetchurl {
-                  url = "mirror://gnome/sources/gnome-keyring/51/gnome-keyring-51.1.tar.xz";
-                  hash = "sha256-3+etxYdu8GcOfropB3mb27iHXOWLtCCOGlIWm9FqR8o=";
-                };
-              }
-            else
-              previous.gnome-keyring;
+          # Multiple apps can request the login keyring before the first Phosh PIN.
+          gnome-keyring = previous.gnome-keyring.overrideAttrs (old:
+            lib.optionalAttrs (lib.versionOlder old.version "51.1") {
+              version = "51.1";
+              src = previous.fetchurl {
+                url = "mirror://gnome/sources/gnome-keyring/51/gnome-keyring-51.1.tar.xz";
+                hash = "sha256-3+etxYdu8GcOfropB3mb27iHXOWLtCCOGlIWm9FqR8o=";
+              };
+            }
+            // {
+              patches = (old.patches or [ ]) ++ [ ./patches/keyring-serialize-unlock-prompts.patch ];
+            }
+          );
 
           gnome-online-accounts = previous.gnome-online-accounts.overrideAttrs (old: {
             patches = (old.patches or [ ]) ++ [ ./patches/goa-reconnect-keyring.patch ];
