@@ -16,6 +16,17 @@ in
 {
   imports = [ ../phosh-resume.nix ];
 
+  nixpkgs.overlays = [
+    (_: previous: {
+      gmobile = previous.gmobile.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/gmobile-oneplus8-display-cutout.patch ];
+      });
+      phosh = previous.phosh.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/phosh-rotated-display-cutout.patch ];
+      });
+    })
+  ];
+
   mobile.rootfs.useSquashfs = lib.mkForce config.mobile.oneplus8.rootfs.useSquashfs;
   mobile.generatedFilesystems.rootfs = lib.mkDefault {
     label = lib.mkForce config.mobile.oneplus8.rootfs.label;

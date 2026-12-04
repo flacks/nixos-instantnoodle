@@ -1,0 +1,35 @@
+Add the OnePlus 8 camera hole in native panel coordinates. The LineageOS
+device overlay specifies a 34 px radius around (-441, 68.5) relative to
+the top centre of the 1080 px wide display.
+
+Source: https://github.com/LineageOS/android_device_oneplus_instantnoodle/blob/2624def1152537272daaecb621c4c6c25009e533/overlay/OPlusFrameworksResTarget/res/values/config.xml#L337-L375
+
+diff --git a/data/devices/display-panels/oneplus,instantnoodle.json b/data/devices/display-panels/oneplus,instantnoodle.json
+new file mode 100644
+index 0000000..fedeb43
+--- /dev/null
++++ b/data/devices/display-panels/oneplus,instantnoodle.json
+@@ -0,0 +1,11 @@
++{
++    "name": "OnePlus 8",
++    "x-res": 1080,
++    "y-res": 2400,
++    "cutouts": [
++        {
++            "name": "Front camera",
++            "path": "M 133,68.5 A 34,34 0 0 1 65,68.5 A 34,34 0 0 1 133,68.5 Z"
++        }
++    ]
++}
+diff --git a/data/gmobile.gresources.xml b/data/gmobile.gresources.xml
+index 135caa1..55bbfef 100644
+--- a/data/gmobile.gresources.xml
++++ b/data/gmobile.gresources.xml
+@@ -20,6 +20,7 @@
+     <file preprocess="json-stripblanks">devices/display-panels/google,gs101-raven.json</file>
+     <file preprocess="json-stripblanks">devices/display-panels/oneplus,enchilada.json</file>
+     <file preprocess="json-stripblanks">devices/display-panels/oneplus,fajita.json</file>
++    <file preprocess="json-stripblanks">devices/display-panels/oneplus,instantnoodle.json</file>
+     <file preprocess="json-stripblanks">devices/display-panels/purism,librem5.json</file>
+     <file preprocess="json-stripblanks">devices/display-panels/shift,axolotl.json</file>
+     <file preprocess="json-stripblanks">devices/display-panels/volla,mimameid.json</file>

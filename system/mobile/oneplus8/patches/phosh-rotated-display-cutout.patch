@@ -1,0 +1,163 @@
+diff --git a/src/layout-manager.c b/src/layout-manager.c
+index 27693da..90e1467 100644
+--- a/src/layout-manager.c
++++ b/src/layout-manager.c
+@@ -83,6 +83,40 @@ static const GdkRectangle indicators_box_rect = {
+   .height = PHOSH_TOP_BAR_HEIGHT
+ };
+ 
++/* The panel database uses native pixels. GTK lays out the transformed
++ * output in logical pixels. Round both edges outwards at fractional scales. */
++static gboolean
++get_logical_cutout (PhoshMonitor *monitor, GmCutout *cutout, GdkRectangle *rect)
++{
++  const GmRect *b = gm_cutout_get_bounds (cutout);
++  GdkRectangle px;
++  float scale = phosh_monitor_get_fractional_scale (monitor);
++
++  switch (phosh_monitor_get_transform (monitor)) {
++  case PHOSH_MONITOR_TRANSFORM_NORMAL:
++    px = (GdkRectangle) { b->x, b->y, b->width, b->height };
++    break;
++  case PHOSH_MONITOR_TRANSFORM_90:
++    px = (GdkRectangle) { monitor->height - b->y - b->height, b->x, b->height, b->width };
++    break;
++  case PHOSH_MONITOR_TRANSFORM_180:
++    px = (GdkRectangle) { monitor->width - b->x - b->width,
++                          monitor->height - b->y - b->height, b->width, b->height };
++    break;
++  case PHOSH_MONITOR_TRANSFORM_270:
++    px = (GdkRectangle) { b->y, monitor->width - b->x - b->width, b->height, b->width };
++    break;
++  default:
++    return FALSE;
++  }
++
++  rect->x = floor (px.x / scale);
++  rect->y = floor (px.y / scale);
++  rect->width = ceil ((px.x + px.width) / scale) - rect->x;
++  rect->height = ceil ((px.y + px.height) / scale) - rect->y;
++  return TRUE;
++}
++
+ /**
+  * get_clock_pos:
+  * @self: The layout manager
+@@ -94,8 +128,6 @@ static const GdkRectangle indicators_box_rect = {
+  * having a notch shift it left or right (whatever causes less overlap
+  * with the notch)
+  *
+- * We assume the panel uses it's native orientation.
+- *
+  * Returns: The desired clock position
+  */
+ static PhoshLayoutClockPosition
+@@ -104,8 +136,7 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+   PhoshLayoutClockPosition clock_pos = PHOSH_LAYOUT_CLOCK_POS_CENTER;
+   GListModel *cutouts;
+   GdkRectangle clock_rect;
+-  GdkRectangle clock_box_rect;
+-  float scale;
++  GdkRectangle clock_box_rect = { 0 };
+   guint shift = 0;
+ 
+   if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
+@@ -114,15 +145,9 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+   if (self->builtin == NULL)
+     return clock_pos;
+ 
+-  if (phosh_monitor_get_transform (self->builtin) != PHOSH_MONITOR_TRANSFORM_NORMAL) {
+-    /* TODO: we can do better here */
+-    return clock_pos;
+-  }
+-
+-  scale = phosh_monitor_get_fractional_scale (self->builtin);
+   clock_rect = center_clock_rect;
+-  clock_rect.x = (self->builtin->width / scale / 2.0) - center_clock_rect.width / 2.0;
+-  clock_box_rect.width = self->builtin->width / scale;
++  clock_rect.x = (self->builtin->logical.width - clock_rect.width) / 2;
++  clock_box_rect.width = self->builtin->logical.width;
+   clock_box_rect.height = CLOCK_BOX_HEIGHT;
+ 
+   cutouts = gm_display_panel_get_cutouts (self->panel);
+@@ -130,15 +155,9 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+     g_autoptr (GmCutout) cutout = g_list_model_get_item (cutouts, i);
+     GdkRectangle notch;
+     int overlap_left, overlap_right;
+-    const GmRect *bounds;
+ 
+-    bounds = gm_cutout_get_bounds (cutout);
+-    notch = (GdkRectangle) {
+-      .x = floor (bounds->x / scale),
+-      .y = floor (bounds->y / scale),
+-      .width = ceil (bounds->width / scale),
+-      .height = ceil (bounds->height / scale),
+-    };
++    if (!get_logical_cutout (self->builtin, cutout, &notch))
++      continue;
+ 
+     if (gdk_rectangle_intersect (&notch, &clock_box_rect, NULL))
+       shift = MAX (shift, notch.height + notch.y);
+@@ -154,7 +173,7 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+     }
+ 
+     overlap_right = (indicators_box_rect.width + center_clock_rect.width -
+-                     ((self->builtin->width / scale) - notch.x - notch.width));
++                     (self->builtin->logical.width - notch.x - notch.width));
+     if (overlap_right <= 0) {
+       clock_pos = PHOSH_LAYOUT_CLOCK_POS_RIGHT;
+       break;
+@@ -183,14 +202,11 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+  * If the network box can't be left aligned due to the built-in
+  * display having a notch shift it to the right. Similar for the
+  * indicators but shift them to the left.
+- *
+- * We assume the panel uses its native orientation.
+  */
+ static void
+ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+ {
+   GListModel *cutouts;
+-  float scale;
+   GdkRectangle indicators_box = indicators_box_rect;
+   GdkRectangle network_box = network_box_rect;
+   guint width;
+@@ -201,10 +217,6 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+   if (self->builtin == NULL)
+     goto out;
+ 
+-  if (phosh_monitor_get_transform (self->builtin) != PHOSH_MONITOR_TRANSFORM_NORMAL)
+-    goto out;
+-
+-  scale = phosh_monitor_get_fractional_scale (self->builtin);
+   width = self->builtin->logical.width;
+ 
+   network_box.x = PHOSH_TOP_BAR_MIN_PADDING;
+@@ -213,16 +225,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+   cutouts = gm_display_panel_get_cutouts (self->panel);
+   for (int i = 0; i < g_list_model_get_n_items (cutouts); i++) {
+     g_autoptr (GmCutout) cutout = g_list_model_get_item (cutouts, i);
+-    const GmRect *phys_bounds = gm_cutout_get_bounds (cutout);
+     GdkRectangle bounds;
+     int available_space;
+ 
+-    bounds = (GdkRectangle) {
+-      .x = floor (phys_bounds->x / scale),
+-      .y = floor (phys_bounds->y / scale),
+-      .width = ceil (phys_bounds->width / scale),
+-      .height = ceil (phys_bounds->height / scale),
+-    };
++    if (!get_logical_cutout (self->builtin, cutout, &bounds))
++      continue;
+ 
+     available_space = ((width - center_clock_rect.width) / 2) - (bounds.x + bounds.width) -
+       CORNER_CUTOUT_SHIFT_THRESHOLD;
+@@ -232,7 +239,7 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+     available_space = ((width - center_clock_rect.width) / 2) - (width - bounds.x) -
+       CORNER_CUTOUT_SHIFT_THRESHOLD;
+     if (gdk_rectangle_intersect (&bounds, &indicators_box, NULL) && available_space > 0)
+-      *indicators = (self->builtin->width / scale - bounds.x) + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
++      *indicators = width - bounds.x + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
+   }
+ 
+  out:
