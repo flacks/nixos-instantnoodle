@@ -1,5 +1,5 @@
 diff --git a/src/layout-manager.c b/src/layout-manager.c
-index 90e1467..c357302 100644
+index 90e1467..a40386b 100644
 --- a/src/layout-manager.c
 +++ b/src/layout-manager.c
 @@ -48,6 +48,7 @@ struct _PhoshLayoutManager {
@@ -27,7 +27,16 @@ index 90e1467..c357302 100644
  
    if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
      goto out;
-@@ -233,8 +234,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+@@ -217,6 +218,8 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+   if (self->builtin == NULL)
+     goto out;
+ 
++  /* Give status icons a little clearance from the panel's rounded edges. */
++  corner_shift = MAX (corner_shift, PHOSH_TOP_BAR_MIN_PADDING + 2);
+   width = self->builtin->logical.width;
+ 
+   network_box.x = PHOSH_TOP_BAR_MIN_PADDING;
+@@ -233,8 +236,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
  
      available_space = ((width - center_clock_rect.width) / 2) - (bounds.x + bounds.width) -
        CORNER_CUTOUT_SHIFT_THRESHOLD;
@@ -41,8 +50,14 @@ index 90e1467..c357302 100644
  
      available_space = ((width - center_clock_rect.width) / 2) - (width - bounds.x) -
        CORNER_CUTOUT_SHIFT_THRESHOLD;
-@@ -247,6 +251,14 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
-   *indicators = MAX (*indicators, PHOSH_TOP_BAR_MIN_PADDING);
+@@ -243,10 +249,18 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+   }
+ 
+  out:
+-  *network = MAX (*network, PHOSH_TOP_BAR_MIN_PADDING);
+-  *indicators = MAX (*indicators, PHOSH_TOP_BAR_MIN_PADDING);
++  *network = MAX (*network, corner_shift);
++  *indicators = MAX (*indicators, corner_shift);
  
    g_debug ("Network box: %d, indicators shift: %d", *network, *indicators);
 +
@@ -56,7 +71,7 @@ index 90e1467..c357302 100644
  }
  
  /**
-@@ -306,10 +318,10 @@ update_layout (PhoshLayoutManager *self)
+@@ -306,17 +320,15 @@ update_layout (PhoshLayoutManager *self)
  {
    PhoshLayoutClockPosition pos;
    guint corner_shift, clock_box_shift = 0;
@@ -68,16 +83,16 @@ index 90e1467..c357302 100644
 +  leading_icon_width = get_cutout_shifts (self, corner_shift, &network_box_shift, &indicators_box_shift);
    pos = get_clock_pos (self, &clock_box_shift);
  
-   indicators_box_shift = MAX (indicators_box_shift, corner_shift);
-@@ -317,6 +329,7 @@ update_layout (PhoshLayoutManager *self)
- 
+-  indicators_box_shift = MAX (indicators_box_shift, corner_shift);
+-  network_box_shift = MAX (network_box_shift, corner_shift);
+-
    if (self->corner_shift == corner_shift &&
        self->network_box_shift == network_box_shift &&
 +      self->leading_icon_width == leading_icon_width &&
        self->indicators_box_shift == indicators_box_shift &&
        self->clock_pos == pos &&
        self->clock_box_shift == clock_box_shift) {
-@@ -327,6 +340,7 @@ update_layout (PhoshLayoutManager *self)
+@@ -327,6 +339,7 @@ update_layout (PhoshLayoutManager *self)
    self->clock_box_shift = clock_box_shift;
    self->corner_shift = corner_shift;
    self->network_box_shift = network_box_shift;
@@ -85,7 +100,7 @@ index 90e1467..c357302 100644
    self->indicators_box_shift = indicators_box_shift;
  
    g_signal_emit (self, signals[LAYOUT_CHANGED], 0);
-@@ -491,6 +505,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
+@@ -491,6 +504,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
    return self->clock_box_shift;
  }
  
