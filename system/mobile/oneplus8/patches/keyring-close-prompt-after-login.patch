@@ -1,0 +1,159 @@
+diff --git a/daemon/dbus/gkd-secret-unlock.c b/daemon/dbus/gkd-secret-unlock.c
+index c3b8ac86..c9909e90 100644
+--- a/daemon/dbus/gkd-secret-unlock.c
++++ b/daemon/dbus/gkd-secret-unlock.c
+@@ -132,6 +132,15 @@ check_locked_collection (GckObject *collection, gboolean *locked)
+ 	return TRUE;
+ }
+ 
++static gboolean
++current_collection_unlocked (GkdSecretUnlock *self)
++{
++	g_autoptr(GckObject) collection = lookup_collection (self, self->current);
++	gboolean locked;
++
++	return collection && check_locked_collection (collection, &locked) && !locked;
++}
++
+ static void
+ common_unlock_attributes (GckBuilder *builder,
+ 			  GckObject *collection)
+@@ -224,8 +233,10 @@ on_unlock_complete (GObject *object, GAsyncResult *res, gpointer user_data)
+ 	if (self->completed) {
+ 		g_clear_object (&cred);
+ 
+-	} else if (cred) {
+-		g_object_unref (cred);
++	} else if (cred || (g_error_matches (error, GCK_ERROR, CKR_PIN_INCORRECT) &&
++	                    current_collection_unlocked (self))) {
++		/* PAM may have opened this collection while its prompt was pending. */
++		g_clear_object (&cred);
+ 		emit_collection_unlocked (self, self->current);
+ 		g_array_append_val (self->results, self->current);
+ 		self->current = NULL;
+diff --git a/pkcs11/wrap-layer/gkm-wrap-login.c b/pkcs11/wrap-layer/gkm-wrap-login.c
+index 69cbb55e..5d4e97b6 100644
+--- a/pkcs11/wrap-layer/gkm-wrap-login.c
++++ b/pkcs11/wrap-layer/gkm-wrap-login.c
+@@ -39,14 +39,41 @@
+ /* Holds failed unlock password, accessed atomically */
+ static gpointer unlock_failure = NULL;
+ 
++/* All login prompts waiting for the same PAM unlock share a cancellation
++ * token. Prompts for other collections never subscribe to it. */
++static GMutex login_prompt_mutex;
++static GCancellable *login_prompt_token;
++
+ EGG_SECURE_DECLARE (wrap_login);
+ 
++GCancellable *
++gkm_wrap_login_prompt_cancellable (void)
++{
++	GCancellable *token;
++
++	g_mutex_lock (&login_prompt_mutex);
++	if (!login_prompt_token)
++		login_prompt_token = g_cancellable_new ();
++	token = g_object_ref (login_prompt_token);
++	g_mutex_unlock (&login_prompt_mutex);
++	return token;
++}
++
+ void
+ gkm_wrap_layer_mark_login_unlock_success (void)
+ {
++	GCancellable *token;
+ 	gpointer oldval = g_atomic_pointer_get (&unlock_failure);
+ 	if (g_atomic_pointer_compare_and_exchange (&unlock_failure, oldval, NULL))
+ 		egg_secure_strfree (oldval);
++
++	g_mutex_lock (&login_prompt_mutex);
++	token = g_steal_pointer (&login_prompt_token);
++	g_mutex_unlock (&login_prompt_mutex);
++	if (token) {
++		g_cancellable_cancel (token);
++		g_object_unref (token);
++	}
+ }
+ 
+ void
+diff --git a/pkcs11/wrap-layer/gkm-wrap-login.h b/pkcs11/wrap-layer/gkm-wrap-login.h
+index ed527e50..d3258fb4 100644
+--- a/pkcs11/wrap-layer/gkm-wrap-login.h
++++ b/pkcs11/wrap-layer/gkm-wrap-login.h
+@@ -21,7 +21,9 @@
+ #ifndef __GKM_WRAP_LOGIN_H__
+ #define __GKM_WRAP_LOGIN_H__
+ 
+-#include <glib.h>
++#include <gio/gio.h>
++
++GCancellable *gkm_wrap_login_prompt_cancellable       (void);
+ 
+ gboolean      gkm_wrap_login_is_usable                (void);
+ 
+diff --git a/pkcs11/wrap-layer/gkm-wrap-prompt.c b/pkcs11/wrap-layer/gkm-wrap-prompt.c
+index 3bcbe4f9..c48c9498 100644
+--- a/pkcs11/wrap-layer/gkm-wrap-prompt.c
++++ b/pkcs11/wrap-layer/gkm-wrap-prompt.c
+@@ -59,6 +59,7 @@ struct _GkmWrapPromptClass {
+ struct _GkmWrapPrompt {
+ 	GcrSystemPrompt parent;
+ 	gboolean initialized;
++	GCancellable *login_unlock;
+ 
+ 	CK_FUNCTION_LIST_PTR module;
+ 	CK_SESSION_HANDLE session;
+@@ -785,8 +786,9 @@ gkm_wrap_prompt_prepare (GkmWrapPrompt *self)
+ 	GError *error = NULL;
+ 
+ 	if (!self->initialized) {
+-		if (!g_initable_init (G_INITABLE (self), NULL, &error)) {
+-			g_warning ("couldn't create system prompt: %s", egg_error_message (error));
++		if (!g_initable_init (G_INITABLE (self), self->login_unlock, &error)) {
++			if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++				g_warning ("couldn't create system prompt: %s", egg_error_message (error));
+ 			g_error_free (error);
+ 			return FALSE;
+ 		}
+@@ -807,9 +809,10 @@ gkm_wrap_prompt_request_password (GkmWrapPrompt *self)
+ 	if (!gkm_wrap_prompt_prepare (self))
+ 		return NULL;
+ 
+-	password = gcr_prompt_password (GCR_PROMPT (self), NULL, &error);
++	password = gcr_prompt_password (GCR_PROMPT (self), self->login_unlock, &error);
+ 	if (error != NULL) {
+-		g_warning ("couldn't prompt for password: %s", egg_error_message (error));
++		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			g_warning ("couldn't prompt for password: %s", egg_error_message (error));
+ 		g_error_free (error);
+ 	}
+ 
+@@ -846,6 +849,7 @@ gkm_wrap_prompt_finalize (GObject *obj)
+ {
+ 	GkmWrapPrompt *self = GKM_WRAP_PROMPT (obj);
+ 
++	g_clear_object (&self->login_unlock);
+ 	gkm_wrap_prompt_clear_prompt_data (self);
+ 
+ 	while (!g_queue_is_empty(&self->pool))
+@@ -966,6 +970,19 @@ gkm_wrap_prompt_do_credential (GkmWrapPrompt *self, CK_ATTRIBUTE_PTR *template,
+ 
+ 	if (!data->password) {
+ 		const char *password;
++		if (is_login_keyring (attrs, n_attrs)) {
++			CK_BBOOL locked = CK_TRUE;
++			CK_ATTRIBUTE state = { CKA_G_LOCKED, &locked, sizeof (locked) };
++
++			/* Subscribe before checking the session's actual collection state.
++			 * This also handles PAM completing before the prompt opens. */
++			if (!self->login_unlock)
++				self->login_unlock = gkm_wrap_login_prompt_cancellable ();
++			if (self->module->C_GetAttributeValue (self->session, self->object,
++			                                      &state, 1) == CKR_OK &&
++			    state.ulValueLen == sizeof (locked) && locked == CK_FALSE)
++				return FALSE;
++		}
+ 		setup_unlock_prompt (self, attrs, n_attrs, self->iteration == 1);
+ 
+ 		/* Now load up the unlock options into the prompt*/

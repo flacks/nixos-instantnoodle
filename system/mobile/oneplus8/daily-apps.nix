@@ -117,7 +117,10 @@ in
               };
             }
             // {
-              patches = (old.patches or [ ]) ++ [ ./patches/keyring-serialize-unlock-prompts.patch ];
+              patches = (old.patches or [ ]) ++ [
+                ./patches/keyring-serialize-unlock-prompts.patch
+                ./patches/keyring-close-prompt-after-login.patch
+              ];
             }
           );
 
