@@ -105,6 +105,13 @@ in
       # Calls shares the desktop address book through Folks. Register the
       # account and CardDAV backends so Nextcloud contacts can sync normally.
       services.gnome.gnome-online-accounts.enable = true;
+      nixpkgs.overlays = [
+        (_: previous: {
+          gnome-online-accounts = previous.gnome-online-accounts.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./patches/goa-reconnect-keyring.patch ];
+          });
+        })
+      ];
       services.gnome.evolution-data-server.enable = true;
     })
   ];

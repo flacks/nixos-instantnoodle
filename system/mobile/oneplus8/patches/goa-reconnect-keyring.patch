@@ -1,0 +1,137 @@
+diff --git a/src/goabackend/goautils.c b/src/goabackend/goautils.c
+index 70ec0f4..90d9521 100644
+--- a/src/goabackend/goautils.c
++++ b/src/goabackend/goautils.c
+@@ -142,6 +142,38 @@ goa_utils_data_input_stream_read_line (GDataInputStream  *stream,
+   return ret;
+ }
+ 
++/* libsecret 0.21 strips the remote error name before returning it and
++ * doesn't yet map NoSession. Preserve its identity without matching text. */
++enum { KEYRING_ERROR_NO_SESSION = 1 };
++
++static GQuark
++keyring_session_error_quark (void)
++{
++  static gsize domain;
++  static const GDBusErrorEntry entries[] = {
++    { KEYRING_ERROR_NO_SESSION, "org.freedesktop.Secret.Error.NoSession" },
++  };
++
++  g_dbus_error_register_error_domain ("goa-keyring-session-error", &domain,
++                                      entries, G_N_ELEMENTS (entries));
++  return domain;
++}
++
++/* After an owner change, a lookup can address the previous unique name and
++ * a store can reach the new daemon with the previous encryption session. */
++static gboolean
++reconnect_keyring (GError **error, GQuark session_error)
++{
++  if (!g_error_matches (*error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) &&
++      !g_error_matches (*error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) &&
++      !g_error_matches (*error, session_error, KEYRING_ERROR_NO_SESSION))
++    return FALSE;
++
++  secret_service_disconnect ();
++  g_clear_error (error);
++  return TRUE;
++}
++
+ gboolean
+ goa_utils_delete_credentials_for_account_sync (GoaProvider   *provider,
+                                                GoaAccount    *object,
+@@ -168,6 +200,7 @@ goa_utils_delete_credentials_for_id_sync (GoaProvider   *provider,
+   gboolean ret = FALSE;
+   gchar *password_key = NULL;
+   GError *sec_error = NULL;
++  GQuark session_error = keyring_session_error_quark ();
+ 
+   g_return_val_if_fail (GOA_IS_PROVIDER (provider), FALSE);
+   g_return_val_if_fail (id != NULL && id[0] != '\0', FALSE);
+@@ -179,11 +212,13 @@ goa_utils_delete_credentials_for_id_sync (GoaProvider   *provider,
+                                   goa_provider_get_credentials_generation (provider),
+                                   id);
+ 
+-  secret_password_clear_sync (&secret_password_schema,
+-                              cancellable,
+-                              &sec_error,
+-                              "goa-identity", password_key,
+-                              NULL);
++  for (guint attempt = 0; ; attempt++)
++    {
++      secret_password_clear_sync (&secret_password_schema, cancellable, &sec_error,
++                                  "goa-identity", password_key, NULL);
++      if (attempt != 0 || !reconnect_keyring (&sec_error, session_error))
++        break;
++    }
+   if (sec_error != NULL)
+     {
+       g_debug ("secret_password_clear_sync() failed: %s", sec_error->message);
+@@ -214,6 +249,7 @@ goa_utils_lookup_credentials_sync (GoaProvider   *provider,
+   gchar *password = NULL;
+   const gchar *id;
+   GError *sec_error = NULL;
++  GQuark session_error = keyring_session_error_quark ();
+ 
+   g_return_val_if_fail (GOA_IS_PROVIDER (provider), NULL);
+   g_return_val_if_fail (GOA_IS_OBJECT (object) && goa_object_peek_account (object) != NULL, FALSE);
+@@ -227,11 +263,13 @@ goa_utils_lookup_credentials_sync (GoaProvider   *provider,
+                                   goa_provider_get_credentials_generation (provider),
+                                   id);
+ 
+-  password = secret_password_lookup_sync (&secret_password_schema,
+-                                          cancellable,
+-                                          &sec_error,
+-                                          "goa-identity", password_key,
+-                                          NULL);
++  for (guint attempt = 0; ; attempt++)
++    {
++      password = secret_password_lookup_sync (&secret_password_schema, cancellable, &sec_error,
++                                              "goa-identity", password_key, NULL);
++      if (attempt != 0 || !reconnect_keyring (&sec_error, session_error))
++        break;
++    }
+   if (sec_error != NULL)
+     {
+       g_debug ("secret_password_lookup_sync() failed: %s", sec_error->message);
+@@ -286,6 +324,7 @@ goa_utils_store_credentials_for_id_sync (GoaProvider   *provider,
+   gchar *password_description;
+   gchar *password_key;
+   GError *sec_error = NULL;
++  GQuark session_error = keyring_session_error_quark ();
+ 
+   g_return_val_if_fail (GOA_IS_PROVIDER (provider), FALSE);
+   g_return_val_if_fail (id != NULL && id[0] != '\0', FALSE);
+@@ -306,14 +345,15 @@ goa_utils_store_credentials_for_id_sync (GoaProvider   *provider,
+                                           goa_provider_get_provider_type (GOA_PROVIDER (provider)),
+                                           id);
+ 
+-  if (!secret_password_store_sync (&secret_password_schema,
+-                                   SECRET_COLLECTION_DEFAULT, /* default keyring */
+-                                   password_description,
+-                                   credentials_str,
+-                                   cancellable,
+-                                   &sec_error,
+-                                   "goa-identity", password_key,
+-                                   NULL))
++  for (guint attempt = 0; ; attempt++)
++    {
++      ret = secret_password_store_sync (&secret_password_schema, SECRET_COLLECTION_DEFAULT,
++                                        password_description, credentials_str, cancellable, &sec_error,
++                                        "goa-identity", password_key, NULL);
++      if (attempt != 0 || !reconnect_keyring (&sec_error, session_error))
++        break;
++    }
++  if (!ret)
+     {
+       g_debug ("secret_password_store_sync() failed: %s", sec_error->message);
+       g_set_error_literal (error,
+@@ -325,7 +365,6 @@ goa_utils_store_credentials_for_id_sync (GoaProvider   *provider,
+     }
+ 
+   g_debug ("Stored keyring credentials for identity: %s", id);
+-  ret = TRUE;
+ 
+  out:
+   g_free (credentials_str);
