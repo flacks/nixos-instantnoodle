@@ -1,5 +1,5 @@
 diff --git a/src/layout-manager.c b/src/layout-manager.c
-index 90e1467..a40386b 100644
+index 90e1467..f380db2 100644
 --- a/src/layout-manager.c
 +++ b/src/layout-manager.c
 @@ -48,6 +48,7 @@ struct _PhoshLayoutManager {
@@ -10,7 +10,42 @@ index 90e1467..a40386b 100644
    guint                       indicators_box_shift;
  
    PhoshMonitor               *builtin;
-@@ -203,13 +204,13 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+@@ -193,6 +194,34 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
+   return clock_pos;
+ }
+ 
++/* The OnePlus 8 resource describes a circular camera with two SVG arcs.
++ * At the height of the Wi-Fi glyph only a chord of the circle intersects it.
++ * Use the full rectangle for other cutouts and orientations. */
++static guint
++leading_icon_limit (PhoshLayoutManager *self, GmCutout *cutout, const GdkRectangle *bounds)
++{
++  const GmRect *native;
++  double scale, radius, cx, cy, top, bottom, distance;
++
++  if (phosh_monitor_get_transform (self->builtin) != PHOSH_MONITOR_TRANSFORM_NORMAL ||
++      g_strcmp0 (gm_display_panel_get_name (self->panel), "OnePlus 8") != 0 ||
++      g_strcmp0 (gm_cutout_get_name (cutout), "Front camera") != 0)
++    return MAX (0, bounds->x);
++
++  native = gm_cutout_get_bounds (cutout);
++  scale = phosh_monitor_get_fractional_scale (self->builtin);
++  radius = native->width / 2.0;
++  cx = native->x + radius;
++  cy = native->y + native->height / 2.0;
++  top = (PHOSH_TOP_BAR_HEIGHT - PHOSH_TOP_BAR_ICON_PIXEL_SIZE) * scale / 2.0;
++  bottom = top + PHOSH_TOP_BAR_ICON_PIXEL_SIZE * scale;
++  distance = fabs (cy - CLAMP (cy, top, bottom));
++  if (distance >= radius)
++    return self->builtin->logical.width;
++
++  return MAX (0.0, floor ((cx - sqrt (radius * radius - distance * distance)) / scale));
++}
++
+ /**
+  * get_cutout_shifts:
+  * @self: The layout manager
+@@ -203,13 +232,13 @@ get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
   * display having a notch shift it to the right. Similar for the
   * indicators but shift them to the left.
   */
@@ -27,30 +62,30 @@ index 90e1467..a40386b 100644
  
    if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
      goto out;
-@@ -217,6 +218,8 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+@@ -217,6 +246,8 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
    if (self->builtin == NULL)
      goto out;
  
 +  /* Give status icons a little clearance from the panel's rounded edges. */
-+  corner_shift = MAX (corner_shift, PHOSH_TOP_BAR_MIN_PADDING + 2);
++  corner_shift = MAX (corner_shift, PHOSH_TOP_BAR_MIN_PADDING + 9);
    width = self->builtin->logical.width;
  
    network_box.x = PHOSH_TOP_BAR_MIN_PADDING;
-@@ -233,8 +236,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+@@ -233,8 +264,11 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
  
      available_space = ((width - center_clock_rect.width) / 2) - (bounds.x + bounds.width) -
        CORNER_CUTOUT_SHIFT_THRESHOLD;
 -    if (gdk_rectangle_intersect (&bounds, &network_box, NULL) && available_space > 0)
 -      *network = bounds.x + bounds.width + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
 +    if (gdk_rectangle_intersect (&bounds, &network_box, NULL)) {
-+      first_cutout_x = MIN (first_cutout_x, (guint) MAX (0, bounds.x));
++      first_cutout_x = MIN (first_cutout_x, leading_icon_limit (self, cutout, &bounds));
 +      if (available_space > 0)
 +        *network = MAX (*network, (guint) (bounds.x + bounds.width + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING));
 +    }
  
      available_space = ((width - center_clock_rect.width) / 2) - (width - bounds.x) -
        CORNER_CUTOUT_SHIFT_THRESHOLD;
-@@ -243,10 +249,18 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
+@@ -243,10 +277,18 @@ get_cutout_shifts (PhoshLayoutManager *self, guint *network, guint *indicators)
    }
  
   out:
@@ -64,14 +99,14 @@ index 90e1467..a40386b 100644
 +  /* Keep the cellular group together beyond the hole. Use the space before
 +   * it only when a complete icon and its clearance fit beside the corner. */
 +  if (*network > corner_shift && first_cutout_x != G_MAXUINT &&
-+      first_cutout_x >= corner_shift + PHOSH_TOP_BAR_ICON_PIXEL_SIZE + PHOSH_TOP_BAR_CUTOUT_MIN_PADDING)
++      first_cutout_x >= corner_shift + PHOSH_TOP_BAR_ICON_PIXEL_SIZE + 1)
 +    return *network - corner_shift;
 +
 +  return 0;
  }
  
  /**
-@@ -306,17 +320,15 @@ update_layout (PhoshLayoutManager *self)
+@@ -306,17 +348,15 @@ update_layout (PhoshLayoutManager *self)
  {
    PhoshLayoutClockPosition pos;
    guint corner_shift, clock_box_shift = 0;
@@ -92,7 +127,7 @@ index 90e1467..a40386b 100644
        self->indicators_box_shift == indicators_box_shift &&
        self->clock_pos == pos &&
        self->clock_box_shift == clock_box_shift) {
-@@ -327,6 +339,7 @@ update_layout (PhoshLayoutManager *self)
+@@ -327,6 +367,7 @@ update_layout (PhoshLayoutManager *self)
    self->clock_box_shift = clock_box_shift;
    self->corner_shift = corner_shift;
    self->network_box_shift = network_box_shift;
@@ -100,7 +135,7 @@ index 90e1467..a40386b 100644
    self->indicators_box_shift = indicators_box_shift;
  
    g_signal_emit (self, signals[LAYOUT_CHANGED], 0);
-@@ -491,6 +504,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
+@@ -491,6 +532,12 @@ phosh_layout_manager_get_clock_box_shift (PhoshLayoutManager *self)
    return self->clock_box_shift;
  }
  
@@ -168,10 +203,17 @@ index 290e260..c9e9f26 100644
             network_box_shift,
             indicators_box_shift);
 diff --git a/src/ui/top-panel.ui b/src/ui/top-panel.ui
-index 2b45e03..ff57939 100644
+index 2b45e03..02dabc9 100644
 --- a/src/ui/top-panel.ui
 +++ b/src/ui/top-panel.ui
-@@ -229,7 +229,7 @@
+@@ -224,12 +224,12 @@
+                         <child>
+                           <object class="PhoshRevealer">
+                             <property name="visible">1</property>
+-                            <property name="show-child" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
+-                            <property name="child">wwaninfo</property>
++                            <property name="show-child" bind-source="btinfo" bind-property="present" bind-flags="sync-create"/>
++                            <property name="child">btinfo</property>
                            </object>
                          </child>
                          <child>
@@ -180,6 +222,17 @@ index 2b45e03..ff57939 100644
                              <property name="visible">1</property>
                              <property name="show-child" bind-source="wifiinfo" bind-property="present" bind-flags="sync-create"/>
                              <property name="child">wifiinfo</property>
+@@ -238,8 +238,8 @@
+                         <child>
+                           <object class="PhoshRevealer">
+                             <property name="visible">1</property>
+-                            <property name="show-child" bind-source="btinfo" bind-property="present" bind-flags="sync-create"/>
+-                            <property name="child">btinfo</property>
++                            <property name="show-child" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
++                            <property name="child">wwaninfo</property>
+                           </object>
+                         </child>
+                         <child>
 @@ -406,6 +406,7 @@
      </style>
    </object>
