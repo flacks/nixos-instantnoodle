@@ -1,0 +1,56 @@
+--- a/src/output.c
++++ b/src/output.c
+@@ -812,7 +812,7 @@
+ static void
+ phoc_output_state_set_mode (PhocOutput *self, struct wlr_output_state *pending, PhocOutputConfig *oc)
+ {
+-  int mhz = (int)(oc->mode.refresh_rate * 1000);
++  int mhz = (int) round (oc->mode.refresh_rate * 1000.0);
+ 
+   if (wl_list_empty (&self->wlr_output->modes)) {
+     /* Output has no mode, try setting a custom one */
+@@ -1025,6 +1025,7 @@
+   PhocOutput *self = PHOC_OUTPUT (initable);
+   PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
+   PhocOutputConfig *output_config;
++  PhocOutputConfig restored;
+   struct wlr_output_state pending;
+ 
+   self->wlr_output->data = self;
+@@ -1064,6 +1065,27 @@
+   /* Restore old output state if any */
+   if (output_config) {
+     phoc_output_config_dump (output_config, "Config file ");
++
++    /* The phone config supplies scale and orientation. Restore only an
++     * advertised timing, and never override an explicit config mode. */
++    if (output_config->enable && !output_config->mode.width && !output_config->mode.height &&
++        g_str_equal (self->wlr_output->name, "DSI-1")) {
++      const char *identifier = phoc_output_get_identifier (self);
++      PhocOutputConfig *saved = phoc_desktop_get_saved_outputs_state (desktop, identifier);
++      struct wlr_output_mode *mode;
++
++      if (saved && saved->enable) {
++        wl_list_for_each (mode, &self->wlr_output->modes, link) {
++          if (mode->width == saved->mode.width && mode->height == saved->mode.height &&
++              mode->refresh == round (saved->mode.refresh_rate * 1000.0)) {
++            restored = *output_config;
++            restored.mode = saved->mode;
++            output_config = &restored;
++            break;
++          }
++        }
++      }
++    }
+   } else {
+     const char *identifier = phoc_output_get_identifier (self);
+ 
+@@ -1949,7 +1971,7 @@
+   PhocOutputConfig *oc = phoc_output_config_new (phoc_output_get_identifier (self));
+ 
+   oc->enable = TRUE;
+-  if (head->state.mode && head->state.mode->preferred) {
++  if (head->state.mode) {
+     oc->mode.width = head->state.mode->width;
+     oc->mode.height = head->state.mode->height;
+     oc->mode.refresh_rate = head->state.mode->refresh / 1000.0;

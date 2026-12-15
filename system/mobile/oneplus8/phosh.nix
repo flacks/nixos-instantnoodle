@@ -21,6 +21,9 @@ in
       gmobile = previous.gmobile.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [ ./patches/gmobile-oneplus8-display-cutout.patch ];
       });
+      phoc = previous.phoc.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/phoc-display-mode.patch ];
+      });
       phosh = previous.phosh.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
           ./patches/phosh-rotated-display-cutout.patch
