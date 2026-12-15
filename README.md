@@ -147,6 +147,17 @@ arguments fail evaluation. Cellular Off remains authoritative, and the
 coordinator does not reboot the phone. Kernel baselines, firmware, native voice,
 IMS and GNSS capability must satisfy the module's qualification assertions.
 
+## Display refresh rate
+
+On the Linux 7.3.7 phone profile, open **Settings → Displays → Refresh Rate**
+and choose **60 Hz** or **90 Hz**. Apply the change and confirm it to save
+the selection. The default is 90 Hz. Changing the power profile leaves the
+refresh rate alone, so you can use Performance at 60 Hz.
+
+The panel briefly blanks while it changes modes. An explicit mode in
+`phoc.ini` takes priority at startup. A scale setting alone still allows
+Phoc to restore the saved refresh rate.
+
 ## Camera recording
 
 In the native Camera app, select the rear camera and open **Preferences**.
