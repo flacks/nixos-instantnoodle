@@ -247,9 +247,8 @@ on_inhibit (PhoshDBusLoginManager *unused, GDBusMethodInvocation *call, GUnixFDL
 }
 
 static GDBusConnection *
-private_connection (void)
+private_connection (const char *address)
 {
-  const char *address = g_getenv ("DBUS_SESSION_BUS_ADDRESS");
   g_assert_nonnull (address);
   return g_dbus_connection_new_for_address_sync (
       address,
@@ -284,10 +283,10 @@ panel (PhoshScreenSaverManager *s, gboolean on)
 }
 
 static PhoshScreenSaverManager *
-setup (void)
+setup (const char *address)
 {
-  server_bus = private_connection ();
-  client_bus = private_connection ();
+  server_bus = private_connection (address);
+  client_bus = private_connection (address);
   g_assert_nonnull (server_bus);
   g_assert_nonnull (client_bus);
   const char *path = "/org/freedesktop/login1";
@@ -322,7 +321,10 @@ main (int argc, char **argv)
            dispose = !strcmp (argv[1], "delayed-dispose");
   gboolean transient = !strcmp (argv[1], "error-then-recover");
   delaying = late || dispose || transient;
-  PhoshScreenSaverManager *s = setup ();
+  /* GTestDBus supplies an isolated configuration even without /etc/dbus-1. */
+  g_autoptr (GTestDBus) bus = g_test_dbus_new (G_TEST_DBUS_NONE);
+  g_test_dbus_up (bus);
+  PhoshScreenSaverManager *s = setup (g_test_dbus_get_bus_address (bus));
   if (transient)
     {
       g_assert_cmpint (g_queue_get_length (&requests), ==, 1);
@@ -442,5 +444,12 @@ main (int argc, char **argv)
     }
   for (int i = 0; i < n_reads; i++)
     close (read_fds[i]);
+  g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (server));
+  g_clear_object (&server);
+  g_dbus_connection_close_sync (client_bus, NULL, NULL);
+  g_dbus_connection_close_sync (server_bus, NULL, NULL);
+  g_clear_object (&client_bus);
+  g_clear_object (&server_bus);
+  g_test_dbus_down (bus);
   return failures ? 1 : 0;
 }

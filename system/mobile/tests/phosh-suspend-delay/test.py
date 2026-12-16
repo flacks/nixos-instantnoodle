@@ -56,8 +56,7 @@ def run(src, out):
         env.pop(key, None)
     for case in CASES:
         print("Running", case, flush=True)
-        subprocess.run(["dbus-run-session", "--", "./test", case],
-                       cwd=out, env=env, check=True, timeout=20)
+        subprocess.run(["./test", case], cwd=out, env=env, check=True, timeout=20)
 
 
 if __name__ == "__main__":
