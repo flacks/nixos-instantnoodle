@@ -21,7 +21,8 @@ let
         ./patches/phosh-proximity-audio-route.patch
       ]
       ++ lib.optional (!wakeScreen) ./patches/phosh-explicit-power-wake.patch
-      ++ [ ./patches/phosh-lockscreen-idle.patch ];
+      ++ [ ./patches/phosh-lockscreen-idle.patch ]
+      ++ lib.optional (!wakeScreen) ./patches/phosh-suspend-delay.patch;
     # The base package replaces bundled GVC and applies its reconnect fix in
     # postPatch. Apply the playback changes to that final source, not the bundle.
     postPatch = (old.postPatch or "") + ''
@@ -31,18 +32,23 @@ let
       patch --fuzz=0 -p1 < ${playbackTests}/capture.patch
     '';
     # Run the focused callback checks even when upstream's suite is disabled.
-    postBuild = (old.postBuild or "") + ''
-      ${pkgs.python3}/bin/python3 ${./tests/phosh-proximity-test.py} \
-        --source ../src/proximity.c
-      ${pkgs.python3}/bin/python3 ${./tests/phosh-lockscreen-idle-test.py} \
-        --source ../src/screen-saver-manager.c --brightness-source ../src/brightness-manager.c
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-gvc.py ..
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-capture.py ..
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-session.py ..
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-suspend.py ..
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-init.py ..
-      ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-uncertain.py ..
-    '';
+    postBuild =
+      (old.postBuild or "")
+      + ''
+        ${pkgs.python3}/bin/python3 ${./tests/phosh-proximity-test.py} \
+          --source ../src/proximity.c
+        ${pkgs.python3}/bin/python3 ${./tests/phosh-lockscreen-idle-test.py} \
+          --source ../src/screen-saver-manager.c --brightness-source ../src/brightness-manager.c
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-gvc.py ..
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-capture.py ..
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-session.py ..
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-suspend.py ..
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-init.py ..
+        ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-uncertain.py ..
+      ''
+      + lib.optionalString (!wakeScreen) ''
+        ${pkgs.python3}/bin/python3 -B ${./tests/phosh-suspend-delay}/test.py ..
+      '';
   });
 in
 {
