@@ -47,7 +47,7 @@ let
         ${pkgs.python3}/bin/python3 -B ${playbackTests}/test-uncertain.py ..
       ''
       + lib.optionalString (!wakeScreen) ''
-        ${pkgs.python3}/bin/python3 -B ${./tests/phosh-suspend-delay}/test.py ..
+        ${pkgs.python3}/bin/python3 -B ${../../pkgs/phosh-suspend-delay}/test.py ..
       '';
   });
 in
