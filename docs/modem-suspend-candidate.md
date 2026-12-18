@@ -117,6 +117,27 @@ seven simulated failure cases. The tests covered retry limits,
 turning cellular off and preventing a retry of firmware services.
 The handset did not encounter that rejection on this boot.
 
+### Voice startup on the return boot
+
+On returning to the installed build, systemd had activated the voice
+runtime by 75.60 seconds. The supervisor still reported the start as
+pending at 104.23 seconds, although systemd showed a successful result
+and no outstanding job. The supervisor accepted that same invocation
+by 107.33 seconds. All ten services were ready by 114.80 seconds and
+remained up through two health checks.
+
+The installed build retained an earlier `unavailable_reason` after
+recovery. Check the current flow phase, matching process identities
+and live cellular service before interpreting that field. The first
+failed observation was not captured.
+
+In an offline replay, both a service becoming active between samples
+and a failed job lookup led the installed supervisor to wait 30 seconds.
+The candidate checked again after 500 ms in both cases and accepted the
+existing invocation. Neither replay issued a second voice start or a
+modem reset. A completed job with a rejected start exercises a separate
+retry path.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
