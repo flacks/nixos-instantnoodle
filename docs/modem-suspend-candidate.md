@@ -138,6 +138,36 @@ existing invocation. Neither replay issued a second voice start or a
 modem reset. A completed job with a rejected start exercises a separate
 retry path.
 
+### One skipped voice start on the handset
+
+A separate RAM boot used the supervisor and all ten service conditions
+from `79d6744`, with the kernel path bound to the installed system. The
+EFS unit kept all four device checks. A temporary final `ExecCondition`
+on the voice runtime returned 1 once, after its normal check passed.
+Systemd skipped the first start before executing the voice program.
+
+| Uptime | Observation |
+| ---: | --- |
+| 52.25 s | The modem acknowledged all 603,100 firmware bytes. |
+| 72.20 s | The test condition skipped the first voice start. |
+| 74.35 s | A new systemd job and invocation passed both voice conditions. |
+| 81.30 s | All ten services were ready in the first modem generation. |
+
+The supervisor recorded the rejected invocation and retried only voice
+2.149 seconds after the skip. Both jobs used the same unit and the
+original service phase deadline. All eight earlier invocation IDs stayed
+the same through readiness. The voice route started after the retry.
+No modem reset or firmware reload occurred.
+
+Cellular HTTPS and IMS voice and SMS registration passed before and
+after removing the overrides. The installed system then passed two
+checks with the same ten invocations across both checks.
+
+This run tested a completed, rejected start. Only the offline tests
+combined that rejection with a failed status read. The handset used
+the installed voice programs and manifests. It did not run a full
+candidate system, suspend or handle a test call during this boot.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
