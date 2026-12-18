@@ -79,8 +79,14 @@ fresh `Connection` and call `failure_summary(conn, peer, guard)`. Close the
 connection in a `finally` block. Verify the expected boot, modem generation,
 transport and ownership in the guard and again before accepting the result.
 
-The query sends one empty `0x22` request with a five-second deadline. It
-returns the length, SHA-256 digest and SYSERR and D3cold flags for the
+The query sends one empty `0x22` request with a five-second deadline.
+For a reading near a provider timeout, pass `stop_at` as an earlier
+absolute monotonic time in seconds. It caps the wait, rejects a send if
+the guard finishes too late and discards a reply received at or after
+the cutoff. Leave a margin for scheduling and recheck the same provider
+after the read. A timeout is inconclusive.
+
+The result gives the length, SHA-256 digest and SYSERR and D3cold flags for the
 reason in field `0x10`. It discards private field `0x11`. An empty or
 absent reason returns only a zero length. Treat missing data as inconclusive.
 A changed digest only narrows the change to the interval between readings.

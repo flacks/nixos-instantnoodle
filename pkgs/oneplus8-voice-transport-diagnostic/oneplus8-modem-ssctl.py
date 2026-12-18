@@ -57,19 +57,26 @@ def discover(lookup):
     return peers[0]
 
 
-def failure_summary(conn, peer, guard, clock=time.monotonic):
+def failure_summary(conn, peer, guard, clock=time.monotonic, *, stop_at=None):
     """Query SSCTL once on a fresh connection. Never return raw failure data."""
     node, port = peer
     if node != 2 or not 0 < port < 0xFFFFFFFE:
         raise ValueError("Invalid modem SSCTL peer")
     guard()
-    deadline = clock() + 5
+    now = clock()
+    deadline = now + 5
+    if stop_at is not None:
+        if not now < stop_at:
+            raise TimeoutError("SSCTL observation window closed")
+        deadline = min(deadline, stop_at)
     conn.send(peer, struct.pack("<BHHH", 0, 2, 0x22, 0))
     while True:
         remaining = deadline - clock()
         if remaining <= 0 or not conn.wait(remaining):
             raise TimeoutError("No SSCTL failure response")
         sender, raw = conn.receive()
+        if clock() >= deadline:
+            raise TimeoutError("Late SSCTL failure response")
         if sender != peer:
             continue
         # A full receive buffer cannot rule out a truncated datagram.

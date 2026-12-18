@@ -188,3 +188,36 @@ for peer in ((5, 77), (2, 0), (2, 0xFFFFFFFE), (2, -1), PEER):
         raise AssertionError("Unqualified request")
     assert not conn.sent
 print("PASS: one read-only SSCTL request, redaction, source, framing and deadline")
+
+
+# Reserve time before the independent provider timeout. Even a delayed
+# guard, unrelated traffic or a reply queued at the boundary must not
+# renew this budget.
+def timed_query(conn, stop_at, guard=lambda: None):
+    return ssctl.failure_summary(
+        conn, PEER, guard, clock=lambda: conn.clock, stop_at=stop_at
+    )
+
+
+conn = Connection([(PEER, reply)])
+assert timed_query(conn, 0.2) == summary
+assert conn.sent == [(PEER, packet(0, 2, 0x22))]
+for stop, delay, packets, sends in [
+    (0, 0, [(PEER, reply)], 0),
+    (1, 1, [(PEER, reply)], 0),
+    (0.1, 0, [(PEER, reply)], 1),
+    (0.15, 0, [((5, 77), reply), (PEER, reply)], 1),
+    (2, 0, [], 1),
+    (50, 0, [], 1),
+]:
+    conn = Connection(packets)
+    try:
+        timed_query(conn, stop, lambda: setattr(conn, "clock", delay))
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("Late failure response accepted")
+    assert conn.sent == [(PEER, packet(0, 2, 0x22))] * sends
+    if not packets:
+        assert conn.clock == min(stop, 5)
+print("PASS: monotonic cutoff before send and at receipt, five-second maximum")
