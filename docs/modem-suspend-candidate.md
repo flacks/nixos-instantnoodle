@@ -81,6 +81,46 @@ The caller hung up before answer. DDR spent nearly all three intervals
 at 300 MHz with no deep entries. The reason for the loader's mode 2
 request after the first reset remains unknown.
 
+### What changed during the two resets
+
+On 18 December 2026 a third delayed startup used the same RAM image and
+immediate stop check. USB stayed connected throughout. A
+[read-only SSCTL query](../pkgs/oneplus8-voice-transport-diagnostic/README.md#read-only-modem-failure-comparison)
+compared the modem's reported reason at four points. The recorder kept
+only the length, digest and two flags. No dump was requested.
+
+| Reading | Reason length | Digest comparison | SYSERR | D3cold |
+| --- | ---: | --- | --- | --- |
+| Installed system before the test | 42 bytes | Baseline | Absent | Absent |
+| Delayed first provider, before timeout | 42 bytes | Same | Absent | Absent |
+| Third modem generation, after recovery | 55 bytes | Different | Absent | Absent |
+| Installed system after restart | 42 bytes | Same | Absent | Absent |
+
+The host lowered STATUS first. The modem's STATUS fell 67–116 ms later
+and remained low across the mode 2 HELLO and the second reset. It rose
+again after roughly 33.9 seconds. Neither ERRFATAL line sampled high in
+6,253 readings. During recovery the widest interval spanning two adjacent
+reads was 33 ms. Short pulses could have escaped sampling.
+
+All three delayed trials produced the same sequence of loader reads. The
+intermediate attempt made eight reads across images 37 and 40, skipped
+image 34 and requested memory debug. After the first provider timed out,
+the final module acknowledgment took 40.86 seconds and the first sample
+with all ten services ready took 68.45 seconds. The retired EFS instance
+again failed with an I/O error. Its replacement passed the ownership
+check. Cellular and Wi-Fi HTTPS and IMS registration passed before and
+after removing the temporary overrides. On the return boot the installed
+system started all ten services on its first attempt. They kept the same
+invocations across two checks, with no failed units. This run did not
+exercise suspend or calls.
+
+The 55-byte report differs from the 87-byte report with both flags seen
+during an earlier link removal. The two readings span the remaining
+firmware wait and both resets, so they cannot tell us when the report
+changed or why the loader requested debug mode. Keep the two-reset limit.
+A second reading late in the first provider window could tell us whether
+the report changes before the host starts recovery.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
