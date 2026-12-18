@@ -118,8 +118,52 @@ The 55-byte report differs from the 87-byte report with both flags seen
 during an earlier link removal. The two readings span the remaining
 firmware wait and both resets, so they cannot tell us when the report
 changed or why the loader requested debug mode. Keep the two-reset limit.
-A second reading late in the first provider window could tell us whether
-the report changes before the host starts recovery.
+
+### A second reading near the firmware deadline
+
+A fourth delayed RAM boot sampled the same provider twice. The recorder
+checked the boot, modem generation, service invocation, PID and start time
+on both sides of each read. The late query had a hard cutoff at 117 seconds
+of provider age. It finished 9.94 seconds before the provider closed its
+120-second window. Both readings matched the installed 42-byte report.
+After recovery, the 55-byte digest matched the previous delayed boot. The
+installed system returned to the original digest on restart. Neither flag
+appeared in any reading.
+
+The report could still have changed in the last ten seconds, during either
+reset or during startup of the replacement modem. The readings cannot
+identify the reset responsible or establish that the report caused the
+mode 2 request. The modem STATUS line fell 50–103 ms after host STATUS
+and stayed low for about 33.8 seconds. Neither ERRFATAL line sampled
+high in 6,239 reads. The widest span across two adjacent reads during
+recovery was 34.32 ms.
+
+All four delayed boots followed the same sequence of loader reads. The
+table uses the kernel's Mission doorbell message as the starting marker
+and the runtime provider's advertisement as the end marker. All five
+boots used the same kernel image.
+
+| Startup | Time to advertise | Module bytes acknowledged per start |
+| --- | ---: | ---: |
+| Ordinary RAM boot, one sample | 6.89 s | 603,100 |
+| Delayed first attempt, four samples | 35.71–36.50 s | 0 |
+| Recovered third attempt, four samples | 3.78–4.08 s | 603,100 |
+
+These intervals support starting the provider promptly. They do not
+establish a firmware cutoff. On the fourth boot the last module
+acknowledgment came 39.72 seconds after timeout, and all ten services
+were ready by 68.51 seconds. The retired filesystem service again reported
+an I/O error. Its replacement and both network paths passed before and
+after removing the temporary overrides. USB stayed connected. No dump,
+suspend, call or SMS was involved.
+
+On the return boot the installed supervisor temporarily reported the
+voice runtime as unavailable despite an active process. It qualified
+the same invocation by 120.23 seconds of uptime. Both health checks
+passed with zero failed units. A replay of either a changing activation
+state or a failed job lookup selected a 30-second wait in the installed
+supervisor and 500 ms in the candidate. Both kept the original start.
+The installed supervisor did not record which observation failed.
 
 ## Changes and ownership
 
