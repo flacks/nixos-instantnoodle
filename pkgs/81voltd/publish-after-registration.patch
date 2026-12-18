@@ -1,0 +1,151 @@
+Subject: [PATCH] IMSD: allow the first service announcement to wait for registration
+
+When the initial EPS profile changes, a short registration can appear
+during radio power down. Publishing IMSD then lets firmware start a
+transaction that can be withdrawn during that cycle. Defer service
+discovery on boards that opt in. Keep the regular connection and Stop
+semantics once published, including during subsequent changes of state.
+
+--- a/main.c
++++ b/main.c
+@@ -54,6 +54,12 @@
+ 		g_printerr("Failed to create IMS connection manager\n");
+ 		goto shutdown;
+ 	}
++	if (g_strcmp0(g_getenv("QVD_WAIT_FOR_REGISTRATION"), "1") == 0 &&
++	    !qvd_modem_wait_for_registration(modem, loop)) {
++		/* Stopped before publishing. No QRTR request was accepted. */
++		result = 0;
++		goto shutdown;
++	}
+ 	server = qvd_server_new(modem, &err);
+ 	if (server == NULL) {
+ 		g_printerr("Failed to create IMSD server\n");
+--- a/qvd-modem.h
++++ b/qvd-modem.h
+@@ -18,6 +18,7 @@
+ G_DECLARE_FINAL_TYPE(QVDModem, qvd_modem, QVD, MODEM, GObject)
+ 
+ QVDModem *qvd_modem_new(GError **err);
++gboolean qvd_modem_wait_for_registration(QVDModem *ctx, GMainLoop *loop);
+ gboolean qvd_modem_shutdown(QVDModem *ctx);
+ 
+ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -31,6 +31,9 @@
+ 	guint creating;
+ 	gboolean stopping;
+ 	gboolean uncertain_create;
++	GMainLoop *startup_loop;
++	guint registration_source;
++	gboolean registration_ready;
+ };
+ 
+ struct qvd_pending_bearer {
+@@ -170,6 +173,55 @@
+ 	g_object_unref(task);
+ }
+ 
++static gboolean registered(QVDModem *ctx)
++{
++	if (ctx->modem == NULL || ctx->stopping)
++		return FALSE;
++	switch (mm_modem_get_state(ctx->modem)) {
++	case MM_MODEM_STATE_REGISTERED:
++	case MM_MODEM_STATE_CONNECTING:
++	case MM_MODEM_STATE_CONNECTED:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
++static gboolean registration_settled(gpointer data)
++{
++	QVDModem *ctx = QVD_MODEM(data);
++
++	ctx->registration_source = 0;
++	if (registered(ctx)) {
++		ctx->registration_ready = TRUE;
++		g_main_loop_quit(ctx->startup_loop);
++	}
++	return G_SOURCE_REMOVE;
++}
++
++static void track_registration(QVDModem *ctx)
++{
++	if (!ctx->startup_loop)
++		return;
++	if (!registered(ctx))
++		g_clear_handle_id(&ctx->registration_source, g_source_remove);
++	else if (!ctx->registration_source)
++		ctx->registration_source = g_timeout_add(1000, registration_settled, ctx);
++}
++
++/* Called once by main. Termination can quit this loop before registration.
++ * No polling or radio activation is needed while the line is unavailable. */
++gboolean qvd_modem_wait_for_registration(QVDModem *ctx, GMainLoop *loop)
++{
++	ctx->startup_loop = loop;
++	track_registration(ctx);
++	g_printerr("Waiting for stable registration before publishing IMSD\n");
++	g_main_loop_run(loop);
++	g_clear_handle_id(&ctx->registration_source, g_source_remove);
++	ctx->startup_loop = NULL;
++	return ctx->registration_ready;
++}
++
+ static void on_modem_props_changed(GDBusProxy *modem,
+ 				   GVariant *changed,
+ 				   char **invalidated,
+@@ -182,6 +234,7 @@
+ 
+ 	if (ctx->stopping)
+ 		return;
++	track_registration(ctx);
+ 	paths = g_variant_lookup_value(changed, "Bearers", G_VARIANT_TYPE("ao"));
+ 	if (paths == NULL)
+ 		return;
+@@ -257,6 +310,7 @@
+ 		if (ctx->modem != NULL)
+ 			return;
+ 		ctx->modem = g_object_ref(modem);
++		track_registration(ctx);
+ 		g_signal_connect(modem, "g-properties-changed",
+ 				 G_CALLBACK(on_modem_props_changed), ctx);
+ 
+@@ -306,6 +360,7 @@
+ 	g_hash_table_remove_all(ctx->bearers);
+ 	g_signal_handlers_disconnect_by_data(ctx->modem, ctx);
+ 	g_clear_object(&ctx->modem);
++	track_registration(ctx);
+ }
+ 
+ static void find_modem(gpointer memb, gpointer data)
+--- a/qvd-server.c
++++ b/qvd-server.c
+@@ -182,6 +182,7 @@
+ 		return NULL;
+ 	}
+ 
++	g_printerr("Published IMSD service\n");
+ 	server->modem = g_object_ref(modem);
+ 	server->modem_sig = g_signal_connect(server->modem, "qvd-connection-address-changed",
+ 					     G_CALLBACK(connection_address_changed), server);
+@@ -266,6 +267,7 @@
+ 		goto err;
+ 	}
+ 
++	g_printerr("IMSD start accepted\n");
+ 	qvd_connection_connect(connect_data->conn);
+ 
+ 	register_connection(connect_data->server,
+@@ -394,6 +396,7 @@
+ 	g_hash_table_add(server->clients, client);
+ 
+ 	conn = g_steal_pointer(&server->conns->pdata[req.connection]);
++	g_printerr("IMSD stop accepted\n");
+ 	qvd_connection_disconnect(conn);
+ 	g_object_unref(conn);
+ 

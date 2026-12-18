@@ -30,13 +30,17 @@ async def scenario(address, kind, state):
     await owner.request_name(MM)
     bearers = {DATA: "internet", FOREIGN_IMS: "ims"}
     requests = []
+    enumerated = asyncio.Event()
     created = asyncio.Event()
     connected = asyncio.Event()
     succeeded = asyncio.Event()
     delayed = []
     handler_errors = []
     deferred = kind.startswith("deferred_")
-    modem_state = 5 if deferred else 8  # ENABLING / REGISTERED
+    late_modem = kind in ("retry_eps_update", "retry_eps_cancelled")
+    publish = kind.startswith("publish_")
+    modem_present = not late_modem and kind not in ("no_modem", "publish_late")
+    modem_state = 5 if deferred or late_modem or publish else 8  # ENABLING / REGISTERED
     if kind == "deferred_disconnecting":
         modem_state = 9
     bearer_connected = False
@@ -57,7 +61,7 @@ async def scenario(address, kind, state):
                 if kind == "cached_address_reuse" and path == OWNED and bearer_connected else {}),
         }
 
-    async def properties_changed():
+    async def properties_changed(*, state_only=False):
         await owner.send(
             Message(
                 path=MODEM,
@@ -65,7 +69,7 @@ async def scenario(address, kind, state):
                 member="PropertiesChanged",
                 message_type=MessageType.SIGNAL,
                 signature="sa{sv}as",
-                body=[MM + ".Modem", modem_properties(), []],
+                body=[MM + ".Modem", {"State": Variant("i", modem_state)} if state_only else modem_properties(), []],
             )
         )
 
@@ -86,6 +90,8 @@ async def scenario(address, kind, state):
         attempts = sum(r[0] == "connect" for r in requests)
         if (kind.startswith("retry_") and attempts == 1) or kind == "permanent_error":
             code = "Cancelled" if kind.startswith("retry_") else "Failed"
+            if kind == "retry_eps_update":
+                code = "Retry"
             await owner.send(
                 Message.new_error(message, MM + ".Error.Core." + code, "test")
             )
@@ -140,8 +146,9 @@ async def scenario(address, kind, state):
         if message.message_type != MessageType.METHOD_CALL:
             return
         if message.member == "GetManagedObjects":
+            enumerated.set()
             objects = {MODEM: {MM + ".Modem": modem_properties()}}
-            if kind == "no_modem":
+            if not modem_present:
                 objects = {}
             return Message.new_method_return(message, "a{oa{sa{sv}}}", [objects])
         if message.member == "Introspect" and message.path == OWNED:
@@ -238,6 +245,9 @@ async def scenario(address, kind, state):
         env["QVD_TEST_RECONNECT"] = "1"
     if kind == "cached_address_reuse":
         env["QVD_TEST_REUSE"] = "1"
+    env.pop("QVD_WAIT_FOR_REGISTRATION", None)
+    if publish:
+        env["QVD_WAIT_FOR_REGISTRATION"] = "1"
     process = await asyncio.create_subprocess_exec(
         sys.argv[1],
         env=env,
@@ -251,9 +261,60 @@ async def scenario(address, kind, state):
             assert not requests
             assert (state / "unclean").exists()
             return
+        if publish:
+            # The fake server issues Start Connection as soon as IMSD is
+            # published. The radio briefly registers during EPS power down.
+            await asyncio.wait_for(enumerated.wait(), 5)
+            if not modem_present:
+                modem_present = True
+                await owner.send(Message.new_signal(
+                    ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", "oa{sa{sv}}",
+                    [MODEM, {MM + ".Modem": modem_properties()}],
+                ))
+            modem_state = 8
+            await properties_changed(state_only=True)
+            await asyncio.sleep(0.15)
+            modem_state = 7
+            await properties_changed(state_only=True)
+            await asyncio.sleep(1.1)
+            assert not requests, requests
+            modem_state = 8
+            await properties_changed(state_only=True)
+            if kind == "publish_stop":
+                process.send_signal(signal.SIGTERM)
+                output, error = await asyncio.wait_for(process.communicate(), 5)
+                assert process.returncode == 0 and not output and not requests, (output, error, requests)
+                assert not (state / "unclean").exists()
+                return
+            if kind == "publish_removed":
+                await owner.send(Message.new_signal(
+                    ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "oas",
+                    [MODEM, [MM + ".Modem"]],
+                ))
+                await asyncio.sleep(1.1)
+                assert not requests, requests
+                await owner.send(Message.new_signal(
+                    ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", "oa{sa{sv}}",
+                    [MODEM, {MM + ".Modem": modem_properties()}],
+                ))
         assert await asyncio.wait_for(process.stdout.readline(), 5) == b"STARTED\n"
+        if publish:
+            await asyncio.wait_for(succeeded.wait(), 5)
+            for modem_state in (7, 8, 10, 11):
+                await properties_changed(state_only=True)
+            await asyncio.sleep(1.1)
+            assert [r[0] for r in requests] == ["create", "connect"], requests
+        if late_modem:
+            modem_present = True
+            await owner.send(Message.new_signal(
+                ROOT, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", "oa{sa{sv}}",
+                [MODEM, {MM + ".Modem": modem_properties()}],
+            ))
         if kind != "no_modem":
             await asyncio.wait_for(created.wait(), 5)
+        if late_modem:
+            modem_state = 8
+            await properties_changed(state_only=True)
         if deferred:
             # Let the real proxies finish CreateBearer while still unready.
             await asyncio.sleep(0.15)
@@ -285,19 +346,19 @@ async def scenario(address, kind, state):
                 assert not connected.is_set(), requests
         elif kind not in ("no_modem", "create_in_flight", "create_reply_lost"):
             await asyncio.wait_for(connected.wait(), 5)
-        if kind == "retry_disabled":
-            modem_state = 3
-            await properties_changed()
+        if kind == "retry_disabled" or late_modem:
+            modem_state = 7 if late_modem else 3
+            await properties_changed(state_only=True)
             await asyncio.sleep(2.2)
             assert sum(r[0] == "connect" for r in requests) == 1, requests
             modem_state = 8
-            await properties_changed()
+            await properties_changed(state_only=True)
         if kind == "retry_owner_changed":
             await owner.release_name(MM)
             await replacement.request_name(MM)
             await asyncio.sleep(2.2)
             assert sum(r[0] == "connect" for r in requests) == 1, requests
-        if kind in ("retry_cancelled", "retry_disabled"):
+        if kind in ("retry_cancelled", "retry_disabled") or late_modem:
             await asyncio.wait_for(succeeded.wait(), 5)
             assert sum(r[0] == "connect" for r in requests) == 2, requests
         if kind == "permanent_error":
@@ -391,6 +452,10 @@ async def scenario(address, kind, state):
 
 async def run(address, root):
     cases = (
+        "publish_late",
+        "publish_eps",
+        "publish_removed",
+        "publish_stop",
         "cached_address_reuse",
         "normal",
         "create_in_flight",
@@ -415,6 +480,8 @@ async def run(address, root):
         "deferred_modem_removed",
         "deferred_owner_changed",
         "retry_cancelled",
+        "retry_eps_update",
+        "retry_eps_cancelled",
         "retry_disabled",
         "retry_stop",
         "retry_owner_changed",

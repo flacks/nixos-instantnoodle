@@ -27,6 +27,10 @@ in
       partOf = [ "ModemManager.service" ];
       after = [ "ModemManager.service" ];
       environment.QVD_STATE_DIRECTORY = "/run/oneplus8-ims";
+      # The initial EPS profile update briefly reports registration during
+      # radio power down. Announce IMSD after a stable registration so the
+      # modem can issue its first request on the established connection.
+      environment.QVD_WAIT_FOR_REGISTRATION = "1";
       # Graceful shutdown releases only bearers created by this process. A
       # crash preserves the marker and requires ownership inspection; blindly
       # restarting would strand a connected bearer and duplicate its owner.
