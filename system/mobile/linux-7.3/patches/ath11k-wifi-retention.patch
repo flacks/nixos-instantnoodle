@@ -1,0 +1,403 @@
+Subject: [PATCH] wifi: qualify retained QCA6390 WoWLAN on the OnePlus 8
+
+For RAM testing only. Accept a single associated station with a magic
+packet trigger on the strict s2idle binding. Let mac80211 own the firmware
+and MHI transition. Keep RC0 resources up for the wake-enabled endpoint
+and require a dedicated falling-edge wake IRQ before entering sleep.
+With WoWLAN disabled use the normal paired D3cold path.
+---
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index cfbb657..cfc7bcf 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1090,6 +1090,9 @@ struct ath11k_base {
+ 
+ 	enum ath11k_pm_policy pm_policy;
+ 	enum ath11k_pm_policy actual_pm_policy;
++	/* Only mac80211 owns MHI when its WoW suspend completed. */
++	bool wifi_wow_active;
++	bool wifi_wow_blocked;
+ 	bool strict_s2idle;
+ 	struct notifier_block pm_nb;
+ 
+diff --git a/drivers/net/wireless/ath/ath11k/pci.c b/drivers/net/wireless/ath/ath11k/pci.c
+index 12ca898..91b443a 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -4,6 +4,8 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/gpio/consumer.h>
++#include <linux/pm_wakeirq.h>
+ #include <linux/module.h>
+ #include <linux/msi.h>
+ #include <linux/pci.h>
+@@ -962,6 +964,56 @@ static bool ath11k_pci_strict_s2idle_match(struct pci_dev *pdev)
+ 				     "oneplus,strict-s2idle-suspend");
+ }
+ 
++/* The SM8250 DT describes this line on RC0, not on the endpoint.
++ * Own the descriptor and wake IRQ for the lifetime of the PCI driver.
++ * Use the physical falling edge only when the pulled-up input is idle.
++ */
++static void ath11k_pci_wifi_wake_release(struct ath11k_pci *ap)
++{
++	dev_pm_clear_wake_irq(&ap->pdev->dev);
++	ap->wifi_wake_irq = 0;
++}
++
++static int ath11k_pci_wifi_wake_setup(struct ath11k_pci *ap)
++{
++	struct device *dev = &ap->pdev->dev;
++	struct pci_host_bridge *bridge = pci_find_host_bridge(ap->pdev->bus);
++	struct device *rc = bridge->dev.parent;
++	struct gpio_desc *gpio;
++	unsigned int type;
++	int ret, irq;
++
++	if (!rc || !of_device_is_compatible(rc->of_node, "qcom,pcie-sm8250") ||
++	    !device_property_read_bool(rc, "oneplus,wifi-d3cold-test") ||
++	    !device_property_read_bool(rc, "oneplus,wifi-root-d3-test") ||
++	    dev->power.wakeirq)
++		return -ENODEV;
++
++	gpio = devm_fwnode_gpiod_get(dev, dev_fwnode(rc), "wake",
++				    GPIOD_IN, "qca6390-wake");
++	if (IS_ERR(gpio))
++		return PTR_ERR(gpio);
++
++	irq = gpiod_to_irq(gpio);
++	if (irq <= 0)
++		return irq ?: -ENXIO;
++
++	type = irq_get_trigger_type(irq);
++	if (type != IRQ_TYPE_NONE && type != IRQ_TYPE_EDGE_FALLING)
++		return -EBUSY;
++	ret = irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING);
++	if (ret)
++		return ret;
++
++	ret = dev_pm_set_dedicated_wake_irq(dev, irq);
++	if (ret)
++		return ret;
++
++	ap->wifi_wake_gpio = gpio;
++	ap->wifi_wake_irq = irq;
++	return 0;
++}
++
+ static int ath11k_pci_probe(struct pci_dev *pdev,
+ 			    const struct pci_device_id *pci_dev)
+ {
+@@ -1160,6 +1212,11 @@ unsupported_wcn6855_soc:
+ 		goto err_free_irq;
+ 	}
+ 	ath11k_qmi_fwreset_from_cold_boot(ab);
++	if (ab->strict_s2idle) {
++		ret = ath11k_pci_wifi_wake_setup(ab_pci);
++		dev_info(ab->dev, "Wi-Fi retention: wake irq=%d setup=%d\n",
++			 ab_pci->wifi_wake_irq, ret);
++	}
+ 	return 0;
+ 
+ err_free_irq:
+@@ -1213,6 +1270,8 @@ static void ath11k_pci_remove(struct pci_dev *pdev)
+ 	ath11k_core_deinit(ab);
+ 
+ qmi_fail:
++	if (ab_pci->wifi_wake_irq)
++		ath11k_pci_wifi_wake_release(ab_pci);
+ 	ath11k_fw_destroy(ab);
+ 	ath11k_mhi_unregister(ab_pci);
+ 
+@@ -1263,6 +1322,43 @@ static int ath11k_pci_resume_ready(struct pci_dev *pdev)
+ 	return 0;
+ }
+ 
++static int ath11k_pci_wifi_wow_check(struct ath11k_pci *ap, bool noirq)
++{
++	struct device *dev = &ap->pdev->dev;
++	struct irq_data *data;
++	int level;
++
++	if (!ath11k_strict_s2idle(ap->ab) || !ap->ab->wifi_wow_active ||
++	    !device_may_wakeup(dev) || !ap->wifi_wake_irq)
++		return -EBUSY;
++
++	if (!noirq) {
++		level = gpiod_get_raw_value_cansleep(ap->wifi_wake_gpio);
++		return level == 1 ? 0 : (level < 0 ? level : -EBUSY);
++	}
++
++	data = irq_get_irq_data(ap->wifi_wake_irq);
++	if (!data || !irqd_is_wakeup_set(data) || !irqd_is_wakeup_armed(data) ||
++	    irqd_irq_disabled(data) || irqd_irq_masked(data) ||
++	    irqd_get_trigger_type(data) != IRQ_TYPE_EDGE_FALLING)
++		return -EIO;
++	return 0;
++}
++
++static __maybe_unused int ath11k_pci_pm_suspend_noirq(struct device *dev)
++{
++	struct ath11k_base *ab = dev_get_drvdata(dev);
++	int ret;
++
++	if (!ath11k_strict_s2idle(ab) ||
++	    (!ab->wifi_wow_active && !device_may_wakeup(dev)))
++		return 0;
++
++	ret = ath11k_pci_wifi_wow_check(ath11k_pci_priv(ab), true);
++	dev_info(dev, "Wi-Fi retention: wake IRQ check=%d\n", ret);
++	return ret;
++}
++
+ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
+@@ -1277,6 +1373,10 @@ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
+ 		return ath11k_strict_s2idle(ab) ? -EBUSY : 0;
+ 	}
+ 
++	if (ath11k_strict_s2idle(ab) &&
++	    (ab->wifi_wow_active || device_may_wakeup(dev)))
++		return ath11k_pci_wifi_wow_check(ab_pci, false);
++
+ 	ret = ath11k_core_suspend(ab);
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
+@@ -1298,6 +1398,9 @@ static __maybe_unused int ath11k_pci_pm_resume(struct device *dev)
+ 		return 0;
+ 	}
+ 
++	if (ab->wifi_wow_active)
++		return 0;
++
+ 	ret = ath11k_core_resume(ab);
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to resume core: %d\n", ret);
+@@ -1314,6 +1417,10 @@ static __maybe_unused int ath11k_pci_pm_suspend_late(struct device *dev)
+ 	if (ab_pci->resume_error)
+ 		return ab_pci->resume_error;
+ 
++	if (ath11k_strict_s2idle(ab) &&
++	    (ab->wifi_wow_active || device_may_wakeup(dev)))
++		return ath11k_pci_wifi_wow_check(ab_pci, false);
++
+ 	ret = ath11k_core_suspend_late(ab);
+ 	if (ret)
+ 		ath11k_warn(ab, "failed to late suspend core: %d\n", ret);
+@@ -1336,11 +1443,18 @@ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)
+ 		ret = ath11k_pci_resume_ready(ab_pci->pdev);
+ 		if (ret) {
+ 			ab_pci->resume_error = ret;
++			ab->wifi_wow_blocked = true;
+ 			ath11k_warn(ab, "PCI not ready for strict early resume: %d\n", ret);
+ 			return ret;
+ 		}
+ 	}
+ 
++	if (ab->wifi_wow_active) {
++		dev_info(dev, "Wi-Fi retention: resume WAKE#=%d\n",
++			 gpiod_get_raw_value_cansleep(ab_pci->wifi_wake_gpio));
++		return 0;
++	}
++
+ 	ret = ath11k_core_resume_early(ab);
+ 	if (ret) {
+ 		if (ath11k_strict_s2idle(ab))
+@@ -1352,6 +1466,7 @@ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops __maybe_unused ath11k_pci_pm_ops = {
++	.suspend_noirq = ath11k_pci_pm_suspend_noirq,
+ 	SET_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend,
+ 				ath11k_pci_pm_resume)
+ 	SET_LATE_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend_late,
+diff --git a/drivers/net/wireless/ath/ath11k/pci.h b/drivers/net/wireless/ath/ath11k/pci.h
+index b7cc5a0..33b479c 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.h
++++ b/drivers/net/wireless/ath/ath11k/pci.h
+@@ -76,6 +76,8 @@ struct ath11k_pci {
+ 	u64 dma_mask;
+ 	/* A strict early-resume failure blocks PM retries until reprobe. */
+ 	int resume_error;
++	struct gpio_desc *wifi_wake_gpio;
++	int wifi_wake_irq;
+ };
+ 
+ static inline struct ath11k_pci *ath11k_pci_priv(struct ath11k_base *ab)
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
+index 08fd679..40dbda1 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -8659,6 +8659,9 @@ static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_b
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
+ 
++	if (READ_ONCE(ab->wifi_wow_active))
++		dev_info(ab->dev, "Wi-Fi retention: firmware reason=%d (%s)\n",
++			 ev.wake_reason, wow_reason(ev.wake_reason) ?: "unknown");
+ 	complete(&ab->wow.wakeup_completed);
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath11k/wow.c b/drivers/net/wireless/ath/ath11k/wow.c
+index d6c2725..a244677 100644
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -671,6 +671,25 @@ static int ath11k_wow_set_keepalive(struct ath11k *ar,
+ 	return 0;
+ }
+ 
++static bool ath11k_wifi_wow_admit(struct ath11k *ar,
++				  const struct cfg80211_wowlan *wow)
++{
++	struct ath11k_vif *vif;
++
++	if (!wow || !wow->magic_pkt || wow->disconnect || wow->any ||
++	    wow->gtk_rekey_failure || wow->eap_identity_req ||
++	    wow->four_way_handshake || wow->rfkill_release ||
++	    wow->n_patterns || wow->tcp || wow->nd_config)
++		return false;
++	if (ar->ab->wifi_wow_active || ar->ab->wifi_wow_blocked ||
++	    !device_may_wakeup(ar->ab->dev) || !ar->ab->dev->power.wakeirq ||
++	    ar->state != ATH11K_STATE_ON || !list_is_singular(&ar->arvifs))
++		return false;
++
++	vif = list_first_entry(&ar->arvifs, struct ath11k_vif, list);
++	return vif->is_up && vif->vdev_type == WMI_VDEV_TYPE_STA;
++}
++
+ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+ 			  struct cfg80211_wowlan *wowlan)
+ {
+@@ -685,6 +704,11 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 
++	if (ath11k_strict_s2idle(ar->ab) && !ath11k_wifi_wow_admit(ar, wowlan)) {
++		mutex_unlock(&ar->conf_mutex);
++		return -EBUSY;
++	}
++
+ 	ret = ath11k_dp_rx_pktlog_stop(ar->ab, true);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab,
+@@ -740,6 +764,8 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+ 		ath11k_warn(ar->ab,
+ 			    "failed to stop dp rx pktlog during wow suspend: %d\n",
+ 			    ret);
++		if (ath11k_strict_s2idle(ar->ab))
++			goto wakeup;
+ 		goto cleanup;
+ 	}
+ 
+@@ -752,9 +778,17 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+ 	ret = ath11k_hif_suspend(ar->ab);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
++		if (ath11k_strict_s2idle(ar->ab)) {
++			ath11k_hif_ce_irq_enable(ar->ab);
++			ath11k_hif_irq_enable(ar->ab);
++		}
+ 		goto wakeup;
+ 	}
+ 
++	if (ath11k_strict_s2idle(ar->ab)) {
++		WRITE_ONCE(ar->ab->wifi_wow_active, true);
++		dev_info(ar->ab->dev, "Wi-Fi retention: station suspended\n");
++	}
+ 	goto exit;
+ 
+ wakeup:
+@@ -764,6 +798,14 @@ cleanup:
+ 	ath11k_wow_cleanup(ar);
+ 
+ exit:
++	if (ret && ath11k_strict_s2idle(ar->ab)) {
++		ath11k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
++					 WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
++		ath11k_wow_clear_hw_filter(ar);
++		ath11k_wow_protocol_offload(ar, false);
++		ath11k_dp_rx_pktlog_start(ar->ab);
++		dev_warn(ar->ab->dev, "Wi-Fi retention: preparation failed %d\n", ret);
++	}
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret ? 1 : 0;
+ }
+@@ -784,6 +826,11 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 
++	if (ar->ab->wifi_wow_blocked) {
++		mutex_unlock(&ar->conf_mutex);
++		return -EIO;
++	}
++
+ 	ret = ath11k_hif_resume(ar->ab);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+@@ -833,6 +880,10 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
+ 	}
+ 
+ exit:
++	if (ar->ab->wifi_wow_active) {
++		WRITE_ONCE(ar->ab->wifi_wow_active, false);
++		dev_info(ar->ab->dev, "Wi-Fi retention: station resume=%d\n", ret);
++	}
+ 	if (ret) {
+ 		switch (ar->state) {
+ 		case ATH11K_STATE_ON:
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index efe9d10..8bed06e 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -3613,7 +3613,7 @@ int qcom_pcie_recovery_abort(struct pci_dev *endpoint, u64 generation)
+ EXPORT_SYMBOL_GPL(qcom_pcie_recovery_abort);
+ 
+ /* The strict endpoint callbacks are a required part of this opt-in pair. */
+-static bool qcom_pcie_wifi_endpoint_ready(struct qcom_pcie *pcie)
++static bool qcom_pcie_wifi_endpoint_ready(struct qcom_pcie *pcie, bool *wake)
+ {
+ 	struct pci_dev *endpoint;
+ 	bool ready;
+@@ -3627,6 +3627,7 @@ static bool qcom_pcie_wifi_endpoint_ready(struct qcom_pcie *pcie)
+ 		pci_find_host_bridge(endpoint->bus) == pcie->pci->pp.bridge &&
+ 		device_property_read_bool(&endpoint->dev,
+ 					  "oneplus,strict-s2idle-suspend");
++	*wake = device_may_wakeup(&endpoint->dev);
+ 	pci_dev_put(endpoint);
+ 
+ 	return ready;
+@@ -3635,18 +3636,29 @@ static bool qcom_pcie_wifi_endpoint_ready(struct qcom_pcie *pcie)
+ static int qcom_pcie_wifi_suspend(struct qcom_pcie *pcie)
+ {
+ 	struct dw_pcie_rp *pp = &pcie->pci->pp;
++	bool wake;
+ 	int ret, cleanup;
+ 
+-	if (pcie->wifi_d3cold_active)
++	if (pcie->wifi_d3cold_active || pcie->wifi_root_d3_test_active)
+ 		return -EBUSY;
+ 	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+ 		return -EOPNOTSUPP;
+ 	/* This bounded board trial has no PCIe ICC/OPP bindings. */
+ 	if (pcie->icc_mem || pcie->icc_cpu || pcie->use_pm_opp)
+ 		return -EOPNOTSUPP;
+-	if (!qcom_pcie_wifi_endpoint_ready(pcie))
++	if (!qcom_pcie_wifi_endpoint_ready(pcie, &wake))
+ 		return -ENODEV;
+ 
++	/* The endpoint already checked the dedicated wake IRQ in noirq.
++	 * Reuse the paired root-only resume without touching MSI, clocks,
++	 * PERST, supplies or PHY. Never fall back to D3cold on this path.
++	 */
++	if (wake) {
++		pcie->wifi_root_d3_test_active = true;
++		dev_info(pcie->pci->dev, "Wi-Fi retention: RC0 retained\n");
++		return 0;
++	}
++
+ 	ret = dw_pcie_msi_quiesce(pp);
+ 	if (ret)
+ 		return ret;

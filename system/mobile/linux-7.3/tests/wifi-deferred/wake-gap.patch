@@ -1,0 +1,21 @@
+Subject: [DIAGNOSTIC] wifi: ath11k: separate retained station wake from MHI resume
+
+Every sampled Wi-Fi boot interrupt followed host wake by less than
+200 ms. Separate the two requests on the retained OnePlus 8 station
+for one timer comparison. Keep the completion initialization next to
+the send so an early firmware event cannot satisfy the new request.
+This adds latency deliberately. Do not ship.
+
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -76,6 +76,10 @@
+ 	if (ab->hw_params.smp2p_wow_exit)
+ 		return 0;
+ 
++	/* RAM diagnostic only. Let the retained station report early events. */
++	if (ab->wifi_wow_active)
++		msleep(300);
++
+ 	reinit_completion(&ab->wow.wakeup_completed);
+ 
+ 	ret = ath11k_wmi_wow_host_wakeup_ind(ar);

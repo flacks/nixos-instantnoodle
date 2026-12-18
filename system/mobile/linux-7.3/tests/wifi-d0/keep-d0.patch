@@ -1,0 +1,61 @@
+Subject: [PATCH] wifi: ath11k: check QCA6390 wake in D0 on the strict s2idle path
+
+Opt-in RAM comparison following the Wi-Fi retention patch. Keep the
+mac80211 WoW handoff intact. Check the dedicated wake IRQ first, arm
+PME from D0 and verify PMCSR before returning to the PCI bus callback.
+---
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -1345,6 +1345,40 @@
+ 	return 0;
+ }
+ 
++/* RAM control for the strict QCA6390 WoW path. Saving here lets the
++ * PCI bus callback preserve D0 on both this device and its parent.
++ * Arm PME explicitly since the bus will skip pci_prepare_to_sleep().
++ * The PCI core restores the saved state and disarms PME on resume.
++ */
++static int ath11k_pci_wifi_keep_d0(struct pci_dev *pdev)
++{
++	u16 pmcsr;
++	int ret;
++
++	if (pdev->current_state != PCI_D0 || pdev->state_saved ||
++	    pdev->wakeup_prepared || !pci_pme_capable(pdev, PCI_D0))
++		return -EBUSY;
++
++	ret = pci_save_state(pdev);
++	if (ret)
++		return ret;
++
++	ret = pci_enable_wake(pdev, PCI_D0, true);
++	if (ret)
++		return ret;
++
++	ret = pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
++	if (ret || pmcsr == 0xffff ||
++	    (pmcsr & (PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE)) !=
++	    PCI_PM_CTRL_PME_ENABLE) {
++		pci_enable_wake(pdev, PCI_D0, false);
++		return -EIO;
++	}
++
++	dev_info(&pdev->dev, "Wi-Fi retention: D0 PMCSR=%#06x\n", pmcsr);
++	return 0;
++}
++
+ static __maybe_unused int ath11k_pci_pm_suspend_noirq(struct device *dev)
+ {
+ 	struct ath11k_base *ab = dev_get_drvdata(dev);
+@@ -1356,7 +1390,10 @@
+ 
+ 	ret = ath11k_pci_wifi_wow_check(ath11k_pci_priv(ab), true);
+ 	dev_info(dev, "Wi-Fi retention: wake IRQ check=%d\n", ret);
+-	return ret;
++	if (ret)
++		return ret;
++
++	return ath11k_pci_wifi_keep_d0(ath11k_pci_priv(ab)->pdev);
+ }
+ 
+ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)

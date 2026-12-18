@@ -1,0 +1,20 @@
+Subject: [DIAGNOSTIC] wifi: ath11k: delay retained station IRQ reactivation
+
+Move the 300 ms observation window to the interval after successful
+HIF resume and before CE, external IRQs and monitor reaping restart.
+Keep the MHI interrupt path live. Use instead of wake-gap.patch on
+the RAM test kernel only. Do not ship.
+
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -886,6 +886,10 @@
+ 		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+ 		goto exit;
+ 	}
++
++	/* RAM diagnostic only. Observe MHI before restoring station IRQs. */
++	if (ar->ab->wifi_wow_active)
++		msleep(300);
+ 
+ 	ath11k_hif_ce_irq_enable(ar->ab);
+ 	ath11k_hif_irq_enable(ar->ab);

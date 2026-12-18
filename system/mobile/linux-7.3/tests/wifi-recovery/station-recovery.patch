@@ -1,0 +1,199 @@
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -11,6 +11,7 @@
+ #include <linux/firmware.h>
+ #include <linux/of.h>
+ 
++#include <linux/wait_bit.h>
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "dp_rx.h"
+@@ -2509,7 +2510,14 @@
+ 		case ATH11K_STATE_ON:
+ 			ar->state = ATH11K_STATE_RESTARTING;
+ 			ath11k_core_halt(ar);
+-			ieee80211_restart_hw(ar->hw);
++			/* The WoW callback can request a synchronous restart.
++			 * Publish only after detaching all old vifs.
++			 */
++			if (test_bit(ATH11K_FLAG_WOW_HANDOFF, &ar->dev_flags))
++				clear_and_wake_up_bit(ATH11K_FLAG_WOW_HANDOFF,
++						      &ar->dev_flags);
++			else
++				ieee80211_restart_hw(ar->hw);
+ 			break;
+ 		case ATH11K_STATE_OFF:
+ 			ath11k_warn(ab,
+@@ -2549,8 +2557,7 @@
+ 
+ 	if (ab->is_reset)
+ 		complete_all(&ab->reconfigure_complete);
+-
+-	if (!ab->is_reset)
++	else
+ 		ath11k_core_post_reconfigure_recovery(ab);
+ 
+ 	complete(&ab->restart_completed);
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -288,6 +288,8 @@
+ 	ATH11K_FLAG_DEVICE_INIT_DONE,
+ 	ATH11K_FLAG_MULTI_MSI_VECTORS,
+ 	ATH11K_FLAG_FTM_SEGMENTED,
++	ATH11K_FLAG_WOW_HANDOFF,
++	ATH11K_FLAG_WOW_RECONFIG,
+ };
+ 
+ enum ath11k_monitor_flags {
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -6603,12 +6603,12 @@
+ 	return ret;
+ }
+ 
+-static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
++static int ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
+ {
+ 	int recovery_start_count;
+ 
+ 	if (!ab->is_reset)
+-		return;
++		return 0;
+ 
+ 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
+ 	ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery start count %d\n", recovery_start_count);
+@@ -6620,8 +6620,11 @@
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_MAC, "waiting reconfigure...\n");
+ 
+-	wait_for_completion_timeout(&ab->reconfigure_complete,
+-				    ATH11K_RECONFIGURE_TIMEOUT_HZ);
++	if (!wait_for_completion_timeout(&ab->reconfigure_complete,
++					 ATH11K_RECONFIGURE_TIMEOUT_HZ))
++		return -ETIMEDOUT;
++
++	return 0;
+ }
+ 
+ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
+@@ -6645,7 +6648,11 @@
+ 		break;
+ 	case ATH11K_STATE_RESTARTING:
+ 		ar->state = ATH11K_STATE_RESTARTED;
+-		ath11k_mac_wait_reconfigure(ab);
++		ret = ath11k_mac_wait_reconfigure(ab);
++		if (ret && test_bit(ATH11K_FLAG_WOW_RECONFIG, &ar->dev_flags)) {
++			ath11k_warn(ab, "WoW firmware restart timed out\n");
++			goto err;
++		}
+ 		break;
+ 	case ATH11K_STATE_RESTARTED:
+ 	case ATH11K_STATE_WEDGED:
+@@ -6752,6 +6759,7 @@
+ 	return 0;
+ 
+ err:
++	clear_bit(ATH11K_FLAG_WOW_RECONFIG, &ar->dev_flags);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -6774,6 +6782,7 @@
+ 			   ret);
+ 
+ 	clear_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
++	clear_bit(ATH11K_FLAG_WOW_RECONFIG, &ar->dev_flags);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -9295,7 +9304,11 @@
+ 				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
+ 			}
+ 		}
+-		if (ar->ab->hw_params.support_fw_mac_sequence) {
++		/* A synchronous WoW restart already requested a disconnect
++		 * from resume, outside mac80211's hw_restart context.
++		 */
++		if (!test_and_clear_bit(ATH11K_FLAG_WOW_RECONFIG, &ar->dev_flags) &&
++		    ar->ab->hw_params.support_fw_mac_sequence) {
+ 			list_for_each_entry(arvif, &ar->arvifs, list) {
+ 				if (arvif->is_up && arvif->vdev_type == WMI_VDEV_TYPE_STA)
+ 					ieee80211_hw_restart_disconnect(arvif->vif);
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/wait_bit.h>
+ 
+ #include "mac.h"
+ 
+@@ -819,6 +820,42 @@
+ 	mutex_unlock(&ar->conf_mutex);
+ }
+ 
++/* Only the retained single station can use the mac80211 WoW restart.
++ * Leave the radio ON until the normal crash worker has drained TX,
++ * detached its station list and initialized the firmware restart barrier.
++ * The wiphy lock held by mac80211 pins the vif across conf_mutex release.
++ */
++static int ath11k_wow_wait_for_halt(struct ath11k *ar)
++{
++	struct ieee80211_vif *vif;
++
++	lockdep_assert_held(&ar->conf_mutex);
++	if (ar->state != ATH11K_STATE_ON || !list_is_singular(&ar->arvifs))
++		return -EIO;
++
++	vif = list_first_entry(&ar->arvifs, struct ath11k_vif, list)->vif;
++	set_bit(ATH11K_FLAG_WOW_HANDOFF, &ar->dev_flags);
++	mutex_unlock(&ar->conf_mutex);
++	wait_on_bit_timeout(&ar->dev_flags, ATH11K_FLAG_WOW_HANDOFF,
++			    TASK_UNINTERRUPTIBLE, 5 * HZ);
++	mutex_lock(&ar->conf_mutex);
++
++	/* Serialize timeout with the worker. A late worker owns its restart.
++	 * Never request reconfiguration while the old vif is still linked.
++	 */
++	if (test_and_clear_bit(ATH11K_FLAG_WOW_HANDOFF, &ar->dev_flags)) {
++		ath11k_warn(ar->ab, "WoW recovery timed out waiting for radio halt\n");
++		return -ETIMEDOUT;
++	}
++	if (ar->state != ATH11K_STATE_RESTARTING || !list_empty(&ar->arvifs))
++		return -EIO;
++
++	set_bit(ATH11K_FLAG_WOW_RECONFIG, &ar->dev_flags);
++	ieee80211_resume_disconnect(vif);
++	dev_info(ar->ab->dev, "Wi-Fi retention: radio halted for WoW restart\n");
++	return 1;
++}
++
+ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
+ {
+ 	struct ath11k *ar = hw->priv;
+@@ -826,6 +863,13 @@
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 
++	/* A worker that already halted the radio queued its own restart. */
++	if (ar->ab->wifi_wow_active && ar->state == ATH11K_STATE_RESTARTING) {
++		WRITE_ONCE(ar->ab->wifi_wow_active, false);
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++
+ 	if (ar->ab->wifi_wow_blocked) {
+ 		mutex_unlock(&ar->conf_mutex);
+ 		return -EIO;
+@@ -883,8 +927,9 @@
+ 	if (ar->ab->wifi_wow_active) {
+ 		WRITE_ONCE(ar->ab->wifi_wow_active, false);
+ 		dev_info(ar->ab->dev, "Wi-Fi retention: station resume=%d\n", ret);
+-	}
+-	if (ret) {
++		if (ret)
++			ret = ath11k_wow_wait_for_halt(ar);
++	} else if (ret) {
+ 		switch (ar->state) {
+ 		case ATH11K_STATE_ON:
+ 			ar->state = ATH11K_STATE_RESTARTING;

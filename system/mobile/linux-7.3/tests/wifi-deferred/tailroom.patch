@@ -1,0 +1,20 @@
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -990,8 +990,15 @@
+ 
+ 	if (ieee80211_sdata_running(sdata)) {
+ 		list_for_each_entry(key, &sdata->key_list, list) {
+-			if (!(key->flags & KEY_FLAG_TAINTED))
+-				increment_tailroom_need_count(sdata);
++			/* After the reset above, every key needs one reference
++			 * until offload succeeds or the key is destroyed. Tainted
++			 * keys still get destroyed, even if never uploaded.
++			 */
++			increment_tailroom_need_count(sdata);
++			if (key->flags & KEY_FLAG_TAINTED) {
++				key->flags &= ~KEY_FLAG_UPLOADED_TO_HARDWARE;
++				continue;
++			}
+ 			ieee80211_key_enable_hw_accel(key);
+ 		}
+ 	}
