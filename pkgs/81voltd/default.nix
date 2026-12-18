@@ -31,6 +31,7 @@ stdenv.mkDerivation {
     ./modem-readiness.patch
     ./owned-bearer-absence.patch
     ./cached-address-replay.patch
+    ./publish-after-registration.patch
   ];
   doCheck = true;
   nativeCheckInputs = [
