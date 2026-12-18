@@ -84,6 +84,14 @@ allowed before the line must qualify again. A supervisor restart preserves
 this budget. A transient service query failure during resume drops readiness
 until the coordinator verifies the same owners and cellular capabilities again.
 
+A refused reset may already have stopped MHI interrupts. For a missed
+firmware request, retry requires a live transport in the same generation
+so the provider can be checked again. If the kernel leaves that transport
+blocked, the journal keeps the failed ticket, its observed kernel status
+and both firmware owners. A restart cannot use that record to start new
+clients or issue a second reset. A completed retirement still allows the
+normal handoff to the next generation.
+
 During cleanup, the coordinator polls once without sleeping after it confirms
 each old service has stopped. Pending jobs keep their normal wait. If a bus
 read fails during a stop, the coordinator retains the job and resumes cleanup

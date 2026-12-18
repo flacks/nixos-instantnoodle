@@ -235,6 +235,11 @@ def classify(ticket, current, *, joined):
         return Resolution.WAIT
     if current.phase == "unavailable":
         return Resolution.UNAVAILABLE
+    # The PCIe owner may have quiesced MHI before refusing a reset.
+    # An unchanged generation alone cannot reauthorize provider observation.
+    # Handle a completed handback above, even though the old link is blocked.
+    if ticket.reason == "runtime-missed" and not current.transport_ready:
+        return Resolution.UNAVAILABLE
     previous = ticket.before
     receipt_fields = ("generation", "context_generation", "source_generation", "result",
         "reset_attempted", "effect_consumed", "dma_fenced", "old_retired",
@@ -340,9 +345,14 @@ class ActionJournal:
                      and current["ticket"] == ticket.record(), "Kernel action journal changed")
         boot.require(_identity() == (ticket.boot_id, ticket.kernel, ticket.controller),
                      "Kernel action owner changed before reconciliation")
-        outcome = classify(ticket, _status(), joined=joined)
+        status = _status()
+        outcome = classify(ticket, status, joined=joined)
         if not joined or outcome is Resolution.WAIT:
             return outcome
+        if outcome is Resolution.UNAVAILABLE:
+            # Preserve the very observation that caused refusal alongside
+            # the admitted ticket. This snapshot never authorizes a write.
+            current["details"]["kernel_failure"] = asdict(status)
         self._write(dict(current, phase="kernel-" + outcome.value))
         return outcome
 

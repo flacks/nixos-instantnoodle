@@ -118,6 +118,7 @@ class CoordinatorJournal(services.ServiceJournal):
             ticket.boot_id, ticket.kernel, ticket.controller), "Coordinator action owner changed")
         details = dict(current["details"], flow=asdict(target))
         details.pop("kernel_retry_waiting", None)
+        details.pop("kernel_failure", None)
         if current["phase"] == "service-dispatch":
             service = services.ServiceTicket.from_record(details["service_action"])
             boot.require(ticket.action is Action.RECOVER
@@ -241,7 +242,18 @@ class Machine:
         elif result is recovery.Resolution.REJECTED and recovery._status().requested:
             self.recover(recovery._status())
         else:
-            self.unavailable("Kernel ownership is unavailable; no reset replay or reboot")
+            self._kernel_unavailable()
+
+    def _kernel_unavailable(self):
+        state = self.journal.read()
+        failure = state["details"].get("kernel_failure")
+        if failure:
+            reason = (f"Modem {state['ticket']['action']} unavailable "
+                      f"(generation={failure['generation']}, result={failure['result']}, "
+                      f"blocked={failure['blocked']}, reset_attempted={failure['reset_attempted']})")
+        else:
+            reason = "Kernel ownership is unavailable"
+        self.unavailable(reason + ". No reset replay or reboot")
 
     def _retry_not_applied(self):
         state = self.journal.read()
@@ -357,6 +369,14 @@ class Machine:
             return
         if state["phase"] == "kernel-not-applied":
             self._retry_not_applied()
+            return
+        if state["phase"] == "kernel-unavailable":
+            # A restart can land between recording the outcome and updating
+            # the flow. Preserve the failed ticket in either case.
+            if flow.phase != "unavailable":
+                self._kernel_unavailable()
+            else:
+                self.notice = state["details"].get("unavailable_reason", "Modem unavailable")
             return
         try:
             enabled = boot.desired_enabled()

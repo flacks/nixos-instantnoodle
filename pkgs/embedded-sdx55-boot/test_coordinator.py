@@ -310,6 +310,59 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1),
                                         ("recover", 1), ("start", 2)])
 
+    def test_missed_module_quiesced_without_reset_keeps_kernel_failure(self):
+        self.missed_window()
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.machine.advance()
+        ticket = self.journal.read()["ticket"]
+        # A refused PCIe reset can restore the phase label while the actual
+        # MHI transport remains blocked with its interrupts disabled.
+        status = dict(ticket["before"], source_generation=1, result=-22,
+                      abort_result=-61, blocked=True, irqs_enabled=False,
+                      transport_ready=False, pm_refs=3)
+        self.status_path.write_bytes(raw(status))
+        self.machine = self.new_machine()
+        with patch.object(provider, "observe", side_effect=AssertionError(
+                "A blocked transport cannot revalidate a runtime provider")):
+            self.machine.advance()
+        state = self.journal.read()
+        self.assertEqual(state["phase"], "kernel-unavailable")
+        self.assertEqual(state["ticket"], ticket)
+        self.assertEqual(state["details"]["kernel_failure"], status)
+        self.assertEqual(state["details"]["flow"]["phase"], "unavailable")
+        self.assertIn("result=-22", state["details"]["unavailable_reason"])
+        self.assertEqual(len(state["details"]["owners"]), 2)
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.journal.read(), state)
+        self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1)])
+
+    def test_restart_after_kernel_refusal_cannot_drain_or_retry(self):
+        self.missed_window()
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.machine.advance()
+        record = self.journal.read()
+        ticket = recovery.ActionTicket.from_record(record["ticket"])
+        rejected = dict(record["ticket"]["before"], source_generation=1,
+                        result=-22, abort_result=-61, blocked=True, irqs_enabled=False,
+                        transport_ready=False, pm_refs=3)
+        self.status_path.write_bytes(raw(rejected))
+        self.assertEqual(self.journal.finish(ticket, joined=False), recovery.Resolution.WAIT)
+        self.assertEqual(self.journal.read(), record)
+        self.assertEqual(self.journal.finish(ticket, joined=True), recovery.Resolution.UNAVAILABLE)
+        # Simulate exiting after finish() but before the coordinator updates
+        # its flow. Even a subsequent status change must not revive this ticket.
+        self.status_path.write_bytes(raw(dict(rejected, requested=True, result=-16)))
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        state = self.journal.read()
+        self.assertEqual(state["phase"], "kernel-unavailable")
+        self.assertEqual(state["details"]["kernel_failure"], rejected)
+        self.assertEqual(state["details"]["owners"], record["details"]["owners"])
+        self.assertIn("result=-22", self.machine.notice)
+        self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1)])
+
     def test_one_failed_ack_observation_retries_same_runtime(self):
         self.run_to(lambda: self.machine.flow().phase == "ack")
         with patch.object(provider, "observe", side_effect=OSError()):
