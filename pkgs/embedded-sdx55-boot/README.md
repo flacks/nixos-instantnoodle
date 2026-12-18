@@ -166,10 +166,27 @@ QRTR client before releasing it. Unbound queries return `InvalidOperation` on
 this firmware even when IMS is registered. Missing, duplicate or failed status
 reads do not establish readiness or trigger a reset of healthy hardware.
 
-The opt-in coordinator and generation service graph are now integrated, with
-startup observed on the test handset. Same-boot operational recovery and full hardware
-acceptance remain unqualified. A coordinator reopened in `waiting` or `ready`
-uses its durable journal and existing owners; it does not replay startup.
+### Handset recovery check
+
+One OnePlus 8 trial on 18 December 2026 delayed the first runtime provider
+by 32 seconds. It used Linux 7.3.7 with the two-cell modem IOMMU map fix
+from mobile-nixos `f6d9adc7` and the IMS registration change `dde1430`.
+The first provider reported a missed request after the full window. The
+second loader requested memory-debug mode. Both hardware retirements were
+verified. The third modem generation acknowledged 603,100 bytes across
+six module ranges and acquired all ten service owners on the same phone
+boot. Cellular HTTPS and IMS voice and SMS registration passed.
+
+The old EFS process reported an I/O error during the first reset. systemd
+still listed that failed instance alongside a healthy third-generation EFS
+process. Check the generation and invocation in the coordinator record
+when investigating a failed unit. The lifecycle regression covers this
+sequence and keeps the line unready until qualification succeeds.
+
+The trial used both recovery attempts. Repeated recovery, incoming calls,
+SMS delivery and suspend still need separate checks with this combination.
+A coordinator reopened in `waiting` or `ready` uses its durable journal and
+existing owners without replaying startup.
 
 Generation-specific ModemManager units use `Type=exec` without `BusName`.
 systemd reserves a declared bus name for the lifetime of a loaded unit, so a

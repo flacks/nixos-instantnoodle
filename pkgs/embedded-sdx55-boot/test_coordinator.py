@@ -157,7 +157,9 @@ class LifecycleTests(unittest.TestCase):
                 ExecMainStartTimestampMonotonic="0", ControlGroup="/system.slice/" + unit)
             self.jobs[unit] = job
         else:
-            state.update(MainPID="0", ControlPID="0", ActiveState="inactive", SubState="dead")
+            # Stopping an already failed instance can leave its failure visible.
+            if state["ActiveState"] != "failed":
+                state.update(MainPID="0", ControlPID="0", ActiveState="inactive", SubState="dead")
             self.jobs[unit] = 0
         return 0, json.dumps({"type": "o", "data": [services._job_path(job)]})
 
@@ -281,6 +283,42 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(details["ready"]["generation"], 2)
         self.assertIsNone(details["missed_module"])
         self.assertEqual(self.machine.flow().recoveries, 0)
+
+    def test_missed_module_then_debug_mode_replaces_failed_efs_and_requalifies(self):
+        self.missed_window()
+        first = self.machine.flow()
+        self.machine.advance()
+        self.assertEqual(self.journal.read()["ticket"]["reason"], "runtime-missed")
+
+        # On the handset, EFS got EIO as the first transport was retired.
+        efs = self.service_for(first.unit("embedded-sdx55-efs-service.service"))
+        efs.update(MainPID="0", ActiveState="failed", SubState="failed",
+                   Result="exit-code", ExecMainCode="1", ExecMainStatus="1")
+        self.loader_results = [boot.DEBUG_MODE, 0]
+        self.log = module_log()
+        self.line_ready = False
+        self.run_to(lambda: self.machine.flow().generation == 3)
+        self.assertEqual(self.journal.read()["ticket"]["reason"], "loader-debug")
+        self.run_to(lambda: self.machine.flow().phase == "waiting")
+        self.assertEqual(self.machine.flow().recoveries, 2)
+        self.assertIsNone(self.journal.read()["details"]["ready"])
+        self.line_ready = True
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2),
+                                        ("recover", 2), ("start", 3)])
+        self.assertEqual(efs["ActiveState"], "failed")
+        current = self.machine.flow()
+        self.assertEqual(current.boot_id, first.boot_id)
+        self.assertEqual(current.recoveries, 0)
+        details = self.journal.read()["details"]
+        self.assertEqual(details["runtime_receipt"]["owner"]["attempt"]["generation"], 3)
+        self.assertEqual(details["runtime_receipt"]["acknowledged_bytes"], 603100)
+        self.assertEqual({role: owner["unit"] for role, owner in details["owners"].items()},
+                         {role: current.unit(role) for role in coordinator.START_ORDER})
+        self.assertEqual([cmd[-2] for cmd in self.commands if "StartUnit" in cmd],
+                         [first.unit(role) for role in coordinator.START_ORDER[:2]]
+                         + [current.unit(role) for role in coordinator.START_ORDER])
 
     def test_missed_module_budget_is_not_renewed_by_restart(self):
         for generation in (1, 2, 3):
