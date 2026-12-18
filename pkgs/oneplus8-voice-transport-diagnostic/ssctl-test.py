@@ -1,5 +1,6 @@
 """Exercise the actual SSCTL request body with timed protocol fixtures."""
 
+import hashlib
 import importlib.util
 from pathlib import Path
 import struct
@@ -107,3 +108,83 @@ for listing in ("", "43 1 16 2 77", "43 2 16 1 77", "43 2 16 2 77\n43 2 16 2 78"
         continue
     raise AssertionError("Unqualified SSCTL service accepted")
 print("PASS: 14 actual shutdown cases and five exact-service discovery fixtures")
+
+
+def reason_packet(value=b"", *, transaction=2, result=0, extra=b""):
+    body = struct.pack("<BHHH", 2, 4, result, 0)
+    if value is not None:
+        body += ssctl.probe.tlv(0x10, value)
+    return packet(2, transaction, 0x22, body + extra)
+
+
+def query(packets):
+    conn = Connection(packets)
+    try:
+        return ssctl.failure_summary(conn, PEER, lambda: None, clock=lambda: conn.clock)
+    finally:
+        assert conn.sent == [(PEER, packet(0, 2, 0x22))]
+
+
+sample = b"unexpected D3 cold pending SYSERR"
+reply = reason_packet(sample, extra=ssctl.probe.tlv(0x11, b"private"))
+summary = query([((5, 77), OK), (PEER, reply)])
+assert summary == {
+    "reason_bytes": len(sample),
+    "sha256": hashlib.sha256(sample).hexdigest(),
+    "syserr": True,
+    "d3cold": True,
+}
+assert query([(PEER, reason_packet(sample))]) == summary
+for reason in (None, b""):
+    assert query([(PEER, reason_packet(reason))]) == {"reason_bytes": 0}
+for reason, flags in [
+    (b"d3COLD", (False, True)),
+    (b"SYSERR", (True, False)),
+    (b"D3hot", (False, False)),
+    (b"D3\xffcold", (False, False)),
+]:
+    report = query([(PEER, reason_packet(reason))])
+    assert (report["syserr"], report["d3cold"]) == flags
+
+for raw in (
+    OK,
+    READY,
+    reply[:-1],
+    reply + b"x",
+    packet(2, 2, 0x22),
+    packet(4, 2, 0x22, reply[7:]),
+    packet(2, 2, 0x21, reply[7:]),
+    packet(2, 2, 0x22, ssctl.probe.tlv(2, struct.pack("<HH", 0, 1))),
+    reason_packet(extra=ssctl.probe.tlv(2, bytes(4))),
+    packet(2, 2, 0x22, ssctl.probe.tlv(2, b"\0\0")),
+    reason_packet(transaction=1),
+    reason_packet(result=1),
+    reason_packet(extra=ssctl.probe.tlv(0x10, sample)),
+    reason_packet(extra=ssctl.probe.tlv(0x12, b"unknown")),
+    reason_packet(b"x" * (ssctl.RECEIVE_SIZE - 17)),
+):
+    try:
+        query([(PEER, raw)])
+    except ValueError:
+        continue
+    raise AssertionError("Invalid failure report accepted")
+
+for packets in ([], [((2, 78), reply)] * 64):
+    try:
+        query(packets)
+    except TimeoutError:
+        continue
+    raise AssertionError("Missing response accepted")
+
+for peer in ((5, 77), (2, 0), (2, 0xFFFFFFFE), (2, -1), PEER):
+    conn = Connection([])
+    try:
+        ssctl.failure_summary(
+            conn, peer, lambda: (_ for _ in ()).throw(RuntimeError("state changed"))
+        )
+    except (ValueError, RuntimeError) as exc:
+        assert isinstance(exc, RuntimeError) == (peer == PEER)
+    else:
+        raise AssertionError("Unqualified request")
+    assert not conn.sent
+print("PASS: one read-only SSCTL request, redaction, source, framing and deadline")

@@ -70,6 +70,24 @@ its data-only SIM cannot qualify carrier speech. The discovered APR endpoint
 fix is active on both phones without another reboot. Processor-reset recovery,
 headset speech, suspend wake and emergency calling remain separate tasks.
 
+## Read-only modem failure comparison
+
+Use `oneplus8-modem-ssctl.py` to compare the modem's failure report before
+and after an independently controlled recovery. For each reading, discover
+the unique SSCTL service (43, version 2, instance 16 on node 2), open a
+fresh `Connection` and call `failure_summary(conn, peer, guard)`. Close the
+connection in a `finally` block. Verify the expected boot, modem generation,
+transport and ownership in the guard and again before accepting the result.
+
+The query sends one empty `0x22` request with a five-second deadline. It
+returns the length, SHA-256 digest and SYSERR and D3cold flags for the
+reason in field `0x10`. It discards private field `0x11`. An empty or
+absent reason returns only a zero length. Treat missing data as inconclusive.
+A changed digest only narrows the change to the interval between readings.
+The report may survive a reset. The caller must use separate evidence for
+the timing and health of each modem startup. The query never requests
+a shutdown, memory dump or reset.
+
 ## Acknowledged modem shutdown diagnostic
 
 `oneplus8-modem-ssctl.py` supplies a caller-controlled SSCTL client. It sends

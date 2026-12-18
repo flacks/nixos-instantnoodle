@@ -1,12 +1,15 @@
-"""One stock SSCTL-v2 shutdown request; require response and ready indication."""
+"""Bounded SSCTL-v2 failure queries and acknowledged shutdown requests."""
 
 import ctypes
+import hashlib
 import importlib.util
+import re
 from pathlib import Path
 import select
 import struct
 import time
 
+RECEIVE_SIZE = 4096
 PROBE = Path(__file__).with_name("oneplus8-voice-pdr-probe.py")
 module_spec = importlib.util.spec_from_file_location("pdr_probe", PROBE)
 probe = importlib.util.module_from_spec(module_spec)
@@ -25,10 +28,10 @@ class Connection:
         return bool(select.select([self.socket.fd], [], [], seconds)[0])
 
     def receive(self):
-        raw = ctypes.create_string_buffer(4096)
+        raw = ctypes.create_string_buffer(RECEIVE_SIZE)
         node, port = ctypes.c_uint32(), ctypes.c_uint32()
         size = self.socket.lib.qrtr_recvfrom(
-            self.socket.fd, raw, 4096, ctypes.byref(node), ctypes.byref(port)
+            self.socket.fd, raw, RECEIVE_SIZE, ctypes.byref(node), ctypes.byref(port)
         )
         if size < 0:
             raise OSError(ctypes.get_errno(), "SSCTL receive failed")
@@ -52,6 +55,43 @@ def discover(lookup):
     if len(peers) != 1:
         raise ValueError("Expected exactly one modem SSCTL-v2 service")
     return peers[0]
+
+
+def failure_summary(conn, peer, guard, clock=time.monotonic):
+    """Query SSCTL once on a fresh connection. Never return raw failure data."""
+    node, port = peer
+    if node != 2 or not 0 < port < 0xFFFFFFFE:
+        raise ValueError("Invalid modem SSCTL peer")
+    guard()
+    deadline = clock() + 5
+    conn.send(peer, struct.pack("<BHHH", 0, 2, 0x22, 0))
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0 or not conn.wait(remaining):
+            raise TimeoutError("No SSCTL failure response")
+        sender, raw = conn.receive()
+        if sender != peer:
+            continue
+        # A full receive buffer cannot rule out a truncated datagram.
+        if len(raw) >= RECEIVE_SIZE:
+            raise ValueError("Oversized SSCTL failure response")
+        kind, txn, message, values = probe.parse(raw)
+        if (
+            (kind, txn, message) != (2, 2, 0x22)
+            or not values.keys() <= {2, 0x10, 0x11}
+            or values.get(2) != bytes(4)
+        ):
+            raise ValueError("Invalid SSCTL failure response")
+        # The optional 0x11 field is private and outside this comparison.
+        reason = values.get(0x10, b"")
+        if not reason:
+            return {"reason_bytes": 0}
+        return {
+            "reason_bytes": len(reason),
+            "sha256": hashlib.sha256(reason).hexdigest(),
+            "syserr": b"SYSERR" in reason,
+            "d3cold": bool(re.search(rb"d3\s*cold", reason, re.I)),
+        }
 
 
 def request_shutdown(conn, peer, guard, record, clock=time.monotonic):
