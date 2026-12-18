@@ -33,10 +33,53 @@ after each resume.
 
 DDR stayed at 300 MHz for nearly the entire sleep interval in each test,
 with zero deep entries. The caller hung up before answer, so two-way audio
-remains untested here. These runs used temporary service overrides. The
-faster check for idle services during recovery in `3faf196` still needs a
-handset trial. The [separate recovery trial](../pkgs/embedded-sdx55-boot/README.md#handset-recovery-check)
-deliberately delayed the firmware provider.
+remains untested here. These runs used temporary service overrides.
+
+### Incoming wake after a missed firmware request
+
+A separate RAM boot used the same kernel and the immediate stop check
+from `3faf196`. Delaying the first runtime provider by 32 seconds reproduced
+the [earlier missed request](../pkgs/embedded-sdx55-boot/README.md#handset-recovery-check).
+The provider saw no module request by the end of its 120-second window.
+The supervisor used both permitted resets without operator intervention.
+Linux verified both transport retirements. The second loader requested
+images 37 and 40 and then sent a mode 2 HELLO. The third completed the
+transfer and the modem acknowledged all six module ranges.
+
+| Seconds from the first provider's timeout | Earlier trial | Immediate stop check |
+| --- | ---: | ---: |
+| Last module acknowledgement | 61.90 | 42.09 |
+| First sample with all ten services ready | 98.23 | 69.69 |
+
+Across the two resets, 18 stops had no prior invocation, control group or
+job. The observed time from job submission receipt to the next coordinator
+step was 0.24–0.33 seconds for those stops and 1.29–1.33 seconds for the
+two previously used services. The status recorder sampled every 40 ms
+during shutdown. Each column represents one boot. Network registration
+and other startup work also affect the time to readiness.
+
+The old modem filesystem service reported an I/O error during teardown.
+Its failed invocation remained visible in systemd. The replacement ran
+under a new invocation and the supervisor stayed up. During network
+configuration, the modem registered for about 180 ms, then returned to
+searching. The IMS helper waited through that interval and published
+IMSD 1.01 seconds after registration returned.
+
+The recovered modem passed three unplugged `s2idle` checks with Wi-Fi
+connected and Waydroid running with its display asleep.
+
+| Trigger | Time asleep | Wake evidence | Observation |
+| --- | ---: | --- | --- |
+| 80 s timer | 77.49 s | RTC interrupt | Screen stayed dark |
+| Incoming call | 11.13 s | Modem interrupt, 286 s before alarm | Call reported 1.515 s after resume, display lit and phone vibrated |
+| Carrier SMS | 9.02 s | Modem interrupt, 286 s before alarm | SMS reported 1.519 s after resume, display stayed dark |
+
+Both incoming events met the same timing and filesystem checks as the
+ordinary boot. All ten service invocations remained unchanged. Cellular
+HTTPS and IMS voice and SMS registration passed after each resume.
+The caller hung up before answer. DDR spent nearly all three intervals
+at 300 MHz with no deep entries. The reason for the loader's mode 2
+request after the first reset remains unknown.
 
 ## Changes and ownership
 
