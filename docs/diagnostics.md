@@ -63,9 +63,10 @@ direct external owner-firmware bundle therefore needs the documented standard
 explicit impurity option in the helper is a separate follow-up; this extraction
 does not silently enable it.
 
-The opt-in [SDX55 retained-link sleep candidate](modem-suspend-candidate.md)
-documents the wake implementation, source tests, hardware evidence and remaining
-power/audio qualification. It does not enable automatic suspend.
+The OnePlus 8 profile retains the SDX55 link during suspend by default.
+[Modem wake tests](modem-suspend-candidate.md) cover incoming calls, SMS and
+the limits of the power measurements. [Automatic suspend](automatic-suspend.md)
+has a separate policy.
 
 ## Capturing a modem recovery over USB
 

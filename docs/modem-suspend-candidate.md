@@ -1,9 +1,42 @@
-# SDX55 retained-link sleep candidate
+# SDX55 wake from connected standby
 
-This opt-in OnePlus 8 candidate keeps the embedded modem reachable during
-`s2idle`. It does not enable automatic suspend. Long-duration battery savings,
-repeat qualification on another handset and the occasional first-call audio startup failure remain
-open.
+The [OnePlus 8 profile](../system/mobile/oneplus8/default.nix) keeps the modem
+link active during `s2idle` by default. [Automatic suspend](automatic-suspend.md)
+is a separate setting. Incoming calls and texts have woken the test handset
+with this link active. Long-duration battery savings, repeat qualification on
+another handset and the occasional first-call audio startup failure remain open.
+
+## Startup and wake checks on 18 December 2026
+
+Two temporary Linux 7.3.7 boots used the two-cell IOMMU map fix from
+mobile-nixos `f6d9adc7` and the service changes through `db484219`. Both
+acknowledged all 603,100 runtime module bytes on the first attempt. The ten
+modem services were ready by 84.69 and 78.74 seconds of uptime. Neither
+startup required a modem reset.
+
+On the second boot the phone was locked, unplugged and connected to Wi-Fi.
+Waydroid was running with its display asleep. Each row covers one suspend.
+
+| Trigger | Time asleep | Wake evidence | Observation |
+| --- | ---: | --- | --- |
+| 80 s timer | 79.11 s | RTC interrupt | Screen stayed dark |
+| Incoming call | 35.15 s | Modem interrupt, 261 s before alarm | Call reported 1.487 s after resume, display lit and phone vibrated |
+| Carrier SMS | 9.50 s | Modem interrupt, 287 s before alarm | SMS reported 1.491 s after resume, display stayed dark |
+
+For each incoming event, check for an MHI interrupt and wake-source
+activation immediately before the end of `machine_suspend`. Match the
+ModemManager incoming event to the same interval using the boot clock.
+An earlier modem filesystem handshake can also trigger wake. Neither trace
+showed one before the corresponding event. All ten service invocations
+remained unchanged, and mobile HTTPS and IMS voice and SMS checks passed
+after each resume.
+
+DDR stayed at 300 MHz for nearly the entire sleep interval in each test,
+with zero deep entries. The caller hung up before answer, so two-way audio
+remains untested here. These runs used temporary service overrides. The
+faster check for idle services during recovery in `3faf196` still needs a
+handset trial. The [separate recovery trial](../pkgs/embedded-sdx55-boot/README.md#handset-recovery-check)
+deliberately delayed the firmware provider.
 
 ## Changes and ownership
 
@@ -24,10 +57,10 @@ inaccessible-register resume guard (`5166460`). The new retained-link patch is
 independent of the temporary PCIe snapshot and wake-probe diagnostics; neither is
 included here.
 
-## Reproduce the candidate
+## Check the profile
 
-Use the usual owner configuration, firmware and native ARM builders. Add this
-explicit development override while preparing a canary build:
+Use the usual owner configuration, firmware and native ARM builders. Check
+that the evaluated configuration includes the following profile defaults.
 
 ```nix
 {
@@ -38,9 +71,9 @@ explicit development override while preparing a canary build:
 ```
 
 The standard modem module supplies quick suspend/resume handling and the WDS
-patch. The latter two kernel overrides preserve the qualified UART guard and
-ordinary-resume fallback used by the test cohort; they are not evidence that
-both are necessary for retained-link wake. Keep automatic suspend blocked until
+patch. The latter two settings preserve the UART guard and ordinary-resume
+fallback used in the tests. Their individual effect on modem wake remains
+unknown. Keep automatic suspend blocked until
 bounded target qualification is complete. Build the exact production kernel with
 its persistent ccache compiler on a native ARM builder; see
 [the rebuild workflow](diagnostics.md).
@@ -51,7 +84,7 @@ rollback, QRTR channel preservation and root-resource pairing. Scope checks cove
 other devices and ordinary sleep. The ModemManager request test also runs during
 package installation checks.
 
-## Hardware evidence and limits
+## Earlier diagnostic builds and limits
 
 On a handset with a physical Tello SIM, the diagnostic kernel plus the final WDS
 candidate produced these separately observed modem wakes:
