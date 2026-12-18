@@ -81,6 +81,42 @@ The caller hung up before answer. DDR spent nearly all three intervals
 at 300 MHz with no deep entries. The reason for the loader's mode 2
 request after the first reset remains unknown.
 
+### First startup with the service retry fix
+
+One RAM boot paired the same Linux 7.3.7 image with the
+[service retry fix](../pkgs/embedded-sdx55-boot/README.md) at `79d6744`.
+The installed system supplied the boot menu and service conditions.
+Temporary systemd overrides selected the supervisor, runtime provider
+and IMS helper. No failure was injected.
+
+The modem acknowledged all 603,100 bytes by 55.05 seconds of uptime. It
+registered briefly for about 160 ms while network settings changed. The
+IMS helper waited until registration returned and published IMSD 1.01
+seconds later. All ten services were ready at the 87.84-second sample.
+The supervisor needed no retry or reset.
+
+| Trigger | Time asleep | Wake evidence | Observation |
+| --- | ---: | --- | --- |
+| 80 s timer | 78.94 s | RTC interrupt | Screen stayed dark |
+| Carrier SMS | 7.28 s | Modem interrupt, 288 s before alarm | SMS reported 1.541 s after resume, screen stayed dark |
+| Incoming call | 13.23 s | Modem interrupt, 283 s before alarm | Call reported 1.477 s after resume, display lit and phone vibrated |
+
+The tester sent an SMS during the call window and called during the
+second window. Both observers ran in each window and recorded exactly
+one incoming event per window. A modem interrupt preceded both wakes
+by less than 0.5 ms. Neither trace showed a modem
+filesystem handshake between resume and delivery. All ten service
+invocations stayed unchanged. Cellular HTTPS and IMS voice and SMS
+registration passed after each wake. DDR spent nearly all three
+intervals at 300 MHz and recorded no deep residency. The caller hung
+up before answer.
+
+The interrupted status read followed by a rejected voice service start
+was reproduced in offline tests. Each supervisor build passed
+seven simulated failure cases. The tests covered retry limits,
+turning cellular off and preventing a retry of firmware services.
+The handset did not encounter that rejection on this boot.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
