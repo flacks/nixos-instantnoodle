@@ -147,6 +147,15 @@ class ProviderTests(unittest.TestCase):
                 self.log = log
                 self.assertIsNone(provider.observe(owner))
 
+    def test_unverified_listener_cannot_authorize_a_reset(self):
+        owner = self.owner()
+        self.now_us = 132_000_000
+        self.completed()
+        for suffix in ("", " listener_empty=0"):
+            with self.subTest(suffix=suffix):
+                self.log = missed_log().replace(" listener_empty=1", suffix)
+                self.assertIsNone(provider.observe(owner))
+
     def test_normal_finite_exit_after_ack_is_accepted(self):
         owner = self.owner()
         self.after_log = self.completed

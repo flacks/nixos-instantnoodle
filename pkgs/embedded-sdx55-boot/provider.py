@@ -248,7 +248,7 @@ class MissedModule:
 
 def _missed_module(owner, log):
     lines = log.splitlines()
-    marker = "runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1"
+    marker = "runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1 listener_empty=1"
     if (len(lines) < 3 or lines[-2] != marker or lines.count(marker) != 1
             or boot.MODULE in log or log.count("runtime closed ") != 1):
         return None

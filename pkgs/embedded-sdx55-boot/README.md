@@ -72,7 +72,13 @@ The original job and deadline remain in force.
 
 The firmware server reports a missed module only after its full 120-second
 window, a verified server check, both configuration digest acknowledgments
-and zero module requests. Recovery requires this explicit record from the
+and zero module requests. The server checks the listening socket for
+queued requests at the deadline, including when a transfer used the rest
+of the window. A pending datagram, ambiguous modem request, listener error
+or exhausted service budget prevents this receipt. The coordinator rejects
+older receipts without the empty queue check.
+
+Recovery requires this explicit record from the
 pinned process, a clean exit with no descendants, the same modem generation,
 and no admitted downstream clients. The worker rechecks the evidence and
 Cellular intent before issuing the generation-specific recovery command.

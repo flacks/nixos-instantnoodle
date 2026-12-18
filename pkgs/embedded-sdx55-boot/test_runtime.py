@@ -13,7 +13,7 @@ def missed_log():
     return (
         "runtime module advertised uptime_ms=11000 service=4096 version=3 node=1 port=16405 "
         "file_size=605940 sha256=" + boot.MODULE_SHA256 + "\n"
-        "runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1\n"
+        "runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1 listener_empty=1\n"
         "runtime closed checks=1 reads=5 packets=24 wire_bytes=488 "
         "request_filesystem_ops=0 uptime_ms=131073\n"
     )

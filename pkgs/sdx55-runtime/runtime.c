@@ -179,7 +179,7 @@ static int socket_emit(void *ctx,const unsigned char *b,size_t n)
 // traffic and no module request, including requests with invalid options.
 struct startup_progress {
     unsigned module_requests;
-    int checked,hw_ack,sw_ack;
+    int checked,hw_ack,sw_ack,ambiguous;
 };
 static void observe_read(struct startup_progress *p,const struct read_opts *r,int result)
 {
@@ -187,9 +187,25 @@ static void observe_read(struct startup_progress *p,const struct read_opts *r,in
     if(r->data==mcfg_hw_dig) p->hw_ack=1;
     if(r->data==mcfg_sw_dig) p->sw_ack=1;
 }
-static int module_skipped(const struct startup_progress *p,int64_t now,int64_t deadline)
+static int observe_request(struct startup_progress *p,const unsigned char *b,size_t n,
+                           int flags,unsigned *op,char path[257])
 {
-    return now>=deadline && p->checked && p->hw_ack && p->sw_ack && !p->module_requests;
+    if((flags&MSG_TRUNC) || request(b,n,op,path)) {
+        p->ambiguous=1;
+        return -1;
+    }
+    if(*op==1 && !strcmp(path,MODULE_PATH)) p->module_requests++;
+    return 0;
+}
+static int module_skipped(const struct startup_progress *p,int fd,int64_t now,int64_t deadline)
+{
+    if(now<deadline || !p->checked || !p->hw_ack || !p->sw_ack ||
+       p->module_requests || p->ambiguous) return 0;
+    // A synchronous transfer on a different socket can occupy the last
+    // part of the window. Even an empty datagram is outstanding work.
+    unsigned char byte;
+    return recv(fd,&byte,1,MSG_DONTWAIT|MSG_PEEK)<0 &&
+           (errno==EAGAIN || errno==EWOULDBLOCK);
 }
 static void serve_read(const struct sockaddr_qrtr *peer,const struct read_opts *r,int64_t deadline,
                        struct startup_progress *progress)
@@ -294,6 +310,8 @@ static void missing_cache_tests(void)
 
 static void immutable_file_tests(void)
 {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
     struct startup_progress progress={0};
     for(size_t i=0;i<sizeof(immutable_files)/sizeof(immutable_files[0]);i++) {
         const struct immutable_file *f=&immutable_files[i];
@@ -302,16 +320,36 @@ static void immutable_file_tests(void)
         struct read_opts r;assert(!read_options(packet,len+9,&r));
         assert(r.data==f->bytes && r.length==f->size && r.seek==0);
         observe_read(&progress,&r,2);
-        assert(!module_skipped(&progress,120000,120000));
+        assert(!module_skipped(&progress,pair[0],120000,120000));
         observe_read(&progress,&r,1);
         packet[1]=2;assert(read_options(packet,len+9,&r));
     }
-    assert(!module_skipped(&progress,120000,120000));
+    assert(!module_skipped(&progress,pair[0],120000,120000));
     progress.checked=1;
-    assert(!module_skipped(&progress,119999,120000));
-    assert(module_skipped(&progress,120000,120000));
-    progress.module_requests++;
-    assert(!module_skipped(&progress,120000,120000));
+    assert(!module_skipped(&progress,pair[0],119999,120000));
+    assert(module_skipped(&progress,pair[0],120000,120000));
+    static const unsigned char req[]="\0\1" MODULE_PATH "\0octet\0bad\0";
+    unsigned op; char path[257];
+    // A module request arrived during a different transfer at timeout.
+    assert(send(pair[1],req,sizeof(req)-1,0)==(ssize_t)sizeof(req)-1);
+    assert(!module_skipped(&progress,pair[0],120000,120000));
+    unsigned char data[sizeof(req)];
+    assert(recv(pair[0],data,sizeof(data),MSG_DONTWAIT)==(ssize_t)sizeof(req)-1);
+    assert(!memcmp(req,data,sizeof(req)-1));
+    assert(!module_skipped(&progress,-1,120000,120000));
+    struct startup_progress clean=progress;
+    assert(observe_request(&progress,req,sizeof(req)-1,MSG_TRUNC,&op,path)<0);
+    assert(!module_skipped(&progress,pair[0],120000,120000));
+    progress=clean;
+    assert(observe_request(&progress,req,2+strlen(MODULE_PATH)+1,0,&op,path)<0);
+    assert(!module_skipped(&progress,pair[0],120000,120000));
+    progress=clean;
+    assert(!observe_request(&progress,req,sizeof(req)-1,0,&op,path));
+    assert(progress.module_requests==1 && !module_skipped(&progress,pair[0],120000,120000));
+    assert(send(pair[1],req,0,0)==0);
+    assert(!module_skipped(&clean,pair[0],120000,120000));
+    close(pair[0]); close(pair[1]);
+    puts("listener tests passed: pending, malformed, truncated and empty datagrams, receive errors");
     puts("immutable file tests passed: five exact RRQ paths, sizes, source selection and WRQ rejection");
 }
 static void transfer_tests(void)
@@ -383,25 +421,43 @@ int main(int argc,char **argv)
     if(sendto(fd,&ad,sizeof(ad),0,(struct sockaddr *)&ns,sizeof(ns))!=sizeof(ad)) { close(fd); return 1; }
     wire_left-=sizeof(ad);
     int64_t start=now_ms(),deadline=start+120000;
+    if(start<0) { close(fd); return 1; }
     printf("runtime module advertised uptime_ms=%lld service=4096 version=3 node=%u port=%u file_size=%u sha256=dd00d2422751b0cdbdfb67428c45f70254c43c6e013fda10bc2731cd87b35148\n",(long long)start,local.sq_node,local.sq_port,MODULE_SIZE); fflush(stdout);
     unsigned packets=0,checks=0,reads=0,writes=0; int exists=0;
     struct startup_progress progress={0};
-    while(packets<256 && checks<16 && reads<32 && writes<8 && wire_left>512 && now_ms()<deadline) {
+    int skipped=0;
+    // Only the deadline can close a complete window. Caps and listener
+    // failures cannot authorize recovery, even if they coincide with expiry.
+    while(packets<256 && checks<16 && reads<32 && writes<8 && wire_left>512) {
+        int64_t now=now_ms();
+        if(now<0) break;
+        if(now>=deadline) {
+            skipped=module_skipped(&progress,fd,now,deadline);
+            break;
+        }
         struct pollfd p={.fd=fd,.events=POLLIN}; int ready=poll(&p,1,100);
         if(ready<0) { if(errno==EINTR) continue; break; }
         if(!ready) continue;
+        if(p.revents&(POLLERR|POLLHUP|POLLNVAL)) break;
         unsigned char b[4096]; struct sockaddr_qrtr peer={0}; socklen_t sl=sizeof(peer);
         struct iovec iov={.iov_base=b,.iov_len=sizeof(b)};
         struct msghdr msg={.msg_name=&peer,.msg_namelen=sl,.msg_iov=&iov,.msg_iovlen=1};
         ssize_t n=recvmsg(fd,&msg,0);sl=msg.msg_namelen;
-        if(n<0) continue;
+        if(n<0) {
+            if(errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK) continue;
+            break;
+        }
         packets++;
-        if((msg.msg_flags&MSG_TRUNC)||sl!=sizeof(peer)||peer.sq_family!=AF_QIPCRTR||peer.sq_node!=3||peer.sq_port==QRTR_PORT_CTRL||(size_t)n>sizeof(b)) continue;
+        if(sl!=sizeof(peer) || peer.sq_family!=AF_QIPCRTR || (size_t)n>sizeof(b)) {
+            progress.ambiguous=1;
+            continue;
+        }
+        if(peer.sq_node!=3 || peer.sq_port==QRTR_PORT_CTRL) continue;
         unsigned op; char path[257];
-        if(!request(b,(size_t)n,&op,path)) {
-            if(op==1 && !strcmp(path,MODULE_PATH)) progress.module_requests++;
+        if(!observe_request(&progress,b,(size_t)n,msg.msg_flags,&op,path)) {
             printf("request opcode=%u path=%s bytes=%zd elapsed_ms=%lld\n",op,path,n,(long long)(now_ms()-start));
         }
+        if(msg.msg_flags&MSG_TRUNC) continue;
         cache_metadata_log(b,(size_t)n);
         struct opts o; struct read_opts r; struct cache_write_opts cw;
         if(!options(b,(size_t)n,&o)) {
@@ -419,8 +475,8 @@ int main(int argc,char **argv)
     close(fd);
     cache_clear();
     int64_t end=now_ms();
-    if(module_skipped(&progress,end,deadline))
-        puts("runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1");
+    if(skipped)
+        puts("runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1 listener_empty=1");
     printf("runtime closed checks=%u reads=%u packets=%u wire_bytes=%zu request_filesystem_ops=0 uptime_ms=%lld\n",checks,reads,packets,8U*1024*1024-wire_left,(long long)end);
     return 0;
 }
