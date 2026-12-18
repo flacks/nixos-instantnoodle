@@ -9,11 +9,12 @@ from unittest.mock import patch
 import boot
 import coordinator
 import kernel_control
+import provider
 import recovery
 import services
 import test_services as fixture
 import test_firmware
-from test_runtime import module_log
+from test_runtime import missed_log, module_log
 from test_kernel_control import SAMPLES, raw
 
 
@@ -106,7 +107,7 @@ class LifecycleTests(unittest.TestCase):
         if argv[0] == "systemctl":
             return "\n".join(k + "=" + v for k, v in self.service_for(argv[2]).items())
         if argv[0] == "journalctl":
-            return module_log()
+            return self.log
         if argv[-3:] == ["NameHasOwner", "s", "org.freedesktop.ModemManager1"]:
             present = any(services._unit(name)[0] == "ModemManager.service"
                           and state["MainPID"] != "0" for name, state in self.registry.items())
@@ -224,6 +225,173 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len(calls), len(coordinator.START_ORDER))
         self.assertTrue(all("@g1-" in c[-2] for c in calls))
 
+    def test_efs_activation_between_service_samples_does_not_delay_firmware(self):
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        state = self.journal.read()
+        unit = state["details"]["service_action"]["unit"]
+        before = provider._service(unit)
+        self.settle()
+        after = provider._service(unit)
+        with patch.object(provider, "_service", side_effect=[before, after]):
+            self.machine.advance()
+        self.assertEqual(self.journal.read(), state)
+        self.assertLessEqual(coordinator._poll_ms(self.machine), 500)
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().index, 1)
+        self.assertLessEqual(coordinator._poll_ms(self.machine), 500)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), len(coordinator.START_ORDER))
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_admitted_efs_observation_error_does_not_select_idle_wait(self):
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        self.settle()
+        self.machine.unavailable("Observation failed")
+        self.machine = self.new_machine()
+        self.assertLessEqual(coordinator._poll_ms(self.machine), 500)
+        start = self.now_us
+        self.now_us = self.journal.read()["details"]["service_action"]["deadline_us"] + 1
+        self.assertEqual(coordinator._poll_ms(self.machine), 30_000)
+        self.now_us = start + 500_000
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(coordinator._poll_ms(self.machine), 30_000)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def missed_window(self):
+        self.run_to(lambda: self.machine.flow().phase == "ack")
+        self.now_us += 130_000_000
+        self.log = missed_log()
+
+    def test_missed_module_recovers_then_requalifies_on_same_boot(self):
+        self.missed_window()
+        self.enabled = False
+        self.now_us += 100_000_000
+        self.machine.advance()
+        self.assertEqual(self.actions, [("start", 1)])
+        self.assertEqual(self.machine.flow().phase, "ack")
+        self.enabled = True
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.journal.read()["ticket"]["reason"], "runtime-missed")
+        self.log = module_log()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2)])
+        details = self.journal.read()["details"]
+        self.assertEqual(details["ready"]["generation"], 2)
+        self.assertIsNone(details["missed_module"])
+        self.assertEqual(self.machine.flow().recoveries, 0)
+
+    def test_missed_module_budget_is_not_renewed_by_restart(self):
+        for generation in (1, 2, 3):
+            self.run_to(lambda: self.machine.flow().phase == "ack")
+            self.assertEqual(self.machine.flow().generation, generation)
+            start = self.now_us // 1000 + 1
+            self.now_us += 130_000_000
+            self.log = missed_log().replace("=11000 ", f"={start} ").replace(
+                "=131073", f"={start + 120_073}")
+            self.machine = self.new_machine()
+            self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2),
+                                        ("recover", 2), ("start", 3)])
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(len(self.actions), 5)
+
+    def test_missed_module_pre_effect_refusal_rechecks_failure(self):
+        self.missed_window()
+        self.machine.worker_factory = self.known_no_effect_worker
+        self.machine.advance()
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.log = module_log()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1), ("recover-not-applied", 1),
+                                        ("recover", 1), ("start", 2)])
+
+    def test_one_failed_ack_observation_retries_same_runtime(self):
+        self.run_to(lambda: self.machine.flow().phase == "ack")
+        with patch.object(provider, "observe", side_effect=OSError()):
+            self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "ack")
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_missing_log_and_partial_module_never_admit_recovery(self):
+        self.missed_window()
+        self.now_us += 100_000_000
+        for self.log in ("", module_log().replace("acked_bytes=52 ", "acked_bytes=51 ")):
+            with self.assertRaisesRegex(boot.BootFailure, "ACK deadline"):
+                self.machine.advance()
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_missed_module_revalidated_by_worker_before_writing(self):
+        self.missed_window()
+        def change_log(ticket, journal, lock_fd):
+            self.log = module_log()
+            return self.kernel_worker(ticket, journal, lock_fd)
+        self.machine.worker_factory = change_log
+        before = self.control.read_bytes()
+        with self.assertRaisesRegex(boot.BootFailure, "terminal runtime"):
+            self.machine.advance()
+        self.assertEqual(self.control.read_bytes(), before)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_recovery_advances_promptly_after_each_confirmed_stop(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.loader_results = [boot.DEBUG_MODE, 0]
+        for generation in (1, 2):
+            for index, role in enumerate(services.STOP_ORDER):
+                self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+                state = self.journal.read()["details"]
+                ticket = services.ServiceTicket.from_record(state["service_action"])
+                self.assertEqual(ticket.action, "stop")
+                self.assertEqual(services._unit(ticket.unit)[0], role)
+                self.assertIn(f"@g{generation}-", ticket.unit)
+                if index == 0:
+                    # Even a joined StopUnit method may have an outstanding job.
+                    self.jobs[ticket.unit] = state["service_job"]
+                    self.machine.advance()
+                    self.assertEqual(self.machine.flow().index, 0)
+                    self.assertEqual(coordinator._poll_ms(self.machine), 1000)
+                    self.jobs[ticket.unit] = 0
+                self.machine.advance()
+                self.assertEqual(self.machine.flow().index, index + 1)
+                self.assertEqual(coordinator._poll_ms(self.machine), 0)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(coordinator._poll_ms(self.machine), 30_000)
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2),
+                                        ("recover", 2), ("start", 3)])
+        self.assertEqual(sum("StopUnit" in c for c in self.commands), 2 * len(services.STOP_ORDER))
+
+    def test_confirmed_stop_resumes_cleanup_after_transient_observation_failure(self):
+        self.loader_results = [boot.DEBUG_MODE, 0]
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        job = self.journal.read()["details"]["service_job"]
+        deadline = self.machine.flow().deadline_ns
+        with patch.object(services, "_job", side_effect=boot.BootFailure("Bus unavailable")):
+            self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertEqual(self.journal.read()["details"]["service_job"], job)
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().index, 1)
+        self.assertEqual(self.machine.flow().phase, "drain")
+        self.assertEqual(self.machine.flow().deadline_ns, deadline)
+        self.assertEqual(coordinator._poll_ms(self.machine), 0)
+        self.enabled = None
+        self.machine.advance()
+        self.assertEqual(coordinator._poll_ms(self.machine), 1000)
+        self.assertEqual(self.machine.flow().index, 1)
+        self.enabled = True
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StopUnit" in c for c in self.commands), len(services.STOP_ORDER))
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2)])
+
     def test_debug_startup_recovers_once_and_uses_fresh_service_names(self):
         self.loader_results = [boot.DEBUG_MODE, 0]
         self.run_to(lambda: self.machine.flow().phase == "ready")
@@ -289,6 +457,21 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(self.actions, actions)
             self.assertEqual([c for c in self.commands if any(x in c for x in
                 ("StartUnit", "StopUnit", "--operational-transfer-child"))], effects)
+
+    def test_resume_owner_read_error_requalifies_without_restarting_services(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        before = self.journal.read()["details"]
+        self.commands.clear()
+        with patch.object(services, "_job", side_effect=boot.BootFailure("Bus unavailable")):
+            self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "waiting")
+        self.assertIsNone(self.journal.read()["details"]["ready"])
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "ready")
+        self.assertEqual(self.journal.read()["details"]["owners"], before["owners"])
+        self.assertFalse(any("StartUnit" in c or "StopUnit" in c for c in self.commands))
+        self.assertEqual(self.actions, [("start", 1)])
 
     def test_transient_readiness_bus_loss_remains_observable_and_recovers(self):
         self.run_to(lambda: self.machine.flow().phase == "ready")

@@ -174,7 +174,25 @@ static int socket_emit(void *ctx,const unsigned char *b,size_t n)
     int fd=*(int *)ctx;
     return budget_send(fd,b,n,0)==(ssize_t)n?0:-1;
 }
-static void serve_read(const struct sockaddr_qrtr *peer,const struct read_opts *r,int64_t deadline)
+// A missing ELF request cannot be inferred from an incomplete journal.
+// Emit a positive receipt only for a full serving window with real MCFG
+// traffic and no module request, including requests with invalid options.
+struct startup_progress {
+    unsigned module_requests;
+    int checked,hw_ack,sw_ack;
+};
+static void observe_read(struct startup_progress *p,const struct read_opts *r,int result)
+{
+    if(result!=1 || r->seek || r->length!=32) return;
+    if(r->data==mcfg_hw_dig) p->hw_ack=1;
+    if(r->data==mcfg_sw_dig) p->sw_ack=1;
+}
+static int module_skipped(const struct startup_progress *p,int64_t now,int64_t deadline)
+{
+    return now>=deadline && p->checked && p->hw_ack && p->sw_ack && !p->module_requests;
+}
+static void serve_read(const struct sockaddr_qrtr *peer,const struct read_opts *r,int64_t deadline,
+                       struct startup_progress *progress)
 {
     struct sockaddr_qrtr local;
     int fd=bound_socket(&local);
@@ -198,6 +216,7 @@ static void serve_read(const struct sockaddr_qrtr *peer,const struct read_opts *
     }
     size_t acknowledged=t.acked*r->block;
     if(acknowledged>r->length) acknowledged=r->length;
+    observe_read(progress,r,t.result);
     printf("RRQ result=%d acked_blocks=%zu acked_bytes=%zu sent_through_block=%zu wire_remaining=%zu\n",
            t.result,t.acked,acknowledged,t.sent,wire_left); fflush(stdout);
     close(fd);
@@ -275,14 +294,24 @@ static void missing_cache_tests(void)
 
 static void immutable_file_tests(void)
 {
+    struct startup_progress progress={0};
     for(size_t i=0;i<sizeof(immutable_files)/sizeof(immutable_files[0]);i++) {
         const struct immutable_file *f=&immutable_files[i];
         unsigned char packet[256]={0,1};size_t len=strlen(f->path);
         memcpy(packet+2,f->path,len+1);memcpy(packet+3+len,"octet",6);
         struct read_opts r;assert(!read_options(packet,len+9,&r));
         assert(r.data==f->bytes && r.length==f->size && r.seek==0);
+        observe_read(&progress,&r,2);
+        assert(!module_skipped(&progress,120000,120000));
+        observe_read(&progress,&r,1);
         packet[1]=2;assert(read_options(packet,len+9,&r));
     }
+    assert(!module_skipped(&progress,120000,120000));
+    progress.checked=1;
+    assert(!module_skipped(&progress,119999,120000));
+    assert(module_skipped(&progress,120000,120000));
+    progress.module_requests++;
+    assert(!module_skipped(&progress,120000,120000));
     puts("immutable file tests passed: five exact RRQ paths, sizes, source selection and WRQ rejection");
 }
 static void transfer_tests(void)
@@ -356,6 +385,7 @@ int main(int argc,char **argv)
     int64_t start=now_ms(),deadline=start+120000;
     printf("runtime module advertised uptime_ms=%lld service=4096 version=3 node=%u port=%u file_size=%u sha256=dd00d2422751b0cdbdfb67428c45f70254c43c6e013fda10bc2731cd87b35148\n",(long long)start,local.sq_node,local.sq_port,MODULE_SIZE); fflush(stdout);
     unsigned packets=0,checks=0,reads=0,writes=0; int exists=0;
+    struct startup_progress progress={0};
     while(packets<256 && checks<16 && reads<32 && writes<8 && wire_left>512 && now_ms()<deadline) {
         struct pollfd p={.fd=fd,.events=POLLIN}; int ready=poll(&p,1,100);
         if(ready<0) { if(errno==EINTR) continue; break; }
@@ -368,19 +398,29 @@ int main(int argc,char **argv)
         packets++;
         if((msg.msg_flags&MSG_TRUNC)||sl!=sizeof(peer)||peer.sq_family!=AF_QIPCRTR||peer.sq_node!=3||peer.sq_port==QRTR_PORT_CTRL||(size_t)n>sizeof(b)) continue;
         unsigned op; char path[257];
-        if(!request(b,(size_t)n,&op,path)) printf("request opcode=%u path=%s bytes=%zd elapsed_ms=%lld\n",op,path,n,(long long)(now_ms()-start));
+        if(!request(b,(size_t)n,&op,path)) {
+            if(op==1 && !strcmp(path,MODULE_PATH)) progress.module_requests++;
+            printf("request opcode=%u path=%s bytes=%zd elapsed_ms=%lld\n",op,path,n,(long long)(now_ms()-start));
+        }
         cache_metadata_log(b,(size_t)n);
         struct opts o; struct read_opts r; struct cache_write_opts cw;
-        if(!options(b,(size_t)n,&o)) { checks++; if(exchange(&peer,&o,&exists,deadline)) puts("server-check incomplete"); }
-        else if(!read_options(b,(size_t)n,&r)) { reads++; serve_read(&peer,&r,deadline); }
+        if(!options(b,(size_t)n,&o)) {
+            checks++;
+            if(exchange(&peer,&o,&exists,deadline)) puts("server-check incomplete");
+            else if(!o.unlink) progress.checked=1;
+        }
+        else if(!read_options(b,(size_t)n,&r)) { reads++; serve_read(&peer,&r,deadline,&progress); }
         else if(!cache_write_options(b,(size_t)n,&cw)) { writes++; cache_upload(&peer,&cw,deadline); }
-        else if(cache_present && !file_read_options(b,(size_t)n,&r,CACHE_PATH,cache_bytes,cache_length)) { reads++; serve_read(&peer,&r,deadline); }
+        else if(cache_present && !file_read_options(b,(size_t)n,&r,CACHE_PATH,cache_bytes,cache_length)) { reads++; serve_read(&peer,&r,deadline,&progress); }
         else if(!cache_present && missing_cache_request(b,(size_t)n)) reply_missing_cache(&peer);
         else puts("outside fixed module/check policy or unsupported options; no response");
         explicit_bzero(b,sizeof(b)); fflush(stdout);
     }
     close(fd);
     cache_clear();
-    printf("runtime closed checks=%u reads=%u packets=%u wire_bytes=%zu request_filesystem_ops=0 uptime_ms=%lld\n",checks,reads,packets,8U*1024*1024-wire_left,(long long)now_ms());
+    int64_t end=now_ms();
+    if(module_skipped(&progress,end,deadline))
+        puts("runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1");
+    printf("runtime closed checks=%u reads=%u packets=%u wire_bytes=%zu request_filesystem_ops=0 uptime_ms=%lld\n",checks,reads,packets,8U*1024*1024-wire_left,(long long)end);
     return 0;
 }

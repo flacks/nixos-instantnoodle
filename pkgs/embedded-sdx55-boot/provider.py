@@ -240,21 +240,52 @@ def pin(attempt):
     return owner
 
 
-def acknowledge(owner):
-    """Observe real current-invocation ACKs; never restart or retry a provider."""
+@dataclass(frozen=True)
+class MissedModule:
+    owner: ProviderOwner
+    closed_ms: int
+
+
+def _missed_module(owner, log):
+    lines = log.splitlines()
+    marker = "runtime window expired module_requests=0 server_check=1 hw_ack=1 sw_ack=1"
+    if (len(lines) < 3 or lines[-2] != marker or lines.count(marker) != 1
+            or boot.MODULE in log or log.count("runtime closed ") != 1):
+        return None
+    start = re.fullmatch(
+        r"runtime module advertised uptime_ms=([0-9]{1,16}) service=4096 version=3 "
+        r"node=[0-9]+ port=[0-9]+ file_size=605940 sha256=" + boot.MODULE_SHA256, lines[0])
+    end = re.fullmatch(
+        r"runtime closed checks=[1-9][0-9]* reads=[1-9][0-9]* packets=[1-9][0-9]* "
+        r"wire_bytes=[1-9][0-9]* request_filesystem_ops=0 uptime_ms=([0-9]{1,16})", lines[-1])
+    if (start and end and owner.started_us // 1000 <= int(start[1])
+            and int(start[1]) + 120_000 <= int(end[1]) <= time.monotonic_ns() // 1_000_000):
+        return MissedModule(owner, int(end[1]))
+    return None
+
+
+def observe(owner):
+    """Return a current ACK, a proven missed window, or an unresolved observation."""
     boot.require(type(owner) is ProviderOwner, "Missing pinned runtime provider owner")
     _same_context(owner.attempt)
-    _same_owner(owner, _service(owner.attempt.unit))
+    before = _service(owner.attempt.unit)
+    _same_owner(owner, before)
     log = boot.read_command(["journalctl", "-b",
-        "_SYSTEMD_INVOCATION_ID=" + owner.invocation, "-o", "cat", "--no-pager"])
+        "_SYSTEMD_INVOCATION_ID=" + owner.invocation, "_PID=" + str(owner.pid),
+        "_TRANSPORT=stdout", "-o", "cat", "--no-pager"])
     acknowledged = ("runtime module advertised " in log
                     and boot.runtime_acknowledged(log))
     _same_context(owner.attempt)
     _same_owner(owner, _service(owner.attempt.unit))
     if not acknowledged:
-        return None
+        return _missed_module(owner, log) if before.substate == "exited" else None
     return ProviderReceipt(owner, boot.MODULE_SHA256,
                            sum(size for _, size in boot.MODULE_RANGES))
+
+
+def acknowledge(owner):
+    result = observe(owner)
+    return result if type(result) is ProviderReceipt else None
 
 
 def restore_owner(value):

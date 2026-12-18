@@ -107,11 +107,20 @@ def _stopped(service):
             and not service.control_pid and _empty(service))
 
 
+class ActivationProgress(boot.BootFailure):
+    """The same invocation advanced while sampling. No receipt is valid yet."""
+
+
 def _observe(unit):
     _unit(unit)
     before = provider._service(unit)
     job = _job(unit)
     after = provider._service(unit)
+    if (before != after and before.invocation and before.invocation == after.invocation
+            and before.active == "activating" and after.active in ("activating", "active")
+            and (not before.exec_pid or (before.exec_pid, before.started_us)
+                 == (after.exec_pid, after.started_us))):
+        raise ActivationProgress("Service activation advanced during observation")
     boot.require(before == after, "Service owner changed during observation")
     return after, job
 
@@ -361,7 +370,12 @@ def finish(ticket, journal):
                  "Service observation predates admission")
     if not state["details"]["service_call_joined"]:
         return _pending(ticket)
-    current, job = _observe(ticket.unit)
+    try:
+        current, job = _observe(ticket.unit)
+    except ActivationProgress:
+        if ticket.action != "start" or state["details"]["service_job"] is None:
+            raise
+        return _pending(ticket)
     if job:
         boot.require(state["details"]["service_job"] in (None, job),
                      "A replacement service job is pending")

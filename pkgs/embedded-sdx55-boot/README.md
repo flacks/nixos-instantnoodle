@@ -1,8 +1,8 @@
 # Embedded SDX55 boot and recovery primitives
 
-The existing boot/debug-recovery entry retains its normal behavior. The new
-generation adapter is source infrastructure for the optional retained owner;
-no service starts it automatically.
+The boot/debug-recovery entry retains its normal behavior. Systems that
+enable the operational modem start one coordinator for the lifetime of the
+boot. It tracks firmware, service ownership and cellular capabilities separately.
 
 `kernel_control.py` decodes version-1 status into immutable runtime/unavailable
 states. Captured output from the actual C encoder is included in the boundary
@@ -60,8 +60,38 @@ DMA/join/handoff receipt. It does not establish firmware or service readiness.
 
 The private journal cannot discard an unresolved action. Cancellation is not
 a join receipt, and a surviving writer retains the ownership lock after its
-parent closes it. This is a default-off source primitive; the complete service,
-APN/intent and capability coordinator is not yet wired into either phone.
+parent closes it.
+
+### Recovering a missed runtime firmware request
+
+The modem can skip its ELF request if the runtime provider starts too long
+after EFS. The coordinator samples submitted startup jobs every 500 ms and
+checks the next firmware step after 250 ms. A service advancing from its
+start condition to running during a query needs another stable observation.
+The original job and deadline remain in force.
+
+The firmware server reports a missed module only after its full 120-second
+window, a verified server check, both configuration digest acknowledgments
+and zero module requests. Recovery requires this explicit record from the
+pinned process, a clean exit with no descendants, the same modem generation,
+and no admitted downstream clients. The worker rechecks the evidence and
+Cellular intent before issuing the generation-specific recovery command.
+Missing logs, a partial transfer, a service failure or a registration delay
+alone cannot authorize a reset. Older servers cannot produce this receipt.
+
+Recovery uses the existing retirement and restart path. Two recoveries are
+allowed before the line must qualify again. A supervisor restart preserves
+this budget. A transient service query failure during resume drops readiness
+until the coordinator verifies the same owners and cellular capabilities again.
+
+During cleanup, the coordinator polls once without sleeping after it confirms
+each old service has stopped. Pending jobs keep their normal wait. If a bus
+read fails during a stop, the coordinator retains the job and resumes cleanup
+when it verifies the original stop receipt. The original deadline, process
+checks and hardware recovery budget still apply.
+
+Hardware testing should check cold startup, repeated sleep, incoming calls,
+SMS and a data request bound to the cellular interface.
 
 `services.py` extends that same private journal with one generation-bound
 systemd operation. Its explicit unit set excludes AudioPD and NetworkManager.
@@ -79,16 +109,15 @@ Fresh service receipts bind invocation, process/start identity and modem
 generation, but do not establish business readiness. An already consumed
 firmware startup may finish its EFS/runtime/intent-aware low-power handoff while
 Cellular is Off; new ModemManager/IMS/voice startup remains suppressed. This
-internal layer has no automatic activation. IMS/GNSS lease reconciliation,
-capability checks and full Nix/coordinator integration remain.
+policy also applies when a failed firmware window is observed while offline.
 
 The internal `--operational-service-gate UNIT` entry is a read-only systemd
-ExecCondition for the future opt-in graph. It requires a pending durable start
+ExecCondition for the opt-in graph. It requires a pending durable start
 for that unit, its exact submitted job, a fresh matching InvocationID and the
 actual condition process PID, current Mission and Cellular policy. It briefly
 waits for the coordinator's durable manager reply; it never writes the journal
 or adopts an unknown job. An expired, completed or replaced admission cannot
-start a unit. No existing Nix unit uses this gate yet.
+start a unit.
 
 After hardware retirement and the complete old-service join, the coordinator
 can call `retire_ims_marker`. It also requires no pending execution grant and

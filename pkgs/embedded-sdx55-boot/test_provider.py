@@ -8,7 +8,7 @@ import boot
 import provider
 import test_firmware as firmware_fixture
 from test_kernel_control import raw
-from test_runtime import module_log
+from test_runtime import missed_log, module_log
 
 
 class ProviderTests(unittest.TestCase):
@@ -122,6 +122,30 @@ class ProviderTests(unittest.TestCase):
             self.log = value
             with self.assertRaises(boot.BootFailure):
                 provider.acknowledge(owner)
+
+    def test_only_completed_verified_window_can_report_missed_module(self):
+        owner = self.owner()
+        self.now_us = 132_000_000
+        self.log = missed_log()
+        self.assertIsNone(provider.observe(owner))
+        self.completed()
+        self.assertEqual(provider.observe(owner), provider.MissedModule(owner, 131073))
+        self.assertIsNone(provider.acknowledge(owner))
+        for command in self.commands:
+            if command[0] == "journalctl":
+                self.assertIn("_PID=42", command)
+                self.assertIn("_TRANSPORT=stdout", command)
+        for log in (missed_log().replace("131073", "130999"),
+                    missed_log().replace("131073", "140000"),
+                    missed_log().replace("module_requests=0", "module_requests=1"),
+                    missed_log().replace("hw_ack=1", "hw_ack=0"),
+                    missed_log().replace("runtime window", "request opcode=1 path=" +
+                                         boot.MODULE + " bytes=100\nruntime window"),
+                    missed_log().split("runtime closed")[0],
+                    missed_log() + "runtime closed"):
+            with self.subTest(log=log):
+                self.log = log
+                self.assertIsNone(provider.observe(owner))
 
     def test_normal_finite_exit_after_ack_is_accepted(self):
         owner = self.owner()

@@ -136,12 +136,15 @@ def parse_status(raw):
 class StatusFile:
     """Retain the event descriptor; seek/read acknowledges its observed event."""
 
-    def __init__(self, device=PCI):
+    def __init__(self, device=PCI, *, wake_fd=None):
+        self.wake_fd = wake_fd
         self.fd = os.open(Path(device) / "operational_recovery_status",
                           os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
             self.poll = select.poll()
             self.poll.register(self.fd, select.POLLPRI | select.POLLERR)
+            if wake_fd is not None:
+                self.poll.register(wake_fd, select.POLLIN)
         except BaseException:
             self.close()
             raise
@@ -170,6 +173,9 @@ class StatusFile:
             raise ProtocolError("Kernel status descriptor is closed")
         events = self.poll.poll(timeout_ms)
         for descriptor, flags in events:
+            if descriptor == self.wake_fd and flags == select.POLLIN:
+                os.read(descriptor, 4096)
+                continue
             if descriptor != self.fd or flags & (select.POLLHUP | select.POLLNVAL):
                 raise ProtocolError("Kernel status owner disappeared")
         return any(flags & (select.POLLPRI | select.POLLERR) for _, flags in events)

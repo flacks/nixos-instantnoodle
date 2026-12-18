@@ -4,6 +4,7 @@ Kernel retirement, current firmware and usable line readiness remain separate
 boundaries. A stopped/failed service never authorizes a hardware reset.
 """
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 import fcntl
 import json
@@ -158,6 +159,7 @@ class Machine:
         firmware._lock(lock_fd)
         self.journal, self.lock_fd = journal, lock_fd
         self.worker_factory, self.worker, self.qualify = worker_factory, None, qualify
+        self.stop_completed = False
         self.notice = "Initializing modem owner"
         identity = recovery._identity()
         record = journal.read()
@@ -273,7 +275,9 @@ class Machine:
                 self.journal._write(dict(state, details=dict(
                     state["details"], flow=asdict(flow))))
             if ticket.action is Action.RECOVER:
-                self.recover(recovery._status())
+                failure = (recovery.missed_window(state["details"], ticket.expected_generation)
+                           if ticket.reason == "runtime-missed" else None)
+                self.recover(recovery._status(), failure=failure)
             else:
                 target = self.changed(flow, "transfer", attempts=flow.attempts + 1)
                 retry = recovery.prepare_action(Action.START, flow.generation,
@@ -317,7 +321,11 @@ class Machine:
                      "Completed service does not match the coordinator step")
         details = self.journal.read()["details"]
         if ticket.action == "stop":
-            self.save(replace(flow, index=flow.index + 1, attempts=0))
+            # A transient observation error can leave the flow unavailable
+            # while the same stop is still journaled. Only its verified receipt
+            # resumes cleanup, with the original retirement deadline.
+            self.save(replace(flow, phase="drain", index=flow.index + 1, attempts=0))
+            self.stop_completed = True
         else:
             owners = dict(details.get("owners", {}), **{services._unit(ticket.unit)[0]: asdict(receipt)})
             if services._unit(ticket.unit)[0] == "embedded-sdx55-runtime.service":
@@ -340,6 +348,7 @@ class Machine:
         return True
 
     def advance(self):
+        self.stop_completed = False
         flow = self.flow()
         status = recovery._status()
         state = self.journal.read()
@@ -430,7 +439,8 @@ class Machine:
                     units=tuple(flow.unit(role, old=True) for role in services.STOP_ORDER))
                 self.save(self.changed(flow, "start", old_generation=0, old_nonce="", index=0),
                           owners={}, interrupted=[], ims_retirement=asdict(receipt),
-                          provider_attempt=None, provider_owner=None)
+                          provider_attempt=None, provider_owner=None, runtime_receipt=None,
+                          missed_module=None, ready=None)
             return
         if flow.phase == "services":
             if flow.index == len(START_ORDER):
@@ -458,7 +468,28 @@ class Machine:
             if owner is not None:
                 if raw is None:
                     self.save(flow, provider_owner=asdict(owner))
-                receipt = provider.acknowledge(owner)
+                try:
+                    receipt = provider.observe(owner)
+                except (boot.BootFailure, OSError, ValueError):
+                    if time.monotonic_ns() >= flow.deadline_ns:
+                        raise
+                    self.notice = "Waiting to recheck the pinned runtime provider"
+                    return
+                if type(receipt) is provider.MissedModule:
+                    if not enabled:
+                        self.notice = "Runtime module missed; waiting for Cellular intent"
+                        return
+                    boot.require(flow.index == 1 and owner.attempt.unit == flow.unit(provider.UNIT)
+                                 and flow.generation == status.context_generation
+                                 and set(details["owners"]) == set(START_ORDER[:2])
+                                 and not details.get("runtime_receipt") and not details.get("ready"),
+                                 "Missed module outside current startup")
+                    if flow.recoveries >= 2:
+                        self.unavailable("Runtime module missed; hardware recovery budget exhausted")
+                        return
+                    self.save(flow, missed_module=asdict(receipt))
+                    self.recover(status, failure=receipt)
+                    return
                 if receipt is not None:
                     self.save(self.changed(flow, "services", index=flow.index + 1),
                               runtime_receipt=asdict(receipt))
@@ -471,7 +502,16 @@ class Machine:
                 self.save(replace(flow, phase="off"))
                 return
             for index, role in enumerate(START_ORDER):
-                if not self._owned(role, flow):
+                try:
+                    owned = self._owned(role, flow)
+                except (boot.BootFailure, OSError, ValueError):
+                    # A bus read can fail during resume. Revoke readiness,
+                    # retain the receipts and retry the read without effects.
+                    if flow.phase != "waiting":
+                        self.save(replace(flow, phase="waiting"), ready=None)
+                    self.notice = "Waiting to recheck modem service ownership"
+                    return
+                if not owned:
                     if role in ("embedded-sdx55-runtime.service", "embedded-sdx55-efs-service.service"):
                         self.unavailable("Firmware owner changed without a hardware recovery")
                     else:
@@ -498,6 +538,43 @@ class Machine:
                 self.notice = "Firmware and services are ready; waiting for line or data policy"
 
 
+def _poll_ms(machine):
+    flow = machine.flow()
+    # Poll once without sleeping after a confirmed stop. The next step
+    # still observes shutdown, hardware state and intent before dispatch.
+    if flow.phase == "drain" and machine.stop_completed:
+        return 0
+    # The modem asks for its module shortly after EFS starts. A failed
+    # observation can leave a submitted job in the journal even when the
+    # inner phase says unavailable. Reconcile it without resubmitting it.
+    if flow.phase in ("services", "unavailable"):
+        state = machine.journal.read()
+        details = state["details"]
+        if (state["phase"] == "service-dispatch" and details["service_call_joined"]
+                and details["service_job"] is not None
+                and time.monotonic_ns() // 1000 < details["service_action"]["deadline_us"]):
+            return 500
+        if flow.phase == "services" and flow.index < 2:
+            return 250
+    return 30_000 if flow.phase in ("ready", "waiting", "off", "unavailable") else 1_000
+
+
+@contextmanager
+def _signal_pipe():
+    # A handler that returns leaves poll waiting until its original deadline.
+    # Queue the notification even when termination arrives just before poll.
+    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        previous = signal.set_wakeup_fd(writer)
+        try:
+            yield reader
+        finally:
+            signal.set_wakeup_fd(previous)
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+
 def main():
     boot.require(os.geteuid() == 0, "Operational modem coordinator requires root")
     boot.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -513,18 +590,27 @@ def main():
         journal = CoordinatorJournal(boot.STATE / "operational.json")
         machine = Machine(journal, descriptor)
         _notify("READY=1\nSTATUS=Modem generation owner initialized")
-        with StatusFile(boot.PCI) as events:
+        with _signal_pipe() as wake_fd, StatusFile(boot.PCI, wake_fd=wake_fd) as events:
             last = None
             while not stop:
                 events.read()  # Acknowledge notifications on this retained fd.
                 try:
                     machine.advance()
-                except (boot.BootFailure, OSError, ValueError):
-                    machine.unavailable("Modem transition unavailable; ownership retained")
+                except (boot.BootFailure, OSError, ValueError) as error:
+                    # Preserve where observation failed without logging bus
+                    # replies, subscriber information or payloads.
+                    if machine.flow().phase != "unavailable":
+                        origin = error.__traceback__
+                        while origin.tb_next and origin.tb_next.tb_frame.f_code.co_name != "require":
+                            origin = origin.tb_next
+                        site = origin.tb_frame.f_code.co_name
+                        machine.unavailable(f"Modem {machine.flow().phase} failed in {site} "
+                                            f"({type(error).__name__}); ownership retained")
                 if machine.notice != last:
                     _notify("STATUS=" + machine.notice)
                     last = machine.notice
-                events.wait(30_000 if machine.flow().phase in ("ready", "waiting", "off", "unavailable") else 1_000)
+                if not stop:
+                    events.wait(_poll_ms(machine))
         if machine.worker is not None:
             while not machine.worker.joined:
                 machine.worker.cancel_expired()

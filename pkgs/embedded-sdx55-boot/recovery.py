@@ -20,6 +20,7 @@ import time
 
 import boot
 import firmware
+import provider
 from kernel_control import Action, ActionReplyLost, ProtocolError, RuntimeStatus, StatusFile, U64_MAX, encode_action, parse_status, write_action
 
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
@@ -81,6 +82,11 @@ def _admissible(action, expected, reason, status):
             valid = (reason == "handback-start" and status.generation == expected
                      and status.start_generation < expected and _retired(status))
         boot.require(valid, "Kernel startup is not a fresh admitted context")
+        return
+    if action is Action.RECOVER and reason == "runtime-missed":
+        firmware._current(status, expected)
+        boot.require(expected < U64_MAX and status.phase == "transport-ready"
+                     and status.transport_ready, "Runtime failure needs current Mission")
         return
     boot.require(action is Action.RECOVER and expected < U64_MAX
                  and status.generation == status.context_generation == expected
@@ -173,8 +179,14 @@ def prepare_action(action, expected_generation, *, failure=None, timeout=120):
         debug = (type(failure) is firmware.TransferFailure
             and type(failure.generation) is int and type(failure.exit_status) is int
             and failure.generation == expected_generation and failure.exit_status == boot.DEBUG_MODE)
-        boot.require(failure is None or debug, "Invalid hardware failure evidence")
-        reason = "kernel-request" if status.requested else "loader-debug" if debug else "none"
+        if type(failure) is provider.MissedModule:
+            boot.require(failure.owner.attempt.generation == expected_generation
+                         and provider.observe(failure.owner) == failure,
+                         "Runtime window failure changed before admission")
+            reason = "runtime-missed"
+        else:
+            boot.require(failure is None or debug, "Invalid hardware failure evidence")
+            reason = "kernel-request" if status.requested else "loader-debug" if debug else "none"
     now = time.monotonic_ns()
     ticket = ActionTicket(1, *identity, action, expected_generation, reason,
                           secrets.token_hex(16), now, now + timeout * 1_000_000_000, status)
@@ -335,6 +347,36 @@ class ActionJournal:
         return outcome
 
 
+def missed_window(details, generation):
+    """Bind a closed provider to the failed generation before a reset or retry."""
+    import services
+    flow = details.get("flow")
+    owners = details.get("owners")
+    efs = "embedded-sdx55-efs-service.service"
+    boot.require(type(flow) is dict and flow.get("phase") == "drain"
+                 and flow.get("old_generation") == generation
+                 and flow.get("generation") == generation + 1
+                 and type(owners) is dict and set(owners) == {efs, provider.UNIT}
+                 and not details.get("runtime_receipt") and not details.get("ready"),
+                 "Runtime failure outside firmware startup")
+    owner = provider.restore_owner(details.get("provider_owner"))
+    receipt = owners[provider.UNIT]
+    boot.require(owner.attempt.generation == generation
+                 and owner.attempt.unit == services.unit(provider.UNIT, generation, flow.get("old_nonce"))
+                 and asdict(owner.attempt) == details.get("provider_attempt")
+                 and type(receipt) is dict and receipt.get("action") == "start"
+                 and receipt.get("generation") == generation and receipt.get("unit") == owner.attempt.unit
+                 and (receipt.get("invocation"), receipt.get("pid"), receipt.get("started_us"))
+                     == (owner.invocation, owner.pid, owner.started_us),
+                 "Runtime failure owner differs from admitted service")
+    failure = provider.observe(owner)
+    boot.require(type(failure) is provider.MissedModule
+                 and asdict(failure) == details.get("missed_module")
+                 and not services._job(owner.attempt.unit),
+                 "Missing terminal runtime firmware evidence")
+    return failure
+
+
 def execute_child(lock_fd, action, generation, nonce, journal):
     firmware._lock(lock_fd)
     state = journal.read()
@@ -347,6 +389,9 @@ def execute_child(lock_fd, action, generation, nonce, journal):
                  "Kernel action deadline is not current")
     boot.require(_identity() == (ticket.boot_id, ticket.kernel, ticket.controller),
                  "Kernel action owner changed")
+    if ticket.reason == "runtime-missed":
+        missed_window(state["details"], generation)
+        boot.require(journal.read() == state, "Runtime recovery journal changed")
     _admissible(action, generation, ticket.reason, _status())
     _intent()
     boot.require(ticket.created_ns <= time.monotonic_ns() <= ticket.deadline_ns,
