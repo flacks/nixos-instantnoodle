@@ -260,6 +260,36 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(coordinator._poll_ms(self.machine), 30_000)
         self.assertEqual(self.actions, [("start", 1)])
 
+    def test_voice_runtime_observation_failure_recovers_the_same_start(self):
+        voice = "oneplus8-voice-runtime.service"
+        index = coordinator.START_ORDER.index(voice)
+        self.run_to(lambda: self.machine.flow().index == index
+                    and self.journal.read()["phase"] == "service-dispatch")
+        state = self.journal.read()["details"]
+        unit = self.machine.flow().unit(voice)
+        self.assertEqual(state["service_action"]["unit"], unit)
+        self.assertTrue(state["service_call_joined"])
+        self.assertIsNotNone(state["service_job"])
+
+        # systemd finished the start, but its job could not be observed.
+        self.settle()
+        with patch.object(services, "_job", side_effect=boot.BootFailure("Bus unavailable")):
+            self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertEqual(self.journal.read()["details"]["service_job"], state["service_job"])
+        self.assertEqual(self.service_for(unit)["ActiveState"], "active")
+        self.assertEqual(self.jobs[unit], 0)
+        self.machine = self.new_machine()
+        self.assertEqual(coordinator._poll_ms(self.machine), 500)
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().index, index + 1)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        owners = self.journal.read()["details"]["owners"]
+        self.assertEqual(owners[voice]["invocation"], self.service_for(unit)["InvocationID"])
+        self.assertEqual([c[-2] for c in self.commands if "StartUnit" in c],
+                         [self.machine.flow().unit(role) for role in coordinator.START_ORDER])
+        self.assertEqual(self.actions, [("start", 1)])
+
     def missed_window(self):
         self.run_to(lambda: self.machine.flow().phase == "ack")
         self.now_us += 130_000_000
@@ -429,6 +459,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.control.read_bytes(), before)
         self.assertEqual(self.actions, [("start", 1)])
 
+    def test_never_started_service_gets_one_immediate_stop_check(self):
+        self.loader_results = [boot.DEBUG_MODE, 0]
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        state = self.journal.read()
+        ticket = services.ServiceTicket.from_record(state["details"]["service_action"])
+        self.assertEqual(ticket.action, "stop")
+        self.assertEqual(ticket.attempt.previous_invocation, "")
+        self.assertEqual(coordinator._poll_ms(self.machine), 0)
+
+        # A queued job still blocks cleanup, even for an unused unit.
+        self.jobs[ticket.unit] = state["details"]["service_job"]
+        self.machine.advance()
+        self.assertEqual(self.journal.read(), state)
+        self.assertEqual(coordinator._poll_ms(self.machine), 1000)
+        self.machine = self.new_machine()
+        self.assertEqual(coordinator._poll_ms(self.machine), 1000)
+        self.jobs[ticket.unit] = 0
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().index, 1)
+        self.assertEqual(coordinator._poll_ms(self.machine), 0)
+        self.assertEqual(sum("StopUnit" in c for c in self.commands), 1)
+
     def test_recovery_advances_promptly_after_each_confirmed_stop(self):
         self.run_to(lambda: self.machine.flow().phase == "ready")
         fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
@@ -443,6 +495,8 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(ticket.action, "stop")
                 self.assertEqual(services._unit(ticket.unit)[0], role)
                 self.assertIn(f"@g{generation}-", ticket.unit)
+                # All first-generation services ran. None ran on the debug boot.
+                self.assertEqual(coordinator._poll_ms(self.machine), 1000 if generation == 1 else 0)
                 if index == 0:
                     # Even a joined StopUnit method may have an outstanding job.
                     self.jobs[ticket.unit] = state["service_job"]

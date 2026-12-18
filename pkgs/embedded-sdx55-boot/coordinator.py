@@ -160,7 +160,7 @@ class Machine:
         firmware._lock(lock_fd)
         self.journal, self.lock_fd = journal, lock_fd
         self.worker_factory, self.worker, self.qualify = worker_factory, None, qualify
-        self.stop_completed = False
+        self.poll_drain_now = False
         self.notice = "Initializing modem owner"
         identity = recovery._identity()
         record = journal.read()
@@ -337,7 +337,7 @@ class Machine:
             # while the same stop is still journaled. Only its verified receipt
             # resumes cleanup, with the original retirement deadline.
             self.save(replace(flow, phase="drain", index=flow.index + 1, attempts=0))
-            self.stop_completed = True
+            self.poll_drain_now = True
         else:
             owners = dict(details.get("owners", {}), **{services._unit(ticket.unit)[0]: asdict(receipt)})
             if services._unit(ticket.unit)[0] == "embedded-sdx55-runtime.service":
@@ -360,7 +360,7 @@ class Machine:
         return True
 
     def advance(self):
-        self.stop_completed = False
+        self.poll_drain_now = False
         flow = self.flow()
         status = recovery._status()
         state = self.journal.read()
@@ -451,6 +451,10 @@ class Machine:
                                         timeout=_budget(flow))
                 ticket = replace(ticket, deadline_us=min(ticket.deadline_us, flow.deadline_ns // 1000))
                 services.dispatch(ticket, self.journal, self.lock_fd)
+                # A loader failure can precede every client. Check a submitted
+                # stop for an unused unit once, without assuming it completed.
+                self.poll_drain_now = not (ticket.attempt.previous_invocation
+                                           or ticket.previous_group or ticket.previous_job)
             else:
                 interrupted = self.journal.read()["details"].get("interrupted", [])
                 boot.require(all(r["service_call_joined"] for r in interrupted),
@@ -560,9 +564,9 @@ class Machine:
 
 def _poll_ms(machine):
     flow = machine.flow()
-    # Poll once without sleeping after a confirmed stop. The next step
-    # still observes shutdown, hardware state and intent before dispatch.
-    if flow.phase == "drain" and machine.stop_completed:
+    # Cleared on every advance. Pending jobs still wait after the first
+    # observation, and every next dispatch requires a verified stop.
+    if flow.phase == "drain" and machine.poll_drain_now:
         return 0
     # The modem asks for its module shortly after EFS starts. A failed
     # observation can leave a submitted job in the journal even when the

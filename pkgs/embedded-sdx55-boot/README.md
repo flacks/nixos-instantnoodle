@@ -98,11 +98,13 @@ and both firmware owners. A restart cannot use that record to start new
 clients or issue a second reset. A completed retirement still allows the
 normal handoff to the next generation.
 
-During cleanup, the coordinator polls once without sleeping after it confirms
-each old service has stopped. Pending jobs keep their normal wait. If a bus
-read fails during a stop, the coordinator retains the job and resumes cleanup
-when it verifies the original stop receipt. The original deadline, process
-checks and hardware recovery budget still apply.
+During cleanup, the coordinator still submits a stop for each old service,
+including clients the failed modem never started. If the unit had no prior
+invocation, cgroup or job, the coordinator checks the submitted stop once
+immediately. A pending job keeps its normal wait. Only a verified stop
+receipt advances cleanup to the next service. The coordinator checks that
+next step immediately and keeps the original deadline and reset budget.
+A failed bus read leaves the same job recorded for reconciliation.
 
 Hardware testing should check cold startup, repeated sleep, incoming calls,
 SMS and a data request bound to the cellular interface.
@@ -183,8 +185,14 @@ process. Check the generation and invocation in the coordinator record
 when investigating a failed unit. The lifecycle regression covers this
 sequence and keeps the line unready until qualification succeeds.
 
-The trial used both recovery attempts. Repeated recovery, incoming calls,
-SMS delivery and suspend still need separate checks with this combination.
+An ordinary startup with the same components and no artificial delay
+acknowledged all six ranges on the first attempt. All ten services were
+ready by 84.69 seconds of uptime. In both successful loaders from the
+recovery trial and in this ordinary startup, the first three requested
+images were 37, 34 and 40. The debug loader requested only 37 and 40
+before sending the mode 2 HELLO. This sequence helps identify the
+failure in a trace. Only the explicit loader result admits debug recovery.
+Both trials predate the immediate stop check for unused services.
 A coordinator reopened in `waiting` or `ready` uses its durable journal and
 existing owners without replaying startup.
 
