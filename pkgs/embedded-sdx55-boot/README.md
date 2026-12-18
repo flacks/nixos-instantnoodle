@@ -156,8 +156,12 @@ Completion observation grants no new effect. A current owned start that
 actually ran within its deadline can be reconciled after a wait timeout or
 Cellular Off; that receipt still does not enable the line or establish Serving.
 A known finished start job with fully joined processes is journaled as rejected
-and raises `ServiceRejected`, so a future coordinator can apply its bounded
-service-only policy. Unknown replies, unjoined children and pending jobs retain
+and raises `ServiceRejected`. If a status read failed while the start was
+pending, the coordinator can resume the same service step once that rejection
+matches the current boot, modem generation and unit. It keeps the original
+deadline and allows at most two retries. Each retry goes through the normal
+ownership and Cellular policy checks. A failed firmware provider remains
+ineligible for a service retry. Unknown replies, unjoined children and pending jobs retain
 ownership; an actual start after its admission deadline never qualifies.
 
 Readiness uses `busctl`'s distinct wire contracts: method replies contain a

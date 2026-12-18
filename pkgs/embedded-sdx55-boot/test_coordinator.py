@@ -290,6 +290,108 @@ class LifecycleTests(unittest.TestCase):
                          [self.machine.flow().unit(role) for role in coordinator.START_ORDER])
         self.assertEqual(self.actions, [("start", 1)])
 
+    def voice_start_after_read_error(self):
+        unit = self.machine.flow().unit("oneplus8-voice-runtime.service")
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch"
+                    and self.journal.read()["details"]["service_action"]["unit"] == unit)
+        # The job was submitted. Losing a status read before ExecCondition
+        # runs revokes admission, so the condition skips this invocation.
+        with patch.object(services, "_job", side_effect=OSError("Read interrupted")):
+            with self.assertRaises(OSError):
+                self.machine.advance()
+        self.machine.unavailable("Read interrupted")
+        self.settle()
+        self.assertEqual(self.service_for(unit)["ActiveState"], "inactive")
+        self.assertEqual(self.jobs[unit], 0)
+        return unit
+
+    def test_joined_voice_rejection_after_read_error_retries_only_voice(self):
+        unit = self.voice_start_after_read_error()
+        before = self.machine.flow()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow(), replace(before, phase="services", attempts=1))
+        self.machine = self.new_machine()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        starts = [cmd[-2] for cmd in self.commands if "StartUnit" in cmd]
+        expected = [before.unit(role) for role in coordinator.START_ORDER]
+        expected.insert(before.index, unit)
+        self.assertEqual(starts, expected)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_joined_voice_rejection_preserves_retry_limit_after_restart(self):
+        for attempt in range(3):
+            unit = self.voice_start_after_read_error()
+            self.assertEqual(self.machine.flow().attempts, attempt)
+            state = self.journal.read()["details"]
+            ticket = services.ServiceTicket.from_record(state["service_action"])
+            with self.assertRaises(services.ServiceRejected):
+                services.finish(ticket, self.journal)
+            self.machine = self.new_machine()
+            self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertIn("budget exhausted", self.journal.read()["details"]["unavailable_reason"])
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 3)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_joined_voice_rejection_respects_cellular_off(self):
+        unit = self.voice_start_after_read_error()
+        self.enabled = False
+        self.machine.advance()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "off")
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+        self.enabled = True
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 2)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_joined_voice_rejection_keeps_original_deadline(self):
+        unit = self.voice_start_after_read_error()
+        self.now_us = self.machine.flow().deadline_ns // 1000 + 1
+        self.machine.advance()
+        self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertIn("deadline", self.last_error)
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+
+    def test_replayed_voice_rejection_requires_matching_joined_job(self):
+        self.voice_start_after_read_error()
+        ticket = services.ServiceTicket.from_record(self.journal.read()["details"]["service_action"])
+        with self.assertRaises(services.ServiceRejected):
+            services.finish(ticket, self.journal)
+        state = self.journal.read()
+        details = state["details"]
+        for field, value in (
+            ("service_job", None), ("service_call_joined", False),
+            ("service_failure", None),
+            ("service_failure", dict(details["service_failure"], invocation=None)),
+            ("service_failure", dict(details["service_failure"], generation=True)),
+            ("service_failure", dict(details["service_failure"], generation=2)),
+            ("service_failure", dict(details["service_failure"], unit="other.service")),
+            ("flow", dict(details["flow"], index=7)),
+            ("flow", dict(details["flow"], generation=2)),
+        ):
+            with self.subTest(field=field, value=value):
+                invalid = dict(state, details=dict(details, **{field: value}))
+                self.journal._write(invalid)
+                with self.assertRaisesRegex(boot.BootFailure, "Rejected start"):
+                    self.machine.advance()
+                self.assertEqual(self.journal.read(), invalid)
+
+    def test_rejected_firmware_service_after_observation_error_is_not_retried(self):
+        self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
+        self.machine.unavailable("Observation failed")
+        self.settle()
+        self.machine.advance()
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertIn("Firmware provider", self.journal.read()["details"]["unavailable_reason"])
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 1)
+        self.assertEqual(self.actions, [("start", 1)])
+
     def missed_window(self):
         self.run_to(lambda: self.machine.flow().phase == "ack")
         self.now_us += 130_000_000

@@ -307,20 +307,41 @@ class Machine:
         try:
             receipt = services.finish(ticket, self.journal)
         except services.ServiceRejected:
-            self._rejected_service(ticket)
+            self._rejected_service()
             return
         if receipt is None:
             self.notice = "Waiting for the owned service job and processes"
             return
         self._commit_service(ticket, receipt)
 
-    def _rejected_service(self, ticket):
-        flow = self.flow()
-        role = services._unit(ticket.unit)[0]
+    def _rejected_service(self):
+        # A failed status read can mark the flow unavailable before the
+        # submitted job finishes. Only its recorded rejection permits retry.
+        state = self.journal.read()
+        details = state["details"]
+        failure = details.get("service_failure")
+        boot.require(state["phase"] == "service-rejected" and details["service_call_joined"]
+                     and details["service_job"] is not None and type(failure) is dict
+                     and provider._counter(failure.get("generation"))
+                     and provider._invocation(failure.get("invocation"), empty=True),
+                     "Rejected start lacks a completed service job")
+        flow = Flow.from_record(details["flow"])
+        ticket = services.ServiceTicket.from_record(details["service_action"])
+        owner = ticket.attempt
+        boot.require(ticket.action == "start" and flow.phase in ("services", "unavailable")
+                     and flow.index < len(START_ORDER)
+                     and ticket.unit == failure.get("unit") == flow.unit(START_ORDER[flow.index])
+                     and owner.generation == failure["generation"] == flow.generation
+                     and (owner.boot_id, owner.kernel, owner.controller)
+                     == (flow.boot_id, flow.kernel, flow.controller),
+                     "Rejected start does not match the current service step")
+        role = START_ORDER[flow.index]
         if role in ("embedded-sdx55-runtime.service", "embedded-sdx55-efs-service.service"):
             self.unavailable("Firmware provider failed; its effects will not be replayed")
         elif flow.attempts < 2:
-            self.save(replace(flow, attempts=flow.attempts + 1))
+            # Keep the original phase deadline and re-enter normal admission,
+            # including the current Cellular intent and old-owner checks.
+            self.save(replace(flow, phase="services", attempts=flow.attempts + 1))
         else:
             self.unavailable("Service startup retry budget exhausted")
 
@@ -397,7 +418,7 @@ class Machine:
             self._commit_service(ticket, receipt)
             return
         if state["phase"] == "service-rejected":
-            self._rejected_service(services.ServiceTicket.from_record(state["details"]["service_action"]))
+            self._rejected_service()
             return
         if enabled is None:
             self.notice = "Waiting for authoritative Cellular intent"
