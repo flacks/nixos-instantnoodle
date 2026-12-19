@@ -168,6 +168,23 @@ combined that rejection with a failed status read. The handset used
 the installed voice programs and manifests. It did not run a full
 candidate system, suspend or handle a test call during this boot.
 
+### First installed generation with all ten service checks
+
+The installed Linux 7.3.7 system used the device profile at `79d6744`
+and mobile-nixos at `f6d9adc7`. The coordinator and ten service units
+matched the build. All fourteen conditions ran successfully, including
+the four extra modem filesystem checks. No temporary systemd overrides
+were present.
+
+The modem acknowledged all 603,100 runtime bytes on its first attempt.
+During the initial network update, ModemManager reported registration
+at 66.20 seconds of uptime and returned to searching by 66.35 seconds.
+The IMS helper waited through that interruption. It published IMSD
+about one second after registration returned and accepted the start at
+72.47 seconds. The 87.23-second sample showed all
+ten services with no retry or modem reset. Cellular HTTPS, IMS voice
+and SMS registration, Wi-Fi, Android and both camera enumerations passed.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
