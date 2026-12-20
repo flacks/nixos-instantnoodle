@@ -200,6 +200,14 @@ Both trials predate the immediate stop check for unused services.
 A coordinator reopened in `waiting` or `ready` uses its durable journal and
 existing owners without replaying startup.
 
+A timed-out read of Cellular intent, owner state or IMS status withdraws
+readiness until the next successful observation. A missing intent also
+blocks new work. The coordinator retains the running generation and its
+service receipts. Only a query whose child has been reaped takes the new
+timeout path. A mutating command still uses its own dispatch and recovery
+rules. This covers slow status checks on the supervisor side. A failed
+voice relay still needs separate diagnosis.
+
 Generation-specific ModemManager units use `Type=exec` without `BusName`.
 systemd reserves a declared bus name for the lifetime of a loaded unit, so a
 stopped generation would otherwise prevent loading a never-started generation

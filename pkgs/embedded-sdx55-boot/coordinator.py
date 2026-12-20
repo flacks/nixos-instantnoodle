@@ -421,6 +421,8 @@ class Machine:
             self._rejected_service()
             return
         if enabled is None:
+            if flow.phase == "ready":
+                self.save(replace(flow, phase="waiting"), ready=None)
             self.notice = "Waiting for authoritative Cellular intent"
             return
         if flow.phase == "unavailable":
