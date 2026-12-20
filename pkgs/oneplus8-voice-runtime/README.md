@@ -94,6 +94,26 @@ intermittent unexpected blank remains unexplained. Both phones now retain the
 same voice userspace. Processor-reset recovery, Bluetooth speech and
 suspend-call wake remain unfinished.
 
+## Loss of audio while mobile data stayed connected
+
+On unit B the desktop audio stack and GNOME Calls were active, and mobile
+data remained attached. The continuous voice service had exited. After two
+retries the coordinator marked the line unavailable. Its ten stored service
+receipts still included the failed voice process. Verify the live units and
+their invocation IDs before treating that count as evidence of working audio.
+
+Both relay startup logs showed a five-second timeout reading AudioPD's
+process and invocation IDs. The original AudioPD process was still running
+and matched the qualification record. The last runtime exit recorded only
+the exception type, so its exact command is unknown. In the same interval
+the supervisor exited 274 times on slow reads of WWAN intent, service state
+and bus properties. The source of that latency is unresolved.
+
+Replaying those query failures in order with ten synthetic owners withdrew
+readiness until a healthy observation, without another service start or
+hardware action. This tests the supervisor's handling of read failures.
+It does not simulate wall-clock delays or simultaneous loss of the relay.
+
 ## Bluetooth speech transport
 
 The connected headset on unit B exposes mSBC duplex audio through PipeWire.

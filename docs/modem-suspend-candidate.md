@@ -185,6 +185,36 @@ about one second after registration returned and accepted the start at
 ten services with no retry or modem reset. Cellular HTTPS, IMS voice
 and SMS registration, Wi-Fi, Android and both camera enumerations passed.
 
+### Second handset on 20 December 2026
+
+Unit B used the same device and mobile-nixos revisions as the first
+installed system above. Its earlier boot still had mobile data, but
+[the continuous voice relay had stopped](../pkgs/oneplus8-voice-runtime/README.md#loss-of-audio-while-mobile-data-stayed-connected).
+The updated system retained the same voice runtime. It predates the
+changes for timed-out supervisor and AudioPD reads.
+
+The modem registered briefly, resumed searching and registered again
+at 70.34 seconds of uptime. IMSD appeared at 71.34 seconds. The first
+check found all fourteen conditions successful. Six running services and
+four completed setup services matched their original process and invocation
+IDs. Cellular HTTPS, IMS voice and SMS availability, Android and camera
+enumeration passed. Wi-Fi was disconnected before and after the restart.
+
+The runtime firmware provider exited successfully after acknowledging
+all 603,100 bytes. For this finite service, compare its saved invocation,
+process ID and start time against the acknowledgement and the completed
+systemd process. A running voice runtime and route service must still
+match their live processes. All ten invocations held through the second
+check with zero restarts or modem resets.
+
+The user heard clear speech in both directions on an answered outgoing
+cellular call in GNOME Calls. The phone logged a failed mode selection
+about 20 ms after hangup. The subsequent audio check found the HiFi
+profile selected, a suspended hardware source and sink, and ten closed
+PCM endpoints. The continuous voice service stayed ready. The restart
+restored audio for this check. It does not establish whether a future
+timeout can interrupt the service again.
+
 ## Changes and ownership
 
 The kernel keeps the modem in PCI D0, retains its PCIe root resources and QRTR
