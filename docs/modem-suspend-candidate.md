@@ -207,13 +207,17 @@ systemd process. A running voice runtime and route service must still
 match their live processes. All ten invocations held through the second
 check with zero restarts or modem resets.
 
-The user heard clear speech in both directions on an answered outgoing
-cellular call in GNOME Calls. The phone logged a failed mode selection
-about 20 ms after hangup. The subsequent audio check found the HiFi
-profile selected, a suspended hardware source and sink, and ten closed
-PCM endpoints. The continuous voice service stayed ready. The restart
-restored audio for this check. It does not establish whether a future
-timeout can interrupt the service again.
+Two outgoing cellular calls in GNOME Calls had clear speech in both
+directions. The second call connected about 2 hours 14 minutes after
+the first on the same boot. All ten service invocations still matched
+the startup sample. The supervisor had zero restarts, and the modem had
+no reset. Wi-Fi had reconnected and passed its own HTTPS check.
+
+GNOME Calls logged `SelectMode unsuccessful` within 25 ms of both
+hangups. Both follow-up checks found the HiFi profile selected, a
+suspended hardware source and sink, and all ten PCM endpoints closed.
+The first warning did not prevent the next call. Its cause remains open.
+Neither call exercised the earlier timeout condition.
 
 ## Changes and ownership
 
