@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import xml.etree.ElementTree as ET
 
 import boot
@@ -186,7 +187,10 @@ def _data(modem):
 def _ims():
     # This firmware requires binding 0 on the same client as both reads.
     # Separate unbound qmicli requests return InvalidOperation even with IMS up.
-    code, output = boot.command([IMSA_STATUS, "0"], 60, capture=True, quiet_stderr=True)
+    try:
+        code, output = boot.command([IMSA_STATUS, "0"], 60, capture=True, quiet_stderr=True)
+    except subprocess.TimeoutExpired:
+        return False
     if code:
         return False
     boot.require(type(output) is str and len(output) <= 2048, "Invalid IMS status output")

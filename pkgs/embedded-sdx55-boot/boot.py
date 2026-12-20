@@ -115,7 +115,12 @@ def command(argv, timeout, capture=False, pass_fds=(), quiet_stderr=False):
 
 
 def read_command(argv):
-    status, output = command(argv, 5, capture=True)
+    try:
+        status, output = command(argv, 5, capture=True)
+    except subprocess.TimeoutExpired:
+        # A joined, read-only probe timed out. Let its caller decide whether
+        # to wait or fail closed. Never resubmit a manager or kernel action.
+        raise BootFailure("Recovery observation timed out") from None
     require(status == 0, "Recovery observation failed")
     return output
 

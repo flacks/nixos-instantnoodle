@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -86,6 +87,12 @@ class ImsStatusTests(unittest.TestCase):
         self.assertTrue(command.call_args.kwargs["capture"])
         self.assertTrue(command.call_args.kwargs["quiet_stderr"])
         return ready
+
+    def test_ims_timeout_is_not_registration(self):
+        with patch.object(boot, "command", side_effect=subprocess.TimeoutExpired("status", 60)) as run:
+            self.assertFalse(readiness._ims())
+            self.assertEqual(run.call_count, 1)
+        self.assertTrue(self.status())
 
     def test_one_bound_client_supplies_both_registration_and_services(self):
         self.assertTrue(self.status())

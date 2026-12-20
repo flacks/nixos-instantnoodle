@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 import os
 import json
 import unittest
+import subprocess
 from unittest.mock import patch
 
 import boot
@@ -78,6 +79,10 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaises(boot.BootFailure):
             self.journal.arm(start)
         self.assertEqual(self.journal.path.read_bytes(), before)
+
+
+# Capture the real read boundary before the service fixture stubs it.
+read_observation = boot.read_command
 
 
 class LifecycleTests(unittest.TestCase):
@@ -718,6 +723,56 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.machine.flow().phase, "ready")
         self.assertEqual(self.journal.read()["details"]["owners"], before["owners"])
         self.assertFalse(any("StartUnit" in c or "StopUnit" in c for c in self.commands))
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_read_timeouts_do_not_replay_owners(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        owners = self.journal.read()["details"]["owners"]
+        self.commands.clear()
+        for executable in ("systemctl", "busctl"):
+            def read(argv):
+                if argv[0] == executable:
+                    return read_observation(argv)
+                return self.read_command(argv)
+
+            with self.subTest(executable=executable), patch.object(boot, "read_command", read), \
+                    patch.object(boot, "command", side_effect=subprocess.TimeoutExpired(executable, 5)) as run:
+                self.machine.advance()
+                self.assertEqual(self.machine.flow().phase, "waiting")
+                self.assertIsNone(self.journal.read()["details"]["ready"])
+                self.assertEqual(run.call_count, 1)
+            self.machine.advance()
+            self.assertEqual(self.machine.flow().phase, "ready")
+            self.assertEqual(self.journal.read()["details"]["owners"], owners)
+        self.assertFalse(any("StartUnit" in c or "StopUnit" in c for c in self.commands))
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_wwan_query_timeout_withdraws_readiness_without_restarting(self):
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        owners = self.journal.read()["details"]["owners"]
+        argv = ["nmcli", "-t", "-f", "WWAN", "radio"]
+        self.commands.clear()
+        with patch.object(boot, "desired_enabled", lambda: read_observation(argv)), \
+                patch.object(boot, "command", side_effect=subprocess.TimeoutExpired(argv, 5)):
+            self.machine.advance()
+            self.assertEqual(self.machine.flow().phase, "waiting")
+            self.assertIsNone(self.journal.read()["details"]["ready"])
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "ready")
+        self.assertEqual(self.journal.read()["details"]["owners"], owners)
+        self.assertFalse(any("StartUnit" in c or "StopUnit" in c for c in self.commands))
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_wwan_query_timeout_defers_start(self):
+        argv = ["nmcli", "-t", "-f", "WWAN", "radio"]
+        before = self.machine.flow()
+        with patch.object(boot, "desired_enabled", lambda: read_observation(argv)), \
+                patch.object(boot, "command", side_effect=subprocess.TimeoutExpired(argv, 5)) as run:
+            self.machine.advance()
+            run.assert_called_once_with(argv, 5, capture=True)
+        self.assertEqual(self.machine.flow(), before)
+        self.assertFalse(self.actions)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
         self.assertEqual(self.actions, [("start", 1)])
 
     def test_transient_readiness_bus_loss_remains_observable_and_recovers(self):
