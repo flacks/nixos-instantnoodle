@@ -121,7 +121,15 @@ def require_audio_owner(config, command=command):
 
 def require_voice_owner(config, root=Path("/")):
     generation.require_owner(config, root)
-    return require_audio_owner(config)
+    try:
+        return require_audio_owner(config, command)
+    except subprocess.TimeoutExpired:
+        # Only retry the read-only systemctl show, never preparation or
+        # calibration. Bind the new observation to the same publication.
+        generation.require_owner(config, root)
+        identity = require_audio_owner(config, lambda argv: command(argv, timeout=2))
+        generation.require_owner(config, root)
+        return identity
 
 
 def read_configuration(path):

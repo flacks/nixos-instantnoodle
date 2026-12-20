@@ -3,6 +3,7 @@
 from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -138,6 +139,65 @@ class CurrentGenerationTests(GenerationFixture, unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "publication changed"):
                 runtime.require_voice_owner(config, self.root)
             self.assertEqual(audio.call_count, 1)
+
+    def test_audio_owner_read_timeout_allows_one_fresh_observation(self):
+        config = dict(operational_modem=True, modem=generation.observe(self.root),
+                      audio_pd={"pid": "42", "invocation": "a" * 32})
+        timeout = subprocess.TimeoutExpired("systemctl", 10)
+        same = "MainPID=42\nInvocationID=" + "a" * 32
+        for reply, error in ((same, None), (same.replace("a" * 32, "b" * 32), RuntimeError),
+                             (timeout, subprocess.TimeoutExpired)):
+            with self.subTest(reply=reply), patch.object(
+                runtime, "command", side_effect=[timeout, reply]
+            ) as read:
+                if error:
+                    with self.assertRaises(error):
+                        runtime.require_voice_owner(config, self.root)
+                else:
+                    self.assertEqual(runtime.require_voice_owner(config, self.root),
+                                     config["audio_pd"])
+                self.assertEqual(read.call_count, 2)
+                first, second = read.call_args_list
+                self.assertEqual(first.args[0][:3], ["systemctl", "show", "oneplus8-audio-pd.service"])
+                self.assertEqual(first.args, second.args)
+                self.assertEqual(second.kwargs["timeout"], 2)
+
+    def test_generation_change_during_audio_owner_timeout_blocks_retry(self):
+        config = dict(operational_modem=True, modem=generation.observe(self.root))
+
+        def timeout(*args, **kwargs):
+            self.publication["sequence"] = 2
+            self.write()
+            raise subprocess.TimeoutExpired("systemctl", 10)
+
+        with patch.object(runtime, "command", side_effect=timeout) as read:
+            with self.assertRaisesRegex(RuntimeError, "publication changed"):
+                runtime.require_voice_owner(config, self.root)
+            read.assert_called_once()
+
+    def test_generation_change_during_second_audio_read_rejects_matching_pid(self):
+        config = dict(operational_modem=True, modem=generation.observe(self.root),
+                      audio_pd={"pid": "42", "invocation": "a" * 32})
+
+        def observe(argv, *, timeout=10):
+            if timeout == 10:
+                raise subprocess.TimeoutExpired("systemctl", 10)
+            self.publication["sequence"] = 2
+            self.write()
+            return "MainPID=42\nInvocationID=" + "a" * 32
+
+        with patch.object(runtime, "command", side_effect=observe) as read:
+            with self.assertRaisesRegex(RuntimeError, "publication changed"):
+                runtime.require_voice_owner(config, self.root)
+            self.assertEqual(read.call_count, 2)
+
+    def test_audio_owner_rejection_does_not_retry(self):
+        config = dict(operational_modem=True, modem=generation.observe(self.root),
+                      audio_pd={"pid": "42", "invocation": "a" * 32})
+        with patch.object(runtime, "command", return_value="MainPID=42\nInvocationID=" + "b" * 32) as read:
+            with self.assertRaisesRegex(RuntimeError, "AudioPD restarted"):
+                runtime.require_voice_owner(config, self.root)
+            read.assert_called_once()
 
     def test_qualification_cannot_invent_identity_types_or_fields(self):
         valid = dict(version=1, generation=1, mailbox_sequence=1)

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -51,6 +52,25 @@ class QualificationTests(unittest.TestCase):
 
     def test_current_qualified_boot_needs_no_manual_receipts(self):
         self.check()
+
+    def test_relay_rechecks_owner_once_after_timeout(self):
+        timeout = subprocess.TimeoutExpired("systemctl", 5)
+        same = self.process.return_value
+        for reply, error in ((same, None), (same.replace("a" * 32, "b" * 32), RuntimeError),
+                             (timeout, subprocess.TimeoutExpired)):
+            with self.subTest(reply=reply):
+                self.process.reset_mock()
+                self.process.side_effect = [timeout, reply]
+                if error:
+                    with self.assertRaises(error):
+                        self.check()
+                else:
+                    self.check()
+                self.assertEqual(self.process.call_count, 2)
+                first, second = self.process.call_args_list
+                self.assertEqual(first.args[0][:3], ["systemctl", "show", "oneplus8-audio-pd.service"])
+                self.assertEqual(first.args, second.args)
+                self.assertEqual([first.kwargs["timeout"], second.kwargs["timeout"]], [5, 2])
 
     def test_missing_or_unsafe_qualification_is_rejected(self):
         with self.assertRaises(RuntimeError):

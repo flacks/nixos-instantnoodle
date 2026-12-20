@@ -41,6 +41,15 @@ invalidation. It does not repeatedly restart over a processor reset or
 retained DMA. Its failure handler posts a desktop notification that call
 audio is unavailable.
 
+The runtime and both relays allow one additional two-second query if
+the read-only AudioPD identity lookup times out. They still require the
+original process ID and systemd invocation. The runtime checks the modem
+generation and mailbox publication on both sides of that retry. A changed
+owner, failed second query or invalidated mailbox stops qualification.
+Boot preparation and calibration commands keep their existing behavior.
+This change has synthetic coverage only. A sustained system bus outage
+can still interrupt call audio.
+
 The default-off operational recovery path accepts an `operational_modem: true`
 manifest only with a matching generation-aware mailbox module and kernel.
 It reads the shared versioned kernel status and the mailbox's atomic publication
