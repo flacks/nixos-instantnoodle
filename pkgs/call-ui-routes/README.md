@@ -73,9 +73,16 @@ matching IDs in a short window. It also feeds a waiting call and rejection
 through the ModemManager call wrapper. The local MM patch leaves the subscriber's
 network preference intact at startup and stops rejecting additional calls.
 A user answering a waiting call asks ModemManager to hold the current call
-and accept the waiting one. A single held cellular call exposes Resume or
-Swap. The provider serializes those requests and checks the selected call
-still belongs to the modem. Failure leaves the original controls available.
+and accept the waiting one. The disabled Hold slot in the call grid becomes
+Swap for one active and one held cellular call on the same modem.
+With only a held call left, it becomes Resume. The window checks the target
+again on activation and the provider serializes requests. Failure leaves the
+original controls available.
+
+The cellular window test starts with the title bar hidden. It replays the
+second call becoming active before the first is held, clicks Swap in both
+directions and checks Resume after the other call ends. It uses two private
+ModemManager proxies and a stub for the audio-mode request.
 No operation merges calls or automatically answers a new caller.
 
 The audio watcher chooses a single active call over a held call. The previous

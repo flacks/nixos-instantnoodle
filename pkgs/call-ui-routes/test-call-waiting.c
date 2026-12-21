@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <adwaita.h>
 #include <call-ui.h>
+#include <libcallaudio.h>
 #include "calls-call-window.h"
 #include "calls-call-selector-item.h"
 #include "calls-manager.h"
@@ -180,6 +181,111 @@ waiting_call (gconstpointer data)
   gtk_window_destroy (GTK_WINDOW (window));
 }
 
+/* Keep the real cellular display path in the test without contacting
+ * the handset audio service. The display is statically linked here. */
+gboolean
+call_audio_select_mode_async (CallAudioMode mode, CallAudioCallback cb, gpointer data)
+{
+  return TRUE;
+}
+
+static void
+set_modem_state (MMCall *proxy, MMCallState state)
+{
+  MMCallState before = mm_call_get_state (proxy);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (proxy), "State", g_variant_new_int32 (state));
+  g_signal_emit_by_name (proxy, "state-changed", before, state, MM_CALL_STATE_REASON_UNKNOWN);
+}
+
+static GtkWidget *
+assert_switch (CallsCallWindow *window, const char *text, gboolean available)
+{
+  GtkStack *stack = GTK_STACK (gtk_widget_get_template_child (GTK_WIDGET (window),
+                                                             CALLS_TYPE_CALL_WINDOW, "call_stack"));
+  GtkWidget *page = gtk_stack_get_visible_child (stack);
+  GtkGrid *grid = GTK_GRID (gtk_widget_get_template_child (page, CUI_TYPE_CALL_DISPLAY, "gsm_controls"));
+  GtkWidget *button = gtk_grid_get_child_at (grid, 0, 0);
+  GtkLabel *label = GTK_LABEL (gtk_grid_get_child_at (grid, 0, 1));
+
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  g_assert_true (GTK_IS_BUTTON (button));
+  g_assert_true (gtk_widget_get_mapped (button));
+  g_assert_cmpstr (gtk_label_get_text (label), ==, text);
+  g_assert_cmpint (gtk_widget_is_sensitive (button), ==, available);
+  return button;
+}
+
+static void
+count_switch (CallsMMCall *call, unsigned *requests)
+{
+  (*requests)++;
+}
+
+static void
+cellular_switch (void)
+{
+  CallsManager *manager = calls_manager_get_default ();
+  CallsCallWindow *window = calls_call_window_new (app);
+  g_autoptr (MMCall) a = g_object_new (MM_TYPE_CALL, "g-object-path", "/org/freedesktop/ModemManager1/Call/1", NULL);
+  g_autoptr (MMCall) b = g_object_new (MM_TYPE_CALL, "g-object-path", "/org/freedesktop/ModemManager1/Call/2", NULL);
+  g_autoptr (CallsCall) first = NULL;
+  g_autoptr (CallsCall) second = NULL;
+  g_autoptr (CallsUiCallData) ui_a = NULL;
+  g_autoptr (CallsUiCallData) ui_b = NULL;
+  unsigned first_requests = 0, second_requests = 0;
+
+  gtk_window_set_default_size (GTK_WINDOW (window), 540, 980);
+  gtk_window_set_decorated (GTK_WINDOW (window), FALSE);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (a), "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (b), "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_INCOMING));
+  set_modem_state (a, MM_CALL_STATE_ACTIVE);
+  set_modem_state (b, MM_CALL_STATE_WAITING);
+  first = CALLS_CALL (calls_mm_call_new (a));
+  second = CALLS_CALL (calls_mm_call_new (b));
+  g_signal_connect (first, "hold-and-accept", G_CALLBACK (count_switch), &first_requests);
+  g_signal_connect (second, "hold-and-accept", G_CALLBACK (count_switch), &second_requests);
+  ui_a = calls_ui_call_data_new (first, "fixture");
+  g_test_expect_message ("Cui", G_LOG_LEVEL_WARNING, "libcallaudio not initialized");
+  g_signal_emit_by_name (manager, "ui-call-added", ui_a);
+  g_test_assert_expected_messages ();
+  assert_switch (window, "Hold", FALSE);
+
+  ui_b = calls_ui_call_data_new (second, "fixture");
+  g_test_expect_message ("Cui", G_LOG_LEVEL_WARNING, "libcallaudio not initialized");
+  g_signal_emit_by_name (manager, "ui-call-added", ui_b);
+  while (!calls_ui_call_data_get_ui_active (ui_b))
+    g_main_context_iteration (NULL, TRUE);
+  g_test_assert_expected_messages ();
+  assert_display (window, ui_b);
+  cui_call_accept (CUI_CALL (ui_b));
+  g_assert_cmpuint (second_requests, ==, 1);
+
+  /* The modem reports the waiting call active before holding the first. */
+  set_modem_state (b, MM_CALL_STATE_ACTIVE);
+  assert_switch (window, "Hold", FALSE);
+  set_modem_state (a, MM_CALL_STATE_HELD);
+  assert_display (window, ui_b);
+  g_signal_emit_by_name (assert_switch (window, "Swap", TRUE), "clicked");
+  g_assert_cmpuint (first_requests, ==, 1);
+  set_modem_state (b, MM_CALL_STATE_HELD);
+  assert_switch (window, "Hold", FALSE);
+  set_modem_state (a, MM_CALL_STATE_ACTIVE);
+  assert_display (window, ui_a);
+  g_signal_emit_by_name (assert_switch (window, "Swap", TRUE), "clicked");
+  g_assert_cmpuint (second_requests, ==, 2);
+
+  set_modem_state (a, MM_CALL_STATE_TERMINATED);
+  g_signal_emit_by_name (manager, "ui-call-removed", ui_a);
+  assert_display (window, ui_b);
+  g_signal_emit_by_name (assert_switch (window, "Resume", TRUE), "clicked");
+  g_assert_cmpuint (second_requests, ==, 3);
+  set_modem_state (b, MM_CALL_STATE_ACTIVE);
+  assert_switch (window, "Hold", FALSE);
+  set_modem_state (b, MM_CALL_STATE_TERMINATED);
+  g_signal_emit_by_name (manager, "ui-call-removed", ui_b);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
 int
 main (int argc, char **argv)
 {
@@ -202,6 +308,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/calls/waiting/first-ended", GINT_TO_POINTER (BACKGROUND_REMOVED),
                         waiting_call);
   g_test_add_data_func ("/calls/waiting/same-caller", GINT_TO_POINTER (SAME_CALLER), waiting_call);
+  g_test_add_func ("/calls/waiting/cellular-switch", cellular_switch);
   result = g_test_run ();
   g_object_unref (app);
   return result;

@@ -260,70 +260,64 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
  
    old_state = self->state;
    self->state = new_state;
---- a/src/ui/call-window.ui
-+++ b/src/ui/call-window.ui
-@@ -71,6 +71,12 @@
-             <property name="child">
-               <object class="GtkHeaderBar">
-                 <child>
-+                  <object class="GtkButton" id="resume_call">
-+                    <property name="visible">False</property>
-+                    <signal name="clicked" handler="resume_call_clicked_cb" swapped="no"/>
-+                  </object>
-+                </child>
-+                <child>
-                   <object class="GtkButton" id="show_calls">
-                     <property name="icon-name">system-switch-user-symbolic</property>
-                     <signal name="clicked" handler="show_calls_clicked_cb" swapped="no"/>
 --- a/src/calls-call-window.c
 +++ b/src/calls-call-window.c
-@@ -50,6 +50,7 @@
-   GtkStack               *main_stack;
-   GtkStack               *header_bar_stack;
-   GtkButton              *show_calls;
-+  GtkButton              *resume_call;
-   GtkStack               *call_stack;
-   GtkFlowBox             *call_selector;
- 
-@@ -82,6 +83,47 @@
+@@ -82,6 +82,64 @@
  }
  
  
-+/* Ask the provider to resume the unique held call only on an explicit
-+ * button press. Selecting a page must never answer a waiting call. */
++/* HoldAndAccept has no target parameter. Offer it only for one held
++ * cellular call, optionally paired with an active call on that modem. */
 +static CuiCall *
-+update_resume (CallsCallWindow *self)
++held_target (CallsCallWindow *self)
 +{
 +  GListModel *calls = G_LIST_MODEL (self->calls);
 +  guint count = g_list_model_get_n_items (calls);
 +  CuiCall *held = NULL;
++  const char *origin = NULL;
++
++  if (count > 2)
++    return NULL;
 +
 +  for (guint i = 0; i < count; i++) {
 +    g_autoptr (CallsCallSelectorItem) item = g_list_model_get_item (calls, i);
 +    CuiCall *call = cui_call_display_get_call (calls_call_selector_item_get_display (item));
++    const char *id = calls_ui_call_data_get_origin_id (CALLS_UI_CALL_DATA (call));
 +
-+    if (!held && cui_call_get_state (call) == CUI_CALL_STATE_HELD &&
-+        cui_call_get_call_type (call) == CUI_CALL_TYPE_CELLULAR)
++    if (cui_call_get_call_type (call) != CUI_CALL_TYPE_CELLULAR ||
++        (i && g_strcmp0 (origin, id) != 0))
++      return NULL;
++    origin = id;
++    if (!held && cui_call_get_state (call) == CUI_CALL_STATE_HELD)
 +      held = call;
-+    else if (cui_call_get_state (call) != CUI_CALL_STATE_ACTIVE) {
-+      held = NULL;
-+      break;
-+    }
++    else if (cui_call_get_state (call) != CUI_CALL_STATE_ACTIVE)
++      return NULL;
 +  }
-+
-+  if (count > 2)
-+    held = NULL;
-+  gtk_widget_set_visible (GTK_WIDGET (self->resume_call), held != NULL);
-+  if (held)
-+    gtk_button_set_label (self->resume_call, count == 1 ? _("Resume") : _("Swap"));
 +  return held;
 +}
 +
 +
 +static void
-+resume_call_clicked_cb (GtkButton *button, CallsCallWindow *self)
++update_resume (CallsCallWindow *self)
 +{
-+  CuiCall *target = update_resume (self);
++  GListModel *calls = G_LIST_MODEL (self->calls);
++  guint count = g_list_model_get_n_items (calls);
++  gboolean enabled = held_target (self) != NULL;
++
++  gtk_widget_action_set_enabled (GTK_WIDGET (self), "calls.resume", enabled);
++  for (guint i = 0; i < count; i++) {
++    g_autoptr (CallsCallSelectorItem) item = g_list_model_get_item (calls, i);
++
++    cui_call_display_set_resume (calls_call_selector_item_get_display (item),
++                                 enabled, count == 2);
++  }
++}
++
++
++static void
++resume_call (GtkWidget *widget, const char *name, GVariant *parameter)
++{
++  CuiCall *target = held_target (CALLS_CALL_WINDOW (widget));
 +
 +  if (target)
 +    cui_call_accept (target);
@@ -333,7 +327,7 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
  static void
  update_visibility (CallsCallWindow *self)
  {
-@@ -95,6 +137,7 @@
+@@ -95,6 +153,7 @@
    else if (calls == 1)
      gtk_stack_set_visible_child_name (self->main_stack, "active-call");
  
@@ -341,7 +335,7 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
    session_inhibit (self, !!calls);
  }
  
-@@ -150,6 +193,25 @@
+@@ -150,6 +209,25 @@
    if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_DISCONNECTED &&
        g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 1)
      remove_call (self, call);
@@ -367,18 +361,66 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
  }
  
  
-@@ -354,6 +416,8 @@
+@@ -354,6 +432,7 @@
    gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, call_selector);
    gtk_widget_class_bind_template_callback (widget_class, call_selector_child_activated_cb);
    gtk_widget_class_bind_template_callback (widget_class, show_calls_clicked_cb);
-+  gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, resume_call);
-+  gtk_widget_class_bind_template_callback (widget_class, resume_call_clicked_cb);
++  gtk_widget_class_install_action (widget_class, "calls.resume", NULL, resume_call);
  }
  
  
+--- a/subprojects/libcall-ui/src/cui-call-display.h
++++ b/subprojects/libcall-ui/src/cui-call-display.h
+@@ -24,4 +24,8 @@
+                                              CuiCall        *call);
+ CuiCall        *cui_call_display_get_call   (CuiCallDisplay *self);
+ 
++void            cui_call_display_set_resume (CuiCallDisplay *self,
++                                             gboolean        enabled,
++                                             gboolean        swap);
++
+ G_END_DECLS
+--- a/subprojects/libcall-ui/src/cui-call-display.ui
++++ b/subprojects/libcall-ui/src/cui-call-display.ui
+@@ -203,13 +203,12 @@
+                     <property name="row-spacing">6</property>
+                     <property name="column-homogeneous">True</property>
+                     <child>
+-                      <object class="GtkToggleButton" id="hold">
++                      <object class="GtkButton" id="hold">
+                         <property name="width-request">72</property>
+                         <property name="height-request">72</property>
+-                        <property name="sensitive">False</property>
+-                        <property name="halign">center</property>
+-                        <property name="valign">start</property>
+-                        <signal name="toggled" handler="hold_toggled_cb" swapped="no"/>
++                        <property name="action-name">calls.resume</property>
++                        <property name="halign">center</property>
++                        <property name="valign">start</property>
+                         <child>
+                           <object class="GtkImage">
+                             <property name="vexpand">True</property>
+@@ -227,7 +226,7 @@
+                       </object>
+                     </child>
+                     <child>
+-                      <object class="GtkLabel">
++                      <object class="GtkLabel" id="hold_label">
+                         <property name="valign">start</property>
+                         <property name="vexpand">True</property>
+                         <property name="label" translatable="True">Hold</property>
 --- a/subprojects/libcall-ui/src/cui-call-display.c
 +++ b/subprojects/libcall-ui/src/cui-call-display.c
-@@ -92,6 +92,20 @@
+@@ -62,6 +62,8 @@
+   GtkToggleButton        *mute;
+   GtkButton              *hang_up;
+   GtkButton              *answer;
++  GtkButton              *hold;
++  GtkLabel               *hold_label;
+   CuiEncryptionIndicator *encryption_indicator;
+ 
+   GCancellable           *cancel;
+@@ -92,6 +94,20 @@
  }
  
  
@@ -399,7 +441,31 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
  static void
  on_answer_clicked (CuiCallDisplay *self)
  {
-@@ -240,12 +254,14 @@
+@@ -122,10 +138,19 @@
+ }
+ 
+ 
+-static void
+-hold_toggled_cb (GtkToggleButton *togglebutton,
+-                 CuiCallDisplay  *self)
+-{
++/* The window owns the action. Keep its purpose visible in the call grid
++ * even when the compositor hides the window decorations. */
++void
++cui_call_display_set_resume (CuiCallDisplay *self, gboolean enabled, gboolean swap)
++{
++  const char *label = !enabled ? _("Hold") : swap ? _("Swap") : _("Resume");
++  const char *icon = !enabled ? "media-playback-pause-symbolic" :
++                     swap ? "view-refresh-symbolic" : "media-playback-start-symbolic";
++
++  gtk_label_set_label (self->hold_label, label);
++  gtk_image_set_from_icon_name (GTK_IMAGE (gtk_button_get_child (self->hold)), icon);
++  gtk_accessible_update_property (GTK_ACCESSIBLE (self->hold),
++                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+ }
+ 
+ 
+@@ -240,12 +265,14 @@
                                      on_libcallaudio_async_finished,
                                      NULL);
  G_GNUC_END_IGNORE_DEPRECATIONS
@@ -415,7 +481,7 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
        call_audio_select_mode_async (CALL_AUDIO_MODE_DEFAULT,
                                      on_libcallaudio_async_finished,
-@@ -483,6 +499,7 @@
+@@ -483,6 +510,7 @@
      self->call = NULL;
    }
  
@@ -423,7 +489,17 @@ Subject: [PATCH] mm: preserve network call waiting and support hold and accept
    G_OBJECT_CLASS (cui_call_display_parent_class)->dispose (object);
  }
  
-@@ -624,7 +641,7 @@
+@@ -533,7 +561,8 @@
+   gtk_widget_class_bind_template_callback (widget_class, add_call_clicked_cb);
+   gtk_widget_class_bind_template_callback (widget_class, block_delete_cb);
+   gtk_widget_class_bind_template_callback (widget_class, hide_dial_pad_clicked_cb);
+-  gtk_widget_class_bind_template_callback (widget_class, hold_toggled_cb);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, hold);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, hold_label);
+   gtk_widget_class_bind_template_callback (widget_class, insert_text_cb);
+   gtk_widget_class_bind_template_callback (widget_class, mute_toggled_cb);
+   gtk_widget_class_bind_template_callback (widget_class, on_answer_clicked);
+@@ -624,7 +653,7 @@
    }
  
    self->update_status_time = TRUE;
