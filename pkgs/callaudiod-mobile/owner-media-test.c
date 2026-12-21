@@ -30,7 +30,7 @@ static void phone_media_defaults_to_earpiece(void)
     g_clear_object(&media_policy);
 }
 
-static void automatic_headset(void)
+static CadRouteOwner *start_automatic_headset(CadCallWatch **out_watch)
 {
     CadCallWatch *watch;
     media_policy = cad_media_policy_new(NULL);
@@ -59,6 +59,14 @@ static void automatic_headset(void)
     root_reply(TRUE);
     g_assert_cmpint(cad_route_owner_get_route(owner), ==, CAD_ROUTE_BLUETOOTH);
 
+    *out_watch = watch;
+    return owner;
+}
+
+static void automatic_headset(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_automatic_headset(&watch);
     /* GNOME Sound chooses phone output; the same owner drains and restores
      * before publishing native settings. Mute intent remains per-call.
      */
@@ -239,6 +247,137 @@ static void hangup_before_media_discovery(void)
     media_reply(TRUE);
     g_assert_false(cad_route_owner_is_engaged(owner));
     g_assert_null(request);
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
+static void complete_phone_output(CadRouteOwner *owner, gboolean speaker, gboolean muted)
+{
+    g_assert_null(headset_request);
+    assert_root("restore");
+    root_reply(TRUE);
+    assert_native(CAD_OPERATION_ENABLE_SPEAKER, speaker);
+    native_reply(TRUE);
+    g_assert_cmpuint(media_source, ==, source);
+    media_reply(TRUE);
+    assert_native(CAD_OPERATION_MUTE_MIC, muted);
+    native_reply(TRUE);
+    assert_root("mute");
+    gboolean applied = !muted;
+    g_assert_true(g_variant_lookup(request_params, "muted", "b", &applied));
+    g_assert_cmpint(applied, ==, muted);
+    root_reply(TRUE);
+    g_assert_cmpint(cad_route_owner_get_muted(owner), ==, muted);
+    g_assert_null(request);
+    g_assert_cmpint(cad_route_owner_get_route(owner), ==,
+                    speaker ? CAD_ROUTE_SPEAKER : CAD_ROUTE_EARPIECE);
+}
+
+static void automatic_headset_lost(gconstpointer data)
+{
+    gboolean drained = GPOINTER_TO_INT(data);
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_automatic_headset(&watch);
+    /* The card list and media selection can both lag a dead headset. */
+    if (drained) {
+        command(owner, CAD_OPERATION_MUTE_MIC, CALL_AUDIO_MIC_OFF);
+        root_reply(TRUE);
+        headset_reply(TRUE);
+        live_client->drained = TRUE;
+        g_signal_emit(live_client, drained_signal, 0);
+        flush();
+    } else {
+        cad_route_owner_endpoint_removed(owner, FALSE, 32);
+        flush();
+        assert_root("quiesce");
+        root_reply(TRUE);
+    }
+    assert_headset("headset:restore");
+    headset_reply(FALSE);
+    if (drained) {
+        assert_root("bind");
+        root_reply(TRUE);
+        assert_root("quiesce");
+        root_reply(TRUE);
+    }
+    complete_phone_output(owner, FALSE, drained);
+    g_autoptr(GVariant) routes = cad_route_owner_get_routes(owner);
+    g_assert_cmpuint(g_variant_n_children(routes), ==, 2);
+    /* Even a late list of the old card is not a new output selection. */
+    listed(owner, "1000");
+    g_assert_null(request);
+    listed(owner, NULL);
+    for (int i = 0; i < 2; i++) {
+        select_route(owner, i == 0 ? "speaker" : "earpiece");
+        assert_root("quiesce");
+        root_reply(TRUE);
+        complete_phone_output(owner, i == 0, drained);
+        g_assert_true(selection_ok);
+    }
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
+static void headset_lost_during_unmute(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_automatic_headset(&watch);
+    command(owner, CAD_OPERATION_MUTE_MIC, CALL_AUDIO_MIC_OFF);
+    root_reply(TRUE);
+    headset_reply(TRUE);
+    command(owner, CAD_OPERATION_MUTE_MIC, CALL_AUDIO_MIC_ON);
+    assert_headset("headset:mute");
+    cad_route_owner_endpoint_removed(owner, TRUE, 31);
+    flush();
+    /* Even a late success must not release TX on the obsolete path. */
+    headset_reply(TRUE);
+    assert_root("quiesce");
+    root_reply(TRUE);
+    headset_reply(FALSE);
+    complete_phone_output(owner, FALSE, FALSE);
+    g_assert_true(last_success);
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
+static void headset_lost_during_output(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_media(&watch);
+    listed(owner, "1000");
+    select_route(owner, "bluetooth:1000");
+    root_reply(TRUE);
+    headset_reply(TRUE);
+    g_assert_cmpuint(media_sink, ==, 32);
+    listed(owner, NULL);
+    media_reply(FALSE);
+    assert_root("quiesce");
+    root_reply(TRUE);
+    headset_reply(FALSE);
+    complete_phone_output(owner, FALSE, FALSE);
+    g_assert_cmpuint(selection_replies, ==, 1);
+    g_assert_false(selection_ok);
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
+static void explicit_speaker_during_headset_loss(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_automatic_headset(&watch);
+    select_route(owner, "speaker");
+    root_reply(TRUE);
+    assert_headset("headset:restore");
+    live_client->drained = TRUE;
+    g_signal_emit(live_client, drained_signal, 0);
+    flush();
+    headset_reply(TRUE);
+    assert_root("bind");
+    root_reply(TRUE);
+    assert_root("quiesce");
+    root_reply(TRUE);
+    complete_phone_output(owner, TRUE, FALSE);
+    g_assert_true(selection_ok);
     finish(owner, watch);
     g_clear_object(&media_policy);
 }

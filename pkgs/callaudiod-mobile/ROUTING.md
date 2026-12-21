@@ -284,6 +284,14 @@ mute. Unmute reverses that order. It never closes the modem clock gate while
 Bluetooth requires transmit pacing. GNOME Sound changes are observed only on the
 confirmed selected source, with the same revision protection as native input.
 
+When the active Bluetooth card or either duplex endpoint disappears, the
+owner drops its cached selection and offers the phone outputs. The same rule
+applies when the executor independently reports both streams closed. A stale
+media default or delayed card listing cannot select the headset again. A new
+selection can use a rediscovered, eligible card. A late desktop callback for
+the lost path yields to quiesce before any further audio setup or transmit
+release. Failed executor operations still require verified cleanup.
+
 An unsolicited positive executor drain can recover once per call: restore the
 headset profile, bind the same live call through fresh runtime qualification,
 then quiesce and restore the requested phone route and mute. Unresolved unrelated
