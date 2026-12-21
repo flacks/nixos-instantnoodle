@@ -114,7 +114,36 @@
  }
  
  
-@@ -538,6 +543,141 @@
+@@ -433,10 +438,25 @@
+   gpointer call;
+   g_autoptr (GError) error = NULL;
+ 
++  guint alerting = 0;
++  guint held = 0;
++
++  /* Local ringback is also valid while dialing a second number, once
++   * the original conversation is actually on hold. Never mix it into
++   * speech or into incoming call waiting. */
+   g_hash_table_iter_init (&iter, self->calls);
+-  if (g_hash_table_size (self->calls) != 1 ||
+-      !g_hash_table_iter_next (&iter, NULL, &call) ||
+-      !calls_mm_call_needs_ringback (CALLS_MM_CALL (call))) {
++  while (g_hash_table_iter_next (&iter, NULL, &call)) {
++    if (calls_mm_call_needs_ringback (CALLS_MM_CALL (call)))
++      alerting++;
++    else if (calls_call_get_state (CALLS_CALL (call)) == CALLS_CALL_STATE_HELD &&
++             mm_call_get_state (calls_mm_call_proxy (call)) == MM_CALL_STATE_HELD)
++      held++;
++    else {
++      stop_ringback (self);
++      return;
++    }
++  }
++  if (alerting != 1 || held > 1) {
+     stop_ringback (self);
+     return;
+   }
+@@ -538,6 +558,141 @@
  }
  
  
@@ -256,7 +285,7 @@
  static void
  switch_done (GObject *object, GAsyncResult *res, gpointer user_data)
  {
-@@ -545,6 +685,7 @@
+@@ -545,6 +700,7 @@
    g_autoptr (CallsMMCall) target = g_steal_pointer (&self->switching);
    g_autoptr (GError) error = NULL;
  
@@ -264,7 +293,7 @@
    if (!mm_modem_voice_hold_and_accept_finish (MM_MODEM_VOICE (object), res, &error)) {
      /* Allow another tap if the network refused the operation. */
      g_object_notify (G_OBJECT (target), "state");
-@@ -562,7 +703,7 @@
+@@ -562,7 +718,7 @@
    gpointer value;
    guint active = 0;
  
@@ -273,7 +302,7 @@
        g_hash_table_lookup (self->calls, calls_mm_call_get_object_path (target)) != target)
      return;
  
-@@ -579,6 +720,7 @@
+@@ -579,6 +735,7 @@
    }
  
    self->switching = g_object_ref (target);
@@ -281,7 +310,7 @@
    mm_modem_voice_hold_and_accept (self->voice, self->cancel, switch_done, g_object_ref (self));
  }
  
-@@ -590,7 +732,13 @@
+@@ -590,7 +747,13 @@
    CallsMMCall *call;
    char *path;
  
@@ -295,7 +324,7 @@
    g_signal_connect_object (call, "hold-and-accept",
                             G_CALLBACK (switch_call), self, 0);
  
-@@ -599,6 +747,9 @@
+@@ -599,6 +762,9 @@
  
    path = mm_call_dup_path (mm_call);
    g_hash_table_insert (self->calls, path, call);
@@ -305,7 +334,7 @@
    /* The network can hand off to local ringing without a state change.
     * Recompute only from calls still owned by this origin. */
    g_signal_connect_object (mm_call, "g-properties-changed",
-@@ -679,11 +830,8 @@
+@@ -679,11 +845,8 @@
  {
    struct CallsMMOriginCallAddedData *data;
  
@@ -319,7 +348,7 @@
  
    data = g_new0 (struct CallsMMOriginCallAddedData, 1);
    data->self = g_object_ref (self);
-@@ -721,6 +869,7 @@
+@@ -721,6 +884,7 @@
    }
  
    g_signal_handlers_disconnect_by_data (call, self);
@@ -442,7 +471,7 @@
    }
  }
  
-@@ -133,18 +213,254 @@
+@@ -133,18 +213,263 @@
  static void
  resume_call (GtkWidget *widget, const char *name, GVariant *parameter)
  {
@@ -669,12 +698,21 @@
 +  CallsCallWindow *self = CALLS_CALL_WINDOW (widget);
 +  guint mode = more_action (self);
 +  GtkWidget *box;
++  GtkWidget *back;
 +
 +  if (!mode || self->panel)
 +    return;
 +  self->mode = mode;
 +  self->panel = adw_clamp_new ();
 +  box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
++  /* Mobile shells can hide the window decoration. Always provide
++   * a visible way back to the live call inside the page itself. */
++  back = gtk_button_new_with_label (_("Back to Call"));
++
++  gtk_widget_set_halign (back, GTK_ALIGN_CENTER);
++  gtk_widget_add_css_class (back, "flat");
++  g_signal_connect_object (back, "clicked", G_CALLBACK (close_panel), self, G_CONNECT_SWAPPED);
++  gtk_box_append (GTK_BOX (box), back);
 +  gtk_widget_set_margin_top (box, 12);
 +  gtk_widget_set_margin_start (box, 12);
 +  gtk_widget_set_margin_end (box, 12);
@@ -699,7 +737,7 @@
    gtk_widget_set_visible (GTK_WIDGET (self), calls > 0);
    gtk_widget_set_sensitive (GTK_WIDGET (self->show_calls), calls > 1);
  
-@@ -204,6 +520,7 @@
+@@ -204,6 +529,7 @@
                        GParamSpec      *pspec,
                        CallsCallWindow *self)
  {
@@ -707,7 +745,7 @@
    /* The manager keeps ended calls for three seconds. Only show that
     * final status if it won't hide controls for another call. */
    if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_DISCONNECTED &&
-@@ -245,6 +562,12 @@
+@@ -245,6 +571,12 @@
        g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 0)
      return;
  
@@ -720,11 +758,10 @@
    display = cui_call_display_new (CUI_CALL (ui_call_data));
    item = calls_call_selector_item_new (display);
    /* A waiting call can share the caller ID of an existing call. */
-@@ -432,6 +755,8 @@
+@@ -432,6 +764,7 @@
    gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, call_selector);
    gtk_widget_class_bind_template_callback (widget_class, call_selector_child_activated_cb);
    gtk_widget_class_bind_template_callback (widget_class, show_calls_clicked_cb);
-+  gtk_widget_class_bind_template_callback (widget_class, close_panel);
 +  gtk_widget_class_install_action (widget_class, "calls.more", NULL, more_call);
    gtk_widget_class_install_action (widget_class, "calls.resume", NULL, resume_call);
  }
@@ -769,7 +806,7 @@
   * @hang_up: Called to hang up a call.
 --- a/src/ui/call-window.ui
 +++ b/src/ui/call-window.ui
-@@ -80,6 +80,22 @@
+@@ -80,6 +80,16 @@
              </property>
            </object>
          </child>
@@ -779,12 +816,6 @@
 +            <property name="child">
 +              <object class="GtkHeaderBar">
 +                <property name="show-title-buttons">False</property>
-+                <child>
-+                  <object class="GtkButton">
-+                    <property name="label" translatable="yes">Cancel</property>
-+                    <signal name="clicked" handler="close_panel" swapped="yes"/>
-+                  </object>
-+                </child>
 +              </object>
 +            </property>
 +          </object>
@@ -816,7 +847,7 @@
    self->update_status_time = FALSE;
    gtk_label_set_label (self->status,
                         _("Hanging up…"));
-@@ -180,10 +188,20 @@
+@@ -180,10 +188,27 @@
  }
  
  
@@ -824,6 +855,9 @@
 -add_call_clicked_cb (GtkButton      *button,
 -                     CuiCallDisplay *self)
 -{
++static void set_pretty_time (CuiCallDisplay *self);
++
++
 +void
 +cui_call_display_set_more (CuiCallDisplay *self, gboolean merge, gboolean group)
 +{
@@ -831,7 +865,11 @@
 +  const char *icon = group ? "system-users-symbolic" :
 +                     merge ? "object-group-symbolic" : "list-add-symbolic";
 +
-+  self->group = group;
++  if (self->group != group) {
++    self->group = group;
++    if (cui_call_get_state (self->call) == CUI_CALL_STATE_ACTIVE)
++      set_pretty_time (self);
++  }
 +  gtk_label_set_label (self->add_label, text);
 +  gtk_image_set_from_icon_name (GTK_IMAGE (gtk_button_get_child (self->add_call)), icon);
 +  gtk_accessible_update_property (GTK_ACCESSIBLE (self->add_call),
@@ -841,7 +879,19 @@
  }
  
  
-@@ -558,7 +576,8 @@
+@@ -202,6 +227,11 @@
+ 
+   g_assert (CUI_IS_CALL_DISPLAY (self));
+   g_assert (CUI_IS_CALL (self->call));
++
++  if (self->group) {
++    gtk_label_set_label (self->status, _("Conference call"));
++    return;
++  }
+ 
+   elapsed = cui_call_get_active_time (self->call);
+   duration = cui_call_format_duration (elapsed);
+@@ -558,7 +588,8 @@
    gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, secondary_contact_info);
    gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, speaker);
    gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, status);

@@ -390,7 +390,7 @@ conference_controls (void)
   g_assert_nonnull (pad);
   gtk_stack_set_visible_child_name (GTK_STACK (gtk_widget_get_ancestor (pad, GTK_TYPE_STACK)), "contacts");
   gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
-  press (find_widget (GTK_WIDGET (window), GTK_TYPE_BUTTON, "Cancel"));
+  press (find_widget (GTK_WIDGET (window), GTK_TYPE_BUTTON, "Back to Call"));
   g_assert_cmpuint (requested, ==, 0);
   assert_display (window, ui_a);
   press (assert_more (window, "Add Call", TRUE));

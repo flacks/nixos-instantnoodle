@@ -354,6 +354,30 @@ finish_control (CallsMMOrigin *origin, MMCall *target, const char *method, gbool
 }
 
 static void
+second_ringback (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) first = new_proxy ();
+  g_autoptr (MMCall) second = g_object_new (MM_TYPE_CALL, "g-object-path",
+                                           "/org/freedesktop/ModemManager1/Call/2", NULL);
+
+  tones = 0;
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+  add_call (origin, first);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (second), "Direction",
+                                    g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  set_proxy_state (second, MM_CALL_STATE_RINGING_OUT);
+  set_source (second, g_variant_new_boolean (TRUE));
+  add_call (origin, second);
+  g_assert_cmpuint (tones, ==, 0);
+  set_proxy_state (first, MM_CALL_STATE_HELD);
+  g_assert_cmpuint (tones, ==, 1);
+  set_proxy_state (second, MM_CALL_STATE_ACTIVE);
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_clear_object (&playing);
+}
+
+static void
 conference_transport (void)
 {
   g_autoptr (CallsMMOrigin) origin = new_origin ();
@@ -445,5 +469,6 @@ main (int argc, char **argv)
   g_test_add_func ("/mm/ringback/removal", ringback_removal);
   g_test_add_func ("/mm/waiting/answer-retry-swap", answer_waiting);
   g_test_add_func ("/mm/conference/transport", conference_transport);
+  g_test_add_func ("/mm/conference/ringback", second_ringback);
   return g_test_run ();
 }
