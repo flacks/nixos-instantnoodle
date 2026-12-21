@@ -53,6 +53,22 @@ Removed calls disconnect their origin even when it is still alive. The
 late notifications with retained objects; no modem, call or network is needed.
 This patch and test apply only to Calls, leaving the Phosh package unchanged.
 
+## Overlapping call displays
+
+Calls keeps an ended call for three seconds so the user can see its final
+status. When another call remains, `call-waiting.patch` restores its controls
+as soon as the selected call ends. A provider can also remove a call without
+sending a final state. In that case the window selects a remaining page if
+needed. The selector follows each call's state and uses distinct displays
+even when the same caller ID appears twice.
+
+The Xvfb test drives the GTK window through decline, hangup during the
+100 ms incoming delay, a held call resuming, removal of either call and
+matching IDs in a short window. It also feeds a waiting call and rejection
+through the ModemManager call wrapper. Calls 51.1 still requests hangup of
+a second cellular call. Answering, swapping and routing simultaneous
+cellular calls need separate provider and audio tests.
+
 API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
 [GDBusProxy ownership and caching](https://docs.gtk.org/gio/class.DBusProxy.html).
 

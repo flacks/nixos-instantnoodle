@@ -1,0 +1,184 @@
+Subject: [PATCH] calls: keep the active call and waiting call controls available
+
+--- a/subprojects/libcall-ui/src/cui-call-display.ui
++++ b/subprojects/libcall-ui/src/cui-call-display.ui
+@@ -12,7 +12,6 @@
+           <object class="GtkBox">
+             <property name="width-request">300</property>
+             <property name="sensitive" bind-source="dial_pad_revealer" bind-property="reveal-child" bind-flags="bidirectional|sync-create|invert-boolean"/>
+-            <property name="halign">center</property>
+             <property name="vexpand">True</property>
+             <property name="valign">center</property>
+             <property name="orientation">vertical</property>
+--- a/src/ui/call-window.ui
++++ b/src/ui/call-window.ui
+@@ -31,9 +31,15 @@
+               <object class="GtkStackPage">
+                 <property name="name">active-call</property>
+                 <property name="child">
+-                  <object class="GtkStack" id="call_stack">
+-                    <property name="hexpand">True</property>
+-                    <property name="vexpand">True</property>
++                  <object class="GtkScrolledWindow">
++                    <property name="hscrollbar-policy">never</property>
++                    <property name="propagate-natural-height">True</property>
++                    <property name="child">
++                      <object class="GtkStack" id="call_stack">
++                        <property name="hexpand">True</property>
++                        <property name="vexpand">True</property>
++                      </object>
++                    </property>
+                   </object>
+                 </property>
+               </object>
+--- a/src/calls-call-selector-item.c
++++ b/src/calls-call-selector-item.c
+@@ -54,9 +54,10 @@
+ 
+ static void
+ call_state_changed_cb (CallsCallSelectorItem *self,
+-                       CuiCallState           state)
++                       GParamSpec            *pspec,
++                       CuiCall               *call)
+ {
+-  const char * state_str = cui_call_state_to_string (state);
++  const char *state_str = cui_call_state_to_string (cui_call_get_state (call));
+ 
+   gtk_label_set_text (self->status, state_str);
+ }
+@@ -94,7 +95,7 @@
+                            self,
+                            G_CONNECT_SWAPPED);
+ 
+-  call_state_changed_cb (self, cui_call_get_state (call));
++  call_state_changed_cb (self, NULL, call);
+ 
+   g_set_object (&self->display, display);
+   set_party (self);
+--- a/src/calls-call-window.c
++++ b/src/calls-call-window.c
+@@ -137,23 +137,44 @@
+ }
+ 
+ 
++static void remove_call (CallsCallWindow *self, CallsUiCallData *ui_call_data);
++
++
++static void
++on_call_notify_state (CallsUiCallData *call,
++                      GParamSpec      *pspec,
++                      CallsCallWindow *self)
++{
++  /* The manager keeps ended calls for three seconds. Only show that
++   * final status if it won't hide controls for another call. */
++  if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_DISCONNECTED &&
++      g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 1)
++    remove_call (self, call);
++}
++
++
+ static void
+ add_call_to_window (CallsCallWindow *self,
+                     CallsUiCallData *ui_call_data)
+ {
+-  CuiCall *call = (CuiCall *) ui_call_data;
+   CuiCallDisplay *display;
+   CallsCallSelectorItem *item;
+ 
+   g_assert (CALLS_IS_CALL_WINDOW (self));
+-  g_assert (CUI_IS_CALL (call));
++  g_assert (CUI_IS_CALL (ui_call_data));
++
++  if (cui_call_get_state (CUI_CALL (ui_call_data)) == CUI_CALL_STATE_DISCONNECTED &&
++      g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 0)
++    return;
+ 
+   display = cui_call_display_new (CUI_CALL (ui_call_data));
+   item = calls_call_selector_item_new (display);
+-  gtk_stack_add_named (self->call_stack, GTK_WIDGET (display),
+-                       cui_call_get_id (call));
++  /* A waiting call can share the caller ID of an existing call. */
++  gtk_stack_add_child (self->call_stack, GTK_WIDGET (display));
+ 
+   g_list_store_append (self->calls, item);
++  g_signal_connect_object (ui_call_data, "notify::state",
++                           G_CALLBACK (on_call_notify_state), self, 0);
+ 
+   update_visibility (self);
+   set_focus (self, display);
+@@ -189,17 +210,14 @@
+     return;
+   }
+ 
+-  g_signal_connect (call,
+-                    "notify::ui-active",
+-                    G_CALLBACK (on_call_notify_active_ui),
+-                    self);
++  g_signal_connect_object (call, "notify::ui-active",
++                           G_CALLBACK (on_call_notify_active_ui), self, 0);
+ }
+ 
+ 
+ static void
+ remove_call (CallsCallWindow *self,
+-             CallsUiCallData *ui_call_data,
+-             const gchar     *reason)
++             CallsUiCallData *ui_call_data)
+ {
+   guint n_calls;
+ 
+@@ -219,6 +237,16 @@
+     if (display_call_data == ui_call_data) {
+       g_list_store_remove (self->calls, i);
+       gtk_stack_remove (self->call_stack, GTK_WIDGET (display));
++
++      /* Removing the visible page leaves the stack without a selection.
++       * Keep a surviving selection, otherwise show the newest other call. */
++      if (n_calls > 1 && !gtk_stack_get_visible_child (self->call_stack)) {
++        g_autoptr (CallsCallSelectorItem) remaining =
++          g_list_model_get_item (G_LIST_MODEL (self->calls), n_calls - 2);
++
++        gtk_stack_set_visible_child (self->call_stack,
++                                     GTK_WIDGET (calls_call_selector_item_get_display (remaining)));
++      }
+       break;
+     }
+   }
+@@ -233,7 +261,7 @@
+   GtkWidget *child;
+ 
+   /* Safely remove the call stack's children. */
+-  while ((child = gtk_stack_get_visible_child (self->call_stack)))
++  while ((child = gtk_widget_get_first_child (GTK_WIDGET (self->call_stack))))
+     gtk_stack_remove (self->call_stack, child);
+ 
+   g_list_store_remove_all (self->calls);
+--- a/src/calls-ui-call-data.c
++++ b/src/calls-ui-call-data.c
+@@ -414,10 +414,8 @@
+ {
+   g_assert (CALLS_IS_UI_CALL_DATA (self));
+ 
++  self->set_active_id = 0;
+   set_ui_active (self, TRUE);
+-
+-  self->set_active_id = 0;
+-  g_object_unref (self);
+ 
+   return G_SOURCE_REMOVE;
+ }
+@@ -437,9 +435,11 @@
+   }
+ 
+   set_ui_active (self, FALSE);
+-  self->set_active_id = g_timeout_add (DELAY_UI_MS,
+-                                       G_SOURCE_FUNC (on_delay_set_active),
+-                                       g_object_ref (self));
++  /* A waiting call can end before it becomes visible. Release the
++   * callback's reference when cancelled as well as after dispatch. */
++  self->set_active_id = g_timeout_add_full (G_PRIORITY_DEFAULT, DELAY_UI_MS,
++                                            G_SOURCE_FUNC (on_delay_set_active),
++                                            g_object_ref (self), g_object_unref);
+ }
+ #undef DELAY_UI_MS
+ 
