@@ -1,3 +1,16 @@
+--- a/data/org.freedesktop.ModemManager1.conf.polkit
++++ b/data/org.freedesktop.ModemManager1.conf.polkit
+@@ -330,6 +330,10 @@
+ 
+     <allow send_destination="org.freedesktop.ModemManager1"
+            send_interface="org.freedesktop.ModemManager1.Call"
++           send_member="SetHeld"/>
++
++    <allow send_destination="org.freedesktop.ModemManager1"
++           send_interface="org.freedesktop.ModemManager1.Call"
+            send_member="JoinMultiparty"/>
+ 
+     <allow send_destination="org.freedesktop.ModemManager1"
 --- a/introspection/org.freedesktop.ModemManager1.Call.xml
 +++ b/introspection/org.freedesktop.ModemManager1.Call.xml
 @@ -240,5 +240,10 @@

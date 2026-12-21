@@ -5,11 +5,33 @@ import os
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 root = Path(sys.argv[1]) / "src"
 source = (root / "mm-call-qmi.c").read_text()
 cap = (root / "mm-broadband-modem-qmi.c").read_text()
 voice = (root / "mm-iface-modem-voice.c").read_text()
+
+# libmm-glib tests use a private bus and do not load the installed policy.
+# Check the shipped system bus rules as well as the method declaration.
+dbus = Path(os.environ["out"]) / "share/dbus-1"
+name = "org.freedesktop.ModemManager1"
+call = name + ".Call"
+rules = ET.parse(dbus / "system.d" / (name + ".conf"))
+default = rules.findall("policy[@context='default']")
+assert len(default) == 1
+assert any(rule.get("send_destination") == name and rule.get("send_type") == "method_call"
+           for rule in default[0].findall("deny"))
+for member in ("SetHeld", "JoinMultiparty", "LeaveMultiparty", "Hangup"):
+    expected = {"send_destination": name, "send_interface": call, "send_member": member}
+    assert any(rule.attrib == expected for rule in default[0].findall("allow")), member
+interface = ET.parse(dbus / "interfaces" / (call + ".xml")).find(f"interface[@name='{call}']")
+assert interface is not None
+method = interface.find("method[@name='SetHeld']")
+assert method is not None
+assert [(arg.get("type"), arg.get("direction")) for arg in method.findall("arg")] == [("b", "in")]
+assert "mm_base_modem_authorize (modem, invocation, MM_AUTHORIZATION_VOICE," in source[source.index("handle_set_held ("):]
+
 test = r"""
 #include <libqmi-glib.h>
 #include <ModemManager.h>
