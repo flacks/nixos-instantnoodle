@@ -13,7 +13,8 @@ static const char xml[] =
     "<node><interface name='org.freedesktop.DBus.ObjectManager'>"
     "<method name='GetManagedObjects'><arg direction='out' type='a{oa{sa{sv}}}'/>"
     "</method></interface><interface name='org.freedesktop.ModemManager1.Call'>"
-    "<property name='State' type='i' access='read'/></interface>"
+    "<property name='State' type='i' access='read'/>"
+    "<property name='Multiparty' type='b' access='read'/></interface>"
     "<interface name='org.freedesktop.ModemManager1.Modem.Voice'>"
     "<property name='Calls' type='ao' access='read'/></interface></node>";
 static gint state = 2;
@@ -78,6 +79,8 @@ static GVariant *get_property(GDBusConnection *bus, const char *sender, const ch
         g_assert_cmpstr(name, ==, "Calls");
         return call_paths();
     }
+    if (g_str_equal(name, "Multiparty"))
+        return g_variant_new_boolean(FALSE);
     g_assert_cmpstr(name, ==, "State");
     return g_variant_new_int32(g_str_equal(path, SECOND) ? 4 : state);
 }
@@ -100,6 +103,19 @@ static void wait_ready(CadCallWatch *watch)
         g_usleep(1000);
     }
     g_assert_true(cad_call_watch_is_ready(watch));
+}
+
+static void set_group(GDBusConnection *server, const char *path, gboolean joined)
+{
+    GVariantBuilder props;
+    guint before = changes;
+    g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&props, "{sv}", "Multiparty", g_variant_new_boolean(joined));
+    g_dbus_connection_emit_signal(
+        server, NULL, path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        g_variant_new("(s@a{sv}@as)", CALL, g_variant_builder_end(&props),
+                      g_variant_new_strv(NULL, 0)), NULL);
+    wait_change(before);
 }
 
 static void set_state(GDBusConnection *server, gint value)
@@ -176,6 +192,16 @@ int main(void)
     g_assert_null(cad_call_watch_get_live_path(watch));
     g_assert_cmpuint(cad_call_watch_get_call_serial(watch, FIRST), ==, serial);
     g_assert_cmpuint(cad_call_watch_get_epoch(watch), >, epoch);
+    /* A partial merge is still ambiguous. Both legs must agree. */
+    set_group(server, FIRST, TRUE);
+    g_assert_null(cad_call_watch_get_path(watch));
+    set_group(server, SECOND, TRUE);
+    g_assert_cmpstr(cad_call_watch_get_path(watch), ==, FIRST);
+    g_assert_null(cad_call_watch_get_live_path(watch));
+    set_group(server, SECOND, FALSE);
+    g_assert_null(cad_call_watch_get_path(watch));
+    set_group(server, FIRST, FALSE);
+    g_assert_null(cad_call_watch_get_path(watch));
     previous = changes;
     second_listed = FALSE;
     notify_calls(server);

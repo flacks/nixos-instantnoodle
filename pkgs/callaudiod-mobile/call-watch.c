@@ -39,6 +39,7 @@ static gboolean call_path(const char *path)
 
 typedef struct {
     GDBusProxy *proxy;
+    char *modem;
     GCancellable *cancel;
     guint64 serial;
 } CallEntry;
@@ -55,6 +56,7 @@ static void free_call(gpointer data)
     g_cancellable_cancel(entry->cancel);
     g_clear_object(&entry->cancel);
     g_clear_object(&entry->proxy);
+    g_free(entry->modem);
     g_free(entry);
 }
 
@@ -65,6 +67,8 @@ static void select_call(CadCallWatch *self, gboolean owner_changed)
     const char *selected = NULL;
     const char *live_path = NULL;
     const char *held_path = NULL;
+    const char *modem = NULL;
+    gboolean conference = TRUE;
     guint held = 0;
     guint active = 0;
     guint live = 0;
@@ -84,8 +88,19 @@ static void select_call(CadCallWatch *self, gboolean owner_changed)
         if (!state || !g_variant_is_of_type(state, G_VARIANT_TYPE_INT32)) {
             unresolved = TRUE;
         } else if (g_variant_get_int32(state) == ACTIVE) {
+            g_autoptr(GVariant) group =
+                g_dbus_proxy_get_cached_property(entry->proxy, "Multiparty");
+            if (!group || !g_variant_is_of_type(group, G_VARIANT_TYPE_BOOLEAN) ||
+                !g_variant_get_boolean(group) || !entry->modem ||
+                (modem && g_strcmp0(modem, entry->modem)))
+                conference = FALSE;
+            modem = entry->modem;
             active++;
-            selected = key;
+            /* Keep the current route through a merge. If the previous
+             * member left, choose a stable survivor regardless of hash order. */
+            if (!selected || !g_strcmp0(key, self->path) ||
+                (g_strcmp0(selected, self->path) && g_strcmp0(key, selected) < 0))
+                selected = key;
         } else if (g_variant_get_int32(state) == HELD) {
             held++;
             held_path = key;
@@ -93,10 +108,10 @@ static void select_call(CadCallWatch *self, gboolean owner_changed)
     }
     ready = self->owner && !unresolved;
     /* A held call retains its lease only in the absence of a conversation.
-     * Never pick between two active calls or two held calls. */
+     * Only confirmed members of one modem conference may share a route. */
     if (!active && held == 1)
         selected = held_path;
-    if (!ready || active > 1 || held > 1)
+    if (!ready || (active > 1 && !conference) || held > 1)
         selected = NULL;
     if (!self->owner || live != 1)
         live_path = NULL;
@@ -147,7 +162,7 @@ static void refresh(CadCallWatch *self)
 {
     g_autofree char *owner =
         g_dbus_object_manager_client_get_name_owner(G_DBUS_OBJECT_MANAGER_CLIENT(self->manager));
-    g_autoptr(GHashTable) wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_autoptr(GHashTable) wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     GList *objects = g_dbus_object_manager_get_objects(self->manager);
     gboolean owner_changed = g_strcmp0(owner, self->owner) != 0;
     GHashTableIter iterator;
@@ -175,12 +190,13 @@ static void refresh(CadCallWatch *self)
         g_variant_iter_init(&paths_iterator, paths);
         while (g_variant_iter_next(&paths_iterator, "&o", &path))
             if (call_path(path))
-                g_hash_table_add(wanted, g_strdup(path));
+                g_hash_table_replace(wanted, g_strdup(path),
+                                     g_strdup(g_dbus_object_get_object_path(node->data)));
     }
     g_list_free_full(objects, g_object_unref);
     g_hash_table_iter_init(&iterator, self->calls);
     while (g_hash_table_iter_next(&iterator, &key, &value))
-        if (!g_hash_table_contains(wanted, key))
+        if (g_strcmp0(((CallEntry *)value)->modem, g_hash_table_lookup(wanted, key)))
             g_hash_table_iter_remove(&iterator);
     g_hash_table_iter_init(&iterator, wanted);
     while (g_hash_table_iter_next(&iterator, &key, NULL)) {
@@ -190,6 +206,7 @@ static void refresh(CadCallWatch *self)
             continue;
         entry = g_new0(CallEntry, 1);
         entry->cancel = g_cancellable_new();
+        entry->modem = g_strdup(g_hash_table_lookup(wanted, key));
         entry->serial = ++self->query;
         g_hash_table_insert(self->calls, g_strdup(key), entry);
         query = g_new0(CallQuery, 1);
