@@ -1,0 +1,105 @@
+--- a/introspection/org.freedesktop.ModemManager1.Call.xml
++++ b/introspection/org.freedesktop.ModemManager1.Call.xml
+@@ -232,5 +232,13 @@
+         Since: 1.10
+     -->
+     <property name="AudioFormat" type="a{sv}" access="read" />
++
++    <!--
++        LocalRingback:
++        True while the modem asks the host to generate outgoing ringback.
++        False for network audio and when the source is unknown.
++        This downstream extension may change without a StateChanged signal.
++    -->
++    <property name="LocalRingback" type="b" access="read" />
+   </interface>
+ </node>
+--- a/src/mm-base-call.c
++++ b/src/mm-base-call.c
+@@ -992,6 +992,8 @@
+         g_cancellable_cancel (self->priv->start_cancellable);
+     }
+ 
++    if (new_state != MM_CALL_STATE_RINGING_OUT)
++        mm_gdbus_call_set_local_ringback (MM_GDBUS_CALL (self), FALSE);
+     mm_gdbus_call_set_state (MM_GDBUS_CALL (self), new_state);
+     mm_gdbus_call_set_state_reason (MM_GDBUS_CALL (self), reason);
+     mm_gdbus_call_emit_state_changed (MM_GDBUS_CALL (self), old_state, new_state, reason);
+--- a/src/mm-broadband-modem-qmi.c
++++ b/src/mm-broadband-modem-qmi.c
+@@ -10575,6 +10575,51 @@
+ /*****************************************************************************/
+ /* All Call Status indications */
+ 
++/* A change from early media to local ringing need not change call state.
++ * Match by call ID only after the voice interface has assigned indices. */
++static guint
++local_ringback_index (GList  *calls,
++                      GArray *alerts)
++{
++    const MMCallInfo                                           *info;
++    const QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall *alert;
++
++    if (!calls || calls->next || !alerts || alerts->len != 1)
++        return 0;
++
++    info = calls->data;
++    alert = &g_array_index (alerts, QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall, 0);
++    /* VOICE 0x002e TLV 0x12, QMI_VOICE_ALERTING_TYPE_UE = 1. */
++    if (info->direction != MM_CALL_DIRECTION_OUTGOING ||
++        info->state != MM_CALL_STATE_RINGING_OUT ||
++        info->index != alert->id || alert->alert_type != 1)
++        return 0;
++    return info->index;
++}
++
++static void
++set_local_ringback (MMBaseCall *call,
++                    gpointer    user_data)
++{
++    guint index = GPOINTER_TO_UINT (user_data);
++
++    mm_gdbus_call_set_local_ringback (MM_GDBUS_CALL (call),
++                                      index && mm_base_call_get_index (call) == index &&
++                                      mm_base_call_get_direction (call) == MM_CALL_DIRECTION_OUTGOING &&
++                                      mm_base_call_get_state (call) == MM_CALL_STATE_RINGING_OUT);
++}
++
++static void
++update_local_ringback (MMBroadbandModemQmi *self,
++                       guint                index)
++{
++    g_autoptr(MMCallList) list = NULL;
++
++    g_object_get (MM_BASE_MODEM (self), MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
++    if (list)
++        mm_call_list_foreach (list, set_local_ringback, GUINT_TO_POINTER (index));
++}
++
+ static void
+ all_call_status_indication_cb (QmiClientVoice                        *client,
+                                QmiIndicationVoiceAllCallStatusOutput *output,
+@@ -10586,10 +10631,14 @@
+     guint   i;
+     guint   j;
+ 
++    GArray *alerts = NULL;
++
++    qmi_indication_voice_all_call_status_output_get_alerting_type (output, &alerts, NULL);
+     qmi_indication_voice_all_call_status_output_get_remote_party_number (output, &qmi_remote_party_number_list, NULL);
+     qmi_indication_voice_all_call_status_output_get_call_information (output, &qmi_call_information_list, NULL);
+ 
+     if (!qmi_remote_party_number_list || !qmi_call_information_list) {
++        update_local_ringback (self, 0);
+         mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
+         return;
+     }
+@@ -10667,6 +10716,8 @@
+     }
+ 
+     mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
++    update_local_ringback (self, qmi_call_information_list->len == 1 ?
++                           local_ringback_index (call_info_list, alerts) : 0);
+     mm_3gpp_call_info_list_free (call_info_list);
+ }
+ 
