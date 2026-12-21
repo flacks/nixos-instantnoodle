@@ -62,16 +62,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1792099141,
-        "narHash": "sha256-3YMF0HevaWjXXz8EGIu8t2fj49WYIbqjsLfGZAVtW/k=",
-        "ref": "refs/heads/master",
-        "rev": "9ee63f2622e3ed87f91b8ee6a8790a99952d8856",
-        "revCount": 272,
+        "lastModified": 1797871494,
+        "narHash": "sha256-Ye5bwp6BW3l3QBUmK2gW29O8csFE/gHNEbvE+9mmYzQ=",
+        "ref": "refs/heads/fix/wayland-visibility",
+        "rev": "55065b730762c93c813f2adf37e70dbcb299a7c2",
+        "revCount": 273,
         "type": "git",
         "url": "https://git.4ray.co/jean/wvkbd.git"
       },
       "original": {
-        "ref": "refs/heads/master",
+        "ref": "refs/heads/fix/wayland-visibility",
         "type": "git",
         "url": "https://git.4ray.co/jean/wvkbd.git"
       }

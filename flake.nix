@@ -12,7 +12,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     wvkbd = {
-      url = "git+https://git.4ray.co/jean/wvkbd.git?ref=refs/heads/master";
+      url = "git+https://git.4ray.co/jean/wvkbd.git?ref=refs/heads/fix/wayland-visibility";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     riff = {
