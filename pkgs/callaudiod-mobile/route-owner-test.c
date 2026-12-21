@@ -864,6 +864,13 @@ int main(int argc, char **argv)
     add_audio_recovery_tests();
     g_test_add_func("/owner/hold-resume-and-remote-hangup", hold_resume_and_remote_hangup);
     g_test_add_func("/owner/phone-media-defaults-to-earpiece", phone_media_defaults_to_earpiece);
+    g_test_add_data_func("/owner/automatic-headset-unplugged", GINT_TO_POINTER(FALSE),
+                         automatic_headset_lost);
+    g_test_add_data_func("/owner/automatic-headset-drained", GINT_TO_POINTER(TRUE),
+                         automatic_headset_lost);
+    g_test_add_func("/owner/headset-lost-during-unmute", headset_lost_during_unmute);
+    g_test_add_func("/owner/headset-lost-during-output", headset_lost_during_output);
+    g_test_add_func("/owner/explicit-speaker-during-loss", explicit_speaker_during_headset_loss);
     g_test_add_func("/owner/automatic-headset-and-system-selection", automatic_headset);
     g_test_add_func("/owner/repair-external-native-profile", native_profile_repair);
     g_test_add_func("/owner/headset-discovered-after-selection",

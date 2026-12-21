@@ -71,7 +71,6 @@ struct _CadRouteOwner {
     guint32 media_card;
     gboolean media_speaker, follow_media;
     gboolean media_ready;
-    gboolean resume_headset;
 };
 
 typedef struct {
@@ -226,6 +225,24 @@ static void lost(CadRouteClient *client, CadRouteOwner *self)
     schedule(self);
 }
 
+static void forget_lost_headset(CadRouteOwner *self)
+{
+    /* The Pulse card and default sink can outlive the duplex endpoints.
+     * Discard only the lost selection, preserving newer output choices. */
+    if (self->media_card == self->active_headset->card)
+        self->follow_media = FALSE;
+    if (same_headset(self->wanted_headset, self->active_headset)) {
+        g_clear_pointer(&self->wanted_headset, cad_headset_free);
+        self->wanted_route = self->control.phone_route;
+    }
+    for (guint i = 0; self->headsets && i < self->headsets->len; i++) {
+        if (same_headset(g_ptr_array_index(self->headsets, i), self->active_headset)) {
+            g_ptr_array_remove_index(self->headsets, i);
+            break;
+        }
+    }
+}
+
 static void drained(CadRouteClient *client, CadRouteOwner *self)
 {
     if (client == self->client) {
@@ -241,21 +258,7 @@ static void drained(CadRouteClient *client, CadRouteOwner *self)
              * restoring audible phone audio; an unproven socket loss never
              * enters this path. */
             self->resume_native = self->recovered = TRUE;
-            self->resume_headset =
-                self->media && cad_media_policy_get_card(self->media) == self->active_headset->card;
-            if (self->resume_headset) {
-                self->resume_headset = FALSE;
-                for (guint i = 0; self->headsets && i < self->headsets->len; i++) {
-                    CadHeadset *headset = g_ptr_array_index(self->headsets, i);
-                    if (same_headset(headset, self->active_headset) &&
-                        !headset_blocked(self, headset)) {
-                        g_clear_pointer(&self->wanted_headset, cad_headset_free);
-                        self->wanted_headset = cad_headset_copy(headset);
-                        self->resume_headset = TRUE;
-                        break;
-                    }
-                }
-            }
+            forget_lost_headset(self);
             self->recovery_route = self->control.requested == CAD_ROUTE_SPEAKER ||
                                            self->control.requested == CAD_ROUTE_EARPIECE
                                        ? self->control.requested
@@ -332,10 +335,8 @@ static void media(CadRouteOwner *self)
             return;
         }
         self->resume_native = FALSE;
-        if (!self->resume_headset)
-            g_clear_pointer(&self->wanted_headset, cad_headset_free);
-        if (!self->resume_headset && self->wanted_route != CAD_ROUTE_SPEAKER &&
-            self->wanted_route != CAD_ROUTE_EARPIECE)
+        g_clear_pointer(&self->wanted_headset, cad_headset_free);
+        if (self->wanted_route != CAD_ROUTE_SPEAKER && self->wanted_route != CAD_ROUTE_EARPIECE)
             self->wanted_route = self->recovery_route;
         ++self->recovery_attempts;
         self->client = cad_route_client_new(self->socket_path, self->server_uid, &error);
@@ -454,15 +455,8 @@ static gboolean completed(gpointer data)
             media(self);
         } else if (!self->audio_lost && !self->ending && !identity_lost(self)) {
             self->phase = ACTIVE;
-            g_assert(cad_route_begin_recovery(&self->control, self->epoch,
-                                              self->resume_headset ? self->recovery_route
-                                                                   : self->wanted_route,
+            g_assert(cad_route_begin_recovery(&self->control, self->epoch, self->wanted_route,
                                               self->wanted_muted));
-            if (self->resume_headset && self->wanted_headset) {
-                self->wanted_route = CAD_ROUTE_BLUETOOTH;
-                cad_route_select(&self->control, CAD_ROUTE_BLUETOOTH, TRUE);
-            }
-            self->resume_headset = FALSE;
             schedule(self);
         } else {
             schedule(self);
@@ -491,6 +485,17 @@ static gboolean completed(gpointer data)
         return G_SOURCE_REMOVE;
     }
     if (self->audio_lost && !self->ending && !identity_lost(self)) {
+        schedule(self);
+        return G_SOURCE_REMOVE;
+    }
+    /* Endpoint removal can race a desktop callback. Once a drain is
+     * required, finish the obsolete action without starting another write
+     * or releasing TX. A failed executor command still takes the error path. */
+    if (!self->ending && !identity_lost(self) && self->control.must_drain &&
+        self->action.route == CAD_ROUTE_BLUETOOTH &&
+        (done->step == HEADSET_READY || done->step == HEADSET_OUTPUT ||
+         done->step == SOURCE_MUTE || (done->step == HEADSET_HOLD && done->success))) {
+        cad_route_complete(&self->control, self->action.serial, TRUE);
         schedule(self);
         return G_SOURCE_REMOVE;
     }
@@ -770,7 +775,6 @@ static gboolean pump(gpointer data)
                              !g_strcmp0(self->intent_call, self->call) && self->intent_muted;
         self->ending = self->drained = self->resume_native = self->recovered = self->audio_lost =
             FALSE;
-        self->resume_headset = FALSE;
         self->recovery_mode_attempted = FALSE;
         self->recovery_attempts = 0;
         self->phase = CONFIRMING;
@@ -1068,6 +1072,7 @@ static void headsets_listed(GObject *object, GAsyncResult *result, gpointer data
                 found = TRUE;
         }
         if (self->active_headset && !found) {
+            forget_lost_headset(self);
             cad_route_headset_lost(&self->control);
             schedule(self);
         }
@@ -1120,6 +1125,7 @@ void cad_route_owner_endpoint_removed(CadRouteOwner *self, gboolean source, guin
     if (!self || !self->headset_ready)
         return;
     if (index == (source ? self->headset_ready->source : self->headset_ready->sink)) {
+        forget_lost_headset(self);
         cad_route_headset_lost(&self->control);
         schedule(self);
     }
