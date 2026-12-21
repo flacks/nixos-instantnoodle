@@ -25,8 +25,8 @@ the call ends, even if the executor confirms cleanup afterward.
 
 `call-watch.c` tracks `Modem.Voice.Calls`, then creates separate Call proxies
 pinned to the current ModemManager unique owner. Call objects are not exposed
-by its ObjectManager. Exactly one active call is eligible, and unresolved call
-state prevents eligibility. Removal, owner replacement and watcher disposal
+by its ObjectManager. One active call is eligible. A confirmed same-modem conference can also
+use a single route. Unresolved call state prevents eligibility. Removal, owner replacement and watcher disposal
 cancel pending queries; late replies cannot select an old call. The private-bus
 fixture uses the actual modem/list/separate-call structure and exercises ringing,
 activation, ambiguity, termination and owner replacement. Independent sanitizer
@@ -249,7 +249,10 @@ selected eligible Bluetooth headset still takes precedence; choosing Speaker
 or another route during the call remains explicit user intent. A held call
 retains its exact modem owner, call serial, audio lease, route and mute intent
 through resume. Termination or removal releases that lease even while held.
-Two connected or held calls remain ambiguous and cannot share a lease.
+Two held calls remain ambiguous. Multiple active calls share a single route
+only when every active member reports Multiparty on the same modem. Keep
+the existing route owner if present, otherwise pick a stable surviving path.
+Partial membership updates must never select a second audio stream.
 
 `AvailableRoutes` is an array of `(id, label)` pairs. `SelectedRoute` is the
 confirmed route ID, or an empty string during switching/unavailability.

@@ -181,3 +181,22 @@ their own client deadlines. These changes do not add remote prompt cancellation.
   recovery on the test handset before persistent deployment. The bounded GeoClue backend
   check covers satellite-only delivery, explicit denial and last-client release;
   it does not cover desktop consent or loss of the client/service transport.
+
+## Per-call VoLTE hold and conference checks
+
+The SDX55 build provides the optional CanSetHeld property and SetHeld method
+on the ModemManager call object. VOICE All Call Status must identify one
+ordinary IP voice conversation, active or held. Terminated entries in the
+same report are ignored. A surviving single leg clears stale conference
+membership when the modem confirms it is independent.
+
+SetHeld uses the voice authorization check and revalidates the call identity
+and state after authorization. The downstream libqmi Manage IP Calls request
+addresses the call ID. A successful reply leaves the state transition to
+the modem. Keep HoldAndAccept for intentional waiting-call and swap requests.
+
+Conference operations use JoinMultiparty and LeaveMultiparty. Only the
+expected pair may be present after authorization. A late completion must
+never reactivate an ended leg. A rejected participant hangup leaves the
+call visible. See the package's modemmanager-voice-hold.py checks for the
+request encoding and the single-call and participant guards.

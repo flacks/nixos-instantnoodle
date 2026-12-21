@@ -73,7 +73,7 @@ matching IDs in a short window. It also feeds a waiting call and rejection
 through the ModemManager call wrapper. The local MM patch leaves the subscriber's
 network preference intact at startup and stops rejecting additional calls.
 A user answering a waiting call asks ModemManager to hold the current call
-and accept the waiting one. The disabled Hold slot in the call grid becomes
+and accept the waiting one. The Hold slot in the call grid becomes
 Swap for one active and one held cellular call on the same modem.
 With only a held call left, it becomes Resume. The window checks the target
 again on activation and the provider serializes requests. Failure leaves the
@@ -83,7 +83,7 @@ The cellular window test starts with the title bar hidden. It replays the
 second call becoming active before the first is held, clicks Swap in both
 directions and checks Resume after the other call ends. It uses two private
 ModemManager proxies and a stub for the audio-mode request.
-No operation merges calls or automatically answers a new caller.
+Swap and Resume never merge callers. A waiting call still requires an explicit answer.
 
 The audio watcher chooses a single active call over a held call. The previous
 route has to drain before a new binding can open. Check the network setting
@@ -105,8 +105,9 @@ requests a tone. Missing information and network media leave playback off.
 Calls reads the cached property, so the stock client library also works.
 The MM provider listens for source changes while the state stays alerting.
 It plays the sound theme's `phone-outgoing-calling` event immediately and
-every five seconds until cancellation. A second call, loss of the origin,
-network media, answer or disconnect cancels playback. This does not control
+every five seconds until cancellation. One held conversation can coexist with local ringback for the new outgoing call.
+An active conversation, waiting caller, loss of the origin, network media,
+answer or disconnect cancels playback. This does not control
 the voice bridge, microphone or output selection.
 
 The provider tests replace only sound output. They replay five consecutive
@@ -114,3 +115,47 @@ local reports, a return to network media, invalidation, answer before the
 property update, and modem removal. The hardware check needs the actual
 earpiece and headset on separate outgoing calls, including a hangup before
 answer. Check speech in both directions and listen for any tone after answer.
+
+## Additional cellular controls
+
+The unlocked GNOME Calls window owns these actions. The Phosh lock screen
+keeps its existing controls. The modem provider checks the current call
+object, other calls on that modem and any pending request at dispatch.
+
+| Modem state | Action | Expected result |
+| --- | --- | --- |
+| One active VoLTE call with CanSetHeld | Hold | Send SetHeld(true) for the identified call and wait for the held state. |
+| One held VoLTE call with CanSetHeld | Resume | Send SetHeld(false) to the same call. |
+| One active or held call | Add Call | Open a separate keypad or search contacts. Choosing a number fills the entry. Tap Call to originate the second call on this modem. |
+| One active and one held | Swap | Switch the conversation through HoldAndAccept. |
+| One active and one held | Merge | Review both participants. Confirm Merge Calls to request JoinMultiparty on the held call. |
+| Two active multiparty calls | Manage | Select Separate for a private conversation with that person, or End Call for that participant. |
+
+The additional keypad accepts 5 to 15 digits with an optional leading plus.
+Use the ordinary dialer for emergency and short numbers. The in-call Dial Pad
+continues to send DTMF. Closing Add Call leaves the original call alone.
+The provider relies on the network to hold the first call during origination.
+It does not issue a separate hold before dialing. A failed second call may
+leave the first held. Check the status and use Resume if needed.
+
+The red end button opens participant controls during a confirmed conference.
+The display requires both calls to report membership and waits for the modem
+to complete a merge. The first version covers two remote participants.
+The provider never requests transfer. Support for Separate and individual
+hangup depends on the network exposing addressable call legs.
+
+### Verification
+
+The mm-lifetime test substitutes the transport boundary to check method names,
+recipient objects, rejected and duplicate operations, arrival of a waiting call,
+stale objects, failed origination and second-call ringback. The call-waiting
+test exercises the GTK controls, cancellation and invalidation on a private
+bus with fake call objects. Run both through the package check.
+
+On a test phone, confirm a normal call and two-way speech. Check Hold from
+both ends, then Resume. Open and cancel Add Call. During another call, dial
+a second reachable line and verify that Swap returns speech to each party.
+Check a failed or declined second call separately. Only test Merge with two
+consenting callers. Check three-way speech, Separate, Swap and ending one
+participant before testing a headset change. Keep phone numbers and voice
+content out of logs. A successful D-Bus reply cannot establish audibility.
