@@ -99,6 +99,9 @@ in
     assert !contract.phoshRestartsOnSwitch;
     assert contract.declaredCellularIntent;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
+  phosh-keyboard-visibility = import ../system/mobile/tests/phosh-keyboard-visibility.nix {
+    inherit inputs pkgs;
+  };
   phosh-playback-contract =
     let
       phosh = c.services.xserver.desktopManager.phosh.package;
