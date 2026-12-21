@@ -28,6 +28,7 @@ in
         patches = (old.patches or [ ]) ++ [
           ./patches/phosh-rotated-display-cutout.patch
           ./patches/phosh-cutout-wifi-slot.patch
+          ./patches/phosh-landscape-home-bar.patch
         ];
       });
     })

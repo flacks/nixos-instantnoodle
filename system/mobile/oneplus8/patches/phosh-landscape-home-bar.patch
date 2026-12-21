@@ -1,0 +1,195 @@
+--- a/src/home.h
++++ b/src/home.h
+@@ -34,6 +34,7 @@
+ GtkWidget     *phosh_home_new (struct zwlr_layer_shell_v1          *layer_shell,
+                                struct zphoc_layer_shell_effects_v1 *layer_shell_effects,
+                                PhoshMonitor                        *monitor);
++int            phosh_home_bar_height (PhoshMonitor *monitor, gboolean landscape);
+ PhoshHomeState phosh_home_get_state (PhoshHome *self);
+ void           phosh_home_set_state (PhoshHome *self, PhoshHomeState state);
+ PhoshOverview *phosh_home_get_overview (PhoshHome *self);
+--- a/src/home.c
++++ b/src/home.c
+@@ -85,7 +85,7 @@
+   GtkGesture      *osk_toggle_long_press; /* to toggle osk from the home bar itself */
+   GSettings       *phosh_settings;
+ 
+-  PhoshMonitor    *monitor;
++  int              bar_height;
+   PhoshBackground *background;
+   gboolean         use_background;
+ 
+@@ -183,7 +183,7 @@
+                                               0, 0, NULL, &handle);
+   if (!success) {
+     g_warning ("Failed to get handle position");
+-    handle = PHOSH_HOME_BAR_HEIGHT;
++    handle = self->bar_height;
+   }
+ 
+   g_debug ("Drag Handle: %d", handle);
+@@ -194,30 +194,51 @@
+ }
+ 
+ 
+-static int
+-get_margin (gint height)
++/* Move the pill clear of the curved sides of the built-in panel. Keep
++ * the outer strip touchable too, including for the overview drag. */
++int
++phosh_home_bar_height (PhoshMonitor *monitor, gboolean landscape)
+ {
+-  return (-1 * height) + PHOSH_HOME_BAR_HEIGHT;
++  if (landscape && monitor && phosh_monitor_is_builtin (monitor))
++    return PHOSH_HOME_BAR_HEIGHT + 12;
++
++  return PHOSH_HOME_BAR_HEIGHT;
+ }
+ 
+ 
+-static gboolean
+-on_configure_event (PhoshHome *self, GdkEventConfigure *event)
++/* GTK can coalesce configure events when rotating through portrait.
++ * Use each compositor size after the parent has created the drag surface. */
++static void
++on_layer_configured (PhoshHome *self)
+ {
+-  guint margin;
++  PhoshLayerSurface *surface = PHOSH_LAYER_SURFACE (self);
++  PhoshMonitor *monitor = phosh_shell_get_primary_monitor (phosh_shell_get_default ());
++  int width = phosh_layer_surface_get_configured_width (surface);
++  int height = phosh_layer_surface_get_configured_height (surface);
++  int bar_height = phosh_home_bar_height (monitor, width > height);
++  int margin = bar_height - height;
+ 
+-  margin = get_margin (event->height);
++  if (self->bar_height != bar_height) {
++    self->bar_height = bar_height;
++    g_object_set (self->powerbar, "height-request", bar_height, NULL);
++    phosh_drag_surface_set_exclusive (PHOSH_DRAG_SURFACE (self), bar_height);
++  }
+ 
+-  /* ignore popovers like the power menu */
+-  if (gtk_widget_get_window (GTK_WIDGET (self)) != event->window)
+-    return FALSE;
++  g_debug ("home: %dx%d, margin: %d", width, height, margin);
++  phosh_drag_surface_set_margin (PHOSH_DRAG_SURFACE (self), margin, 0);
++  /* The old portrait margin can leave the layer entirely offscreen.
++   * Commit the new position even if GTK gets no further frame callback. */
++  phosh_layer_surface_wl_surface_commit (surface);
++  gtk_widget_queue_draw (GTK_WIDGET (self));
++}
+ 
+-  g_debug ("home: %dx%d, margin: %d", event->width, event->height, margin);
+ 
+-  /* If the size changes we need to update the folded margin */
+-  phosh_drag_surface_set_margin (PHOSH_DRAG_SURFACE (self), margin, 0);
+-  /* Update drag handle since overview size might have changed */
+-  update_drag_handle (self, TRUE);
++static gboolean
++on_configure_event (PhoshHome *self, GdkEventConfigure *event)
++{
++  /* Only the drag handle depends on GTK widget positions. */
++  if (gtk_widget_get_window (GTK_WIDGET (self)) == event->window)
++    update_drag_handle (self, TRUE);
+ 
+   return FALSE;
+ }
+@@ -588,7 +609,7 @@
+   double progress, alpha;
+ 
+   gtk_window_get_size (GTK_WINDOW (self), &width, &height);
+-  progress = 1.0 - (-margin / (double)(height - PHOSH_HOME_BAR_HEIGHT));
++  progress = 1.0 - (-margin / (double)(height - self->bar_height));
+   /* Avoid negative values when resizing the surface */
+   progress = MAX (0, progress);
+ 
+@@ -840,11 +861,12 @@
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
++  self->bar_height = PHOSH_HOME_BAR_HEIGHT;
+   self->use_background = TRUE;
+   self->state = PHOSH_HOME_STATE_FOLDED;
+   self->settings = g_settings_new (KEYBINDINGS_SCHEMA_ID);
+ 
+-  /* Adjust margins and folded state on size changes */
++  g_signal_connect_after (self, "configured", G_CALLBACK (on_layer_configured), NULL);
+   g_signal_connect (self, "configure-event", G_CALLBACK (on_configure_event), NULL);
+ 
+   settings = g_settings_new (PHOSH_SETTINGS);
+@@ -859,6 +881,9 @@
+                 struct zphoc_layer_shell_effects_v1 *layer_shell_effects,
+                 PhoshMonitor                        *monitor)
+ {
++  gboolean landscape = phosh_monitor_transform_is_tilted (phosh_monitor_get_transform (monitor));
++  int bar_height = phosh_home_bar_height (monitor, landscape);
++
+   return g_object_new (PHOSH_TYPE_HOME,
+                        /* layer-surface */
+                        "layer-shell", layer_shell,
+@@ -868,11 +893,11 @@
+                                  ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+                        "layer", ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                        "kbd-interactivity", FALSE,
+-                       "exclusive-zone", PHOSH_HOME_BAR_HEIGHT,
++                       "exclusive-zone", bar_height,
+                        "namespace", "phosh home",
+                        /* drag-surface */
+                        "layer-shell-effects", layer_shell_effects,
+-                       "exclusive", PHOSH_HOME_BAR_HEIGHT,
++                       "exclusive", bar_height,
+                        "threshold", PHOSH_HOME_DRAG_THRESHOLD,
+                        NULL);
+ }
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -2349,11 +2349,11 @@
+   case PHOSH_MONITOR_TRANSFORM_FLIPPED:
+   case PHOSH_MONITOR_TRANSFORM_FLIPPED_180:
+     w = mode->width / scale;
+-    h = mode->height / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT;
++    h = mode->height / scale;
+     break;
+   default:
+     w = mode->height / scale;
+-    h = mode->width / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT;
++    h = mode->width / scale;
+     break;
+   }
+ 
+@@ -2364,7 +2364,7 @@
+   if (width)
+     *width = w;
+   if (height)
+-    *height = h;
++    *height = h - PHOSH_TOP_BAR_HEIGHT - phosh_home_bar_height (monitor, w > h);
+ }
+ 
+ /**
+@@ -2385,8 +2385,12 @@
+   if (width)
+     *width = w;
+ 
+-  if (height)
+-    *height = h + PHOSH_TOP_BAR_HEIGHT + PHOSH_HOME_BAR_HEIGHT;
++  if (height) {
++    PhoshMonitor *monitor = phosh_shell_get_primary_monitor (self);
++    gboolean landscape = phosh_monitor_transform_is_tilted (phosh_monitor_get_transform (monitor));
++
++    *height = h + PHOSH_TOP_BAR_HEIGHT + phosh_home_bar_height (monitor, landscape);
++  }
+ }
+ 
+ static PhoshShell *instance;
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -259,7 +259,7 @@
+ 
+ #powerbar {
+   background: -gtk-recolor(url('resource:///mobi/phosh/icons/scalable/status/input-powerbar-symbolic.svg'));
+-  background-position: center;
++  background-position: center top;
+   background-size: 150px 15px;
+   background-repeat: no-repeat;
+   transition: 400ms ease;
