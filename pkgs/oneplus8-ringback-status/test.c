@@ -62,6 +62,39 @@ int main(void)
     CHECK("ignored");
     call[2] = 9;
     CHECK("ended");
+    /* Read only the outgoing leg. The held leg has different media flags. */
+    guint8 audio[] = {2, 42, 3,0,0,0,0,0,0,0, 23, 2,0,0,0,0,0,0,0};
+    guint8 media[] = {1, 23, 2,0,0,0};
+    g_assert_cmpstr(media_state(held_first, 15, media, sizeof media, TRUE), ==, "paused");
+    g_assert_cmpstr(media_state(held_first, 15, audio, sizeof audio, FALSE), ==, "rx");
+    g_assert_cmpstr(media_state(held_first, 15, NULL, 0, FALSE), ==, "missing");
+    g_assert_cmpstr(media_state(held_first, 14, audio, sizeof audio, FALSE), ==, "invalid");
+    for (guint i = 0; i < sizeof audio; i++)
+        g_assert_cmpstr(media_state(held_first, 15, audio, i, FALSE), ==, "invalid");
+    media[1] = 42;
+    g_assert_cmpstr(media_state(held_first, 15, media, sizeof media, TRUE), ==, "missing");
+    media[1] = 23;
+    for (guint i = 0; i < 5; i++) {
+        const char *directions[] = {"none", "tx", "rx", "both", "unknown"};
+        const char *states[] = {"ok", "retry", "paused", "unready", "unknown"};
+        audio[11] = media[2] = i;
+        g_assert_cmpstr(media_state(held_first, 15, audio, sizeof audio, FALSE), ==, directions[i]);
+        g_assert_cmpstr(media_state(held_first, 15, media, sizeof media, TRUE), ==, states[i]);
+    }
+    audio[11] = 3;
+    audio[18] = 1;
+    g_assert_cmpstr(media_state(held_first, 15, audio, sizeof audio, FALSE), ==, "unknown");
+    audio[18] = 0;
+    audio[1] = 23;
+    g_assert_cmpstr(media_state(held_first, 15, audio, sizeof audio, FALSE), ==, "invalid");
+    audio[1] = 33;
+    g_assert_cmpstr(media_state(held_first, 15, audio, sizeof audio, FALSE), ==, "invalid");
+    audio[0] = 1;
+    audio[1] = 23;
+    call[2] = QMI_VOICE_CALL_STATE_CONVERSATION;
+    g_assert_cmpstr(media_state(call, 8, audio, 10, FALSE), ==, "both");
+    call[4] = QMI_VOICE_CALL_DIRECTION_MT;
+    g_assert_cmpstr(media_state(call, 8, audio, 10, FALSE), ==, "ignored");
     g_print("ringback status fixtures passed\n");
     return 0;
 }

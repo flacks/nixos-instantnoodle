@@ -32,3 +32,12 @@ The deployed libqmi 1.38 handles call state. The optional alerting type
 uses the [All Call Status layout](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-voice.json)
 and [QmiVoiceAlertingType mapping](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums-voice.h)
 documented for 1.40. A reported source does not by itself prove audio played.
+
+For an alerting or active outgoing call, the same indication may include
+audio direction (0x1b) and media status (0x29). The reader reports only
+the number of legs and the matching enumerated values. See the
+[VOICE field layouts](https://github.com/bcyj/android_tools_leeco_msm8996/blob/f242858a8cbb2c9ad9b5b2e53d75380ae775727a/qmi/services/voice_service_v02.c#L1905-L1911)
+and [media status values](https://github.com/bcyj/android_tools_leeco_msm8996/blob/f242858a8cbb2c9ad9b5b2e53d75380ae775727a/qmi/services/voice_service_v02.h#L3342-L3369).
+These fields can be absent on voice calls. A receive flag cannot establish
+that audio packets arrived or that a listener heard anything. The reader
+does not enable local playback based on these fields.

@@ -60,7 +60,16 @@ static void report_status(QmiDevice *dev, QmiMessage *message, gpointer unused)
         return;
     calls = qmi_message_get_raw_tlv(message, 0x01, &size);
     alerts = qmi_message_get_raw_tlv(message, 0x12, &len);
-    g_print("%s\n", status(calls, size, alerts, len));
+    const char *state = status(calls, size, alerts, len);
+    g_print("%s\n", state);
+    if (g_str_has_prefix(state, "ringing ") || !strcmp(state, "active")) {
+        guint16 audio_len = 0, status_len = 0;
+        const guint8 *audio = qmi_message_get_raw_tlv(message, 0x1b, &audio_len);
+        const guint8 *info = qmi_message_get_raw_tlv(message, 0x29, &status_len);
+        g_print("media legs=%u direction=%s state=%s\n", calls[0],
+                media_state(calls, size, audio, audio_len, FALSE),
+                media_state(calls, size, info, status_len, TRUE));
+    }
 }
 
 static void registered(GObject *source, GAsyncResult *res, gpointer unused)
