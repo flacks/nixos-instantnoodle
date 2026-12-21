@@ -200,3 +200,17 @@ expected pair may be present after authorization. A late completion must
 never reactivate an ended leg. A rejected participant hangup leaves the
 call visible. See the package's modemmanager-voice-hold.py checks for the
 request encoding and the single-call and participant guards.
+
+The installed system bus policy must pass SetHeld to the modem service
+for its Voice authorization check. The package checks the installed XML.
+From the repository root, run the following integration check as an
+ordinary user with D-Bus tools available. It starts a private session bus
+and an echo service. It accepts the output of a cross-architecture build.
+
+```sh
+system/mobile/tests/modemmanager-voice-bus.sh /path/to/modemmanager-output
+```
+
+The test sends both SetHeld values and the three participant methods.
+An unlisted method must still be denied. Test a real call separately to
+verify the modem response, Hold and Resume labels and two-way speech.
