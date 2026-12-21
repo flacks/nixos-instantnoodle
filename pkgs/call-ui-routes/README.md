@@ -55,3 +55,24 @@ This patch and test apply only to Calls, leaving the Phosh package unchanged.
 
 API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
 [GDBusProxy ownership and caching](https://docs.gtk.org/gio/class.DBusProxy.html).
+
+## Outgoing cellular ringback
+
+The private SDX55 ModemManager build exposes an optional boolean
+`org.freedesktop.ModemManager1.Call.LocalRingback`. VOICE All Call Status
+indicates who supplies the sound. Only an unambiguous outgoing alert with
+a matching call ID and [phone-generated alerting](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums-voice.h#L870-L882)
+requests a tone. Missing information and network media leave playback off.
+
+Calls reads the cached property, so the stock client library also works.
+The MM provider listens for source changes while the state stays alerting.
+It plays the sound theme's `phone-outgoing-calling` event immediately and
+every five seconds until cancellation. A second call, loss of the origin,
+network media, answer or disconnect cancels playback. This does not control
+the voice bridge, microphone or output selection.
+
+The provider tests replace only sound output. They replay five consecutive
+local reports, a return to network media, invalidation, answer before the
+property update, and modem removal. The hardware check needs the actual
+earpiece and headset on separate outgoing calls, including a hangup before
+answer. Check speech in both directions and listen for any tone after answer.

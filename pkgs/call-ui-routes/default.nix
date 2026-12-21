@@ -72,7 +72,10 @@ package.overrideAttrs (
   // (
     if old.pname == "calls" then
       {
-        patches = (old.patches or [ ]) ++ [ ./mm-object-lifetime.patch ];
+        patches = (old.patches or [ ]) ++ [
+          ./mm-object-lifetime.patch
+          ./mm-local-ringback.patch
+        ];
       }
     else
       { }

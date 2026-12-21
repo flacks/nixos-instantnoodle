@@ -1,0 +1,173 @@
+--- a/plugins/provider/mm/meson.build
++++ b/plugins/provider/mm/meson.build
+@@ -42,6 +42,7 @@
+ plugins_test_depends += [i18n_plugin]
+ 
+ mm_deps = [
++  dependency('gsound'),
+   dependency('gobject-2.0'),
+   dependency('gtk4', version: '>= @0@'.format(gtk_version)),
+   dependency('ModemManager'),
+--- a/plugins/provider/mm/calls-mm-call.h
++++ b/plugins/provider/mm/calls-mm-call.h
+@@ -39,5 +39,7 @@
+ const char  *calls_mm_call_get_object_path       (CallsMMCall *call);
+ const char  *calls_mm_call_get_disconnect_reason (CallsMMCall *call);
+ 
++gboolean     calls_mm_call_needs_ringback        (CallsMMCall *call);
++
+ G_END_DECLS
+ 
+--- a/plugins/provider/mm/calls-mm-call.c
++++ b/plugins/provider/mm/calls-mm-call.c
+@@ -410,6 +410,24 @@
+ }
+ 
+ 
++/* StateChanged and PropertiesChanged may arrive in either order. Require
++ * both views to agree, including when an old daemon lacks the extension. */
++gboolean
++calls_mm_call_needs_ringback (CallsMMCall *call)
++{
++  g_autoptr (GVariant) local = NULL;
++
++  if (calls_call_get_state (CALLS_CALL (call)) != CALLS_CALL_STATE_ALERTING ||
++      mm_call_get_state (call->mm_call) != MM_CALL_STATE_RINGING_OUT ||
++      mm_call_get_direction (call->mm_call) != MM_CALL_DIRECTION_OUTGOING)
++    return FALSE;
++
++  local = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (call->mm_call), "LocalRingback");
++  return local && g_variant_is_of_type (local, G_VARIANT_TYPE_BOOLEAN) &&
++    g_variant_get_boolean (local);
++}
++
++
+ const char *
+ calls_mm_call_get_object_path (CallsMMCall *call)
+ {
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -33,6 +33,7 @@
+ #include "itu-e212-iso.h"
+ 
+ #include <glib/gi18n.h>
++#include <gsound.h>
+ 
+ 
+ struct _CallsMMOrigin {
+@@ -56,6 +57,9 @@
+   char            *id;
+   char            *name;
+   GHashTable      *calls;
++  GSoundContext   *ringback_context;
++  GCancellable    *ringback_cancel;
++  guint            ringback_id;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -385,11 +389,77 @@
+ 
+ 
+ static void
++stop_ringback (CallsMMOrigin *self)
++{
++  g_clear_handle_id (&self->ringback_id, g_source_remove);
++  if (self->ringback_cancel)
++    g_cancellable_cancel (self->ringback_cancel);
++  g_clear_object (&self->ringback_cancel);
++  g_clear_object (&self->ringback_context);
++}
++
++
++static gboolean
++play_ringback (gpointer data)
++{
++  CallsMMOrigin *self = data;
++  g_autoptr (GError) error = NULL;
++
++  /* One pulse per period. Cancel even a long custom theme sample before
++   * starting another one. No asynchronous callback owns the origin. */
++  if (self->ringback_cancel)
++    g_cancellable_cancel (self->ringback_cancel);
++  g_clear_object (&self->ringback_cancel);
++  self->ringback_cancel = g_cancellable_new ();
++  if (gsound_context_play_simple (self->ringback_context, self->ringback_cancel, &error,
++                                  GSOUND_ATTR_MEDIA_ROLE, "phone",
++                                  GSOUND_ATTR_CANBERRA_CACHE_CONTROL, "volatile",
++                                  GSOUND_ATTR_EVENT_ID, "phone-outgoing-calling",
++                                  NULL))
++    return G_SOURCE_CONTINUE;
++
++  g_debug ("Cannot play cellular ringback: %s", error->message);
++  self->ringback_id = 0;
++  stop_ringback (self);
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++update_ringback (CallsMMOrigin *self)
++{
++  GHashTableIter iter;
++  gpointer call;
++  g_autoptr (GError) error = NULL;
++
++  g_hash_table_iter_init (&iter, self->calls);
++  if (g_hash_table_size (self->calls) != 1 ||
++      !g_hash_table_iter_next (&iter, NULL, &call) ||
++      !calls_mm_call_needs_ringback (CALLS_MM_CALL (call))) {
++    stop_ringback (self);
++    return;
++  }
++
++  if (self->ringback_id)
++    return;
++
++  self->ringback_context = gsound_context_new (NULL, &error);
++  if (!self->ringback_context) {
++    g_debug ("Cannot initialize cellular ringback: %s", error->message);
++    return;
++  }
++  if (play_ringback (self))
++    self->ringback_id = g_timeout_add (5000, play_ringback, self);
++}
++
++
++static void
+ remove_calls (CallsMMOrigin *self, const char *reason)
+ {
+   GList *paths;
+   gpointer call;
+ 
++  stop_ringback (self);
+   paths = g_hash_table_get_keys (self->calls);
+ 
+   for (GList *node = paths; node != NULL; node = node->next) {
+@@ -459,6 +529,7 @@
+   g_assert (CALLS_IS_MM_ORIGIN (self));
+   g_assert (CALLS_IS_MM_CALL (call));
+ 
++  update_ringback (self);
+   if (calls_call_get_state (call) != CALLS_CALL_STATE_DISCONNECTED)
+     return;
+ 
+@@ -480,6 +551,11 @@
+ 
+   path = mm_call_dup_path (mm_call);
+   g_hash_table_insert (self->calls, path, call);
++  /* The network can hand off to local ringing without a state change.
++   * Recompute only from calls still owned by this origin. */
++  g_signal_connect_object (mm_call, "g-properties-changed",
++                           G_CALLBACK (update_ringback), self, G_CONNECT_SWAPPED);
++  update_ringback (self);
+ 
+   g_signal_emit_by_name (CALLS_ORIGIN (self), "call-added",
+                          CALLS_CALL (call));
+@@ -603,6 +679,7 @@
+   }
+ 
+   g_signal_handlers_disconnect_by_data (call, self);
++  update_ringback (self);
+   mm_reason = calls_mm_call_get_disconnect_reason (CALLS_MM_CALL (call));
+   g_signal_emit_by_name (self,
+                          "call-removed",

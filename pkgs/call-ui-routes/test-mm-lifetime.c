@@ -3,6 +3,49 @@
  * Construction alone is bypassed for the origin: these checks exercise the
  * lifetime of calls/proxies retained after their owning objects disappear.
  */
+#include <gsound.h>
+#include <stdarg.h>
+#include <string.h>
+
+/* Keep the real provider, call wrappers and proxy cache. Only replace
+ * playback, so the suite never needs hardware or makes sound. */
+static guint tones;
+static GCancellable *playing;
+
+static GSoundContext *
+test_context (GCancellable *cancel, GError **error)
+{
+  return (GSoundContext *) g_object_new (G_TYPE_OBJECT, NULL);
+}
+
+static gboolean
+test_play (GSoundContext *context, GCancellable *cancel, GError **error, ...)
+{
+  const char *key;
+  gboolean event = FALSE, phone = FALSE;
+  va_list args;
+
+  va_start (args, error);
+  while ((key = va_arg (args, const char *))) {
+    const char *value = va_arg (args, const char *);
+
+    if (!strcmp (key, GSOUND_ATTR_EVENT_ID))
+      event = !strcmp (value, "phone-outgoing-calling");
+    if (!strcmp (key, GSOUND_ATTR_MEDIA_ROLE))
+      phone = !strcmp (value, "phone");
+  }
+  va_end (args);
+  g_assert_true (event && phone);
+  if (playing)
+    g_assert_true (g_cancellable_is_cancelled (playing));
+  g_assert_false (g_cancellable_is_cancelled (cancel));
+  g_set_object (&playing, cancel);
+  tones++;
+  return TRUE;
+}
+
+#define gsound_context_new test_context
+#define gsound_context_play_simple test_play
 #include "../plugins/provider/mm/calls-mm-origin.c"
 
 static CallsMMOrigin *
@@ -86,6 +129,92 @@ retained_proxy_after_call (void)
 }
 
 
+static void
+set_source (MMCall *proxy, GVariant *value)
+{
+  GVariantBuilder changes;
+  const char *invalid[] = { value ? NULL : "LocalRingback", NULL };
+
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (proxy), "LocalRingback", value);
+  g_variant_builder_init (&changes, G_VARIANT_TYPE_VARDICT);
+  if (value)
+    g_variant_builder_add (&changes, "{sv}", "LocalRingback", value);
+  g_autoptr (GVariant) props = g_variant_ref_sink (g_variant_builder_end (&changes));
+  g_signal_emit_by_name (proxy, "g-properties-changed", props, invalid);
+}
+
+static void
+outgoing_ringback (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) proxy = new_proxy ();
+  GDBusProxy *dbus = G_DBUS_PROXY (proxy);
+
+  tones = 0;
+  g_dbus_proxy_set_cached_property (dbus, "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  g_dbus_proxy_set_cached_property (dbus, "State", g_variant_new_int32 (MM_CALL_STATE_DIALING));
+  add_call (origin, proxy);
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 0);
+  set_source (proxy, NULL);
+  g_signal_emit_by_name (proxy, "state-changed", MM_CALL_STATE_DIALING,
+                         MM_CALL_STATE_RINGING_OUT, MM_CALL_STATE_REASON_UNKNOWN);
+  g_dbus_proxy_set_cached_property (dbus, "State", g_variant_new_int32 (MM_CALL_STATE_RINGING_OUT));
+  set_source (proxy, g_variant_new_boolean (FALSE));
+  set_source (proxy, g_variant_new_string ("true"));
+  g_assert_cmpuint (tones, ==, 0);
+  for (int i = 0; i < 5; i++)
+    set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 1);
+  g_assert_cmpuint (origin->ringback_id, >, 0);
+  g_assert_true (play_ringback (origin));
+  g_assert_cmpuint (tones, ==, 2);
+  set_source (proxy, g_variant_new_boolean (FALSE));
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_assert_cmpuint (origin->ringback_id, ==, 0);
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  set_source (proxy, NULL);
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 4);
+
+  /* The answer signal can beat the property update. */
+  g_signal_emit_by_name (proxy, "state-changed", MM_CALL_STATE_RINGING_OUT,
+                         MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_assert_cmpuint (origin->ringback_id, ==, 0);
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 4);
+  g_clear_object (&playing);
+}
+
+static void
+ringback_removal (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) proxy = new_proxy ();
+  GDBusProxy *dbus = G_DBUS_PROXY (proxy);
+
+  tones = 0;
+  g_dbus_proxy_set_cached_property (dbus, "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_INCOMING));
+  g_dbus_proxy_set_cached_property (dbus, "State", g_variant_new_int32 (MM_CALL_STATE_RINGING_OUT));
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  add_call (origin, proxy);
+  g_assert_cmpuint (tones, ==, 0);
+  g_dbus_proxy_set_cached_property (dbus, "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 1);
+  guint timer = origin->ringback_id;
+  remove_calls (origin, "Modem removed");
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_assert_null (g_main_context_find_source_by_id (NULL, timer));
+  set_source (proxy, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 1);
+  g_clear_object (&origin);
+  set_source (proxy, NULL);
+  g_clear_object (&playing);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -93,5 +222,7 @@ main (int argc, char **argv)
   g_test_add_func ("/mm/lifetime/retained-call", retained_call_after_origin);
   g_test_add_func ("/mm/lifetime/retired-call", retired_call_with_live_origin);
   g_test_add_func ("/mm/lifetime/retained-proxy", retained_proxy_after_call);
+  g_test_add_func ("/mm/ringback/outgoing", outgoing_ringback);
+  g_test_add_func ("/mm/ringback/removal", ringback_removal);
   return g_test_run ();
 }
