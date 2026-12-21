@@ -13,10 +13,13 @@
      <allow send_destination="org.freedesktop.ModemManager1"
 --- a/introspection/org.freedesktop.ModemManager1.Call.xml
 +++ b/introspection/org.freedesktop.ModemManager1.Call.xml
-@@ -240,5 +240,10 @@
+@@ -240,5 +240,13 @@
          This downstream extension may change without a StateChanged signal.
      -->
      <property name="LocalRingback" type="b" access="read" />
++    <!-- Network alerting on a second IP call with an explicit zero
++         audio mask and one held leg. This does not measure audibility. -->
++    <property name="InactiveSecondCallAudio" type="b" access="read" />
 +    <!-- A single, identified, non-conference IP voice call. -->
 +    <property name="CanSetHeld" type="b" access="read" />
 +    <method name="SetHeld">
@@ -50,12 +53,107 @@
  
      handle_hangup_context_free (ctx);
  }
+@@ -992,8 +993,10 @@
+         g_cancellable_cancel (self->priv->start_cancellable);
+     }
+ 
+-    if (new_state != MM_CALL_STATE_RINGING_OUT)
++    if (new_state != MM_CALL_STATE_RINGING_OUT) {
+         mm_gdbus_call_set_local_ringback (MM_GDBUS_CALL (self), FALSE);
++        mm_gdbus_call_set_inactive_second_call_audio (MM_GDBUS_CALL (self), FALSE);
++    }
+     mm_gdbus_call_set_state (MM_GDBUS_CALL (self), new_state);
+     mm_gdbus_call_set_state_reason (MM_GDBUS_CALL (self), reason);
+     mm_gdbus_call_emit_state_changed (MM_GDBUS_CALL (self), old_state, new_state, reason);
 --- a/src/mm-broadband-modem-qmi.c
 +++ b/src/mm-broadband-modem-qmi.c
-@@ -10644,6 +10644,35 @@
+@@ -10632,15 +10632,113 @@
+                                       mm_base_call_get_state (call) == MM_CALL_STATE_RINGING_OUT);
  }
  
++/* SDX55 may keep reporting network alerting on a second VoLTE call
++ * without enabling either audio direction. Only pass through an explicit
++ * all-zero mask for that same leg. Calls owns the delay and playback. */
++static guint
++inactive_ringback_index (GArray *info,
++                         GArray *alerts,
++                         GArray *audio)
++{
++    const QmiIndicationVoiceAllCallStatusOutputCallInformationCall *target, *held;
++    gboolean network = FALSE;
++    gboolean inactive = FALSE;
++    guint i;
++
++    if (!info || info->len != 2 || !alerts || !alerts->len || alerts->len > 2 ||
++        !audio || !audio->len || audio->len > 2)
++        return 0;
++    target = &g_array_index (info, QmiIndicationVoiceAllCallStatusOutputCallInformationCall, 0);
++    held = &g_array_index (info, QmiIndicationVoiceAllCallStatusOutputCallInformationCall, 1);
++    if (target->state == QMI_VOICE_CALL_STATE_HOLD) {
++        const QmiIndicationVoiceAllCallStatusOutputCallInformationCall *swap = target;
++
++        target = held;
++        held = swap;
++    }
++    if (!target->id || !held->id || target->id == held->id ||
++        target->multipart_indicator || held->multipart_indicator ||
++        target->type != QMI_VOICE_CALL_TYPE_VOICE_IP || held->type != QMI_VOICE_CALL_TYPE_VOICE_IP ||
++        target->state != QMI_VOICE_CALL_STATE_ALERTING || target->direction != QMI_VOICE_CALL_DIRECTION_MO ||
++        held->state != QMI_VOICE_CALL_STATE_HOLD)
++        return 0;
++
++    for (i = 0; i < alerts->len; i++) {
++        const QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall *item =
++            &g_array_index (alerts, QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall, i);
++
++        if (item->id == held->id)
++            continue;
++        if (item->id != target->id || network || item->alert_type != 0)
++            return 0;
++        network = TRUE;
++    }
++    for (i = 0; i < audio->len; i++) {
++        const QmiIndicationVoiceAllCallStatusOutputAudioAttributesCall *item =
++            &g_array_index (audio, QmiIndicationVoiceAllCallStatusOutputAudioAttributesCall, i);
++
++        if (item->id == held->id)
++            continue;
++        if (item->id != target->id || inactive || item->direction_mask != 0)
++            return 0;
++        inactive = TRUE;
++    }
++    return network && inactive ? target->id : 0;
++}
++
++static void
++set_inactive_audio (MMBaseCall *call,
++                    gpointer    data)
++{
++    guint index = GPOINTER_TO_UINT (data);
++
++    mm_gdbus_call_set_inactive_second_call_audio (MM_GDBUS_CALL (call),
++                                                 index && mm_base_call_get_index (call) == index &&
++                                                 mm_base_call_get_direction (call) == MM_CALL_DIRECTION_OUTGOING &&
++                                                 mm_base_call_get_state (call) == MM_CALL_STATE_RINGING_OUT);
++}
++
  static void
+ update_local_ringback (MMBroadbandModemQmi *self,
+-                       guint                index)
++                       guint                index,
++                       guint                inactive_index)
+ {
+     g_autoptr(MMCallList) list = NULL;
+ 
+     g_object_get (MM_BASE_MODEM (self), MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+-    if (list)
++    if (list) {
+         mm_call_list_foreach (list, set_local_ringback, GUINT_TO_POINTER (index));
++        mm_call_list_foreach (list, set_inactive_audio, GUINT_TO_POINTER (inactive_index));
++    }
++}
++
++static void
 +update_hold_capability (MMBaseCall *call, gpointer data)
 +{
 +    GArray *info = data;
@@ -82,40 +180,47 @@
 +    if (supported)
 +        mm_base_call_set_multiparty (call, FALSE);
 +    mm_gdbus_call_set_can_set_held (MM_GDBUS_CALL (call), supported);
-+}
-+
-+static void
- all_call_status_indication_cb (QmiClientVoice                        *client,
-                                QmiIndicationVoiceAllCallStatusOutput *output,
-                                MMBroadbandModemQmi                   *self)
-@@ -10654,6 +10683,7 @@
+ }
+ 
+ static void
+@@ -10654,14 +10752,20 @@
      guint   i;
      guint   j;
  
 +    g_autoptr(MMCallList) list = NULL;
      GArray *alerts = NULL;
- 
+-
++    GArray *audio = NULL;
++
++    qmi_indication_voice_all_call_status_output_get_audio_attributes (output, &audio, NULL);
      qmi_indication_voice_all_call_status_output_get_alerting_type (output, &alerts, NULL);
-@@ -10661,6 +10691,9 @@
+     qmi_indication_voice_all_call_status_output_get_remote_party_number (output, &qmi_remote_party_number_list, NULL);
      qmi_indication_voice_all_call_status_output_get_call_information (output, &qmi_call_information_list, NULL);
  
      if (!qmi_remote_party_number_list || !qmi_call_information_list) {
+-        update_local_ringback (self, 0);
 +        g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
 +        if (list)
 +            mm_call_list_foreach (list, update_hold_capability, NULL);
-         update_local_ringback (self, 0);
++        update_local_ringback (self, 0, 0);
          mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
          return;
-@@ -10739,6 +10772,9 @@
+     }
+@@ -10739,7 +10843,13 @@
      }
  
      mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
+-    update_local_ringback (self, local_ringback_index (call_info_list, alerts, qmi_call_information_list->len));
 +    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
 +    if (list)
 +        mm_call_list_foreach (list, update_hold_capability, qmi_call_information_list);
-     update_local_ringback (self, local_ringback_index (call_info_list, alerts, qmi_call_information_list->len));
++    update_local_ringback (self,
++                           local_ringback_index (call_info_list, alerts, qmi_call_information_list->len),
++                           g_list_length (call_info_list) == 2 ?
++                           inactive_ringback_index (qmi_call_information_list, alerts, audio) : 0);
      mm_3gpp_call_info_list_free (call_info_list);
  }
+ 
 --- a/src/mm-call-qmi.c
 +++ b/src/mm-call-qmi.c
 @@ -29,6 +29,8 @@

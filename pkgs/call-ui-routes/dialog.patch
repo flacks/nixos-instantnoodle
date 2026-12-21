@@ -1,6 +1,43 @@
 --- a/plugins/provider/mm/calls-mm-call.c
 +++ b/plugins/provider/mm/calls-mm-call.c
-@@ -474,3 +474,10 @@
+@@ -442,19 +442,29 @@
+ 
+ /* StateChanged and PropertiesChanged may arrive in either order. Require
+  * both views to agree, including when an old daemon lacks the extension. */
+-gboolean
+-calls_mm_call_needs_ringback (CallsMMCall *call)
++CallsMMRingback
++calls_mm_call_ringback (CallsMMCall *call)
+ {
+   g_autoptr (GVariant) local = NULL;
++  g_autoptr (GVariant) inactive = NULL;
++  GDBusProxy *proxy = G_DBUS_PROXY (call->mm_call);
+ 
+   if (calls_call_get_state (CALLS_CALL (call)) != CALLS_CALL_STATE_ALERTING ||
+       mm_call_get_state (call->mm_call) != MM_CALL_STATE_RINGING_OUT ||
+       mm_call_get_direction (call->mm_call) != MM_CALL_DIRECTION_OUTGOING)
+-    return FALSE;
+-
+-  local = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (call->mm_call), "LocalRingback");
+-  return local && g_variant_is_of_type (local, G_VARIANT_TYPE_BOOLEAN) &&
+-    g_variant_get_boolean (local);
++    return CALLS_MM_RINGBACK_OFF;
++
++  local = g_dbus_proxy_get_cached_property (proxy, "LocalRingback");
++  if (!local || !g_variant_is_of_type (local, G_VARIANT_TYPE_BOOLEAN))
++    return CALLS_MM_RINGBACK_OFF;
++  if (g_variant_get_boolean (local))
++    return CALLS_MM_RINGBACK_LOCAL;
++
++  inactive = g_dbus_proxy_get_cached_property (proxy, "InactiveSecondCallAudio");
++  if (inactive && g_variant_is_of_type (inactive, G_VARIANT_TYPE_BOOLEAN) &&
++      g_variant_get_boolean (inactive))
++    return CALLS_MM_RINGBACK_INACTIVE_SECOND;
++  return CALLS_MM_RINGBACK_OFF;
+ }
+ 
+ 
+@@ -474,3 +484,10 @@
  
    return call->disconnect_reason;
  }
@@ -13,25 +50,37 @@
 +}
 --- a/plugins/provider/mm/calls-mm-call.h
 +++ b/plugins/provider/mm/calls-mm-call.h
-@@ -41,5 +41,7 @@
+@@ -39,7 +39,15 @@
+ const char  *calls_mm_call_get_object_path       (CallsMMCall *call);
+ const char  *calls_mm_call_get_disconnect_reason (CallsMMCall *call);
  
- gboolean     calls_mm_call_needs_ringback        (CallsMMCall *call);
- 
-+MMCall *calls_mm_call_proxy (CallsMMCall *self);
+-gboolean     calls_mm_call_needs_ringback        (CallsMMCall *call);
++typedef enum {
++  CALLS_MM_RINGBACK_OFF,
++  CALLS_MM_RINGBACK_LOCAL,
++  CALLS_MM_RINGBACK_INACTIVE_SECOND
++} CallsMMRingback;
 +
++CallsMMRingback calls_mm_call_ringback (CallsMMCall *call);
++
++MMCall *calls_mm_call_proxy (CallsMMCall *self);
+ 
  G_END_DECLS
  
 --- a/plugins/provider/mm/calls-mm-origin.c
 +++ b/plugins/provider/mm/calls-mm-origin.c
-@@ -61,6 +61,7 @@
+@@ -60,7 +60,10 @@
+   GSoundContext   *ringback_context;
    GCancellable    *ringback_cancel;
    guint            ringback_id;
++  guint            ringback_wait_id;
++  CallsMMRingback  ringback_mode;
    CallsMMCall     *switching;
 +  gboolean         creating;
    char            *country_code;
    const char      *network_country_code;
    GStrv            emergency_numbers;
-@@ -315,44 +316,48 @@
+@@ -315,44 +318,48 @@
  }
  
  
@@ -114,36 +163,116 @@
  }
  
  
-@@ -433,10 +438,25 @@
-   gpointer call;
-   g_autoptr (GError) error = NULL;
+@@ -392,6 +399,8 @@
+ static void
+ stop_ringback (CallsMMOrigin *self)
+ {
++  self->ringback_mode = CALLS_MM_RINGBACK_OFF;
++  g_clear_handle_id (&self->ringback_wait_id, g_source_remove);
+   g_clear_handle_id (&self->ringback_id, g_source_remove);
+   if (self->ringback_cancel)
+     g_cancellable_cancel (self->ringback_cancel);
+@@ -426,20 +435,40 @@
+ }
  
-+  guint alerting = 0;
+ 
+-static void
+-update_ringback (CallsMMOrigin *self)
++static CallsMMRingback
++ringback_mode (CallsMMOrigin *self)
+ {
+   GHashTableIter iter;
+   gpointer call;
++  CallsMMRingback mode = CALLS_MM_RINGBACK_OFF;
 +  guint held = 0;
 +
-+  /* Local ringback is also valid while dialing a second number, once
-+   * the original conversation is actually on hold. Never mix it into
-+   * speech or into incoming call waiting. */
-   g_hash_table_iter_init (&iter, self->calls);
++  g_hash_table_iter_init (&iter, self->calls);
++  while (g_hash_table_iter_next (&iter, NULL, &call)) {
++    CallsMMRingback request = calls_mm_call_ringback (CALLS_MM_CALL (call));
++
++    if (request != CALLS_MM_RINGBACK_OFF) {
++      if (mode != CALLS_MM_RINGBACK_OFF)
++        return CALLS_MM_RINGBACK_OFF;
++      mode = request;
++    } else if (calls_call_get_state (CALLS_CALL (call)) == CALLS_CALL_STATE_HELD &&
++               mm_call_get_state (calls_mm_call_proxy (call)) == MM_CALL_STATE_HELD) {
++      held++;
++    } else {
++      return CALLS_MM_RINGBACK_OFF;
++    }
++  }
++
++  if (held > 1 || (mode == CALLS_MM_RINGBACK_INACTIVE_SECOND && held != 1))
++    return CALLS_MM_RINGBACK_OFF;
++  return mode;
++}
++
++
++static void
++start_ringback (CallsMMOrigin *self)
++{
+   g_autoptr (GError) error = NULL;
+-
+-  g_hash_table_iter_init (&iter, self->calls);
 -  if (g_hash_table_size (self->calls) != 1 ||
 -      !g_hash_table_iter_next (&iter, NULL, &call) ||
 -      !calls_mm_call_needs_ringback (CALLS_MM_CALL (call))) {
-+  while (g_hash_table_iter_next (&iter, NULL, &call)) {
-+    if (calls_mm_call_needs_ringback (CALLS_MM_CALL (call)))
-+      alerting++;
-+    else if (calls_call_get_state (CALLS_CALL (call)) == CALLS_CALL_STATE_HELD &&
-+             mm_call_get_state (calls_mm_call_proxy (call)) == MM_CALL_STATE_HELD)
-+      held++;
-+    else {
-+      stop_ringback (self);
-+      return;
-+    }
-+  }
-+  if (alerting != 1 || held > 1) {
-     stop_ringback (self);
+-    stop_ringback (self);
+-    return;
+-  }
+ 
+   if (self->ringback_id)
      return;
+@@ -451,6 +480,48 @@
    }
-@@ -538,6 +558,141 @@
+   if (play_ringback (self))
+     self->ringback_id = g_timeout_add (5000, play_ringback, self);
++}
++
++
++static gboolean
++ringback_wait_done (gpointer data)
++{
++  CallsMMOrigin *self = data;
++
++  self->ringback_wait_id = 0;
++  self->ringback_mode = ringback_mode (self);
++  if (self->ringback_mode != CALLS_MM_RINGBACK_OFF)
++    start_ringback (self);
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++update_ringback (CallsMMOrigin *self)
++{
++  CallsMMRingback mode = ringback_mode (self);
++
++  /* A transition back to network alerting must cancel local playback
++   * even if the same report indicates inactive media. */
++  if (mode == CALLS_MM_RINGBACK_INACTIVE_SECOND &&
++      self->ringback_mode == CALLS_MM_RINGBACK_LOCAL)
++    stop_ringback (self);
++  self->ringback_mode = mode;
++  switch (mode) {
++  case CALLS_MM_RINGBACK_OFF:
++    stop_ringback (self);
++    break;
++  case CALLS_MM_RINGBACK_LOCAL:
++    g_clear_handle_id (&self->ringback_wait_id, g_source_remove);
++    start_ringback (self);
++    break;
++  case CALLS_MM_RINGBACK_INACTIVE_SECOND:
++    /* Allow normal early media setup. A new media indication, a missing
++     * property or a change of either leg cancels the pending fallback. */
++    if (!self->ringback_wait_id && !self->ringback_id)
++      self->ringback_wait_id = g_timeout_add (2500, ringback_wait_done, self);
++    break;
++  }
+ }
+ 
+ 
+@@ -538,6 +609,141 @@
  }
  
  
@@ -285,7 +414,7 @@
  static void
  switch_done (GObject *object, GAsyncResult *res, gpointer user_data)
  {
-@@ -545,6 +700,7 @@
+@@ -545,6 +751,7 @@
    g_autoptr (CallsMMCall) target = g_steal_pointer (&self->switching);
    g_autoptr (GError) error = NULL;
  
@@ -293,7 +422,7 @@
    if (!mm_modem_voice_hold_and_accept_finish (MM_MODEM_VOICE (object), res, &error)) {
      /* Allow another tap if the network refused the operation. */
      g_object_notify (G_OBJECT (target), "state");
-@@ -562,7 +718,7 @@
+@@ -562,7 +769,7 @@
    gpointer value;
    guint active = 0;
  
@@ -302,7 +431,7 @@
        g_hash_table_lookup (self->calls, calls_mm_call_get_object_path (target)) != target)
      return;
  
-@@ -579,6 +735,7 @@
+@@ -579,6 +786,7 @@
    }
  
    self->switching = g_object_ref (target);
@@ -310,7 +439,7 @@
    mm_modem_voice_hold_and_accept (self->voice, self->cancel, switch_done, g_object_ref (self));
  }
  
-@@ -590,7 +747,13 @@
+@@ -590,7 +798,13 @@
    CallsMMCall *call;
    char *path;
  
@@ -324,7 +453,7 @@
    g_signal_connect_object (call, "hold-and-accept",
                             G_CALLBACK (switch_call), self, 0);
  
-@@ -599,6 +762,9 @@
+@@ -599,6 +813,9 @@
  
    path = mm_call_dup_path (mm_call);
    g_hash_table_insert (self->calls, path, call);
@@ -334,21 +463,20 @@
    /* The network can hand off to local ringing without a state change.
     * Recompute only from calls still owned by this origin. */
    g_signal_connect_object (mm_call, "g-properties-changed",
-@@ -679,11 +845,8 @@
+@@ -679,11 +896,8 @@
  {
    struct CallsMMOriginCallAddedData *data;
  
 -  if (g_hash_table_contains (self->calls, path)) {
 -    g_warning ("Received call-added signal for"
 -               " existing call object path `%s'", path);
--    return;
--  }
 +  if (g_hash_table_contains (self->calls, path))
-+    return;
+     return;
+-  }
  
    data = g_new0 (struct CallsMMOriginCallAddedData, 1);
    data->self = g_object_ref (self);
-@@ -721,6 +884,7 @@
+@@ -721,6 +935,7 @@
    }
  
    g_signal_handlers_disconnect_by_data (call, self);

@@ -96,25 +96,30 @@ API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
 
 ## Outgoing cellular ringback
 
-The private SDX55 ModemManager build exposes an optional boolean
-`org.freedesktop.ModemManager1.Call.LocalRingback`. VOICE All Call Status
-indicates who supplies the sound. Only an unambiguous outgoing alert with
-a matching call ID and [phone-generated alerting](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums-voice.h#L870-L882)
-requests a tone. Missing information and network media leave playback off.
+The SDX55 ModemManager build exposes two optional, read-only properties
+on `org.freedesktop.ModemManager1.Call`. Calls reads both from the D-Bus
+cache and works with the stock client library.
 
-Calls reads the cached property, so the stock client library also works.
-The MM provider listens for source changes while the state stays alerting.
-It plays the sound theme's `phone-outgoing-calling` event immediately and
-every five seconds until cancellation. One held conversation can coexist with local ringback for the new outgoing call.
-An active conversation, waiting caller, loss of the origin, network media,
-answer or disconnect cancels playback. This does not control
-the voice bridge, microphone or output selection.
+* `LocalRingback` requests an immediate tone when the outgoing alert's call
+  ID matches a [phone-generated alert](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums-voice.h#L870-L882).
+* `InactiveSecondCallAudio` covers a second outgoing VoLTE call while
+  exactly one other VoLTE call is held. The modem can report network
+  alerting throughout ringing without enabling audio in either direction.
+  Require a matching, explicit zero direction mask and exclude conferences.
+  Wait 2.5 seconds for network audio, then recheck both calls before playing.
+  A missing mask never triggers this fallback. This relies on timely modem
+  updates and cannot detect an announcement if the modem keeps reporting zero.
 
-The provider tests replace only sound output. They replay five consecutive
-local reports, a return to network media, invalidation, answer before the
-property update, and modem removal. The hardware check needs the actual
-earpiece and headset on separate outgoing calls, including a hangup before
-answer. Check speech in both directions and listen for any tone after answer.
+The provider repeats the sound theme's `phone-outgoing-calling` event every
+five seconds. Source changes are observed even while the state stays alerting.
+Network audio, an active conversation, a waiting caller, loss of the origin,
+answer or disconnect cancels pending and playing tones. The voice bridge,
+microphone and output selection are independent of tone playback.
+
+The provider tests replace only sound output. Check a regular outgoing call
+on the earpiece and a headset. Compare Add Call with automatic and manual
+hold, including a hangup before answer and an answer during ringing.
+Check speech in both directions and listen for any tone after answer.
 
 ## Additional cellular controls
 

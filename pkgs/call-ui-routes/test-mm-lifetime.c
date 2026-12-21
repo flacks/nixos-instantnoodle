@@ -378,6 +378,89 @@ second_ringback (void)
 }
 
 static void
+set_inactive (MMCall *call, GVariant *value)
+{
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (call), "InactiveSecondCallAudio", value);
+  /* Trigger a refresh, including after the optional property is removed. */
+  set_source (call, g_variant_new_boolean (FALSE));
+}
+
+static void
+delayed_second_ringback (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) first = new_proxy ();
+  g_autoptr (MMCall) second = g_object_new (MM_TYPE_CALL, "g-object-path",
+                                           "/org/freedesktop/ModemManager1/Call/2", NULL);
+  guint timer;
+  GSource *source;
+
+  tones = 0;
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (second), "Direction",
+                                    g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  set_proxy_state (second, MM_CALL_STATE_RINGING_OUT);
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  add_call (origin, second);
+  g_assert_cmpuint (origin->ringback_wait_id, ==, 0);
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+  add_call (origin, first);
+  g_assert_cmpuint (origin->ringback_wait_id, ==, 0);
+  set_proxy_state (first, MM_CALL_STATE_HELD);
+  timer = origin->ringback_wait_id;
+  g_assert_cmpuint (timer, >, 0);
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (timer, ==, origin->ringback_wait_id);
+  g_assert_cmpuint (tones, ==, 0);
+  set_inactive (second, g_variant_new_boolean (FALSE));
+  g_assert_null (g_main_context_find_source_by_id (NULL, timer));
+  set_inactive (second, g_variant_new_string ("true"));
+  g_assert_cmpuint (origin->ringback_wait_id, ==, 0);
+
+  /* A late network audio update can invalidate the cache before dispatch. */
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  source = g_main_context_find_source_by_id (NULL, origin->ringback_wait_id);
+  g_assert_nonnull (source);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (second), "InactiveSecondCallAudio", NULL);
+  g_source_set_ready_time (source, 0);
+  while (g_main_context_iteration (NULL, FALSE));
+  g_assert_cmpuint (tones, ==, 0);
+  g_assert_cmpuint (origin->ringback_wait_id, ==, 0);
+
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  source = g_main_context_find_source_by_id (NULL, origin->ringback_wait_id);
+  g_assert_nonnull (source);
+  g_source_set_ready_time (source, 0);
+  while (g_main_context_iteration (NULL, FALSE));
+  g_assert_cmpuint (tones, ==, 1);
+  g_assert_cmpuint (origin->ringback_id, >, 0);
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 1);
+  set_inactive (second, NULL);
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_assert_cmpuint (origin->ringback_id, ==, 0);
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  set_source (second, g_variant_new_boolean (TRUE));
+  g_assert_cmpuint (tones, ==, 2);
+  g_assert_cmpuint (origin->ringback_wait_id, ==, 0);
+  set_proxy_state (second, MM_CALL_STATE_ACTIVE);
+  g_assert_true (g_cancellable_is_cancelled (playing));
+  g_clear_object (&playing);
+  set_proxy_state (second, MM_CALL_STATE_RINGING_OUT);
+  set_inactive (second, g_variant_new_boolean (TRUE));
+  timer = origin->ringback_wait_id;
+  g_assert_cmpuint (timer, >, 0);
+  set_proxy_state (second, MM_CALL_STATE_ACTIVE);
+  g_assert_null (g_main_context_find_source_by_id (NULL, timer));
+  set_proxy_state (second, MM_CALL_STATE_RINGING_OUT);
+  timer = origin->ringback_wait_id;
+  g_assert_cmpuint (timer, >, 0);
+  remove_calls (origin, "modem removed");
+  g_assert_null (g_main_context_find_source_by_id (NULL, timer));
+  g_clear_object (&playing);
+}
+
+
+static void
 conference_transport (void)
 {
   g_autoptr (CallsMMOrigin) origin = new_origin ();
@@ -470,5 +553,6 @@ main (int argc, char **argv)
   g_test_add_func ("/mm/waiting/answer-retry-swap", answer_waiting);
   g_test_add_func ("/mm/conference/transport", conference_transport);
   g_test_add_func ("/mm/conference/ringback", second_ringback);
+  g_test_add_func ("/mm/conference/delayed-ringback", delayed_second_ringback);
   return g_test_run ();
 }
