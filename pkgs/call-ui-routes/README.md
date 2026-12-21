@@ -53,5 +53,13 @@ Removed calls disconnect their origin even when it is still alive. The
 late notifications with retained objects; no modem, call or network is needed.
 This patch and test apply only to Calls, leaving the Phosh package unchanged.
 
+The Calls-only `call-waiting.patch` keeps a surviving call visible after the
+selected page is removed, handles repeated caller IDs, updates held and active
+labels, and lets controls scroll on short displays. The `call-waiting` test
+drives the actual window with two mock calls under Xvfb. It covers decline,
+answer with hold and resume, ending the background call, and a short window
+with matching caller IDs. Real call waiting and audio handoff still need a
+two-call check on the phone.
+
 API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
 [GDBusProxy ownership and caching](https://docs.gtk.org/gio/class.DBusProxy.html).

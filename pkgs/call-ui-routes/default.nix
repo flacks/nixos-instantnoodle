@@ -41,6 +41,7 @@ package.overrideAttrs (
         if old.pname == "calls" then
           ''
               cp ${./test-mm-lifetime.c} tests/test-mm-lifetime.c
+              cp ${./test-call-waiting.c} tests/test-call-waiting.c
               cat >> tests/meson.build <<'EOF'
             if get_option('tests')
               mm_lifetime = executable('mm-lifetime',
@@ -49,6 +50,13 @@ package.overrideAttrs (
                 link_with: [calls_vala, libcalls],
                 include_directories: [calls_includes, include_directories('../plugins/provider/mm')])
               test('mm-lifetime', mm_lifetime, env: test_env)
+              waiting = executable('call-waiting',
+                ['test-call-waiting.c', 'mock-call.c'], calls_resources,
+                dependencies: calls_deps, link_with: [calls_vala, libcalls],
+                include_directories: [calls_includes])
+              test('call-waiting', find_program('xvfb-run'),
+                args: ['-a', '-s', '-screen 0 540x1200x24', dbus_run_session.full_path(), waiting.full_path()],
+                env: test_env, depends: waiting)
             endif
             EOF
           ''
@@ -72,7 +80,7 @@ package.overrideAttrs (
   // (
     if old.pname == "calls" then
       {
-        patches = (old.patches or [ ]) ++ [ ./mm-object-lifetime.patch ];
+        patches = (old.patches or [ ]) ++ [ ./mm-object-lifetime.patch ./call-waiting.patch ];
       }
     else
       { }
