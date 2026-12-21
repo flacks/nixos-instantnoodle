@@ -39,8 +39,8 @@ feedback service cannot block input, and reconnecting it requires no OSK restart
 
 The keyboard must keep handling visibility signals even if the compositor
 answers a configure for an already dismissed surface. A parent flake that
-supplies its own wvkbd input must include the Wayland polling fix from
-`55065b7` or a descendant.
+supplies its own wvkbd input must include the Wayland polling fix
+(`55065b7`) and the rotation fix (`51e7739`).
 
 Run `nix build .#checks.x86_64-linux.phosh-keyboard-visibility` to exercise
 the phone keyboard and adapter inside a private Phoc session. The test moves
@@ -48,4 +48,6 @@ from an app entry with the keyboard open to a simulated lock overlay, then
 requests, dismisses and reopens the keyboard. It checks the rendered lower
 part of the screen and the D-Bus property in portrait and both landscape
 rotations. The separate manual request checks the interface used by the
-bottom bar. The physical gesture still needs an on-device check.
+bottom bar. A fourth session rotates a visible keyboard through both landscape
+orientations and back to portrait, checking for unfinished Phoc layout
+transactions. The physical gesture still needs an on-device check.
