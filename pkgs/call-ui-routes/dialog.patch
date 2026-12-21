@@ -1,0 +1,889 @@
+--- a/plugins/provider/mm/calls-mm-call.c
++++ b/plugins/provider/mm/calls-mm-call.c
+@@ -474,3 +474,10 @@
+ 
+   return call->disconnect_reason;
+ }
++
++
++MMCall *
++calls_mm_call_proxy (CallsMMCall *self)
++{
++  return self->mm_call;
++}
+--- a/plugins/provider/mm/calls-mm-call.h
++++ b/plugins/provider/mm/calls-mm-call.h
+@@ -41,5 +41,7 @@
+ 
+ gboolean     calls_mm_call_needs_ringback        (CallsMMCall *call);
+ 
++MMCall *calls_mm_call_proxy (CallsMMCall *self);
++
+ G_END_DECLS
+ 
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -61,6 +61,7 @@
+   GCancellable    *ringback_cancel;
+   guint            ringback_id;
+   CallsMMCall     *switching;
++  gboolean         creating;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -315,44 +316,48 @@
+ }
+ 
+ 
+-static void
+-dial_cb (MMModemVoice  *voice,
+-         GAsyncResult  *res,
+-         CallsMMOrigin *self)
+-{
++static void refresh_controls (CallsMMOrigin *self);
++static void add_call (CallsMMOrigin *self, MMCall *mm_call);
++
++
++static void
++dial_cb (GObject *object, GAsyncResult *res, gpointer data)
++{
++  g_autoptr (CallsMMOrigin) self = data;
+   g_autoptr (GError) error = NULL;
+-  MMCall *call;
+-
+-  call = mm_modem_voice_create_call_finish (voice, res, &error);
+-  if (!call) {
+-    g_warning ("Error dialing number on ModemManager modem `%s': %s",
+-               self->name, error->message);
++  g_autoptr (MMCall) call = mm_modem_voice_create_call_finish (MM_MODEM_VOICE (object), res, &error);
++
++  /* Either CallAdded or this reply can arrive first. Keep the guard
++   * until the new object is in the table and start it exactly once. */
++  if (call && self->voice == MM_MODEM_VOICE (object) &&
++      !g_hash_table_contains (self->calls, mm_call_get_path (call)))
++    add_call (self, call);
++  self->creating = FALSE;
++  refresh_controls (self);
++  if (!call && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+     CALLS_ERROR (self, error);
+-  }
+-}
+-
+-
+-static void
+-dial (CallsOrigin *origin,
+-      const char  *number)
++}
++
++
++static void
++create_outgoing (CallsMMOrigin *self, const char *number)
++{
++  g_autoptr (MMCallProperties) call_props = mm_call_properties_new ();
++
++  self->creating = TRUE;
++  mm_call_properties_set_number (call_props, number);
++  mm_modem_voice_create_call (self->voice, call_props, self->cancel, dial_cb, g_object_ref (self));
++  refresh_controls (self);
++}
++
++
++static void
++dial (CallsOrigin *origin, const char *number)
+ {
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (origin);
+-  g_autoptr (MMCallProperties) call_props = NULL;
+-
+-  g_assert (self->voice != NULL);
+-
+-  /* Keep the single outgoing call policy. */
+-  if (g_hash_table_size (self->calls) >= 1)
+-    return;
+-
+-  call_props = mm_call_properties_new ();
+-  mm_call_properties_set_number (call_props, number);
+-
+-  mm_modem_voice_create_call (self->voice,
+-                              call_props,
+-                              NULL,
+-                              (GAsyncReadyCallback) dial_cb,
+-                              self);
++
++  if (self->voice && !self->creating && g_hash_table_size (self->calls) == 0)
++    create_outgoing (self, number);
+ }
+ 
+ 
+@@ -538,6 +543,141 @@
+ }
+ 
+ 
++/* Derive available operations from the whole modem, including callers
++ * still in the incoming UI delay. A call path may be reused after removal. */
++static guint
++available_actions (CallsMMCall *target, CallsMMOrigin *self)
++{
++  GHashTableIter iter;
++  gpointer other;
++  MMCall *proxy = calls_mm_call_proxy (target);
++  MMCallState state = mm_call_get_state (proxy);
++  guint active = 0, held = 0, joined = 0;
++  g_autoptr (GVariant) can_hold = NULL;
++  guint flags = 0;
++
++  if (!self->voice || !self->calls ||
++      g_hash_table_lookup (self->calls, mm_call_get_path (proxy)) != target ||
++      (state != MM_CALL_STATE_ACTIVE && state != MM_CALL_STATE_HELD))
++    return 0;
++
++  g_hash_table_iter_init (&iter, self->calls);
++  while (g_hash_table_iter_next (&iter, NULL, &other)) {
++    MMCall *call = calls_mm_call_proxy (other);
++    const char *number = mm_call_get_number (call);
++
++    if (mm_call_get_state (call) == MM_CALL_STATE_TERMINATED)
++      continue;
++    if (number && (!strcmp (number, "911") || !strcmp (number, "112") ||
++                   (self->emergency_numbers &&
++                    g_strv_contains ((const char *const *) self->emergency_numbers, number))))
++      return 0;
++    switch (mm_call_get_state (call)) {
++    case MM_CALL_STATE_ACTIVE: active++; break;
++    case MM_CALL_STATE_HELD: held++; break;
++    default: return 0;
++    }
++    joined += !!mm_call_get_multiparty (call);
++  }
++
++  if (active == 2 && joined == 2 && !held)
++    flags = CALLS_CONTROL_GROUP;
++  if (self->switching || self->creating)
++    return flags | CALLS_CONTROL_BUSY;
++  if (joined)
++    return flags ? flags | CALLS_CONTROL_SPLIT | CALLS_CONTROL_END : 0;
++  if (active == 1 && held == 1)
++    return state == MM_CALL_STATE_HELD ? CALLS_CONTROL_MERGE : 0;
++  if (active + held != 1)
++    return 0;
++
++  can_hold = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (proxy), "CanSetHeld");
++  if (can_hold && g_variant_is_of_type (can_hold, G_VARIANT_TYPE_BOOLEAN) &&
++      g_variant_get_boolean (can_hold))
++    flags |= active ? CALLS_CONTROL_HOLD : CALLS_CONTROL_RESUME;
++  return flags | CALLS_CONTROL_ADD;
++}
++
++
++static void
++refresh_controls (CallsMMOrigin *self)
++{
++  g_autoptr (GList) calls = g_hash_table_get_values (self->calls);
++
++  for (GList *l = calls; l; l = l->next)
++    g_signal_emit_by_name (l->data, "controls-changed");
++}
++
++
++static void
++control_done (GObject *object, GAsyncResult *res, gpointer data)
++{
++  g_autoptr (CallsMMOrigin) self = data;
++  g_autoptr (GError) error = NULL;
++  g_autoptr (GVariant) reply = g_dbus_proxy_call_finish (G_DBUS_PROXY (object), res, &error);
++
++  g_clear_object (&self->switching);
++  refresh_controls (self);
++  if (!reply && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    CALLS_ERROR (self, error);
++}
++
++
++static gboolean
++additional_number (CallsMMOrigin *self, const char *number)
++{
++  const char *digits;
++
++  if (!number)
++    return FALSE;
++  digits = *number == '+' ? number + 1 : number;
++  /* This secondary keypad only places ordinary calls. Never interpret
++   * emergency numbers, service codes, extensions or pause characters. */
++  return strlen (digits) >= 5 && strlen (digits) <= 15 &&
++         strspn (digits, "0123456789") == strlen (digits) &&
++         (!self->emergency_numbers ||
++          (!g_strv_contains ((const char *const *) self->emergency_numbers, number) &&
++           !g_strv_contains ((const char *const *) self->emergency_numbers, digits)));
++}
++
++
++static gboolean
++control_request (CallsMMCall *target, guint op, const char *number, CallsMMOrigin *self)
++{
++  const char *method;
++  GVariant *params = NULL;
++
++  if (!(available_actions (target, self) & op))
++    return FALSE;
++
++  switch (op) {
++  case CALLS_CONTROL_ADD:
++    if (!additional_number (self, number))
++      return FALSE;
++    /* The modem manages the first leg during origination. Never issue a
++     * separate HoldAndAccept, which could accept a racing incoming call. */
++    create_outgoing (self, number);
++    return TRUE;
++  case CALLS_CONTROL_HOLD:
++  case CALLS_CONTROL_RESUME:
++    method = "SetHeld";
++    params = g_variant_new ("(b)", op == CALLS_CONTROL_HOLD);
++    break;
++  case CALLS_CONTROL_MERGE: method = "JoinMultiparty"; break;
++  case CALLS_CONTROL_SPLIT: method = "LeaveMultiparty"; break;
++  case CALLS_CONTROL_END: method = "Hangup"; break;
++  default: return FALSE;
++  }
++
++  self->switching = g_object_ref (target);
++  g_dbus_proxy_call (G_DBUS_PROXY (calls_mm_call_proxy (target)), method, params,
++                     G_DBUS_CALL_FLAGS_NO_AUTO_START, 30000, self->cancel,
++                     control_done, g_object_ref (self));
++  refresh_controls (self);
++  return TRUE;
++}
++
++
+ static void
+ switch_done (GObject *object, GAsyncResult *res, gpointer user_data)
+ {
+@@ -545,6 +685,7 @@
+   g_autoptr (CallsMMCall) target = g_steal_pointer (&self->switching);
+   g_autoptr (GError) error = NULL;
+ 
++  refresh_controls (self);
+   if (!mm_modem_voice_hold_and_accept_finish (MM_MODEM_VOICE (object), res, &error)) {
+     /* Allow another tap if the network refused the operation. */
+     g_object_notify (G_OBJECT (target), "state");
+@@ -562,7 +703,7 @@
+   gpointer value;
+   guint active = 0;
+ 
+-  if (!self->voice || self->switching ||
++  if (!self->voice || self->switching || self->creating ||
+       g_hash_table_lookup (self->calls, calls_mm_call_get_object_path (target)) != target)
+     return;
+ 
+@@ -579,6 +720,7 @@
+   }
+ 
+   self->switching = g_object_ref (target);
++  refresh_controls (self);
+   mm_modem_voice_hold_and_accept (self->voice, self->cancel, switch_done, g_object_ref (self));
+ }
+ 
+@@ -590,7 +732,13 @@
+   CallsMMCall *call;
+   char *path;
+ 
++  if (g_hash_table_contains (self->calls, mm_call_get_path (mm_call)))
++    return;
+   call = calls_mm_call_new (mm_call);
++  g_signal_connect_object (call, "available-controls",
++                           G_CALLBACK (available_actions), self, 0);
++  g_signal_connect_object (call, "request-control",
++                           G_CALLBACK (control_request), self, 0);
+   g_signal_connect_object (call, "hold-and-accept",
+                            G_CALLBACK (switch_call), self, 0);
+ 
+@@ -599,6 +747,9 @@
+ 
+   path = mm_call_dup_path (mm_call);
+   g_hash_table_insert (self->calls, path, call);
++  g_signal_connect_object (mm_call, "g-properties-changed",
++                           G_CALLBACK (refresh_controls), self, G_CONNECT_SWAPPED);
++  refresh_controls (self);
+   /* The network can hand off to local ringing without a state change.
+    * Recompute only from calls still owned by this origin. */
+   g_signal_connect_object (mm_call, "g-properties-changed",
+@@ -679,11 +830,8 @@
+ {
+   struct CallsMMOriginCallAddedData *data;
+ 
+-  if (g_hash_table_contains (self->calls, path)) {
+-    g_warning ("Received call-added signal for"
+-               " existing call object path `%s'", path);
+-    return;
+-  }
++  if (g_hash_table_contains (self->calls, path))
++    return;
+ 
+   data = g_new0 (struct CallsMMOriginCallAddedData, 1);
+   data->self = g_object_ref (self);
+@@ -721,6 +869,7 @@
+   }
+ 
+   g_signal_handlers_disconnect_by_data (call, self);
++  refresh_controls (self);
+   update_ringback (self);
+   mm_reason = calls_mm_call_get_disconnect_reason (CALLS_MM_CALL (call));
+   g_signal_emit_by_name (self,
+--- a/src/calls-call-window.c
++++ b/src/calls-call-window.c
+@@ -53,6 +53,8 @@
+   GtkStack               *call_stack;
+   GtkFlowBox             *call_selector;
+ 
++  GtkWidget              *panel;
++  guint                   mode;
+   guint                   inhibit_cookie;
+ };
+ 
+@@ -113,19 +115,97 @@
+ }
+ 
+ 
++static CuiCall *
++call_at (CallsCallWindow *self, guint index)
++{
++  g_autoptr (CallsCallSelectorItem) item =
++    g_list_model_get_item (G_LIST_MODEL (self->calls), index);
++  return item ? cui_call_display_get_call (calls_call_selector_item_get_display (item)) : NULL;
++}
++
++
++static guint
++controls (CuiCall *call)
++{
++  g_autoptr (CallsCall) raw = NULL;
++  guint flags = 0;
++
++  if (!call || cui_call_get_call_type (call) != CUI_CALL_TYPE_CELLULAR)
++    return 0;
++  g_object_get (call, "call", &raw, NULL);
++  g_signal_emit_by_name (raw, "available-controls", &flags);
++  return flags;
++}
++
++
++static gboolean
++request (CuiCall *call, guint op, const char *number)
++{
++  g_autoptr (CallsCall) raw = NULL;
++  gboolean accepted = FALSE;
++
++  if (!(controls (call) & op))
++    return FALSE;
++  g_object_get (call, "call", &raw, NULL);
++  g_signal_emit_by_name (raw, "request-control", op, number, &accepted);
++  return accepted;
++}
++
++
++static guint
++more_action (CallsCallWindow *self)
++{
++  guint count = g_list_model_get_n_items (G_LIST_MODEL (self->calls));
++  CuiCall *first = call_at (self, 0);
++  CuiCall *held;
++
++  if (count == 1)
++    return controls (first) & CALLS_CONTROL_ADD;
++  if (count != 2)
++    return 0;
++  held = held_target (self);
++  if (held)
++    return controls (held) & CALLS_CONTROL_MERGE;
++  return controls (first) & controls (call_at (self, 1)) & CALLS_CONTROL_GROUP;
++}
++
++
++static void
++close_panel (CallsCallWindow *self)
++{
++  if (self->panel) {
++    GtkWidget *panel = g_steal_pointer (&self->panel);
++
++    self->mode = 0;
++    if (g_list_model_get_n_items (G_LIST_MODEL (self->calls)))
++      gtk_stack_set_visible_child_name (self->main_stack, "active-call");
++    gtk_stack_remove (self->main_stack, panel);
++  }
++}
++
++
+ static void
+ update_resume (CallsCallWindow *self)
+ {
+   GListModel *calls = G_LIST_MODEL (self->calls);
+   guint count = g_list_model_get_n_items (calls);
+-  gboolean enabled = held_target (self) != NULL;
+-
+-  gtk_widget_action_set_enabled (GTK_WIDGET (self), "calls.resume", enabled);
++  guint flags = controls (call_at (self, 0));
++  guint more = more_action (self);
++  gboolean resume = held_target (self) != NULL;
++  gboolean hold = count == 1 && (flags & CALLS_CONTROL_HOLD);
++
++  if (self->mode != more)
++    close_panel (self);
++  gtk_widget_action_set_enabled (GTK_WIDGET (self), "calls.resume",
++                                 !(flags & CALLS_CONTROL_BUSY) && (resume || hold));
++  gtk_widget_action_set_enabled (GTK_WIDGET (self), "calls.more",
++                                 !(flags & CALLS_CONTROL_BUSY) && more);
+   for (guint i = 0; i < count; i++) {
+     g_autoptr (CallsCallSelectorItem) item = g_list_model_get_item (calls, i);
+-
+-    cui_call_display_set_resume (calls_call_selector_item_get_display (item),
+-                                 enabled, count == 2);
++    CuiCallDisplay *display = calls_call_selector_item_get_display (item);
++
++    cui_call_display_set_resume (display, resume, count == 2);
++    cui_call_display_set_more (display, more == CALLS_CONTROL_MERGE, more == CALLS_CONTROL_GROUP);
+   }
+ }
+ 
+@@ -133,18 +213,254 @@
+ static void
+ resume_call (GtkWidget *widget, const char *name, GVariant *parameter)
+ {
+-  CuiCall *target = held_target (CALLS_CALL_WINDOW (widget));
+-
++  CallsCallWindow *self = CALLS_CALL_WINDOW (widget);
++  CuiCall *target = held_target (self);
++
++  if (g_list_model_get_n_items (G_LIST_MODEL (self->calls)) == 1) {
++    CuiCall *only = call_at (self, 0);
++    guint op = target ? CALLS_CONTROL_RESUME : CALLS_CONTROL_HOLD;
++
++    if (controls (only) & op) {
++      request (only, op, NULL);
++      return;
++    }
++  }
+   if (target)
+     cui_call_accept (target);
+ }
+ 
+ 
+ static void
++dial_second (CuiDialpad *pad, const char *number, CallsCallWindow *self)
++{
++  g_autofree char *copy = g_strdup (number);
++
++  if (self->mode != CALLS_CONTROL_ADD || more_action (self) != self->mode ||
++      !gtk_widget_is_ancestor (GTK_WIDGET (pad), self->panel))
++    return;
++  if (request (call_at (self, 0), CALLS_CONTROL_ADD, copy))
++    close_panel (self);
++  else
++    adw_toast_overlay_add_toast (self->toast_overlay,
++                                 adw_toast_new (_("Enter a regular phone number including the area code.")));
++}
++
++
++static gboolean
++contact_matches (GtkListBoxRow *row, gpointer data)
++{
++  const char *text = gtk_editable_get_text (GTK_EDITABLE (data));
++  const char *key = g_object_get_data (G_OBJECT (row), "search-key");
++
++  return !*text || g_str_match_string (text, key, TRUE);
++}
++
++
++static void
++select_number (GtkListBox *list, GtkListBoxRow *row, CuiDialpad *pad)
++{
++  GtkWidget *stack = gtk_widget_get_ancestor (GTK_WIDGET (list), GTK_TYPE_STACK);
++
++  cui_dialpad_set_number (pad, g_object_get_data (G_OBJECT (row), "phone-number"));
++  gtk_stack_set_visible_child_name (GTK_STACK (stack), "keypad");
++}
++
++
++static void
++populate_contacts (GtkWidget *list)
++{
++  CallsContactsProvider *provider;
++  g_autoptr (GeeCollection) people = NULL;
++  GeeIterator *iter;
++
++  if (g_object_get_data (G_OBJECT (list), "loaded"))
++    return;
++  g_object_set_data (G_OBJECT (list), "loaded", GINT_TO_POINTER (1));
++  provider = calls_manager_get_contacts_provider (calls_manager_get_default ());
++  people = calls_contacts_provider_get_individuals (provider);
++  if (!people)
++    return;
++
++  iter = gee_iterable_iterator (GEE_ITERABLE (people));
++  while (gee_iterator_next (iter)) {
++    FolksIndividual *person = gee_iterator_get (iter);
++    const char *name = folks_individual_get_display_name (person);
++    g_autoptr (GeeSet) phones = NULL;
++    GeeIterator *numbers;
++
++    g_object_get (person, "phone-numbers", &phones, NULL);
++    numbers = gee_iterable_iterator (GEE_ITERABLE (phones));
++    while (gee_iterator_next (numbers)) {
++      g_autoptr (FolksAbstractFieldDetails) detail = gee_iterator_get (numbers);
++      g_autofree char *number = NULL;
++      GtkWidget *row;
++
++      if (!FOLKS_IS_PHONE_FIELD_DETAILS (detail))
++        continue;
++      number = folks_phone_field_details_get_normalised (FOLKS_PHONE_FIELD_DETAILS (detail));
++      if (!number || !*number)
++        continue;
++      row = adw_action_row_new ();
++      adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
++      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), name ?: number);
++      adw_action_row_set_subtitle (ADW_ACTION_ROW (row), number);
++      gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), TRUE);
++      g_object_set_data_full (G_OBJECT (row), "search-key",
++                              g_strconcat (name ?: "", " ", number, NULL), g_free);
++      g_object_set_data_full (G_OBJECT (row), "phone-number", g_steal_pointer (&number), g_free);
++      gtk_list_box_append (GTK_LIST_BOX (list), row);
++    }
++    g_object_unref (numbers);
++    g_object_unref (person);
++  }
++  g_object_unref (iter);
++}
++
++
++static GtkWidget *
++scroll_page (GtkWidget *child)
++{
++  GtkWidget *page = gtk_scrolled_window_new ();
++
++  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (page), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
++  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (page), child);
++  gtk_widget_set_vexpand (page, TRUE);
++  return page;
++}
++
++
++/* The live DTMF keypad never receives digits from this separate dialpad.
++ * Choosing a contact only fills the entry. Dialing requires a second tap. */
++static void
++second_keypad (CallsCallWindow *self, GtkBox *box)
++{
++  CuiDialpad *pad = cui_dialpad_new ();
++  GtkWidget *tabs = gtk_stack_switcher_new ();
++  GtkWidget *stack = gtk_stack_new ();
++  GtkWidget *contacts = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
++  GtkWidget *search = gtk_search_entry_new ();
++  GtkWidget *list = gtk_list_box_new ();
++
++  gtk_list_box_set_selection_mode (GTK_LIST_BOX (list), GTK_SELECTION_NONE);
++  gtk_list_box_set_placeholder (GTK_LIST_BOX (list), gtk_label_new (_("No matching numbers")));
++  gtk_list_box_set_filter_func (GTK_LIST_BOX (list), contact_matches, g_object_ref (search), g_object_unref);
++  g_signal_connect_object (search, "search-changed", G_CALLBACK (gtk_list_box_invalidate_filter),
++                           list, G_CONNECT_SWAPPED);
++  g_signal_connect (list, "map", G_CALLBACK (populate_contacts), NULL);
++  g_signal_connect_object (list, "row-activated", G_CALLBACK (select_number), pad, 0);
++  gtk_box_append (GTK_BOX (contacts), search);
++  gtk_box_append (GTK_BOX (contacts), scroll_page (list));
++  gtk_stack_add_titled (GTK_STACK (stack), scroll_page (GTK_WIDGET (pad)), "keypad", _("Keypad"));
++  gtk_stack_add_titled (GTK_STACK (stack), contacts, "contacts", _("Contacts"));
++  gtk_stack_switcher_set_stack (GTK_STACK_SWITCHER (tabs), GTK_STACK (stack));
++  gtk_widget_set_halign (tabs, GTK_ALIGN_CENTER);
++  gtk_box_append (box, tabs);
++  gtk_box_append (box, stack);
++  g_signal_connect_object (pad, "dialed", G_CALLBACK (dial_second), self, 0);
++}
++
++
++static void
++participant_clicked (GtkButton *button, CallsCallWindow *self)
++{
++  CuiCall *call = g_object_get_data (G_OBJECT (button), "participant");
++  guint op = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (button), "operation"));
++
++  if (!self->panel || !gtk_widget_is_ancestor (GTK_WIDGET (button), self->panel) ||
++      self->mode != more_action (self))
++    return;
++  if (call == call_at (self, 0) || call == call_at (self, 1))
++    request (call, op, NULL);
++  close_panel (self);
++}
++
++
++static void
++participant_button (CallsCallWindow *self, GtkBox *box, CuiCall *call,
++                    guint op, const char *title, const char *style)
++{
++  GtkWidget *button = gtk_button_new_with_label (title);
++
++  gtk_widget_add_css_class (button, style);
++  g_object_set_data_full (G_OBJECT (button), "participant", g_object_ref (call), g_object_unref);
++  g_object_set_data (G_OBJECT (button), "operation", GUINT_TO_POINTER (op));
++  g_signal_connect_object (button, "clicked", G_CALLBACK (participant_clicked), self, 0);
++  gtk_box_append (box, button);
++}
++
++
++static void
++conference_panel (CallsCallWindow *self, GtkBox *box, gboolean merge)
++{
++  GtkWidget *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 16);
++  GtkWidget *note = gtk_label_new (merge ?
++    _("Both callers will hear each other when you merge.") :
++    _("Separate to speak privately with one caller and hold the other."));
++
++  gtk_label_set_wrap (GTK_LABEL (note), TRUE);
++  gtk_box_append (GTK_BOX (body), note);
++  for (guint i = 0; i < 2; i++) {
++    CuiCall *call = call_at (self, i);
++    const char *name = cui_call_get_display_name (call);
++    const char *id = cui_call_get_id (call);
++    GtkWidget *group = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
++    GtkWidget *label = gtk_label_new (name && *name ? name : id && *id ? id : _("Unknown caller"));
++
++    gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
++    gtk_widget_add_css_class (label, "heading");
++    gtk_box_append (GTK_BOX (group), label);
++    if (name && *name && id && *id && g_strcmp0 (name, id))
++      gtk_box_append (GTK_BOX (group), gtk_label_new (id));
++    if (!merge) {
++      GtkBox *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
++
++      gtk_box_set_homogeneous (row, TRUE);
++      participant_button (self, row, call, CALLS_CONTROL_SPLIT, _("Separate"), "suggested-action");
++      participant_button (self, row, call, CALLS_CONTROL_END, _("End Call"), "destructive-action");
++      gtk_box_append (GTK_BOX (group), GTK_WIDGET (row));
++    }
++    gtk_box_append (GTK_BOX (body), group);
++  }
++  if (merge)
++    participant_button (self, GTK_BOX (body), held_target (self), CALLS_CONTROL_MERGE,
++                        _("Merge Calls"), "suggested-action");
++  gtk_box_append (box, scroll_page (body));
++}
++
++
++static void
++more_call (GtkWidget *widget, const char *name, GVariant *parameter)
++{
++  CallsCallWindow *self = CALLS_CALL_WINDOW (widget);
++  guint mode = more_action (self);
++  GtkWidget *box;
++
++  if (!mode || self->panel)
++    return;
++  self->mode = mode;
++  self->panel = adw_clamp_new ();
++  box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
++  gtk_widget_set_margin_top (box, 12);
++  gtk_widget_set_margin_start (box, 12);
++  gtk_widget_set_margin_end (box, 12);
++  gtk_widget_set_margin_bottom (box, 12);
++  adw_clamp_set_maximum_size (ADW_CLAMP (self->panel), 360);
++  adw_clamp_set_child (ADW_CLAMP (self->panel), box);
++  if (mode == CALLS_CONTROL_ADD)
++    second_keypad (self, GTK_BOX (box));
++  else
++    conference_panel (self, GTK_BOX (box), mode == CALLS_CONTROL_MERGE);
++  gtk_stack_add_named (self->main_stack, self->panel, "controls");
++  gtk_stack_set_visible_child (self->main_stack, self->panel);
++}
++
++
++static void
+ update_visibility (CallsCallWindow *self)
+ {
+   guint calls = g_list_model_get_n_items (G_LIST_MODEL (self->calls));
+ 
++  close_panel (self);
+   gtk_widget_set_visible (GTK_WIDGET (self), calls > 0);
+   gtk_widget_set_sensitive (GTK_WIDGET (self->show_calls), calls > 1);
+ 
+@@ -204,6 +520,7 @@
+                       GParamSpec      *pspec,
+                       CallsCallWindow *self)
+ {
++  close_panel (self);
+   /* The manager keeps ended calls for three seconds. Only show that
+    * final status if it won't hide controls for another call. */
+   if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_DISCONNECTED &&
+@@ -245,6 +562,12 @@
+       g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 0)
+     return;
+ 
++  {
++    g_autoptr (CallsCall) raw = NULL;
++
++    g_object_get (ui_call_data, "call", &raw, NULL);
++    g_signal_connect_object (raw, "controls-changed", G_CALLBACK (update_resume), self, G_CONNECT_SWAPPED);
++  }
+   display = cui_call_display_new (CUI_CALL (ui_call_data));
+   item = calls_call_selector_item_new (display);
+   /* A waiting call can share the caller ID of an existing call. */
+@@ -432,6 +755,8 @@
+   gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, call_selector);
+   gtk_widget_class_bind_template_callback (widget_class, call_selector_child_activated_cb);
+   gtk_widget_class_bind_template_callback (widget_class, show_calls_clicked_cb);
++  gtk_widget_class_bind_template_callback (widget_class, close_panel);
++  gtk_widget_class_install_action (widget_class, "calls.more", NULL, more_call);
+   gtk_widget_class_install_action (widget_class, "calls.resume", NULL, resume_call);
+ }
+ 
+--- a/src/calls-call.c
++++ b/src/calls-call.c
+@@ -209,6 +209,15 @@
+   object_class->set_property = calls_call_set_property;
+   object_class->dispose = calls_call_dispose;
+ 
++  /* Optional cellular operations. Origins validate requests against the
++   * modem again at dispatch. Providers without handlers expose no actions. */
++  g_signal_new ("controls-changed", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++  g_signal_new ("available-controls", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                0, NULL, NULL, NULL, G_TYPE_UINT, 0);
++  g_signal_new ("request-control", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                0, NULL, NULL, NULL, G_TYPE_BOOLEAN, 2, G_TYPE_UINT, G_TYPE_STRING);
++
+   klass->get_protocol = calls_call_real_get_protocol;
+   klass->answer = calls_call_real_answer;
+   klass->hang_up = calls_call_real_hang_up;
+--- a/src/calls-call.h
++++ b/src/calls-call.h
+@@ -58,6 +58,17 @@
+   CALLS_CALL_TYPE_SIP_VOICE,
+ } CallsCallType;
+ 
++typedef enum {
++  CALLS_CONTROL_HOLD   = 1 << 0,
++  CALLS_CONTROL_RESUME = 1 << 1,
++  CALLS_CONTROL_ADD    = 1 << 2,
++  CALLS_CONTROL_MERGE  = 1 << 3,
++  CALLS_CONTROL_SPLIT  = 1 << 4,
++  CALLS_CONTROL_END    = 1 << 5,
++  CALLS_CONTROL_GROUP  = 1 << 6,
++  CALLS_CONTROL_BUSY   = 1 << 7,
++} CallsControl;
++
+ /**
+  * CallsCallClass:
+  * @hang_up: Called to hang up a call.
+--- a/src/ui/call-window.ui
++++ b/src/ui/call-window.ui
+@@ -80,6 +80,22 @@
+             </property>
+           </object>
+         </child>
++        <child>
++          <object class="GtkStackPage">
++            <property name="name">controls</property>
++            <property name="child">
++              <object class="GtkHeaderBar">
++                <property name="show-title-buttons">False</property>
++                <child>
++                  <object class="GtkButton">
++                    <property name="label" translatable="yes">Cancel</property>
++                    <signal name="clicked" handler="close_panel" swapped="yes"/>
++                  </object>
++                </child>
++              </object>
++            </property>
++          </object>
++        </child>
+       </object>
+     </child>
+   </template>
+--- a/subprojects/libcall-ui/src/cui-call-display.c
++++ b/subprojects/libcall-ui/src/cui-call-display.c
+@@ -62,6 +62,9 @@
+   GtkToggleButton        *mute;
+   GtkButton              *hang_up;
+   GtkButton              *answer;
++  GtkButton              *add_call;
++  GtkLabel               *add_label;
++  gboolean                group;
+   GtkButton              *hold;
+   GtkLabel               *hold_label;
+   CuiEncryptionIndicator *encryption_indicator;
+@@ -128,6 +131,11 @@
+ {
+   g_return_if_fail (CUI_IS_CALL_DISPLAY (self));
+ 
++  if (self->group) {
++    gtk_widget_activate_action (GTK_WIDGET (self), "calls.more", NULL);
++    return;
++  }
++
+   self->update_status_time = FALSE;
+   gtk_label_set_label (self->status,
+                        _("Hanging up…"));
+@@ -180,10 +188,20 @@
+ }
+ 
+ 
+-static void
+-add_call_clicked_cb (GtkButton      *button,
+-                     CuiCallDisplay *self)
+-{
++void
++cui_call_display_set_more (CuiCallDisplay *self, gboolean merge, gboolean group)
++{
++  const char *text = group ? _("Manage") : merge ? _("Merge") : _("Add Call");
++  const char *icon = group ? "system-users-symbolic" :
++                     merge ? "object-group-symbolic" : "list-add-symbolic";
++
++  self->group = group;
++  gtk_label_set_label (self->add_label, text);
++  gtk_image_set_from_icon_name (GTK_IMAGE (gtk_button_get_child (self->add_call)), icon);
++  gtk_accessible_update_property (GTK_ACCESSIBLE (self->add_call),
++                                  GTK_ACCESSIBLE_PROPERTY_LABEL, text, -1);
++  gtk_widget_set_tooltip_text (GTK_WIDGET (self->hang_up),
++                               group ? _("Manage conference") : _("Hang Up"));
+ }
+ 
+ 
+@@ -558,7 +576,8 @@
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, secondary_contact_info);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, speaker);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, status);
+-  gtk_widget_class_bind_template_callback (widget_class, add_call_clicked_cb);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, add_call);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, add_label);
+   gtk_widget_class_bind_template_callback (widget_class, block_delete_cb);
+   gtk_widget_class_bind_template_callback (widget_class, hide_dial_pad_clicked_cb);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, hold);
+--- a/subprojects/libcall-ui/src/cui-call-display.h
++++ b/subprojects/libcall-ui/src/cui-call-display.h
+@@ -28,4 +28,8 @@
+                                              gboolean        enabled,
+                                              gboolean        swap);
+ 
++void            cui_call_display_set_more   (CuiCallDisplay *self,
++                                             gboolean        merge,
++                                             gboolean        group);
++
+ G_END_DECLS
+--- a/subprojects/libcall-ui/src/cui-call-display.ui
++++ b/subprojects/libcall-ui/src/cui-call-display.ui
+@@ -131,10 +131,9 @@
+                       <object class="GtkButton" id="add_call">
+                         <property name="width-request">72</property>
+                         <property name="height-request">72</property>
+-                        <property name="sensitive">False</property>
+-                        <property name="halign">center</property>
+-                        <property name="valign">start</property>
+-                        <signal name="clicked" handler="add_call_clicked_cb" swapped="no"/>
++                        <property name="action-name">calls.more</property>
++                        <property name="halign">center</property>
++                        <property name="valign">start</property>
+                         <child>
+                           <object class="GtkImage">
+                             <property name="vexpand">True</property>
+@@ -182,7 +181,7 @@
+                       </object>
+                     </child>
+                     <child>
+-                      <object class="GtkLabel">
++                      <object class="GtkLabel" id="add_label">
+                         <property name="valign">start</property>
+                         <property name="vexpand">True</property>
+                         <property name="label" translatable="True">Add call</property>

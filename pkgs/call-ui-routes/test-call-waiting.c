@@ -286,6 +286,162 @@ cellular_switch (void)
   gtk_window_destroy (GTK_WINDOW (window));
 }
 
+static GtkWidget *
+assert_more (CallsCallWindow *window, const char *text, gboolean available)
+{
+  GtkStack *stack = GTK_STACK (gtk_widget_get_template_child (GTK_WIDGET (window),
+                                                             CALLS_TYPE_CALL_WINDOW, "call_stack"));
+  GtkWidget *page = gtk_stack_get_visible_child (stack);
+  GtkWidget *button = GTK_WIDGET (gtk_widget_get_template_child (page, CUI_TYPE_CALL_DISPLAY, "add_call"));
+  GtkLabel *label = GTK_LABEL (gtk_widget_get_template_child (page, CUI_TYPE_CALL_DISPLAY, "add_label"));
+
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  g_assert_true (GTK_IS_BUTTON (button));
+  g_assert_true (gtk_widget_get_mapped (button));
+  g_assert_cmpstr (gtk_label_get_text (label), ==, text);
+  g_assert_cmpint (gtk_widget_is_sensitive (button), ==, available);
+  return button;
+}
+
+static GtkWidget *
+find_widget (GtkWidget *root, GType type, const char *label)
+{
+  if (g_type_is_a (G_OBJECT_TYPE (root), type) &&
+      (!label || !g_strcmp0 (gtk_button_get_label (GTK_BUTTON (root)), label)))
+    return root;
+  for (GtkWidget *child = gtk_widget_get_first_child (root); child;
+       child = gtk_widget_get_next_sibling (child)) {
+    GtkWidget *match = find_widget (child, type, label);
+    if (match)
+      return match;
+  }
+  return NULL;
+}
+
+static guint
+fake_controls (CallsCall *call, guint *flags)
+{
+  return *flags;
+}
+
+static guint requested;
+static CallsCall *recipient;
+
+static gboolean
+fake_request (CallsCall *call, guint op, const char *number, gpointer data)
+{
+  if (op == CALLS_CONTROL_ADD)
+    g_assert_cmpstr (number, ==, "+12025550123");
+  requested = op;
+  recipient = call;
+  return TRUE;
+}
+
+static void
+press (GtkWidget *button)
+{
+  g_assert_true (GTK_IS_BUTTON (button));
+  g_assert_true (gtk_widget_is_sensitive (button));
+  g_signal_emit_by_name (button, "clicked");
+}
+
+static void
+conference_controls (void)
+{
+  CallsManager *manager = calls_manager_get_default ();
+  CallsCallWindow *window = calls_call_window_new (app);
+  GtkStack *pages = GTK_STACK (gtk_widget_get_template_child (GTK_WIDGET (window),
+                                                              CALLS_TYPE_CALL_WINDOW, "main_stack"));
+  g_autoptr (MMCall) a = g_object_new (MM_TYPE_CALL, "g-object-path", "/org/freedesktop/ModemManager1/Call/1", NULL);
+  g_autoptr (MMCall) b = g_object_new (MM_TYPE_CALL, "g-object-path", "/org/freedesktop/ModemManager1/Call/2", NULL);
+  g_autoptr (CallsCall) first = NULL, second = NULL;
+  g_autoptr (CallsUiCallData) ui_a = NULL, ui_b = NULL;
+  guint one = CALLS_CONTROL_HOLD | CALLS_CONTROL_ADD, two = 0;
+  GtkWidget *panel, *pad;
+
+  gtk_window_set_default_size (GTK_WINDOW (window), 360, 700);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (a), "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (b), "Direction", g_variant_new_int32 (MM_CALL_DIRECTION_OUTGOING));
+  set_modem_state (a, MM_CALL_STATE_ACTIVE);
+  set_modem_state (b, MM_CALL_STATE_DIALING);
+  first = CALLS_CALL (calls_mm_call_new (a));
+  second = CALLS_CALL (calls_mm_call_new (b));
+  g_signal_connect (first, "available-controls", G_CALLBACK (fake_controls), &one);
+  g_signal_connect (second, "available-controls", G_CALLBACK (fake_controls), &two);
+  g_signal_connect (first, "request-control", G_CALLBACK (fake_request), NULL);
+  g_signal_connect (second, "request-control", G_CALLBACK (fake_request), NULL);
+  ui_a = calls_ui_call_data_new (first, "fixture");
+  ui_b = calls_ui_call_data_new (second, "fixture");
+  g_test_expect_message ("Cui", G_LOG_LEVEL_WARNING, "libcallaudio not initialized");
+  g_signal_emit_by_name (manager, "ui-call-added", ui_a);
+  g_test_assert_expected_messages ();
+  press (assert_switch (window, "Hold", TRUE));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_HOLD);
+  one = CALLS_CONTROL_RESUME | CALLS_CONTROL_ADD;
+  set_modem_state (a, MM_CALL_STATE_HELD);
+  press (assert_switch (window, "Resume", TRUE));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_RESUME);
+  one = CALLS_CONTROL_HOLD | CALLS_CONTROL_ADD;
+  set_modem_state (a, MM_CALL_STATE_ACTIVE);
+  requested = 0;
+  press (assert_more (window, "Add Call", TRUE));
+  panel = gtk_stack_get_visible_child (pages);
+  pad = find_widget (panel, CUI_TYPE_DIALPAD, NULL);
+  g_assert_nonnull (pad);
+  gtk_stack_set_visible_child_name (GTK_STACK (gtk_widget_get_ancestor (pad, GTK_TYPE_STACK)), "contacts");
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  press (find_widget (GTK_WIDGET (window), GTK_TYPE_BUTTON, "Cancel"));
+  g_assert_cmpuint (requested, ==, 0);
+  assert_display (window, ui_a);
+  press (assert_more (window, "Add Call", TRUE));
+  one = 0; /* A waiting call has arrived before its UI delay. */
+  g_signal_emit_by_name (first, "controls-changed");
+  assert_display (window, ui_a);
+  assert_more (window, "Add Call", FALSE);
+  one = CALLS_CONTROL_ADD;
+  g_signal_emit_by_name (first, "controls-changed");
+  press (assert_more (window, "Add Call", TRUE));
+  pad = find_widget (gtk_stack_get_visible_child (pages), CUI_TYPE_DIALPAD, NULL);
+  g_signal_emit_by_name (pad, "dialed", "+12025550123");
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_ADD);
+  assert_display (window, ui_a);
+  one = 0;
+  g_test_expect_message ("Cui", G_LOG_LEVEL_WARNING, "libcallaudio not initialized");
+  g_signal_emit_by_name (manager, "ui-call-added", ui_b);
+  g_test_assert_expected_messages ();
+  assert_more (window, "Add Call", FALSE);
+  set_modem_state (a, MM_CALL_STATE_HELD);
+  one = CALLS_CONTROL_MERGE;
+  set_modem_state (b, MM_CALL_STATE_ACTIVE);
+  press (assert_more (window, "Merge", TRUE));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_ADD);
+  press (find_widget (gtk_stack_get_visible_child (pages), GTK_TYPE_BUTTON, "Merge Calls"));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_MERGE);
+  g_assert_true (recipient == first);
+  one = two = CALLS_CONTROL_GROUP | CALLS_CONTROL_SPLIT | CALLS_CONTROL_END;
+  set_modem_state (a, MM_CALL_STATE_ACTIVE);
+  press (assert_more (window, "Manage", TRUE));
+  panel = gtk_stack_get_visible_child (pages);
+  press (find_widget (panel, GTK_TYPE_BUTTON, "Separate"));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_SPLIT);
+  g_assert_true (recipient == first);
+  press (assert_more (window, "Manage", TRUE));
+  panel = gtk_stack_get_visible_child (pages);
+  press (find_widget (panel, GTK_TYPE_BUTTON, "End Call"));
+  g_assert_cmpuint (requested, ==, CALLS_CONTROL_END);
+  g_assert_true (recipient == first);
+  press (assert_more (window, "Manage", TRUE));
+  one = CALLS_CONTROL_HOLD | CALLS_CONTROL_ADD;
+  two = 0;
+  set_modem_state (b, MM_CALL_STATE_TERMINATED);
+  g_signal_emit_by_name (manager, "ui-call-removed", ui_b);
+  assert_display (window, ui_a);
+  assert_more (window, "Add Call", TRUE);
+  set_modem_state (a, MM_CALL_STATE_TERMINATED);
+  g_signal_emit_by_name (manager, "ui-call-removed", ui_a);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
 int
 main (int argc, char **argv)
 {
@@ -309,6 +465,7 @@ main (int argc, char **argv)
                         waiting_call);
   g_test_add_data_func ("/calls/waiting/same-caller", GINT_TO_POINTER (SAME_CALLER), waiting_call);
   g_test_add_func ("/calls/waiting/cellular-switch", cellular_switch);
+  g_test_add_func ("/calls/conference/controls", conference_controls);
   result = g_test_run ();
   g_object_unref (app);
   return result;

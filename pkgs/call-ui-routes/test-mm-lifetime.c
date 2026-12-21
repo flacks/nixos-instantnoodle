@@ -64,6 +64,41 @@ test_finish (MMModemVoice *voice, GAsyncResult *result, GError **error)
   return g_task_propagate_boolean (G_TASK (result), error);
 }
 
+/* Intercept outgoing methods at the transport boundary. */
+static char *last_method;
+static gboolean last_hold;
+
+static void
+test_control (GDBusProxy *proxy, const char *method, GVariant *args, GDBusCallFlags flags,
+              int timeout, GCancellable *cancel, GAsyncReadyCallback cb, gpointer data)
+{
+  g_assert_null (request);
+  g_assert_true (MM_IS_CALL (proxy));
+  g_assert_cmpuint (flags, ==, G_DBUS_CALL_FLAGS_NO_AUTO_START);
+  last_method = g_strdup (method);
+  if (!strcmp (method, "SetHeld")) {
+    g_variant_get (args, "(b)", &last_hold);
+    g_variant_unref (g_variant_ref_sink (args));
+  } else {
+    g_assert_null (args);
+  }
+  request = g_task_new (proxy, cancel, cb, data);
+}
+
+static void
+test_create (MMModemVoice *voice, MMCallProperties *props, GCancellable *cancel,
+             GAsyncReadyCallback cb, gpointer data)
+{
+  g_assert_null (request);
+  g_assert_cmpstr (mm_call_properties_get_number (props), ==, "+12025550123");
+  request = g_task_new (voice, cancel, cb, data);
+}
+
+#define g_dbus_proxy_call test_control
+#define g_dbus_proxy_call_finish(obj,res,err) g_task_propagate_pointer (G_TASK (res), err)
+#define mm_modem_voice_create_call test_create
+#define mm_modem_voice_create_call_finish(obj,res,err) g_task_propagate_pointer (G_TASK (res), err)
+
 #define mm_modem_voice_hold_and_accept test_switch
 #define mm_modem_voice_hold_and_accept_finish test_finish
 #define gsound_context_new test_context
@@ -302,6 +337,103 @@ answer_waiting (void)
   g_assert_cmpuint (switches, ==, 3);
 }
 
+static void
+finish_control (CallsMMOrigin *origin, MMCall *target, const char *method, gboolean success)
+{
+  g_assert_nonnull (request);
+  g_assert_true (g_task_get_source_object (request) == target);
+  g_assert_cmpstr (last_method, ==, method);
+  g_clear_pointer (&last_method, g_free);
+  if (success)
+    g_task_return_pointer (request, g_variant_ref_sink (g_variant_new ("()")), (GDestroyNotify) g_variant_unref);
+  else
+    g_task_return_new_error (request, G_IO_ERROR, G_IO_ERROR_FAILED, "Network refused");
+  g_clear_object (&request);
+  while (origin->switching)
+    g_main_context_iteration (NULL, TRUE);
+}
+
+static void
+conference_transport (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) first = new_proxy ();
+  g_autoptr (MMCall) second = g_object_new (MM_TYPE_CALL, "g-object-path",
+                                           "/org/freedesktop/ModemManager1/Call/2", NULL);
+  g_autoptr (CallsMMCall) a = NULL;
+  CallsMMCall *b;
+  const char *dest = "+12025550123";
+  const char *invalid[] = { "", "+", "112", "911", "123", "*21#", "12x45", "1234567890123456",
+                            "+12025550123,1234", "+12025550123;123", "12345" };
+
+  origin->voice = g_object_new (MM_TYPE_MODEM_VOICE, "g-object-path",
+                                "/org/freedesktop/ModemManager1/Modem/1", NULL);
+  origin->emergency_numbers = g_strsplit ("112,12345", ",", -1);
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+  add_call (origin, first);
+  a = g_object_ref (g_hash_table_lookup (origin->calls, mm_call_get_path (first)));
+  g_assert_false (control_request (a, CALLS_CONTROL_HOLD, NULL, origin));
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (first), "CanSetHeld", g_variant_new_boolean (TRUE));
+  g_assert_true (control_request (a, CALLS_CONTROL_HOLD, NULL, origin));
+  g_assert_true (last_hold);
+  g_assert_false (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+  g_assert_false (control_request (a, CALLS_CONTROL_HOLD, NULL, origin));
+  finish_control (origin, first, "SetHeld", FALSE);
+  g_assert_true (control_request (a, CALLS_CONTROL_HOLD, NULL, origin));
+  finish_control (origin, first, "SetHeld", TRUE);
+  g_assert_cmpint (calls_call_get_state (CALLS_CALL (a)), ==, CALLS_CALL_STATE_ACTIVE);
+  set_proxy_state (first, MM_CALL_STATE_HELD);
+  g_assert_true (control_request (a, CALLS_CONTROL_RESUME, NULL, origin));
+  g_assert_false (last_hold);
+  finish_control (origin, first, "SetHeld", TRUE);
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+
+  dial (CALLS_ORIGIN (origin), dest);
+  for (guint i = 0; i < G_N_ELEMENTS (invalid); i++)
+    g_assert_false (control_request (a, CALLS_CONTROL_ADD, invalid[i], origin));
+  g_assert_null (request);
+  g_assert_true (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+  g_assert_false (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+  g_task_return_new_error (request, G_IO_ERROR, G_IO_ERROR_FAILED, "Dial rejected");
+  g_clear_object (&request);
+  while (origin->creating)
+    g_main_context_iteration (NULL, TRUE);
+  g_assert_cmpuint (g_hash_table_size (origin->calls), ==, 1);
+  g_assert_true (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+  set_proxy_state (second, MM_CALL_STATE_DIALING);
+  add_call (origin, second); /* signal wins race with async create */
+  b = g_hash_table_lookup (origin->calls, mm_call_get_path (second));
+  g_task_return_pointer (request, g_object_ref (second), g_object_unref);
+  g_clear_object (&request);
+  while (origin->creating)
+    g_main_context_iteration (NULL, TRUE);
+  g_assert_true (b == g_hash_table_lookup (origin->calls, mm_call_get_path (second)));
+  g_assert_false (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+  set_proxy_state (first, MM_CALL_STATE_HELD);
+  set_proxy_state (second, MM_CALL_STATE_WAITING);
+  g_assert_false (control_request (a, CALLS_CONTROL_RESUME, NULL, origin));
+  g_assert_false (control_request (a, CALLS_CONTROL_MERGE, NULL, origin));
+  set_proxy_state (second, MM_CALL_STATE_ACTIVE);
+  g_assert_false (control_request (b, CALLS_CONTROL_MERGE, NULL, origin));
+  g_assert_true (control_request (a, CALLS_CONTROL_MERGE, NULL, origin));
+  finish_control (origin, first, "JoinMultiparty", FALSE);
+  g_assert_true (control_request (a, CALLS_CONTROL_MERGE, NULL, origin));
+  finish_control (origin, first, "JoinMultiparty", TRUE);
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (first), "Multiparty", g_variant_new_boolean (TRUE));
+  g_assert_false (control_request (a, CALLS_CONTROL_SPLIT, NULL, origin));
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (second), "Multiparty", g_variant_new_boolean (TRUE));
+  g_assert_true (control_request (b, CALLS_CONTROL_SPLIT, NULL, origin));
+  finish_control (origin, second, "LeaveMultiparty", FALSE);
+  g_assert_true (control_request (a, CALLS_CONTROL_END, NULL, origin));
+  finish_control (origin, first, "Hangup", FALSE);
+  g_assert_true (control_request (b, CALLS_CONTROL_END, NULL, origin));
+  remove_calls (origin, "Lost modem");
+  finish_control (origin, second, "Hangup", TRUE);
+  g_assert_false (control_request (a, CALLS_CONTROL_ADD, dest, origin));
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -312,5 +444,6 @@ main (int argc, char **argv)
   g_test_add_func ("/mm/ringback/outgoing", outgoing_ringback);
   g_test_add_func ("/mm/ringback/removal", ringback_removal);
   g_test_add_func ("/mm/waiting/answer-retry-swap", answer_waiting);
+  g_test_add_func ("/mm/conference/transport", conference_transport);
   return g_test_run ();
 }

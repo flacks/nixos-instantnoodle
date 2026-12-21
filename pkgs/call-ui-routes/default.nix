@@ -86,6 +86,7 @@ package.overrideAttrs (
           ./mm-local-ringback.patch
           ./call-waiting.patch
           ./mm-waiting.patch
+          ./dialog.patch
         ];
       }
     else
