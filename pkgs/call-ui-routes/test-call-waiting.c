@@ -35,6 +35,20 @@ assert_display (CallsCallWindow *window, CallsUiCallData *expected)
   g_assert_true (gtk_widget_is_sensitive (display));
 }
 
+/* Check the allocated page, including both the incoming action row and
+ * the active controls. A full-width page spreads the buttons apart. */
+static void
+assert_compact_page (CallsCallWindow *window)
+{
+  GtkWidget *stack = GTK_WIDGET (gtk_widget_get_template_child (GTK_WIDGET (window),
+                                                               CALLS_TYPE_CALL_WINDOW, "call_stack"));
+  GtkWidget *page = gtk_stack_get_visible_child (GTK_STACK (stack));
+
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  g_assert_cmpint (gtk_widget_get_width (GTK_WIDGET (window)), >, 400);
+  g_assert_cmpint (gtk_widget_get_width (page), ==, 300);
+}
+
 static void
 assert_status (CallsCallWindow *window, int index, CuiCallState state)
 {
@@ -65,6 +79,8 @@ waiting_call (gconstpointer data)
 
   if (scenario == SAME_CALLER)
     gtk_window_set_default_size (GTK_WINDOW (window), 480, 360);
+  else if (scenario == DECLINE)
+    gtk_window_set_default_size (GTK_WINDOW (window), 520, 980);
   calls_call_set_state (first, CALLS_CALL_STATE_ACTIVE);
   active = calls_ui_call_data_new (first, "fixture");
   g_test_expect_message ("Cui", G_LOG_LEVEL_WARNING, "libcallaudio not initialized");
@@ -110,6 +126,8 @@ waiting_call (gconstpointer data)
   g_test_assert_expected_messages ();
   assert_display (window, incoming);
   assert_status (window, 1, CUI_CALL_STATE_INCOMING);
+  if (scenario == DECLINE || scenario == SAME_CALLER)
+    assert_compact_page (window);
 
   if (scenario == BACKGROUND_REMOVED) {
     calls_call_hang_up (first);
@@ -154,6 +172,8 @@ waiting_call (gconstpointer data)
   g_signal_emit_by_name (manager, "ui-call-removed", incoming);
   assert_display (window, active);
   assert_status (window, 0, CUI_CALL_STATE_ACTIVE);
+  if (scenario == DECLINE || scenario == SAME_CALLER)
+    assert_compact_page (window);
   calls_call_hang_up (first);
   g_signal_emit_by_name (manager, "ui-call-removed", active);
   g_assert_false (gtk_widget_get_visible (GTK_WIDGET (window)));

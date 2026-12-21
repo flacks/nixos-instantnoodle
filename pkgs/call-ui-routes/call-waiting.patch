@@ -12,7 +12,7 @@ Subject: [PATCH] calls: keep the active call and waiting call controls available
              <property name="orientation">vertical</property>
 --- a/src/ui/call-window.ui
 +++ b/src/ui/call-window.ui
-@@ -31,9 +31,15 @@
+@@ -31,9 +31,21 @@
                <object class="GtkStackPage">
                  <property name="name">active-call</property>
                  <property name="child">
@@ -23,9 +23,15 @@ Subject: [PATCH] calls: keep the active call and waiting call controls available
 +                    <property name="hscrollbar-policy">never</property>
 +                    <property name="propagate-natural-height">True</property>
 +                    <property name="child">
-+                      <object class="GtkStack" id="call_stack">
-+                        <property name="hexpand">True</property>
-+                        <property name="vexpand">True</property>
++                      <object class="AdwClamp">
++                        <property name="maximum-size">300</property>
++                        <property name="tightening-threshold">300</property>
++                        <property name="child">
++                          <object class="GtkStack" id="call_stack">
++                            <property name="hexpand">True</property>
++                            <property name="vexpand">True</property>
++                          </object>
++                        </property>
 +                      </object>
 +                    </property>
                    </object>

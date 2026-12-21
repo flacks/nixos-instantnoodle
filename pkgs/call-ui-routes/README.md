@@ -62,11 +62,17 @@ sending a final state. In that case the window selects a remaining page if
 needed. The selector follows each call's state and uses distinct displays
 even when the same caller ID appears twice.
 
+The scrolled stack uses an AdwClamp to keep the original 300-unit control
+width centered, including the answer and decline row. Centering the inner
+box directly triggered a GTK height warning on short screens. The tests
+measure the incoming and restored active pages at 520×980 and 480×360.
+
 The Xvfb test drives the GTK window through decline, hangup during the
 100 ms incoming delay, a held call resuming, removal of either call and
 matching IDs in a short window. It also feeds a waiting call and rejection
-through the ModemManager call wrapper. Calls 51.1 still requests hangup of
-a second cellular call. Answering, swapping and routing simultaneous
+through the ModemManager call wrapper. Calls 51.1 still asks the carrier to
+disable call waiting on startup and requests hangup of a second cellular
+call. Answering, swapping and routing simultaneous
 cellular calls need separate provider and audio tests.
 
 API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
