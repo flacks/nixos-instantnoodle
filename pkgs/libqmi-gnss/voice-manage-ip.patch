@@ -1,0 +1,27 @@
+--- a/data/qmi-service-voice.json
++++ b/data/qmi-service-voice.json
+@@ -280,6 +280,24 @@
+                                                                  "format" : "string" } ] },
+                        "personal-info" : "true",
+                        "prerequisites" : [ { "common-ref" : "Success" } ] } ] },
++
++    // *********************************************************************************
++    { "name"    : "Manage IP Calls",
++      "type"    : "Message",
++      "service" : "VOICE",
++      "id"      : "0x004E",
++      "since"   : "1.40",
++      "input"   : [ { "name"          : "Service Type",
++                      "id"            : "0x01",
++                      "type"          : "TLV",
++                      "since"         : "1.40",
++                      "format"        : "guint8" },
++                    { "name"          : "Call ID",
++                      "id"            : "0x10",
++                      "type"          : "TLV",
++                      "since"         : "1.40",
++                      "format"        : "guint8" } ],
++      "output"  : [ { "common-ref" : "Operation Result" } ] },
+ 
+     // *********************************************************************************
+     { "name"    : "Manage Calls",

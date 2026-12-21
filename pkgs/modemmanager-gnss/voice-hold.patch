@@ -1,0 +1,206 @@
+--- a/introspection/org.freedesktop.ModemManager1.Call.xml
++++ b/introspection/org.freedesktop.ModemManager1.Call.xml
+@@ -240,5 +240,10 @@
+         This downstream extension may change without a StateChanged signal.
+     -->
+     <property name="LocalRingback" type="b" access="read" />
++    <!-- A single, identified, non-conference IP voice call. -->
++    <property name="CanSetHeld" type="b" access="read" />
++    <method name="SetHeld">
++      <arg name="held" type="b" direction="in" />
++    </method>
+   </interface>
+ </node>
+--- a/src/mm-broadband-modem-qmi.c
++++ b/src/mm-broadband-modem-qmi.c
+@@ -10621,6 +10621,24 @@
+ }
+ 
+ static void
++update_hold_capability (MMBaseCall *call, gpointer data)
++{
++    GArray *info = data;
++    guint index = mm_base_call_get_index (call);
++    gboolean supported = FALSE;
++
++    if (index && info && info->len == 1) {
++        QmiIndicationVoiceAllCallStatusOutputCallInformationCall *item =
++            &g_array_index (info, QmiIndicationVoiceAllCallStatusOutputCallInformationCall, 0);
++
++        supported = item->id == index && item->type == QMI_VOICE_CALL_TYPE_VOICE_IP &&
++                    !item->multipart_indicator &&
++                    (item->state == QMI_VOICE_CALL_STATE_CONVERSATION || item->state == QMI_VOICE_CALL_STATE_HOLD);
++    }
++    mm_gdbus_call_set_can_set_held (MM_GDBUS_CALL (call), supported);
++}
++
++static void
+ all_call_status_indication_cb (QmiClientVoice                        *client,
+                                QmiIndicationVoiceAllCallStatusOutput *output,
+                                MMBroadbandModemQmi                   *self)
+@@ -10631,6 +10649,7 @@
+     guint   i;
+     guint   j;
+ 
++    g_autoptr(MMCallList) list = NULL;
+     GArray *alerts = NULL;
+ 
+     qmi_indication_voice_all_call_status_output_get_alerting_type (output, &alerts, NULL);
+@@ -10638,6 +10657,9 @@
+     qmi_indication_voice_all_call_status_output_get_call_information (output, &qmi_call_information_list, NULL);
+ 
+     if (!qmi_remote_party_number_list || !qmi_call_information_list) {
++        g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
++        if (list)
++            mm_call_list_foreach (list, update_hold_capability, NULL);
+         update_local_ringback (self, 0);
+         mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
+         return;
+@@ -10716,6 +10738,9 @@
+     }
+ 
+     mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
++    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
++    if (list)
++        mm_call_list_foreach (list, update_hold_capability, qmi_call_information_list);
+     update_local_ringback (self, qmi_call_information_list->len == 1 ?
+                            local_ringback_index (call_info_list, alerts) : 0);
+     mm_3gpp_call_info_list_free (call_info_list);
+--- a/src/mm-call-qmi.c
++++ b/src/mm-call-qmi.c
+@@ -29,6 +29,8 @@
+ #include "mm-iface-modem.h"
+ #include "mm-iface-modem-voice.h"
+ #include "mm-call-qmi.h"
++#include "mm-call-list.h"
++#include "mm-auth-provider.h"
+ #include "mm-base-modem.h"
+ #include "mm-log-object.h"
+ 
+@@ -500,9 +502,126 @@
+                                        NULL));
+ }
+ 
++/* VOICE Manage IP Calls addresses one VoLTE call. HoldAndAccept could
++ * instead answer a newly arrived caller. Never fall back to that command.
++ * Only the modem's call indications change State, not a successful reply. */
++typedef struct {
++    MMBaseCall *call;
++    GDBusMethodInvocation *invocation;
++    guint index;
++    gboolean hold;
++} HoldRequest;
++
++static void
++hold_request_free (HoldRequest *req)
++{
++    g_object_set_data (G_OBJECT (req->call), "mm-hold-request", NULL);
++    g_object_unref (req->call);
++    g_object_unref (req->invocation);
++    g_free (req);
++}
++
++static void
++hold_reply (QmiClientVoice *client, GAsyncResult *res, HoldRequest *req)
++{
++    g_autoptr(QmiMessageVoiceManageIpCallsOutput) output = NULL;
++    GError *error = NULL;
++
++    output = qmi_client_voice_manage_ip_calls_finish (client, res, &error);
++    if (!output || !qmi_message_voice_manage_ip_calls_output_get_result (output, &error))
++        g_dbus_method_invocation_take_error (req->invocation, error);
++    else
++        mm_gdbus_call_complete_set_held (MM_GDBUS_CALL (req->call), req->invocation);
++    hold_request_free (req);
++}
++
++static gboolean
++hold_allowed (guint index, guint current, gboolean same, gboolean supported,
++              gboolean conference, MMCallState state, gboolean hold)
++{
++    return index && index <= G_MAXUINT8 && index == current && same &&
++           supported && !conference &&
++           state == (hold ? MM_CALL_STATE_ACTIVE : MM_CALL_STATE_HELD);
++}
++
++static QmiMessageVoiceManageIpCallsInput *
++hold_input (guint8 id, gboolean hold)
++{
++    QmiMessageVoiceManageIpCallsInput *input = qmi_message_voice_manage_ip_calls_input_new ();
++
++    /* 0x004e: service 0x0c = CALL_HOLD, 0x0d = CALL_RESUME. */
++    qmi_message_voice_manage_ip_calls_input_set_service_type (input, hold ? 0x0c : 0x0d, NULL);
++    qmi_message_voice_manage_ip_calls_input_set_call_id (input, id, NULL);
++    return input;
++}
++
++static void
++hold_authorized (MMBaseModem *modem, GAsyncResult *res, HoldRequest *req)
++{
++    g_autoptr(MMCallList) list = NULL;
++    g_autoptr(QmiMessageVoiceManageIpCallsInput) input = NULL;
++    MMBaseCall *call = req->call;
++    MMPortQmi *port;
++    QmiClient *client;
++    GError *error = NULL;
++
++    if (!mm_base_modem_authorize_finish (modem, res, &error)) {
++        g_dbus_method_invocation_take_error (req->invocation, error);
++        hold_request_free (req);
++        return;
++    }
++
++    g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
++    if (!hold_allowed (req->index, mm_base_call_get_index (call),
++                       list && mm_call_list_get_call_by_index (list, req->index) == call,
++                       mm_gdbus_call_get_can_set_held (MM_GDBUS_CALL (call)),
++                       mm_base_call_get_multiparty (call),
++                       mm_base_call_get_state (call), req->hold)) {
++        g_dbus_method_invocation_return_error_literal (req->invocation, MM_CORE_ERROR,
++            MM_CORE_ERROR_WRONG_STATE, "Cannot change hold state for this call");
++        hold_request_free (req);
++        return;
++    }
++    port = mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (modem));
++    client = port ? mm_port_qmi_peek_client (port, QMI_SERVICE_VOICE, MM_PORT_QMI_FLAG_DEFAULT) : NULL;
++    if (!client) {
++        g_dbus_method_invocation_return_error_literal (req->invocation, MM_CORE_ERROR,
++            MM_CORE_ERROR_FAILED, "Voice service unavailable");
++        hold_request_free (req);
++        return;
++    }
++    input = hold_input (req->index, req->hold);
++    qmi_client_voice_manage_ip_calls (QMI_CLIENT_VOICE (client), input, 8, NULL,
++                                     (GAsyncReadyCallback)hold_reply, req);
++}
++
++static gboolean
++handle_set_held (MMBaseCall *call, GDBusMethodInvocation *invocation, gboolean held)
++{
++    g_autoptr(MMBaseModem) modem = NULL;
++    HoldRequest *req;
++
++    if (g_object_get_data (G_OBJECT (call), "mm-hold-request")) {
++        g_dbus_method_invocation_return_error_literal (invocation, MM_CORE_ERROR,
++            MM_CORE_ERROR_IN_PROGRESS, "Hold operation in progress");
++        return TRUE;
++    }
++    req = g_new0 (HoldRequest, 1);
++    req->call = g_object_ref (call);
++    req->invocation = g_object_ref (invocation);
++    req->hold = held;
++    req->index = mm_base_call_get_index (call);
++    g_object_set_data (G_OBJECT (call), "mm-hold-request", req);
++    g_object_get (call, MM_BASE_CALL_MODEM, &modem, NULL);
++    mm_base_modem_authorize (modem, invocation, MM_AUTHORIZATION_VOICE,
++                             (GAsyncReadyCallback)hold_authorized, req);
++    return TRUE;
++}
++
+ static void
+ mm_call_qmi_init (MMCallQmi *self)
+ {
++    g_signal_connect (self, "handle-set-held", G_CALLBACK (handle_set_held), NULL);
+ }
+ 
+ static void

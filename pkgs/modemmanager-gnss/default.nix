@@ -17,6 +17,7 @@ in
     ./loc-policy-recovery.patch
     ./loc-policy-after-exit.patch
     ./voice-local-ringback.patch
+    ./voice-hold.patch
   ];
   postPatch = (old.postPatch or "") + ''
     cp ${./mm-gnss-restore.c} src/mm-gnss-restore.c
@@ -29,6 +30,7 @@ in
   '';
   postInstallCheck = (old.postInstallCheck or "") + ''
     ${python3}/bin/python ${../../system/mobile/tests/modemmanager-local-ringback.py} "$NIX_BUILD_TOP/$sourceRoot"
+    ${python3}/bin/python ${../../system/mobile/tests/modemmanager-voice-hold.py} "$NIX_BUILD_TOP/$sourceRoot"
     ${python3}/bin/python ${../../system/mobile/tests/modemmanager-gnss-sequence.py} "$NIX_BUILD_TOP/$sourceRoot"
     ${python3}/bin/python ${../../system/mobile/tests/modemmanager-location-serialization.py} "$NIX_BUILD_TOP/$sourceRoot"
     ${python3}/bin/python ${../../system/mobile/tests/modemmanager-loc-lock.py} "$NIX_BUILD_TOP/$sourceRoot"
