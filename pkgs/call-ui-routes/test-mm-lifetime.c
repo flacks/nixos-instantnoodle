@@ -8,7 +8,7 @@
 #include <string.h>
 
 /* Keep the real provider, call wrappers and proxy cache. Only replace
- * playback, so the suite never needs hardware or makes sound. */
+ * playback and the modem switch request to keep the test offline. */
 static guint tones;
 static GCancellable *playing;
 
@@ -44,6 +44,28 @@ test_play (GSoundContext *context, GCancellable *cancel, GError **error, ...)
   return TRUE;
 }
 
+#include <libmm-glib.h>
+
+static GTask *request;
+static guint switches;
+
+static void
+test_switch (MMModemVoice *voice, GCancellable *cancel, GAsyncReadyCallback cb, gpointer data)
+{
+  g_assert_null (request);
+  switches++;
+  request = g_task_new (voice, cancel, cb, data);
+}
+
+static gboolean
+test_finish (MMModemVoice *voice, GAsyncResult *result, GError **error)
+{
+  g_assert_true (g_task_is_valid (result, voice));
+  return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+#define mm_modem_voice_hold_and_accept test_switch
+#define mm_modem_voice_hold_and_accept_finish test_finish
 #define gsound_context_new test_context
 #define gsound_context_play_simple test_play
 #include "../plugins/provider/mm/calls-mm-origin.c"
@@ -215,6 +237,71 @@ ringback_removal (void)
   g_clear_object (&playing);
 }
 
+static void
+set_proxy_state (MMCall *call, MMCallState state)
+{
+  MMCallState before = mm_call_get_state (call);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (call), "State", g_variant_new_int32 (state));
+  g_signal_emit_by_name (call, "state-changed", before, state, MM_CALL_STATE_REASON_UNKNOWN);
+}
+
+static void
+complete_switch (CallsMMOrigin *origin, gboolean success)
+{
+  g_assert_nonnull (request);
+  if (success)
+    g_task_return_boolean (request, TRUE);
+  else
+    g_task_return_new_error (request, G_IO_ERROR, G_IO_ERROR_FAILED, "Network refused");
+  g_clear_object (&request);
+  while (origin->switching)
+    g_main_context_iteration (NULL, TRUE);
+}
+
+static void
+answer_waiting (void)
+{
+  g_autoptr (CallsMMOrigin) origin = new_origin ();
+  g_autoptr (MMCall) first = new_proxy ();
+  g_autoptr (MMCall) second = g_object_new (MM_TYPE_CALL,
+                                           "g-object-path", "/org/freedesktop/ModemManager1/Call/2",
+                                           NULL);
+  g_autoptr (CallsCall) active = NULL;
+  g_autoptr (CallsCall) incoming = NULL;
+
+  origin->voice = g_object_new (MM_TYPE_MODEM_VOICE, "g-object-path",
+                                "/org/freedesktop/ModemManager1/Modem/1", NULL);
+  g_dbus_proxy_set_cached_property (G_DBUS_PROXY (second), "Direction",
+                                    g_variant_new_int32 (MM_CALL_DIRECTION_INCOMING));
+  set_proxy_state (first, MM_CALL_STATE_ACTIVE);
+  set_proxy_state (second, MM_CALL_STATE_WAITING);
+  add_call (origin, first);
+  add_call (origin, second);
+  active = g_object_ref (g_hash_table_lookup (origin->calls, mm_call_get_path (first)));
+  incoming = g_object_ref (g_hash_table_lookup (origin->calls, mm_call_get_path (second)));
+  g_assert_cmpuint (switches, ==, 0);
+  g_assert_cmpint (calls_call_get_state (incoming), ==, CALLS_CALL_STATE_INCOMING);
+  calls_call_answer (incoming);
+  calls_call_answer (incoming);
+  g_assert_cmpuint (switches, ==, 1);
+  complete_switch (origin, FALSE);
+  g_assert_cmpint (calls_call_get_state (active), ==, CALLS_CALL_STATE_ACTIVE);
+  calls_call_answer (incoming);
+  g_assert_cmpuint (switches, ==, 2);
+  set_proxy_state (first, MM_CALL_STATE_HELD);
+  set_proxy_state (second, MM_CALL_STATE_ACTIVE);
+  complete_switch (origin, TRUE);
+  calls_call_answer (active);
+  g_assert_cmpuint (switches, ==, 3);
+  complete_switch (origin, TRUE);
+  set_proxy_state (second, MM_CALL_STATE_WAITING);
+  calls_call_answer (active); /* Cannot swap if that could accept a third party. */
+  g_assert_cmpuint (switches, ==, 3);
+  remove_calls (origin, "Modem removed");
+  calls_call_answer (incoming);
+  g_assert_cmpuint (switches, ==, 3);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -224,5 +311,6 @@ main (int argc, char **argv)
   g_test_add_func ("/mm/lifetime/retained-proxy", retained_proxy_after_call);
   g_test_add_func ("/mm/ringback/outgoing", outgoing_ringback);
   g_test_add_func ("/mm/ringback/removal", ringback_removal);
+  g_test_add_func ("/mm/waiting/answer-retry-swap", answer_waiting);
   return g_test_run ();
 }

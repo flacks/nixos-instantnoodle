@@ -200,13 +200,16 @@ int main(void)
     wait_change(previous);
     g_assert_cmpstr(cad_call_watch_get_path(watch), ==, FIRST);
     g_assert_cmpuint(cad_call_watch_get_epoch(watch), ==, epoch);
-    /* A held call plus a second connected call cannot share one audio lease. */
+    /* A waiting call was answered. Select the connected party regardless
+     * of hash order, then return to the first call when the second ends. */
     previous = changes;
     second_listed = TRUE;
     notify_calls(server);
     wait_change(previous);
     wait_ready(watch);
-    g_assert_null(cad_call_watch_get_path(watch));
+    g_assert_cmpstr(cad_call_watch_get_path(watch), ==, SECOND);
+    g_assert_null(cad_call_watch_get_live_path(watch));
+    g_assert_cmpuint(cad_call_watch_get_call_serial(watch, FIRST), ==, serial);
     previous = changes;
     second_listed = FALSE;
     notify_calls(server);

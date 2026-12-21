@@ -363,6 +363,22 @@ static void media(CadRouteOwner *self)
         return;
     }
     self->resume_native = FALSE;
+    const char *next = cad_call_watch_get_path(self->watch);
+    if (self->ending && next && g_strcmp0(self->call, next) &&
+        !g_strcmp0(self->modem_owner, cad_call_watch_get_owner(self->watch)) &&
+        cad_call_watch_is_ready(self->watch) &&
+        cad_pulse_get_audio_mode() == CALL_AUDIO_MODE_CALL) {
+        /* The former PCM and headset leases have drained. Start a fresh
+         * qualification for the selected call without switching Pulse to
+         * media mode underneath the other participant. */
+        self->rejected_epoch = self->epoch;
+        self->phase = IDLE;
+        self->drained = self->audio_lost = FALSE;
+        finish_waiters(self, FALSE);
+        publish(self);
+        schedule(self);
+        return;
+    }
     self->phase = MEDIA;
     native(self, DEFAULT_MODE, CAD_OPERATION_SELECT_MODE, CALL_AUDIO_MODE_DEFAULT);
 }

@@ -1,0 +1,434 @@
+Subject: [PATCH] mm: preserve network call waiting and support hold and accept
+
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -60,6 +60,7 @@
+   GSoundContext   *ringback_context;
+   GCancellable    *ringback_cancel;
+   guint            ringback_id;
++  CallsMMCall     *switching;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -340,7 +341,7 @@
+ 
+   g_assert (self->voice != NULL);
+ 
+-  /* FIXME: remove once add_call doesn't hang up secondary calls */
++  /* Keep the single outgoing call policy. */
+   if (g_hash_table_size (self->calls) >= 1)
+     return;
+ 
+@@ -538,6 +539,51 @@
+ 
+ 
+ static void
++switch_done (GObject *object, GAsyncResult *res, gpointer user_data)
++{
++  g_autoptr (CallsMMOrigin) self = user_data;
++  g_autoptr (CallsMMCall) target = g_steal_pointer (&self->switching);
++  g_autoptr (GError) error = NULL;
++
++  if (!mm_modem_voice_hold_and_accept_finish (MM_MODEM_VOICE (object), res, &error)) {
++    /* Allow another tap if the network refused the operation. */
++    g_object_notify (G_OBJECT (target), "state");
++    CALLS_ERROR (self, error);
++  }
++}
++
++
++/* HoldAndAccept is modem-wide, with no target argument. Do not act on
++ * a retired UI page or guess which of several calls would be answered. */
++static void
++switch_call (CallsMMCall *target, CallsMMOrigin *self)
++{
++  GHashTableIter iter;
++  gpointer value;
++  guint active = 0;
++
++  if (!self->voice || self->switching ||
++      g_hash_table_lookup (self->calls, calls_mm_call_get_object_path (target)) != target)
++    return;
++
++  g_hash_table_iter_init (&iter, self->calls);
++  while (g_hash_table_iter_next (&iter, NULL, &value)) {
++    if (value == target)
++      continue;
++    if (calls_call_get_state (CALLS_CALL (value)) == CALLS_CALL_STATE_DISCONNECTED)
++      continue;
++    if (calls_call_get_state (CALLS_CALL (value)) != CALLS_CALL_STATE_ACTIVE || ++active > 1) {
++      g_object_notify (G_OBJECT (target), "state");
++      return;
++    }
++  }
++
++  self->switching = g_object_ref (target);
++  mm_modem_voice_hold_and_accept (self->voice, self->cancel, switch_done, g_object_ref (self));
++}
++
++
++static void
+ add_call (CallsMMOrigin *self,
+           MMCall        *mm_call)
+ {
+@@ -545,6 +591,8 @@
+   char *path;
+ 
+   call = calls_mm_call_new (mm_call);
++  g_signal_connect_object (call, "hold-and-accept",
++                           G_CALLBACK (switch_call), self, 0);
+ 
+   g_signal_connect_object (call, "notify::state",
+                            G_CALLBACK (call_state_changed_cb), self, 0);
+@@ -566,12 +614,6 @@
+   }
+ 
+   g_debug ("Call `%s' added", path);
+-
+-  /* FIXME: Hang up the call, since accepting a secondary call does not currently work.
+-   * CallsMMCall[28822]: WARNING: Error accepting ModemManager call to `+4916XXXXXXXX': GDBus.Error:org.freedesktop.ModemManager1.Error.Core.Failed: This call was not ringing, cannot accept
+-   */
+-  if (g_hash_table_size (self->calls) > 1)
+-    calls_call_hang_up (CALLS_CALL (call));
+ }
+ 
+ 
+@@ -992,60 +1034,6 @@
+ 
+ 
+ static void
+-call_waiting_setup_cb (GObject      *obj,
+-                       GAsyncResult *res,
+-                       gpointer      user_data)
+-{
+-  g_autoptr (GError) error = NULL;
+-  g_autoptr (CallsMMOrigin) self = NULL;
+-  MMModemVoice *voice = MM_MODEM_VOICE (obj);
+-
+-  g_assert (CALLS_IS_MM_ORIGIN (user_data));
+-  self = CALLS_MM_ORIGIN (user_data);
+-  g_assert (voice == self->voice);
+-
+-  if (!mm_modem_voice_call_waiting_setup_finish (voice, res, &error)) {
+-    g_warning ("Could not disable call waiting: %s", error->message);
+-    return;
+-  }
+-
+-  g_info ("Disabled call waiting on modem '%s'", self->name);
+-}
+-
+-
+-static void
+-call_waiting_query_cb (GObject      *obj,
+-                       GAsyncResult *res,
+-                       gpointer      user_data)
+-{
+-  g_autoptr (GError) error = NULL;
+-  g_autoptr (CallsMMOrigin) self = NULL;
+-  MMModemVoice *voice = MM_MODEM_VOICE (obj);
+-  gboolean waiting;
+-
+-  g_assert (CALLS_IS_MM_ORIGIN (user_data));
+-  self = CALLS_MM_ORIGIN (user_data);
+-  g_assert (voice == self->voice);
+-
+-  if (!mm_modem_voice_call_waiting_query_finish (voice, res, &waiting, &error)) {
+-    g_warning ("Could not query call waiting status: %s", error->message);
+-    return;
+-  }
+-
+-  g_debug ("Call waiting is %sabled", waiting ? "en" : "dis");
+-  if (waiting) {
+-    g_info ("Disabling call waiting: Not implemented");
+-
+-    mm_modem_voice_call_waiting_setup (voice,
+-                                       FALSE,
+-                                       NULL,
+-                                       call_waiting_setup_cb,
+-                                       g_steal_pointer (&self));
+-  }
+-}
+-
+-
+-static void
+ constructed (GObject *object)
+ {
+   g_autoptr (MMModem) modem = NULL;
+@@ -1069,11 +1057,7 @@
+   self->voice = mm_object_get_modem_voice (self->mm_obj);
+   g_assert (self->voice != NULL);
+ 
+-  mm_modem_voice_call_waiting_query (self->voice,
+-                                     NULL,
+-                                     call_waiting_query_cb,
+-                                     g_object_ref (self));
+-
++  /* Call waiting is a subscriber preference. Never change it on startup. */
+   g_signal_connect_object (self->voice, "call-added",
+                            G_CALLBACK (call_added_cb), self, 0);
+   g_signal_connect_object (self->voice, "call-deleted",
+--- a/plugins/provider/mm/calls-mm-call.c
++++ b/plugins/provider/mm/calls-mm-call.c
+@@ -216,9 +216,12 @@
+                error->message,
+                g_quark_to_string (error->domain),
+                error->code);
++    if (calls_call_get_state (CALLS_CALL (data->self)) == CALLS_CALL_STATE_INCOMING)
++      g_object_notify (G_OBJECT (data->self), "state");
+     CALLS_ERROR (data->self, error);
+   }
+ 
++  g_object_unref (data->self);
+   g_free (data);
+ }
+ 
+@@ -231,7 +234,7 @@
+                                                         \
+     data = g_new0 (struct CallsMMOperationData, 1);     \
+     data->desc = desc_str;                              \
+-    data->self = self;                                  \
++    data->self = g_object_ref (self);                     \
+     data->finish_func = mm_call_##op##_finish;          \
+                                                         \
+     mm_call_##op                                        \
+@@ -241,7 +244,31 @@
+        data);                                           \
+   }
+ 
+-DEFINE_OPERATION (accept, calls_mm_call_answer, "accepting");
++DEFINE_OPERATION (accept, calls_mm_call_accept, "accepting");
++
++static void
++calls_mm_call_answer (CallsCall *call)
++{
++  CallsMMCall *self = CALLS_MM_CALL (call);
++  MMCallState state = mm_call_get_state (self->mm_call);
++
++  if (state == MM_CALL_STATE_HELD && calls_call_get_state (call) == CALLS_CALL_STATE_HELD) {
++    g_signal_emit_by_name (self, "hold-and-accept");
++    return;
++  }
++  if (calls_call_get_state (call) != CALLS_CALL_STATE_INCOMING)
++    return;
++
++  if (state == MM_CALL_STATE_WAITING &&
++      mm_call_get_direction (self->mm_call) == MM_CALL_DIRECTION_INCOMING)
++    g_signal_emit_by_name (self, "hold-and-accept");
++  else if (state == MM_CALL_STATE_RINGING_IN)
++    calls_mm_call_accept (call);
++  else
++    g_object_notify (G_OBJECT (self), "state");
++}
++
++
+ DEFINE_OPERATION (hangup, calls_mm_call_hang_up, "hanging up");
+ DEFINE_OPERATION (start, calls_mm_call_start_call, "starting outgoing call");
+ 
+@@ -255,7 +282,7 @@
+ 
+   data = g_new0 (struct CallsMMOperationData, 1);
+   data->desc = "sending DTMF";
+-  data->self = self;
++  data->self = g_object_ref (self);
+   data->finish_func = mm_call_send_dtmf_finish;
+ 
+   mm_call_send_dtmf
+@@ -369,6 +396,9 @@
+   object_class->dispose = dispose;
+   object_class->finalize = finalize;
+ 
++  g_signal_new ("hold-and-accept", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++
+   call_class->get_protocol = calls_mm_call_get_protocol;
+   call_class->answer = calls_mm_call_answer;
+   call_class->hang_up = calls_mm_call_hang_up;
+--- a/src/calls-ui-call-data.c
++++ b/src/calls-ui-call-data.c
+@@ -265,8 +265,13 @@
+ 
+   g_assert (CALLS_IS_UI_CALL_DATA (self));
+ 
+-  if (self->state == new_state)
++  if (self->state == new_state) {
++    /* A rejected answer leaves the state unchanged. Refresh the controls
++     * without restarting the timer or emitting another transition. */
++    if (new_state == CUI_CALL_STATE_INCOMING)
++      g_object_notify_by_pspec (G_OBJECT (self), props[PROP_STATE]);
+     return;
++  }
+ 
+   old_state = self->state;
+   self->state = new_state;
+--- a/src/ui/call-window.ui
++++ b/src/ui/call-window.ui
+@@ -71,6 +71,12 @@
+             <property name="child">
+               <object class="GtkHeaderBar">
+                 <child>
++                  <object class="GtkButton" id="resume_call">
++                    <property name="visible">False</property>
++                    <signal name="clicked" handler="resume_call_clicked_cb" swapped="no"/>
++                  </object>
++                </child>
++                <child>
+                   <object class="GtkButton" id="show_calls">
+                     <property name="icon-name">system-switch-user-symbolic</property>
+                     <signal name="clicked" handler="show_calls_clicked_cb" swapped="no"/>
+--- a/src/calls-call-window.c
++++ b/src/calls-call-window.c
+@@ -50,6 +50,7 @@
+   GtkStack               *main_stack;
+   GtkStack               *header_bar_stack;
+   GtkButton              *show_calls;
++  GtkButton              *resume_call;
+   GtkStack               *call_stack;
+   GtkFlowBox             *call_selector;
+ 
+@@ -82,6 +83,47 @@
+ }
+ 
+ 
++/* Ask the provider to resume the unique held call only on an explicit
++ * button press. Selecting a page must never answer a waiting call. */
++static CuiCall *
++update_resume (CallsCallWindow *self)
++{
++  GListModel *calls = G_LIST_MODEL (self->calls);
++  guint count = g_list_model_get_n_items (calls);
++  CuiCall *held = NULL;
++
++  for (guint i = 0; i < count; i++) {
++    g_autoptr (CallsCallSelectorItem) item = g_list_model_get_item (calls, i);
++    CuiCall *call = cui_call_display_get_call (calls_call_selector_item_get_display (item));
++
++    if (!held && cui_call_get_state (call) == CUI_CALL_STATE_HELD &&
++        cui_call_get_call_type (call) == CUI_CALL_TYPE_CELLULAR)
++      held = call;
++    else if (cui_call_get_state (call) != CUI_CALL_STATE_ACTIVE) {
++      held = NULL;
++      break;
++    }
++  }
++
++  if (count > 2)
++    held = NULL;
++  gtk_widget_set_visible (GTK_WIDGET (self->resume_call), held != NULL);
++  if (held)
++    gtk_button_set_label (self->resume_call, count == 1 ? _("Resume") : _("Swap"));
++  return held;
++}
++
++
++static void
++resume_call_clicked_cb (GtkButton *button, CallsCallWindow *self)
++{
++  CuiCall *target = update_resume (self);
++
++  if (target)
++    cui_call_accept (target);
++}
++
++
+ static void
+ update_visibility (CallsCallWindow *self)
+ {
+@@ -95,6 +137,7 @@
+   else if (calls == 1)
+     gtk_stack_set_visible_child_name (self->main_stack, "active-call");
+ 
++  update_resume (self);
+   session_inhibit (self, !!calls);
+ }
+ 
+@@ -150,6 +193,25 @@
+   if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_DISCONNECTED &&
+       g_list_model_get_n_items (G_LIST_MODEL (self->calls)) > 1)
+     remove_call (self, call);
++
++  update_resume (self);
++  if (cui_call_get_state (CUI_CALL (call)) == CUI_CALL_STATE_ACTIVE) {
++    GListModel *calls = G_LIST_MODEL (self->calls);
++    CuiCallDisplay *active = NULL;
++
++    for (guint i = 0; i < g_list_model_get_n_items (calls); i++) {
++      g_autoptr (CallsCallSelectorItem) item = g_list_model_get_item (calls, i);
++      CuiCallDisplay *display = calls_call_selector_item_get_display (item);
++      CuiCall *other = cui_call_display_get_call (display);
++
++      if (cui_call_get_state (other) == CUI_CALL_STATE_INCOMING)
++        return;
++      if (other == CUI_CALL (call))
++        active = display;
++    }
++    if (active)
++      set_focus (self, active);
++  }
+ }
+ 
+ 
+@@ -354,6 +416,8 @@
+   gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, call_selector);
+   gtk_widget_class_bind_template_callback (widget_class, call_selector_child_activated_cb);
+   gtk_widget_class_bind_template_callback (widget_class, show_calls_clicked_cb);
++  gtk_widget_class_bind_template_child (widget_class, CallsCallWindow, resume_call);
++  gtk_widget_class_bind_template_callback (widget_class, resume_call_clicked_cb);
+ }
+ 
+ 
+--- a/subprojects/libcall-ui/src/cui-call-display.c
++++ b/subprojects/libcall-ui/src/cui-call-display.c
+@@ -92,6 +92,20 @@
+ }
+ 
+ 
++/* Displays overlap during call waiting. Only the final cellular display
++ * leaving the conversation should release the shared call audio mode. */
++static guint audio_users;
++
++static gboolean
++release_audio_mode (CuiCallDisplay *self)
++{
++  if (!self->needs_cam_reset)
++    return FALSE;
++  self->needs_cam_reset = FALSE;
++  return --audio_users == 0;
++}
++
++
+ static void
+ on_answer_clicked (CuiCallDisplay *self)
+ {
+@@ -240,12 +254,14 @@
+                                     on_libcallaudio_async_finished,
+                                     NULL);
+ G_GNUC_END_IGNORE_DEPRECATIONS
++      if (!self->needs_cam_reset)
++        audio_users++;
+       self->needs_cam_reset = TRUE;
+     }
+     break;
+ 
+   case CUI_CALL_STATE_DISCONNECTED:
+-    if (self->needs_cam_reset)
++    if (release_audio_mode (self))
+ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+       call_audio_select_mode_async (CALL_AUDIO_MODE_DEFAULT,
+                                     on_libcallaudio_async_finished,
+@@ -483,6 +499,7 @@
+     self->call = NULL;
+   }
+ 
++  release_audio_mode (self);
+   G_OBJECT_CLASS (cui_call_display_parent_class)->dispose (object);
+ }
+ 
+@@ -624,7 +641,7 @@
+   }
+ 
+   self->update_status_time = TRUE;
+-  self->needs_cam_reset = FALSE;
++  release_audio_mode (self);
+ 
+   self->call = call;
+   gtk_widget_set_sensitive (GTK_WIDGET (self), !!self->call);

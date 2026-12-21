@@ -70,10 +70,19 @@ measure the incoming and restored active pages at 520×980 and 480×360.
 The Xvfb test drives the GTK window through decline, hangup during the
 100 ms incoming delay, a held call resuming, removal of either call and
 matching IDs in a short window. It also feeds a waiting call and rejection
-through the ModemManager call wrapper. Calls 51.1 still asks the carrier to
-disable call waiting on startup and requests hangup of a second cellular
-call. Answering, swapping and routing simultaneous
-cellular calls need separate provider and audio tests.
+through the ModemManager call wrapper. The local MM patch leaves the subscriber's
+network preference intact at startup and stops rejecting additional calls.
+A user answering a waiting call asks ModemManager to hold the current call
+and accept the waiting one. A single held cellular call exposes Resume or
+Swap. The provider serializes those requests and checks the selected call
+still belongs to the modem. Failure leaves the original controls available.
+No operation merges calls or automatically answers a new caller.
+
+The audio watcher chooses a single active call over a held call. The previous
+route has to drain before a new binding can open. Check the network setting
+on the actual SIM and try a second incoming call during an ordinary call.
+A successful status query alone does not establish delivery, hold support
+or two-way speech. Check decline, answer, swap and return separately.
 
 API references: [GTK menus](https://docs.gtk.org/gtk4/class.MenuButton.html) and
 [GDBusProxy ownership and caching](https://docs.gtk.org/gio/class.DBusProxy.html).

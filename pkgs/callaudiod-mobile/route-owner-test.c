@@ -17,7 +17,7 @@ struct _CadCallWatch {
     guint64 epoch;
     guint64 serial;
     const char *owner;
-    gboolean active, held, ready, dialing, waiting;
+    gboolean active, held, ready, dialing, waiting, second;
 };
 G_DEFINE_TYPE(CadCallWatch, cad_call_watch, G_TYPE_OBJECT)
 static guint watch_signal;
@@ -35,6 +35,8 @@ static void cad_call_watch_init(CadCallWatch *self)
 }
 const char *cad_call_watch_get_path(CadCallWatch *self)
 {
+    if (self->second && self->ready)
+        return "/org/freedesktop/ModemManager1/Call/2";
     return (self->active || self->held) && self->ready ? "/org/freedesktop/ModemManager1/Call/1"
                                                        : NULL;
 }
@@ -47,6 +49,8 @@ const char *cad_call_watch_get_live_path(CadCallWatch *self)
 }
 guint64 cad_call_watch_get_call_serial(CadCallWatch *self, const char *path)
 {
+    if (self->second && !g_strcmp0(path, "/org/freedesktop/ModemManager1/Call/2"))
+        return self->serial + 1;
     return (self->active || self->held || self->dialing) && path &&
                    !g_strcmp0(path, "/org/freedesktop/ModemManager1/Call/1")
                ? self->serial
@@ -279,6 +283,37 @@ static void finish(CadRouteOwner *owner, CadCallWatch *watch)
     g_clear_pointer(&events, g_ptr_array_unref);
     g_clear_pointer(&request_name, g_free);
     g_clear_pointer(&request_params, g_variant_unref);
+}
+
+static void switch_conversation(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start(&watch);
+    watch->held = TRUE;
+    watch->active = FALSE;
+    for (int i = 0; i < 2; i++) {
+        watch->second = !watch->second;
+        ++watch->epoch;
+        g_signal_emit(watch, watch_signal, 0);
+        flush();
+        assert_root("release");
+        root_reply(TRUE);
+        assert_native(CAD_OPERATION_ENABLE_SPEAKER, FALSE);
+        native_reply(TRUE);
+        assert_root("bind");
+        root_reply(TRUE);
+        g_assert_cmpint(mode, ==, CALL_AUDIO_MODE_CALL);
+        g_assert_cmpint(cad_route_owner_get_route(owner), ==, CAD_ROUTE_EARPIECE);
+    }
+    watch->held = FALSE;
+    ++watch->epoch;
+    g_signal_emit(watch, watch_signal, 0);
+    flush();
+    assert_root("release");
+    root_reply(TRUE);
+    assert_native(CAD_OPERATION_SELECT_MODE, CALL_AUDIO_MODE_DEFAULT);
+    native_reply(TRUE);
+    finish(owner, watch);
 }
 
 static void hold_resume_and_remote_hangup(void)
@@ -862,6 +897,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     add_headset_tests();
     add_audio_recovery_tests();
+    g_test_add_func("/owner/switch-conversation", switch_conversation);
     g_test_add_func("/owner/hold-resume-and-remote-hangup", hold_resume_and_remote_hangup);
     g_test_add_func("/owner/phone-media-defaults-to-earpiece", phone_media_defaults_to_earpiece);
     g_test_add_func("/owner/automatic-headset-and-system-selection", automatic_headset);

@@ -64,6 +64,8 @@ static void select_call(CadCallWatch *self, gboolean owner_changed)
     gpointer key, value;
     const char *selected = NULL;
     const char *live_path = NULL;
+    const char *held_path = NULL;
+    guint held = 0;
     guint active = 0;
     guint live = 0;
     gboolean unresolved = FALSE;
@@ -81,14 +83,20 @@ static void select_call(CadCallWatch *self, gboolean owner_changed)
         }
         if (!state || !g_variant_is_of_type(state, G_VARIANT_TYPE_INT32)) {
             unresolved = TRUE;
-        } else if (g_variant_get_int32(state) == ACTIVE || g_variant_get_int32(state) == HELD) {
-            /* Hold retains this call's audio lease until resume or hangup. */
+        } else if (g_variant_get_int32(state) == ACTIVE) {
             active++;
             selected = key;
+        } else if (g_variant_get_int32(state) == HELD) {
+            held++;
+            held_path = key;
         }
     }
     ready = self->owner && !unresolved;
-    if (!ready || active != 1)
+    /* A held call retains its lease only in the absence of a conversation.
+     * Never pick between two active calls or two held calls. */
+    if (!active && held == 1)
+        selected = held_path;
+    if (!ready || active > 1 || held > 1)
         selected = NULL;
     if (!self->owner || live != 1)
         live_path = NULL;

@@ -85,6 +85,7 @@ package.overrideAttrs (
           ./mm-object-lifetime.patch
           ./mm-local-ringback.patch
           ./call-waiting.patch
+          ./mm-waiting.patch
         ];
       }
     else
