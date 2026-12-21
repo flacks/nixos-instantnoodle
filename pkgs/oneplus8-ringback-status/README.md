@@ -15,7 +15,10 @@ The output gives the state of one outgoing leg and, while alerting, the
 source requested by the modem. It discards identifiers and does not decode
 remote-party information. Keep library debug and trace logging disabled.
 The reader checks the two arrays on the same indication and uses the alert
-only when its call ID matches. It ignores incoming and overlapping legs.
+only when its call ID matches. A second outgoing call is eligible
+when the other call is held. The alert list can be in either order and can
+omit the held call. A report about only the held call leaves the source
+unknown for the ringing call. Other overlapping calls are ignored.
 An absent, unknown or malformed alert field cannot authorize tone playback.
 
 | Observation | Interpretation |
