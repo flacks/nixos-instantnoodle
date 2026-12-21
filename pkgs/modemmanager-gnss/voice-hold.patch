@@ -11,9 +11,35 @@
 +    </method>
    </interface>
  </node>
+--- a/src/mm-base-call.c
++++ b/src/mm-base-call.c
+@@ -667,15 +667,16 @@
+ {
+     GError *error = NULL;
+ 
+-    /* we set it as terminated even if we got an error reported */
+-    mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
+-
+-    if (!MM_BASE_CALL_GET_CLASS (self)->hangup_finish (self, res, &error))
++    gboolean ended = MM_BASE_CALL_GET_CLASS (self)->hangup_finish (self, res, &error);
++
++    /* If the carrier rejects removing a participant, keep the conference
++     * visible and retryable. Preserve legacy cleanup for single calls. */
++    if (ended || !mm_base_call_get_multiparty (self))
++        mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
++    if (!ended)
+         mm_dbus_method_invocation_take_error (ctx->invocation, error);
+-    else {
+-        /* note: timeouts are already removed when setting state as TERMINATED */
++    else
+         mm_gdbus_call_complete_hangup (MM_GDBUS_CALL (ctx->self), ctx->invocation);
+-    }
+ 
+     handle_hangup_context_free (ctx);
+ }
 --- a/src/mm-broadband-modem-qmi.c
 +++ b/src/mm-broadband-modem-qmi.c
-@@ -10621,6 +10621,24 @@
+@@ -10621,6 +10621,35 @@
  }
  
  static void
@@ -22,15 +48,26 @@
 +    GArray *info = data;
 +    guint index = mm_base_call_get_index (call);
 +    gboolean supported = FALSE;
++    guint i;
 +
-+    if (index && info && info->len == 1) {
++    /* A terminal entry can share the final report with the surviving
++     * leg. It no longer blocks single-call controls. */
++    for (i = 0; index && info && i < info->len; i++) {
 +        QmiIndicationVoiceAllCallStatusOutputCallInformationCall *item =
-+            &g_array_index (info, QmiIndicationVoiceAllCallStatusOutputCallInformationCall, 0);
++            &g_array_index (info, QmiIndicationVoiceAllCallStatusOutputCallInformationCall, i);
 +
-+        supported = item->id == index && item->type == QMI_VOICE_CALL_TYPE_VOICE_IP &&
-+                    !item->multipart_indicator &&
-+                    (item->state == QMI_VOICE_CALL_STATE_CONVERSATION || item->state == QMI_VOICE_CALL_STATE_HOLD);
++        if (item->state == QMI_VOICE_CALL_STATE_END)
++            continue;
++        if (item->id != index || item->type != QMI_VOICE_CALL_TYPE_VOICE_IP ||
++            item->multipart_indicator || supported ||
++            (item->state != QMI_VOICE_CALL_STATE_CONVERSATION && item->state != QMI_VOICE_CALL_STATE_HOLD)) {
++            supported = FALSE;
++            break;
++        }
++        supported = TRUE;
 +    }
++    if (supported)
++        mm_base_call_set_multiparty (call, FALSE);
 +    mm_gdbus_call_set_can_set_held (MM_GDBUS_CALL (call), supported);
 +}
 +
@@ -38,7 +75,7 @@
  all_call_status_indication_cb (QmiClientVoice                        *client,
                                 QmiIndicationVoiceAllCallStatusOutput *output,
                                 MMBroadbandModemQmi                   *self)
-@@ -10631,6 +10649,7 @@
+@@ -10631,6 +10660,7 @@
      guint   i;
      guint   j;
  
@@ -46,7 +83,7 @@
      GArray *alerts = NULL;
  
      qmi_indication_voice_all_call_status_output_get_alerting_type (output, &alerts, NULL);
-@@ -10638,6 +10657,9 @@
+@@ -10638,6 +10668,9 @@
      qmi_indication_voice_all_call_status_output_get_call_information (output, &qmi_call_information_list, NULL);
  
      if (!qmi_remote_party_number_list || !qmi_call_information_list) {
@@ -56,7 +93,7 @@
          update_local_ringback (self, 0);
          mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
          return;
-@@ -10716,6 +10738,9 @@
+@@ -10716,6 +10749,9 @@
      }
  
      mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
@@ -204,3 +241,93 @@
  }
  
  static void
+--- a/src/mm-iface-modem-voice.c
++++ b/src/mm-iface-modem-voice.c
+@@ -1494,6 +1494,20 @@
+     g_slice_free (LeaveMultipartyContext, ctx);
+ }
+ 
++/* Supplementary commands affect the entire modem. Recheck both legs
++ * after authorization, including any waiting or newly dialled call. */
++static gboolean
++conference_pair (MMCallList *list, MMBaseCall *target, MMBaseCall *other, gboolean split)
++{
++    return other && other != target && mm_call_list_get_count (list) == 2 &&
++           mm_base_call_get_state (target) == (split ? MM_CALL_STATE_ACTIVE : MM_CALL_STATE_HELD) &&
++           mm_base_call_get_state (other) == MM_CALL_STATE_ACTIVE &&
++           mm_base_call_get_multiparty (target) == split &&
++           mm_base_call_get_multiparty (other) == split &&
++           mm_call_list_get_call (list, mm_base_call_get_path (target)) == target &&
++           mm_call_list_get_call (list, mm_base_call_get_path (other)) == other;
++}
++
+ static void
+ prepare_leave_multiparty_foreach (MMBaseCall             *call,
+                                   LeaveMultipartyContext *ctx)
+@@ -1547,6 +1561,15 @@
+         return;
+     }
+ 
++    /* A late reply must never resurrect a disconnected participant. */
++    if (mm_base_call_get_state (ctx->call) == MM_CALL_STATE_TERMINATED ||
++        mm_base_call_get_state (ctx->other_calls->data) == MM_CALL_STATE_TERMINATED) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
++                                 "Cannot separate: a participant disconnected");
++        g_object_unref (task);
++        return;
++    }
++
+     /* If there is only one remaining call that was part of the multiparty, consider that
+      * one also no longer part of any multiparty, and put it on hold right away */
+     if (g_list_length (ctx->other_calls) == 1) {
+@@ -1623,6 +1646,13 @@
+     g_task_set_task_data (task, ctx, (GDestroyNotify) leave_multiparty_context_free);
+ 
+     mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_leave_multiparty_foreach, ctx);
++    if (!conference_pair (list, call, ctx->other_calls ? ctx->other_calls->data : NULL, TRUE)) {
++        g_object_unref (list);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
++                                 "Cannot separate: participants changed");
++        g_object_unref (task);
++        return;
++    }
+     g_object_unref (list);
+ 
+     MM_IFACE_MODEM_VOICE_GET_IFACE (self)->leave_multiparty (
+@@ -1699,6 +1729,15 @@
+         return;
+     }
+ 
++    /* A late reply must never resurrect a disconnected participant. */
++    if (mm_base_call_get_state (ctx->all_calls->data) == MM_CALL_STATE_TERMINATED ||
++        mm_base_call_get_state (ctx->all_calls->next->data) == MM_CALL_STATE_TERMINATED) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
++                                 "Cannot merge: a participant disconnected");
++        g_object_unref (task);
++        return;
++    }
++
+     for (l = ctx->all_calls; l; l = g_list_next (l)) {
+         mm_base_call_set_multiparty (MM_BASE_CALL (l->data), TRUE);
+         mm_base_call_change_state (MM_BASE_CALL (l->data), MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_UNKNOWN);
+@@ -1761,10 +1800,17 @@
+     g_task_set_task_data (task, ctx, (GDestroyNotify) join_multiparty_context_free);
+ 
+     mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_join_multiparty_foreach, ctx);
++    if (!ctx->added || g_list_length (ctx->all_calls) != 2 ||
++        !conference_pair (list, call,
++                          ctx->all_calls->data == call ? ctx->all_calls->next->data : ctx->all_calls->data,
++                          FALSE)) {
++        g_object_unref (list);
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
++                                 "Cannot merge: expected one active and one held call");
++        g_object_unref (task);
++        return;
++    }
+     g_object_unref (list);
+-
+-    /* our logic makes sure that we would be adding the incoming call into the multiparty call */
+-    g_assert (ctx->added);
+ 
+     /* NOTE: we do not give the call we want to join, because the join operation acts on all
+      * active/held calls. */

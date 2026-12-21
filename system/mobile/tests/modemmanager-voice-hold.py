@@ -9,17 +9,42 @@ import tempfile
 root = Path(sys.argv[1]) / "src"
 source = (root / "mm-call-qmi.c").read_text()
 cap = (root / "mm-broadband-modem-qmi.c").read_text()
+voice = (root / "mm-iface-modem-voice.c").read_text()
 test = r"""
 #include <libqmi-glib.h>
 #include <ModemManager.h>
-typedef struct { guint index; gboolean allowed; } MMBaseCall;
+typedef struct { guint index; gboolean allowed; gboolean group; MMCallState state; } MMBaseCall;
+typedef struct { MMBaseCall *first, *second; int count; } MMCallList;
+#define mm_base_call_set_multiparty(c,v) ((c)->group = (v))
+#define mm_base_call_get_multiparty(c) ((c)->group)
+#define mm_base_call_get_state(c) ((c)->state)
+#define mm_base_call_get_path(c) ((c)->index)
+#define mm_call_list_get_count(l) ((l)->count)
+#define mm_call_list_get_call(l,i) ((i)==1 ? (l)->first : (l)->second)
 #define MM_GDBUS_CALL(c) (c)
 #define mm_base_call_get_index(c) ((c)->index)
 #define mm_gdbus_call_set_can_set_held(c, v) ((c)->allowed = (v))
-""" + cap[cap.index("static void\nupdate_hold_capability ("):cap.index("static void\nall_call_status_indication_cb (")] + source[source.index("static gboolean\nhold_allowed ("):source.index("static void\nhold_authorized (")] + r"""
+""" + voice[voice.index("static gboolean\nconference_pair ("):voice.index("static void\nprepare_leave_multiparty_foreach (")] + cap[cap.index("static void\nupdate_hold_capability ("):cap.index("static void\nall_call_status_indication_cb (")] + source[source.index("static gboolean\nhold_allowed ("):source.index("static void\nhold_authorized (")] + r"""
 int main (void)
 {
-    MMBaseCall call = { 7, FALSE };
+    MMBaseCall a = {1, FALSE, FALSE, MM_CALL_STATE_HELD};
+    MMBaseCall b = {2, FALSE, FALSE, MM_CALL_STATE_ACTIVE};
+    MMBaseCall stale = a;
+    MMCallList list = {&a, &b, 2};
+    g_assert_true (conference_pair (&list, &a, &b, FALSE));
+    g_assert_false (conference_pair (&list, &stale, &b, FALSE));
+    g_assert_false (conference_pair (&list, &a, NULL, FALSE));
+    list.count = 3;
+    g_assert_false (conference_pair (&list, &a, &b, FALSE));
+    list.count = 2;
+    b.state = MM_CALL_STATE_WAITING;
+    g_assert_false (conference_pair (&list, &a, &b, FALSE));
+    a.state = b.state = MM_CALL_STATE_ACTIVE;
+    a.group = TRUE;
+    g_assert_false (conference_pair (&list, &a, &b, TRUE));
+    b.group = TRUE;
+    g_assert_true (conference_pair (&list, &a, &b, TRUE));
+    MMBaseCall call = { 7, FALSE, TRUE };
     QmiIndicationVoiceAllCallStatusOutputCallInformationCall info = {
         .id = 7, .type = QMI_VOICE_CALL_TYPE_VOICE_IP, .state = QMI_VOICE_CALL_STATE_CONVERSATION
     };
@@ -29,8 +54,17 @@ int main (void)
     info.state = QMI_VOICE_CALL_STATE_HOLD;
     update_hold_capability (&call, &one);
     g_assert_true (call.allowed);
-    one.len = 2;
-    update_hold_capability (&call, &one);
+    QmiIndicationVoiceAllCallStatusOutputCallInformationCall items[2] = {info, info};
+    GArray pair = { (gchar *) items, 2 };
+    items[1].id = 8;
+    update_hold_capability (&call, &pair);
+    g_assert_false (call.allowed);
+    items[1].state = QMI_VOICE_CALL_STATE_END;
+    call.group = TRUE;
+    update_hold_capability (&call, &pair);
+    g_assert_true (call.allowed && !call.group);
+    items[1].state = QMI_VOICE_CALL_STATE_WAITING;
+    update_hold_capability (&call, &pair);
     g_assert_false (call.allowed);
     one.len = 1;
     info.multipart_indicator = TRUE;
