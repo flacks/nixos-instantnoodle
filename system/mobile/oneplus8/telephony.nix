@@ -34,11 +34,11 @@ in
         # wrappers rather than replacing that interface with this adapter's.
         calls = import ../../../pkgs/call-ui-routes {
           package = previous.calls;
-          inherit (final) python3 dbus xvfb-run glibcLocales;
+          inherit (final) python3 dbus xvfb-run glibcLocales adwaita-icon-theme;
         };
         phosh = import ../../../pkgs/call-ui-routes {
           package = previous.phosh;
-          inherit (final) python3 dbus xvfb-run glibcLocales;
+          inherit (final) python3 dbus xvfb-run glibcLocales adwaita-icon-theme;
         };
         callaudiod = final.callPackage ../../../pkgs/callaudiod-mobile {
           package = previous.callaudiod;

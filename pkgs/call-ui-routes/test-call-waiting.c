@@ -197,6 +197,19 @@ set_modem_state (MMCall *proxy, MMCallState state)
   g_signal_emit_by_name (proxy, "state-changed", before, state, MM_CALL_STATE_REASON_UNKNOWN);
 }
 
+static void
+assert_button_icon (GtkWidget *button)
+{
+  GtkIconTheme *theme = gtk_icon_theme_get_for_display (gtk_widget_get_display (button));
+  GtkWidget *image = gtk_button_get_child (GTK_BUTTON (button));
+  const char *icon = gtk_image_get_icon_name (GTK_IMAGE (image));
+
+  g_assert_nonnull (icon);
+  g_test_message ("Checking button icon %s", icon);
+  g_assert_true (gtk_icon_theme_has_icon (theme, icon));
+}
+
+
 static GtkWidget *
 assert_switch (CallsCallWindow *window, const char *text, gboolean available)
 {
@@ -209,6 +222,7 @@ assert_switch (CallsCallWindow *window, const char *text, gboolean available)
 
   gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
   g_assert_true (GTK_IS_BUTTON (button));
+  assert_button_icon (button);
   g_assert_true (gtk_widget_get_mapped (button));
   g_assert_cmpstr (gtk_label_get_text (label), ==, text);
   g_assert_cmpint (gtk_widget_is_sensitive (button), ==, available);
@@ -297,6 +311,7 @@ assert_more (CallsCallWindow *window, const char *text, gboolean available)
 
   gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
   g_assert_true (GTK_IS_BUTTON (button));
+  assert_button_icon (button);
   g_assert_true (gtk_widget_get_mapped (button));
   g_assert_cmpstr (gtk_label_get_text (label), ==, text);
   g_assert_cmpint (gtk_widget_is_sensitive (button), ==, available);

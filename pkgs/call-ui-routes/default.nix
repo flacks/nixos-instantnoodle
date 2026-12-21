@@ -4,6 +4,7 @@
   dbus,
   xvfb-run,
   glibcLocales,
+  adwaita-icon-theme,
 }:
 
 package.overrideAttrs (
@@ -81,6 +82,9 @@ package.overrideAttrs (
   // (
     if old.pname == "calls" then
       {
+        preCheck = (old.preCheck or "") + ''
+          export XDG_DATA_DIRS="${adwaita-icon-theme}/share:''${XDG_DATA_DIRS:-}"
+        '';
         patches = (old.patches or [ ]) ++ [
           ./mm-object-lifetime.patch
           ./mm-local-ringback.patch

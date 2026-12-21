@@ -862,8 +862,8 @@
 +cui_call_display_set_more (CuiCallDisplay *self, gboolean merge, gboolean group)
 +{
 +  const char *text = group ? _("Manage") : merge ? _("Merge") : _("Add Call");
-+  const char *icon = group ? "system-users-symbolic" :
-+                     merge ? "object-group-symbolic" : "list-add-symbolic";
++  const char *icon = group ? "view-list-symbolic" :
++                     merge ? "system-users-symbolic" : "list-add-symbolic";
 +
 +  if (self->group != group) {
 +    self->group = group;
