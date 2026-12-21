@@ -32,10 +32,18 @@ pkgs.runCommand "phosh-keyboard-visibility"
     export GDK_BACKEND=wayland GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1
     export KEYBOARD=${mobile.system.build.oneplus8Keyboard}/bin/wvkbd-mobintl
     export ADAPTER=${adapter}
-    for rotation in normal 90 270; do
+    for rotation in normal 90 270 rotate; do
       export ROTATION=$rotation
       timeout 30 dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
-        phoc --no-xwayland --socket test-visibility -E "python3 ${./phosh-keyboard-visibility.py}"
+        phoc --no-xwayland --socket test-visibility -E "python3 ${./phosh-keyboard-visibility.py}" > "$rotation.log" 2>&1 || {
+          cat "$rotation.log"
+          exit 1
+        }
+      cat "$rotation.log"
+      if [ "$rotation" = rotate ] && grep -q 'Timeout .*expired with .*configures pending' "$rotation.log"; then
+        echo "Uncommitted layer configure during keyboard rotation" >&2
+        exit 1
+      fi
       # Phoc can exit successfully when the session fails.
       test -f "passed-$rotation"
     done
