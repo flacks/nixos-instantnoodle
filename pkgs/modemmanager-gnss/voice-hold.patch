@@ -39,7 +39,7 @@
  }
 --- a/src/mm-broadband-modem-qmi.c
 +++ b/src/mm-broadband-modem-qmi.c
-@@ -10621,6 +10621,35 @@
+@@ -10644,6 +10644,35 @@
  }
  
  static void
@@ -75,7 +75,7 @@
  all_call_status_indication_cb (QmiClientVoice                        *client,
                                 QmiIndicationVoiceAllCallStatusOutput *output,
                                 MMBroadbandModemQmi                   *self)
-@@ -10631,6 +10660,7 @@
+@@ -10654,6 +10683,7 @@
      guint   i;
      guint   j;
  
@@ -83,7 +83,7 @@
      GArray *alerts = NULL;
  
      qmi_indication_voice_all_call_status_output_get_alerting_type (output, &alerts, NULL);
-@@ -10638,6 +10668,9 @@
+@@ -10661,6 +10691,9 @@
      qmi_indication_voice_all_call_status_output_get_call_information (output, &qmi_call_information_list, NULL);
  
      if (!qmi_remote_party_number_list || !qmi_call_information_list) {
@@ -93,16 +93,16 @@
          update_local_ringback (self, 0);
          mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
          return;
-@@ -10716,6 +10749,9 @@
+@@ -10739,6 +10772,9 @@
      }
  
      mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
 +    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
 +    if (list)
 +        mm_call_list_foreach (list, update_hold_capability, qmi_call_information_list);
-     update_local_ringback (self, qmi_call_information_list->len == 1 ?
-                            local_ringback_index (call_info_list, alerts) : 0);
+     update_local_ringback (self, local_ringback_index (call_info_list, alerts, qmi_call_information_list->len));
      mm_3gpp_call_info_list_free (call_info_list);
+ }
 --- a/src/mm-call-qmi.c
 +++ b/src/mm-call-qmi.c
 @@ -29,6 +29,8 @@

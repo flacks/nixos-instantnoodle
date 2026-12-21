@@ -27,7 +27,7 @@
      mm_gdbus_call_emit_state_changed (MM_GDBUS_CALL (self), old_state, new_state, reason);
 --- a/src/mm-broadband-modem-qmi.c
 +++ b/src/mm-broadband-modem-qmi.c
-@@ -10575,6 +10575,51 @@
+@@ -10575,6 +10575,74 @@
  /*****************************************************************************/
  /* All Call Status indications */
  
@@ -35,22 +35,45 @@
 + * Match by call ID only after the voice interface has assigned indices. */
 +static guint
 +local_ringback_index (GList  *calls,
-+                      GArray *alerts)
++                      GArray *alerts,
++                      guint   reported)
 +{
-+    const MMCallInfo                                           *info;
-+    const QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall *alert;
++    const MMCallInfo *ringing;
++    const MMCallInfo *held = NULL;
++    const QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall *source = NULL;
++    guint i;
 +
-+    if (!calls || calls->next || !alerts || alerts->len != 1)
++    if (!calls || (calls->next && calls->next->next) || !alerts || !alerts->len ||
++        reported != (calls->next ? 2 : 1))
++        return 0;
++    ringing = calls->data;
++    if (calls->next) {
++        held = calls->next->data;
++        if (ringing->state == MM_CALL_STATE_HELD) {
++            held = ringing;
++            ringing = calls->next->data;
++        }
++        if (held->state != MM_CALL_STATE_HELD || !held->index || held->index == ringing->index)
++            return 0;
++    }
++    if (ringing->direction != MM_CALL_DIRECTION_OUTGOING || !ringing->index ||
++        ringing->state != MM_CALL_STATE_RINGING_OUT || alerts->len > (held ? 2 : 1))
 +        return 0;
 +
-+    info = calls->data;
-+    alert = &g_array_index (alerts, QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall, 0);
++    /* A held call can retain its own alert source. Never use it for
++     * the new call or infer local ringing from a missing source. */
++    for (i = 0; i < alerts->len; i++) {
++        const QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall *alert;
++
++        alert = &g_array_index (alerts, QmiIndicationVoiceAllCallStatusOutputAlertingTypeCall, i);
++        if (held && alert->id == held->index)
++            continue;
++        if (alert->id != ringing->index || source)
++            return 0;
++        source = alert;
++    }
 +    /* VOICE 0x002e TLV 0x12, QMI_VOICE_ALERTING_TYPE_UE = 1. */
-+    if (info->direction != MM_CALL_DIRECTION_OUTGOING ||
-+        info->state != MM_CALL_STATE_RINGING_OUT ||
-+        info->index != alert->id || alert->alert_type != 1)
-+        return 0;
-+    return info->index;
++    return source && source->alert_type == 1 ? ringing->index : 0;
 +}
 +
 +static void
@@ -79,7 +102,7 @@
  static void
  all_call_status_indication_cb (QmiClientVoice                        *client,
                                 QmiIndicationVoiceAllCallStatusOutput *output,
-@@ -10586,10 +10631,14 @@
+@@ -10586,10 +10654,14 @@
      guint   i;
      guint   j;
  
@@ -94,12 +117,11 @@
          mm_obj_dbg (self, "Ignoring All Call Status indication. Remote party number or call information not available");
          return;
      }
-@@ -10667,6 +10716,8 @@
+@@ -10667,6 +10739,7 @@
      }
  
      mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), call_info_list);
-+    update_local_ringback (self, qmi_call_information_list->len == 1 ?
-+                           local_ringback_index (call_info_list, alerts) : 0);
++    update_local_ringback (self, local_ringback_index (call_info_list, alerts, qmi_call_information_list->len));
      mm_3gpp_call_info_list_free (call_info_list);
  }
  
