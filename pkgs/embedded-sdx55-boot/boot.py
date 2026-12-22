@@ -58,6 +58,10 @@ class BootFailure(RuntimeError):
     pass
 
 
+class ObservationTimeout(BootFailure):
+    """A read-only child timed out and was successfully reaped."""
+
+
 class UnjoinedChildError(BootFailure):
     """A cancelled kernel operation may still finish; never admit another effect."""
 
@@ -120,7 +124,7 @@ def read_command(argv):
     except subprocess.TimeoutExpired:
         # A joined, read-only probe timed out. Let its caller decide whether
         # to wait or fail closed. Never resubmit a manager or kernel action.
-        raise BootFailure("Recovery observation timed out") from None
+        raise ObservationTimeout("Recovery observation timed out") from None
     require(status == 0, "Recovery observation failed")
     return output
 

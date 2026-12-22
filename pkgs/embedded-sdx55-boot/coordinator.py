@@ -497,13 +497,23 @@ class Machine:
             if not enabled and role not in services.BOOTSTRAP_UNITS:
                 self.save(replace(flow, phase="off"))
                 return
-            if self._owned(role, flow):
-                self.save(self.changed(flow, "services", index=flow.index + 1))
+            # A joined query can be repeated before admission. Never include
+            # dispatch here, since it durably arms a potentially ambiguous job.
+            try:
+                if self._owned(role, flow):
+                    self.save(self.changed(flow, "services", index=flow.index + 1))
+                    return
+                if role == "embedded-sdx55-runtime.service":
+                    attempt = provider.admit(flow.generation, unit=flow.unit(role))
+                    self.save(flow, provider_attempt=asdict(attempt), provider_owner=None)
+                ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=_budget(flow))
+            except (boot.ObservationTimeout, recovery.IntentUnavailable) as error:
+                if (isinstance(error, recovery.IntentUnavailable)
+                        and not isinstance(error.__cause__, boot.ObservationTimeout)):
+                    raise
+                _budget(flow)
+                self.notice = "Waiting to recheck service before starting it"
                 return
-            if role == "embedded-sdx55-runtime.service":
-                attempt = provider.admit(flow.generation, unit=flow.unit(role))
-                self.save(flow, provider_attempt=asdict(attempt), provider_owner=None)
-            ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=_budget(flow))
             ticket = replace(ticket, deadline_us=min(ticket.deadline_us, flow.deadline_ns // 1000))
             services.dispatch(ticket, self.journal, self.lock_fd)
             return

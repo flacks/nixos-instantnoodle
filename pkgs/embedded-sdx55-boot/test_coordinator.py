@@ -323,6 +323,58 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(starts, expected)
         self.assertEqual(self.actions, [("start", 1)])
 
+    def test_repeated_read_timeouts_before_voice_retry_keep_the_same_budget(self):
+        unit = self.voice_start_after_read_error()
+        self.machine.advance()
+        before = self.machine.flow()
+        self.assertEqual((before.phase, before.attempts), ("services", 1))
+        for i in range(10):
+            with patch.object(boot, "read_command", read_observation), \
+                    patch.object(boot, "command", side_effect=subprocess.TimeoutExpired("systemctl", 5)):
+                self.main_step()
+            self.assertIsNone(self.last_error)
+            self.assertEqual(self.machine.flow(), before)
+            self.assertIsNone(self.journal.read()["details"].get("ready"))
+            self.now_us += 5_000_000
+        self.machine = self.new_machine()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        starts = [cmd[-2] for cmd in self.commands if "StartUnit" in cmd]
+        expected = [before.unit(role) for role in coordinator.START_ORDER]
+        expected.insert(before.index, unit)
+        self.assertEqual(starts, expected)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_wwan_timeout_at_voice_admission_rechecks_intent_before_start(self):
+        unit = self.voice_start_after_read_error()
+        self.machine.advance()
+        before = self.machine.flow()
+        with patch.object(boot, "desired_enabled", side_effect=[True, boot.ObservationTimeout()]):
+            self.machine.advance()
+        self.assertEqual(self.machine.flow(), before)
+        self.enabled = False
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "off")
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+
+    def test_timeout_after_dispatch_is_armed_does_not_grant_another_start(self):
+        unit = self.voice_start_after_read_error()
+        self.machine.advance()
+        # The third check is after the durable service-dispatch record.
+        with patch.object(boot, "desired_enabled", side_effect=[True, True, boot.ObservationTimeout()]):
+            self.main_step()
+        self.assertEqual(self.journal.read()["phase"], "service-dispatch")
+        self.assertFalse(self.journal.read()["details"]["service_call_joined"])
+        self.machine = self.new_machine()
+        self.main_step()
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+
+    def test_unjoined_read_during_voice_admission_is_not_retryable(self):
+        self.voice_start_after_read_error()
+        self.machine.advance()
+        with patch.object(boot, "read_command", side_effect=boot.UnjoinedChildError("Not joined")):
+            self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+
     def test_joined_voice_rejection_preserves_retry_limit_after_restart(self):
         for attempt in range(3):
             unit = self.voice_start_after_read_error()
