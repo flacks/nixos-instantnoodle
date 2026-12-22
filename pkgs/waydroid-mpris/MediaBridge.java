@@ -4,6 +4,7 @@
 package org.mobilelinux;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
@@ -13,7 +14,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
+import android.util.Base64;
 import android.view.KeyEvent;
+import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -42,6 +45,9 @@ public final class MediaBridge {
         final MediaController controller;
         final String id = generation + "_s" + (++sequence);
         final String label;
+        MediaMetadata metadata;
+        String art;
+        boolean artLoaded;
         Entry(MediaController value) {
             controller = value;
             String name = controller.getPackageName();
@@ -49,9 +55,22 @@ public final class MediaBridge {
             catch (Exception ignored) { }
             label = text(name);
             controller.registerCallback(this, handler);
+            metadata = controller.getMetadata();
         }
         @Override public void onPlaybackStateChanged(PlaybackState state) { changed(); }
-        @Override public void onMetadataChanged(MediaMetadata metadata) { changed(); }
+        @Override public void onMetadataChanged(MediaMetadata value) {
+            metadata = value;
+            art = null;
+            artLoaded = false;
+            changed();
+        }
+        String thumbnail() {
+            if (!artLoaded) {
+                art = encodeArt(metadata);
+                artLoaded = true;
+            }
+            return art;
+        }
         @Override public void onSessionDestroyed() {
             entries.remove(controller.getSessionToken());
             controller.unregisterCallback(this);
@@ -63,6 +82,33 @@ public final class MediaBridge {
         if (value == null) return "";
         String s = value.toString().replace("\u0000", "");
         return s.codePointCount(0, s.length()) > 256 ? s.substring(0, s.offsetByCodePoints(0, 256)) : s;
+    }
+
+    // Only consume bitmaps already supplied by the app. Never open an app URI
+    // with the privileges of this standalone Android helper.
+    private static String encodeArt(MediaMetadata metadata) {
+        if (metadata == null) return null;
+        try {
+            Bitmap source = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (source == null) source = metadata.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            if (source == null) source = metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            if (source == null || source.isRecycled()) return null;
+
+            int width = source.getWidth(), height = source.getHeight();
+            float scale = Math.min(1f, 160f / Math.max(width, height));
+            Bitmap thumbnail = Bitmap.createScaledBitmap(source,
+                Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)), true);
+            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+            if (!thumbnail.compress(Bitmap.CompressFormat.JPEG, 82, jpeg) || jpeg.size() > 18000) return null;
+            return Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP);
+        } catch (RuntimeException ignored) {
+            return null; // A bad image must not interrupt the player or controls.
+        }
+    }
+
+    private static boolean playing(int state) {
+        return state >= PlaybackState.STATE_PLAYING && state <= PlaybackState.STATE_BUFFERING
+            || state >= PlaybackState.STATE_CONNECTING && state <= PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM;
     }
 
     private static long mediaTime(long value) { return Math.min(31536000000L, Math.max(0, value)); }
@@ -90,9 +136,17 @@ public final class MediaBridge {
     private static void snapshot() {
         try {
             JSONArray sessions = new JSONArray();
+            Entry selected = null;
+            int index = 0;
+            boolean foundPlaying = false;
             for (Entry entry : entries.values()) {
                 PlaybackState state = entry.controller.getPlaybackState();
-                MediaMetadata metadata = entry.controller.getMetadata();
+                MediaMetadata metadata = entry.metadata;
+                if (selected == null || (!foundPlaying && state != null && playing(state.getState()))) {
+                    selected = entry;
+                    index = sessions.length();
+                    foundPlaying = state != null && playing(state.getState());
+                }
                 JSONObject value = new JSONObject();
                 value.put("id", entry.id);
                 value.put("label", entry.label);
@@ -111,6 +165,17 @@ public final class MediaBridge {
             }
             JSONObject frame = new JSONObject().put("pid", Process.myPid()).put("sessions", sessions);
             while (frame.toString().getBytes(StandardCharsets.UTF_8).length > 60000 && sessions.length() > 0) sessions.remove(sessions.length() - 1);
+            // Preserve the existing wire bound and all session slots. Drop
+            // optional art before sacrificing any text or controls.
+            if (selected != null && index < sessions.length()) {
+                String art = selected.thumbnail();
+                if (art != null) {
+                    JSONObject current = sessions.getJSONObject(index);
+                    current.put("art", art);
+                    if (frame.toString().getBytes(StandardCharsets.UTF_8).length > 60000)
+                        current.remove("art");
+                }
+            }
             output.println(frame.toString());
             if (output.checkError()) System.exit(0);
         } catch (Exception ignored) { stop(); }
