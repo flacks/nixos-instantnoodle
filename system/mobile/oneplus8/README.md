@@ -99,6 +99,30 @@ Initialization continues as soon as the card becomes ready; PIN/PUK checks and
 final failure stay intact. A build check exercises the production budget selector
 with present and absent SIM objects.
 
+## Internal speaker startup
+
+The HiFi speaker queues 480 extra frames in ALSA, one 10 ms hardware
+period at 48 kHz. This targets short gaps after an idle start with
+256-frame PipeWire cycles. It applies to every client of that speaker.
+The earpiece, USB and Bluetooth sinks, capture and dedicated voice PCM
+keep their own settings. The rule leaves stream volumes and graph
+quantum alone.
+
+On unit A with the display off, four cold starts of a four-second native
+silent stream at 256 frames added 112, 68, 110 and 18 speaker errors to
+PipeWire's counter with the original zero headroom. Two starts each at
+480 and 960 frames added none. The smaller setting also gave zero errors
+when starting Android notification and media tones. Spotify paused on
+headset loss and sounded clear when manually resumed. Continuous music
+through a disconnect remains unverified.
+
+Run `python3 tests/speaker-config-eval.py --flake <operator-flake> <phone> ...`
+from this directory to check the scope of the rule. After switching to
+the build, use `wpctl inspect` to identify the HiFi speaker, then check
+`api.alsa.headroom` in `pw-cli enum-params <speaker-id> Props`. Compare
+cold starts with the PCM closed before each run. An open output meter
+can keep the speaker awake and hide a startup failure.
+
 ## Native voice audio
 
 The full `lib.mkPhone` configuration includes the Q6 MVM/CVS/CVP services, hostless `VoiceMMode1` PCM, IMS
