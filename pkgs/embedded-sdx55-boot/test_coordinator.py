@@ -1,5 +1,6 @@
 """Actual coordinator journal and interrupted-service ownership boundaries."""
 
+import configparser
 from dataclasses import asdict, replace
 import os
 import json
@@ -373,6 +374,53 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.machine.flow().phase, "unavailable")
         self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
 
+    def test_discovery_rechecks_missing_cellular_intent_without_losing_owners(self):
+        flow = self.discovery()
+        owners = self.journal.read()["details"]["owners"]
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(boot, "desired_enabled", side_effect=[True, OSError("State unavailable")]):
+            self.main_step()
+        self.assertEqual(self.machine.flow(), flow)
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "unused")
+
+        # Even with the services back, no radio start until the policy agrees.
+        self.directory = COMPLETE
+        with patch.object(boot, "desired_enabled", side_effect=[True, boot.BootFailure("WWAN unknown")]):
+            self.main_step()
+        self.assertEqual(self.machine.flow(), flow)
+        self.assertEqual(self.journal.read()["details"]["owners"], owners)
+        self.machine = self.new_machine()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_incomplete_networkmanager_state_during_discovery(self):
+        flow = self.discovery()
+        for reads in ([configparser.NoSectionError("main")],
+                      [True, configparser.NoOptionError("WWANEnabled", "main")]):
+            with patch.object(boot, "desired_enabled", side_effect=reads):
+                self.main_step()
+            self.assertEqual(self.machine.flow(), flow)
+            self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+
+    def test_unjoined_cellular_query_stops_discovery(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(boot, "desired_enabled", side_effect=boot.UnjoinedChildError()):
+            self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+
     def test_discovery_deadline_closes_refresh_but_keeps_observing(self):
         flow = self.discovery()
         self.directory = EARLY
@@ -397,6 +445,23 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.refresh.read_bytes(), b"")
         self.directory = COMPLETE
         self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_missing_intent_after_arming_keeps_refresh_consumed(self):
+        flow = self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(boot, "desired_enabled", side_effect=[True, True, ValueError("WWAN unknown")]):
+            self.main_step()
+        self.assertEqual(self.machine.flow(), flow)
+        self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "armed")
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+        self.assertEqual(self.actions, [("start", 1)])
 
     def test_directory_completes_during_final_probe(self):
         self.discovery()

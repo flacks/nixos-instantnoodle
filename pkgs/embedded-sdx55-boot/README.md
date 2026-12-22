@@ -62,6 +62,14 @@ request is never repeated. After three minutes the coordinator continues
 read-only checks every 30 seconds. A late healthy directory can proceed
 without a firmware reload or radio reset.
 
+If NetworkManager's saved settings are incomplete or its live WWAN
+response is unreadable, discovery waits and checks policy again. The
+two firmware services keep their original owners. Once the coordinator
+records a request as `armed`, even a failed final policy check spends
+the one request for that generation. The coordinator can still observe
+a healthy directory later. A query process that cannot be reaped
+prevents further admission.
+
 `recovery.py` supplies the coordinator's kernel-action transaction layer. It
 persists an immutable, generation-specific ticket atomically before spawning
 the isolated writer. The child inherits the exact ownership lock and rechecks
@@ -173,9 +181,10 @@ and raises `ServiceRejected`. If a status read failed while the start was
 pending, the coordinator can resume the same service step once that rejection
 matches the current boot, modem generation and unit. It keeps the original
 deadline and allows at most two retries. Each retry goes through the normal
-ownership and Cellular policy checks. A failed firmware provider remains
-ineligible for a service retry. Unknown replies, unjoined children and pending jobs retain
-ownership; an actual start after its admission deadline never qualifies.
+ownership and Cellular policy checks. Firmware providers and the Online
+radio command are ineligible for service retries. Unknown replies,
+unjoined children and pending jobs retain ownership. An actual start
+after its admission deadline never qualifies.
 
 Readiness uses `busctl`'s distinct wire contracts: method replies contain a
 body array, while property replies contain the value directly. Property arrays
