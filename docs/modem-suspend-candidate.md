@@ -65,7 +65,7 @@ NetworkManager policy at either final discovery check could strand
 startup with just the two firmware services. An incomplete settings file
 could also raise a parser error. The follow-up in `31dcbaf` waits for a
 valid policy and rechecks service ownership. A previously armed refresh
-remains spent. This change has only been tested offline.
+remains spent. The failure was reproduced offline.
 
 The package passed 294 tests locally and on ARM, plus nine local Online
 tests. A separate replay fed the packaged settings reader a missing
@@ -74,6 +74,38 @@ policy reads. All nine cases reached ten services after valid settings
 and a complete directory returned. Repeating the cases with a fresh
 coordinator reading the same journal produced the same result. No
 case repeated the modem start or sent a refresh.
+
+### Installed discovery fix and subsequent service checks
+
+The installed package from `b606476` includes `31dcbaf`. Its live
+coordinator matched the tested build. The handset found 43 entries
+and a readable mode by 57.26 seconds of uptime. Radio Online succeeded
+at 59.67 seconds. Wi-Fi and USB observers first saw all ten services
+ready at 81.34 and 81.71 seconds. The same supervisor and ten service
+invocations were present at 120.46, 269.83 and 469.14 seconds.
+Cellular and Wi-Fi HTTPS returned 200. IMS reported voice and SMS
+available, and both voice relays passed. No directory refresh, DMS error
+or service restart occurred. This normal boot did not exercise the
+stalled-directory or interrupted-policy paths.
+
+Service admission reads the settings again after discovery. In an
+offline replay of the installed package, removing the settings file
+or supplying an invalid boolean just before Online, IMS or the voice
+runtime started left the coordinator unavailable with two, five or
+eight owners respectively. Restoring the file did not resume startup.
+
+The follow-up in `7e6de6a` keeps the original deadline, retry count
+and owners when the coordinator cannot verify policy before dispatch.
+Once it records dispatch, the ordinary job reconciliation rules apply.
+An unjoined child still blocks progress. The change has only been
+tested offline.
+
+The revised package passed 297 tests locally and on ARM, seven installation
+checks and nine local Online tests. An offline replay interrupted the
+second policy read with four different file states at each of the ten
+service starts. With the file restored, a fresh coordinator reading the
+same journal qualified all ten services exactly once in all 40 cases.
+The nine discovery cases passed both with and without coordinator restart.
 
 ## Voice service and modem startup on 22 December 2026
 
