@@ -1,0 +1,100 @@
+import java.util.HashMap;
+import java.util.Map;
+
+class Harness {
+    static final class ActivityManager { static int user; static int getCurrentUser() { return user; } }
+    static final class ContentResolver {}
+    static final class Context {
+        static final String OVERLAY_SERVICE = "overlay";
+        ContentResolver getContentResolver() { return new ContentResolver(); }
+    }
+    static final class ServiceManager { static Object getService(String service) { return null; } }
+    static final class RemoteException extends Exception {}
+    static final class Log { static void e(String tag, String message) { throw new AssertionError(message); } }
+
+    static final Map<Integer, String> prefs = new HashMap<>();
+    static final class LineageSettings {
+        static final class System {
+            static final String NAVIGATION_BAR_HINT = "navigation_bar_hint";
+            static String getStringForUser(ContentResolver cr, String name, int userId) {
+                assert name.equals(NAVIGATION_BAR_HINT);
+                return prefs.get(userId);
+            }
+            /* GETTER */
+        }
+    }
+    static final class TunerService { /* TUNER */ }
+
+    // Count changes to the shared overlay separately from requests to set it.
+    static final IOverlayManager manager = new IOverlayManager();
+    static final class IOverlayManager {
+        final Map<Integer, Boolean> state = new HashMap<>();
+        final Map<Integer, Integer> makeHighest = new HashMap<>();
+        int changes;
+        static final class Stub { static IOverlayManager asInterface(Object service) { return manager; } }
+        boolean enabled(int user) { return state.getOrDefault(user, false); }
+        void setEnabled(String pkg, boolean enable, int user) throws RemoteException {
+            assert pkg.equals(OVERLAY_NAVIGATION_HIDE_HINT);
+            if (enabled(user) != enable) ++changes;
+            state.put(user, enable);
+        }
+        void setHighestPriority(String pkg, int user) throws RemoteException {
+            assert enabled(user) && pkg.equals(OVERLAY_NAVIGATION_HIDE_HINT);
+            makeHighest.merge(user, 1, Integer::sum);
+        }
+    }
+
+    static final String OVERLAY_NAVIGATION_HIDE_HINT = "org.lineageos.overlay.customization.navbar.nohint";
+    static final String NAV_BAR_INVERSE = "sysui_nav_bar_inverse", KEY_NAVIGATION_HINT = "lineagesystem:navigation_bar_hint";
+    static final String TAG = "Inflater";
+    static final int NAV_BAR_MODE_GESTURAL = 2;
+    final Context mContext = new Context();
+    int mNavBarMode;
+    boolean mIsHintEnabled, mInverseLayout;
+    void updateLayoutInversion() {}
+    int layouts;
+    void onLikelyDefaultLayoutChange() { layouts++; }
+    /* METHODS */
+
+    public static void main(String[] args) {
+        Harness tuned = new Harness(), pending = new Harness();
+        // The constructor assigns the current mode before the view gets a tuner callback.
+        tuned.mNavBarMode = pending.mNavBarMode = NAV_BAR_MODE_GESTURAL;
+        tuned.onTuningChanged(KEY_NAVIGATION_HINT, null);
+        for (int i = 0; i < 4; ++i) {
+            pending.onNavigationModeChanged(2);
+            tuned.onNavigationModeChanged(2);
+        }
+        System.out.println("untuned and attached views, overlay changes=" + manager.changes);
+        assert manager.changes == 0 : "views disagree before tuning";
+        assert tuned.mIsHintEnabled && !manager.enabled(0);
+
+        // Same mode, different user, before the tuner delivers that user's settings.
+        ActivityManager.user = 10;
+        prefs.put(10, "0");
+        tuned.onNavigationModeChanged(2);
+        assert manager.changes == 1 && manager.enabled(10) : "same mode, new user";
+        pending.onNavigationModeChanged(2);
+        tuned.onTuningChanged(KEY_NAVIGATION_HINT, "0");
+        assert !tuned.mIsHintEnabled && manager.changes == 1;
+        assert !manager.enabled(0) && manager.makeHighest.get(10) > 0;
+        tuned.onNavigationModeChanged(0);
+        assert manager.changes == 2 && !manager.enabled(10);
+        tuned.onNavigationModeChanged(2);
+        assert manager.changes == 3 && manager.enabled(10);
+
+        // Old tuned value must not undo a preference change in another view.
+        prefs.put(10, "1");
+        pending.onTuningChanged(KEY_NAVIGATION_HINT, "1");
+        tuned.onNavigationModeChanged(2);
+        assert manager.changes == 4 && !manager.enabled(10);
+        prefs.put(10, "invalid");
+        tuned.onNavigationModeChanged(2);
+        assert manager.changes == 4 && !manager.enabled(10);
+
+        // A setting change updates layout as well as the overlay.
+        tuned.onTuningChanged(KEY_NAVIGATION_HINT, "invalid");
+        assert tuned.mIsHintEnabled && tuned.layouts == 3;
+        System.out.println("preference, user, mode, priority and layout checks passed");
+    }
+}

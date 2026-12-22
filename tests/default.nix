@@ -99,6 +99,7 @@ in
     assert !contract.phoshRestartsOnSwitch;
     assert contract.declaredCellularIntent;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
+  waydroid-navigation-hint = import ../pkgs/waydroid-systemui/check.nix { inherit pkgs; };
   phosh-home-bar = import ../system/mobile/tests/phosh-home-bar.nix { inherit inputs pkgs; };
   phosh-keyboard-visibility = import ../system/mobile/tests/phosh-keyboard-visibility.nix {
     inherit inputs pkgs;

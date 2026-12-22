@@ -195,7 +195,9 @@ system and vendor image pairs. A new image pair needs independent testing.
 On the tested LineageOS 20 image, SystemUI sometimes repeatedly toggles the
 navigation-hint overlay during startup. This can relaunch the launcher and
 camera activities before the first frame arrives. Reopening Camera after the
-launcher settled restored capture in handset tests.
+launcher settled restored capture in handset tests. See the
+[System UI navigation hint test](../../../pkgs/waydroid-systemui/README.md)
+for the startup comparison and candidate framework patch.
 
 ## Bounded Camera2 probe
 

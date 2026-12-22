@@ -1,0 +1,16 @@
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarInflaterView.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarInflaterView.java
+@@ -284,8 +284,12 @@
+     private void updateHint() {
+         final IOverlayManager iom = IOverlayManager.Stub.asInterface(
+                 ServiceManager.getService(Context.OVERLAY_SERVICE));
+-        final boolean state = mNavBarMode == NAV_BAR_MODE_GESTURAL && !mIsHintEnabled;
+         final int userId = ActivityManager.getCurrentUser();
++        // A newly inflated view can receive a mode callback before its hint tunable is loaded.
++        // Reconcile the shared overlay with the preference of the user whose overlay we update.
++        final boolean state = mNavBarMode == NAV_BAR_MODE_GESTURAL
++                && LineageSettings.System.getIntForUser(mContext.getContentResolver(),
++                        LineageSettings.System.NAVIGATION_BAR_HINT, 1, userId) == 0;
+         try {
+             iom.setEnabled(OVERLAY_NAVIGATION_HIDE_HINT, state, userId);
+             if (state) {
