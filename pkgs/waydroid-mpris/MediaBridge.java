@@ -152,7 +152,9 @@ public final class MediaBridge {
                 value.put("label", entry.label);
                 value.put("package", text(entry.controller.getPackageName()));
                 value.put("state", state == null ? 0 : state.getState());
-                value.put("actions", state == null ? 0 : Math.max(0, state.getActions()));
+                long actions = state == null ? 0 : Math.max(0, state.getActions());
+                if (state != null && state.getPosition() < 0) actions &= ~PlaybackState.ACTION_SEEK_TO;
+                value.put("actions", actions);
                 value.put("position", state == null ? 0 : mediaTime(state.getPosition()));
                 value.put("updated", state == null ? 0 : Math.max(0, state.getLastPositionUpdateTime()));
                 float speed = state == null ? 1 : state.getPlaybackSpeed();
@@ -197,6 +199,13 @@ public final class MediaBridge {
                 if ((actions & PlaybackState.ACTION_PLAY_PAUSE) != 0) toggle(entry);
                 else if (state.getState() == PlaybackState.STATE_PLAYING && (actions & PlaybackState.ACTION_PAUSE) != 0) controls.pause();
                 else if (state.getState() != PlaybackState.STATE_PLAYING && (actions & PlaybackState.ACTION_PLAY) != 0) controls.play();
+                break;
+            case "seek":
+                long target = value.optLong("position", -1);
+                long duration = entry.metadata == null ? 0 : entry.metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                if ((actions & PlaybackState.ACTION_SEEK_TO) != 0 && state.getPosition() >= 0
+                    && target >= 0 && target == mediaTime(target) && (duration <= 0 || target <= duration))
+                    controls.seekTo(target);
                 break;
             case "next": if ((actions & PlaybackState.ACTION_SKIP_TO_NEXT) != 0) controls.skipToNext(); break;
             case "previous": if ((actions & PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0) controls.skipToPrevious(); break;

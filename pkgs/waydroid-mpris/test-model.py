@@ -74,6 +74,24 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn('art', selected.selected)
         self.assertIsNotNone(selected.command('pause'))
 
+    def test_seek_boundary_only_accepts_bounded_integer_milliseconds(self):
+        identity = entry(1, 2)['id']
+        seek = dict(id=identity, command='seek', position=30000)
+        self.assertTrue(transport.allowed_control(seek, {identity}))
+        self.assertFalse(transport.allowed_control(seek, set()))
+        for position in [-1, True, 1.0, '1', None, 31536000001]:
+            self.assertFalse(transport.allowed_control(dict(seek, position=position), {identity}))
+        for bad in [dict(seek, extra=1), dict(seek, command='play'), dict(seek, id=[]),
+                    dict(id=identity, command='seek'), None]:
+            self.assertFalse(transport.allowed_control(bad, {identity}))
+
+    def test_seek_time_is_in_microseconds_and_only_advances_while_playing(self):
+        item = dict(entry(1, 3), updated=2000, speed=1.5)
+        self.assertEqual(bridge.position_us(item, 4000), 4000000)
+        self.assertEqual(bridge.position_us(dict(item, state=2), 4000), 1000000)
+        self.assertEqual(bridge.position_us(dict(item, updated=0), 4000), 1000000)
+        self.assertEqual(bridge.position_us(item, 200000), 100000000)
+
     def test_bad_art_does_not_hide_controls_or_become_a_uri(self):
         value = entry(1, 3)
         for art in ['file:///bad', 'https://example.org', 'A' * 24001, 123, {}, '!!!!', 'dGVzdA==']:
