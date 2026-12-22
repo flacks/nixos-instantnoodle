@@ -64,14 +64,14 @@
       "locked": {
         "lastModified": 1797873483,
         "narHash": "sha256-a0Qb2ZxXuoOZKapT0nx6UBXIQO/aojivyREVPYGMK1I=",
-        "ref": "refs/heads/fix/wayland-visibility",
+        "ref": "refs/heads/master",
         "rev": "51e77396e70098fe45d7d3ad1183e90807ddd786",
         "revCount": 274,
         "type": "git",
         "url": "https://git.4ray.co/jean/wvkbd.git"
       },
       "original": {
-        "ref": "refs/heads/fix/wayland-visibility",
+        "ref": "refs/heads/master",
         "type": "git",
         "url": "https://git.4ray.co/jean/wvkbd.git"
       }
@@ -99,11 +99,11 @@
     "mobile-nixos-oneplus8": {
       "flake": false,
       "locked": {
-        "lastModified": 1794772278,
-        "narHash": "sha256-amm8jswH8qnmQHP4jVo1ah3Eux3MFCwZu/brL2Q7Y38=",
+        "lastModified": 1797944770,
+        "narHash": "sha256-oOGIvtfknK9glAjsVvFflNgedy0mVzx9ZosSRJuyuQQ=",
         "ref": "refs/heads/master",
-        "rev": "05f624a6c480d23b015de082eff15c2e90ded3b6",
-        "revCount": 3426,
+        "rev": "3a3b494673be635f1104295979688b92fc0467c4",
+        "revCount": 3440,
         "type": "git",
         "url": "https://git.4ray.co/jean/mobile-nixos.git"
       },
