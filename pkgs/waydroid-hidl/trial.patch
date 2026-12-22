@@ -1,0 +1,19 @@
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -469,2 +469,12 @@
+ def start(args):
++    # Bind one file in the guest mount namespace for this launch only.
++    import hashlib
++    target = "system/lib64/libhidlbase.so"
++    root = Path(tools.config.defaults["rootfs"])
++    original = root / target
++    if (original.resolve(strict=True) != original or
++            hashlib.sha256(original.read_bytes()).hexdigest() !=
++            "d3b6a1f72566da356eb0133fb8309c9d0ececd0749db6deec1dce465772b6e62"):
++        raise RuntimeError("Unexpected Android platform HIDL library")
++    trial = "@trialLibrary@"
+     refresh_camera_nodes(args)
+@@ -474,2 +484,3 @@
+                "-s", "lxc.mount.auto=cgroup:rw",
++               "-s", f"lxc.mount.entry={trial} {target} none bind,ro 0 0",
+                "--", "/init"]

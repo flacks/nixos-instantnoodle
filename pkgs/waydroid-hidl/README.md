@@ -73,3 +73,35 @@ or user input are involved. Success checks basic decoder compatibility.
 It cannot establish whether Android's original framework crash is fixed.
 A separate crash during codec shutdown in `LWOmx::~LWOmx` remains
 unexplained. Keep that failure distinct from manager lookup during setup.
+
+## Temporary whole-container check
+
+`trial.nix` builds a separate launcher for a reversible experiment. It
+adds one read-only bind mount to the LXC start command after checking the
+original platform library. The mount exists only in the running container.
+A missing, redirected or different original causes startup to fail. No
+persistent LXC configuration or Android system image needs modification.
+
+To reproduce the test build, keep the operator revision above and replace
+the final expression in the build command with
+
+```nix
+  in import ./pkgs/waydroid-hidl/trial.nix {
+    waydroid = flake.nixosConfigurations.chimera.config.virtualisation.waydroid.package;
+    hidl = pkg;
+    inherit (pkgs) python3;
+  }
+```
+
+Before using a test launcher, match the original Waydroid package to the
+running installation and compare the library hash to the isolated test.
+Arrange a bounded, local restore of the original service before activating
+a runtime-only override. Restarting the Waydroid session closes apps.
+
+Check the mounted file's digest and read-only flag. Compare its inode
+with the mapping in `system_server` and `media.swcodec`. The host's
+mounted image, the 32-bit library and VNDK must retain their original
+files. Check Android startup, service identities, HTTPS, media controls
+and camera enumeration. Restore the installed launcher and repeat those
+checks, verifying the original mapping and absence of the trial mount.
+A successful short trial is insufficient for permanent deployment.
