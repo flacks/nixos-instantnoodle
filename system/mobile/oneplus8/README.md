@@ -132,6 +132,47 @@ the build, use `wpctl inspect` to identify the HiFi speaker, then check
 cold starts with the PCM closed before each run. An open output meter
 can keep the speaker awake and hide a startup failure.
 
+With the rule installed, both handsets played Spotify clearly after a
+lock-screen resume. The first handset also passed a four-second Android
+notification test with the display off and the speaker idle. The app sent 192,000
+frames with no AudioTrack underruns or added PipeWire errors on
+the speaker or Waydroid stream.
+
+## Android media on Phosh
+
+With `mobile.androidApps.mediaControls` enabled, the Waydroid bridge
+publishes the active MediaSession on the desktop user's bus as
+`org.mpris.MediaPlayer2.waydroid`. Its album cover comes from an embedded
+Android bitmap. The helper scales it to at most 160 pixels on the long
+edge. A cover larger than 18,000 bytes after JPEG compression is omitted.
+The helper never opens a URI supplied by an Android app. The publisher
+keeps one private thumbnail under `$XDG_RUNTIME_DIR` and retires it when
+the cover changes or the session ends.
+
+Phosh's back 10 and forward 30 buttons use MPRIS `Seek`. They require
+Android to advertise `ACTION_SEEK_TO` and supply a known position. The
+bridge translates microseconds to milliseconds and waits up to a second
+for Android to report the new position. Seeking before the beginning
+returns to zero. Seeking beyond a known end requests Next where supported.
+`SetPosition` ignores stale track IDs and out-of-range positions.
+
+For a quick check, start a song, change albums and compare the artwork in
+Quick Settings and on the lock screen. Pause away from either end and
+try both jumps. Check that playback stays paused, then resume and try
+again. This command checks seek support without printing track metadata.
+
+```sh
+busctl --user get-property org.mpris.MediaPlayer2.waydroid \
+  /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player CanSeek
+```
+
+If audio plays while controls are missing, check the app's own playback
+progress and Android's default network. A CONNECTING session with no
+Play action can leave the Phosh widget hidden. On the test handset a
+framework restart left Android without a default route even while the host
+retained Wi-Fi. Restarting Waydroid restored the route and the session
+controls. Doing so closes Android apps.
+
 ## Native voice audio
 
 The full `lib.mkPhone` configuration includes the Q6 MVM/CVS/CVP services, hostless `VoiceMMode1` PCM, IMS
