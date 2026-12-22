@@ -4,7 +4,6 @@ Kernel retirement, current firmware and usable line readiness remain separate
 boundaries. A stopped/failed service never authorizes a hardware reset.
 """
 
-import configparser
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 import fcntl
@@ -149,17 +148,6 @@ def _notify(text):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
             channel.connect("\0" + address[1:] if address.startswith("@") else address)
             channel.sendall(text.encode())
-
-
-def _cellular_intent():
-    """An unreadable policy grants no authority to start the radio."""
-    try:
-        enabled = boot.desired_enabled()
-    except boot.UnjoinedChildError:
-        raise
-    except (boot.BootFailure, configparser.Error, OSError, ValueError):
-        return None
-    return enabled if type(enabled) is bool else None
 
 
 def _budget(flow, limit=180):
@@ -434,7 +422,7 @@ class Machine:
             except boot.ObservationTimeout:
                 self.notice = "Waiting to recheck discovery ownership"
                 return
-            if _cellular_intent() is not enabled:
+            if boot.cellular_intent() is not enabled:
                 self.notice = "Waiting to recheck Cellular intent"
                 return
             provider._same_context(owner.attempt)
@@ -447,7 +435,7 @@ class Machine:
             self.save(flow, discovery=dict(record, refresh="armed"))
             if time.monotonic_ns() >= flow.deadline_ns or discovery.observe() != directory:
                 return
-            if _cellular_intent() is not True:
+            if boot.cellular_intent() is not True:
                 self.notice = "Waiting to recheck Cellular intent"
                 return
             provider._same_context(owner.attempt)
@@ -482,7 +470,7 @@ class Machine:
             else:
                 self.notice = state["details"].get("unavailable_reason", "Modem unavailable")
             return
-        enabled = _cellular_intent()
+        enabled = boot.cellular_intent()
         if (status.requested and status.generation == status.context_generation
                 and status.phase in ("booting", "starting", "start-failed", "transport-ready")
                 and enabled is True):
@@ -586,10 +574,7 @@ class Machine:
                     attempt = provider.admit(flow.generation, unit=flow.unit(role))
                     self.save(flow, provider_attempt=asdict(attempt), provider_owner=None)
                 ticket = services.admit(flow.unit(role), "start", flow.generation, timeout=_budget(flow))
-            except (boot.ObservationTimeout, recovery.IntentUnavailable) as error:
-                if (isinstance(error, recovery.IntentUnavailable)
-                        and not isinstance(error.__cause__, boot.ObservationTimeout)):
-                    raise
+            except (boot.ObservationTimeout, recovery.IntentUnavailable, recovery.IntentOff):
                 _budget(flow)
                 self.notice = "Waiting to recheck service before starting it"
                 return

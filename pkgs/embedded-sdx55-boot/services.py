@@ -62,10 +62,12 @@ def unit(role, generation, nonce):
 
 
 def _intent(unit):
-    if _unit(unit)[0] not in BOOTSTRAP_UNITS:
-        recovery._intent()
-    else:
-        boot.require(type(boot.desired_enabled()) is bool, "Unknown Cellular intent")
+    role, _ = _unit(unit)
+    enabled = boot.cellular_intent()
+    if enabled is None:
+        raise recovery.IntentUnavailable("Unknown Cellular intent")
+    if not enabled and role not in BOOTSTRAP_UNITS:
+        raise recovery.IntentOff("Cellular is off; service start cancelled")
 
 
 def _json_reply(text, signature):

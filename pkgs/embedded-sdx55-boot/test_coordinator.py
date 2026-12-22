@@ -645,6 +645,53 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(starts, expected)
         self.assertEqual(self.actions, [("start", 1)])
 
+    def test_unreadable_policy_before_each_service_start_keeps_prior_owners(self):
+        for index, role in enumerate(coordinator.START_ORDER):
+            self.run_to(lambda: self.machine.flow().phase == "services"
+                        and self.machine.flow().index == index
+                        and self.journal.read()["phase"] == "coordinator")
+            before = self.machine.flow()
+            owners = self.journal.read()["details"]["owners"]
+            for error in (OSError(), configparser.NoSectionError("main"),
+                          ValueError(), boot.BootFailure("WWAN unknown"), None):
+                with self.subTest(role=role, error=type(error).__name__), \
+                        patch.object(boot, "desired_enabled", side_effect=[True, error]):
+                    self.main_step()
+                    self.assertEqual(self.machine.flow(), before)
+                    self.assertEqual(self.journal.read()["phase"], "coordinator")
+                    self.assertEqual(self.journal.read()["details"]["owners"], owners)
+                    self.assertEqual(sum("StartUnit" in c for c in self.commands), index)
+            self.machine = self.new_machine()
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual([c[-2] for c in self.commands if "StartUnit" in c],
+                         [self.machine.flow().unit(role) for role in coordinator.START_ORDER])
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_off_at_voice_admission_rechecks_policy_before_reenable(self):
+        unit = self.voice_start_after_read_error()
+        self.machine.advance()
+        before = self.machine.flow()
+        with patch.object(boot, "desired_enabled", side_effect=[True, False]):
+            self.main_step()
+        self.assertEqual(self.machine.flow(), before)
+        self.enabled = False
+        self.main_step()
+        self.assertEqual(self.machine.flow().phase, "off")
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+        self.enabled = True
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 2)
+
+    def test_unjoined_policy_query_cannot_retry_service_admission(self):
+        unit = self.voice_start_after_read_error()
+        self.machine.advance()
+        with patch.object(boot, "desired_enabled", side_effect=[True, boot.UnjoinedChildError()]):
+            self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.machine = self.new_machine()
+        self.main_step()
+        self.assertEqual(sum("StartUnit" in c and c[-2] == unit for c in self.commands), 1)
+
     def test_wwan_timeout_at_voice_admission_rechecks_intent_before_start(self):
         unit = self.voice_start_after_read_error()
         self.machine.advance()

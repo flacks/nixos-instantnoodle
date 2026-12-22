@@ -140,6 +140,17 @@ def desired_enabled():
     return durable and networking and live == "enabled"
 
 
+def cellular_intent():
+    """An unreadable policy grants no authority to start the radio."""
+    try:
+        enabled = desired_enabled()
+    except UnjoinedChildError:
+        raise
+    except (BootFailure, configparser.Error, OSError, ValueError):
+        return None
+    return enabled if type(enabled) is bool else None
+
+
 def validate_device(reset_policy="bus"):
     require(PCI.resolve(strict=True) == TOPOLOGY, "Unexpected PCI topology")
     for name, value in (

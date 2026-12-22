@@ -148,6 +148,13 @@ firmware startup may finish its EFS/runtime/intent-aware low-power handoff while
 Cellular is Off; new ModemManager/IMS/voice startup remains suppressed. This
 policy also applies when a failed firmware window is observed while offline.
 
+Before dispatching a service start, the coordinator rechecks Cellular
+policy. If the settings are unreadable, it keeps the current service
+index, original deadline, attempt count and owners. When Cellular turns
+off during that check, the next pass applies the normal off policy.
+A query that cannot be reaped blocks progress. After the coordinator
+records a dispatch, it must reconcile that job before any new attempt.
+
 The internal `--operational-service-gate UNIT` entry is a read-only systemd
 ExecCondition for the opt-in graph. It requires a pending durable start
 for that unit, its exact submitted job, a fresh matching InvocationID and the
