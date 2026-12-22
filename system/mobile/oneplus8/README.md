@@ -112,9 +112,18 @@ On unit A with the display off, four cold starts of a four-second native
 silent stream at 256 frames added 112, 68, 110 and 18 speaker errors to
 PipeWire's counter with the original zero headroom. Two starts each at
 480 and 960 frames added none. The smaller setting also gave zero errors
-when starting Android notification and media tones. Spotify paused on
-headset loss and sounded clear when manually resumed. Continuous music
-through a disconnect remains unverified.
+when starting Android notification and media tones.
+
+With Android media at 15/15 and the speaker at 50%, resuming Spotify
+from the lock screen stuttered with the default buffering. The speaker
+reported 24 errors in the first 2.17 seconds and the Waydroid stream
+reported 50. Repeating the same action from idle with 480 extra frames
+sounded clear from the start and both counters stayed flat. The device
+kept the same 256-frame cycle. The comparison used a live parameter
+override, removed after the test.
+
+Spotify paused on headset loss and sounded clear when manually resumed.
+Continuous music through a disconnect remains unverified.
 
 Run `python3 tests/speaker-config-eval.py --flake <operator-flake> <phone> ...`
 from this directory to check the scope of the rule. After switching to
