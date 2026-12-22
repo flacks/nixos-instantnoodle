@@ -14,6 +14,8 @@ import tempfile
 import time
 
 ID = re.compile(r'[a-f0-9]{32}_s[1-9][0-9]{0,5}')
+ACTION_SEEK_TO = 1 << 8
+MAX_MEDIA_MS = 31536000000
 PLAYING = {3, 4, 5, 6, 8, 9, 10, 11}
 
 
@@ -39,7 +41,7 @@ def validate(frame):
             if not isinstance(text, str) or len(text) > 512:
                 raise ValueError('Invalid media text')
             value[key] = text.replace('\0', '').encode('utf-8', 'replace').decode('utf-8')
-        for key, maximum in [('state', 11), ('actions', 2**63-1), ('duration', 31536000000), ('position', 31536000000), ('updated', 2**53-1)]:
+        for key, maximum in [('state', 11), ('actions', 2**63-1), ('duration', MAX_MEDIA_MS), ('position', MAX_MEDIA_MS), ('updated', 2**53-1)]:
             number = raw.get(key, 0)
             if type(number) is not int or not 0 <= number <= maximum:
                 raise ValueError('Invalid media value')
@@ -97,6 +99,20 @@ class Artwork:
             return None
 
 
+def position_us(value, now_ms=None):
+    position = value['position'] * 1000
+    if value['state'] == 3 and value['updated']:
+        if now_ms is None:
+            now_ms = time.clock_gettime(time.CLOCK_BOOTTIME) * 1000
+        position += int(max(0, now_ms - value['updated']) * value['speed'] * 1000)
+    return min(position, (value['duration'] or MAX_MEDIA_MS) * 1000)
+
+
+def track_id(value):
+    identity = json.dumps([value.get(k) for k in ['id', 'title', 'artist', 'album', 'duration']], ensure_ascii=True)
+    return '/org/mpris/MediaPlayer2/track/' + hashlib.sha256(identity.encode()).hexdigest()
+
+
 class Sessions:
     def __init__(self):
         self.selected = None
@@ -121,7 +137,7 @@ class Sessions:
 def interfaces(sessions, send):
     from dbus_next import Variant, DBusError
     from dbus_next.constants import PropertyAccess
-    from dbus_next.service import ServiceInterface, method, dbus_property
+    from dbus_next.service import ServiceInterface, method, dbus_property, signal as dbus_signal
 
     def current():
         return sessions.selected or {}
@@ -175,6 +191,9 @@ def interfaces(sessions, send):
     class Player(ServiceInterface):
         def __init__(self):
             super().__init__('org.mpris.MediaPlayer2.Player')
+            self.seek_lock = asyncio.Lock()
+            self.seek_done = asyncio.Event()
+            self.target_us = None
 
         @method()
         def Next(self):
@@ -200,13 +219,56 @@ def interfaces(sessions, send):
         def Play(self):
             invoke('play')
 
-        @method()
-        def Seek(self, offset: 'x'):
-            pass  # CanSeek is false; MPRIS specifies no effect in this case.
+        @dbus_signal()
+        def Seeked(self, position) -> 'x':
+            return position
+
+        def on_snapshot(self, previous):
+            value = sessions.selected
+            if not value or not previous or track_id(previous) != track_id(value):
+                self.seek_done.set()
+                return
+            now = time.clock_gettime(time.CLOCK_BOOTTIME) * 1000
+            position = position_us(value, now)
+            jump = abs(position - position_us(previous, now))
+            landed = self.target_us is not None and abs(position - self.target_us) <= 250000
+            if jump > 750000 or (landed and jump > 0):
+                self.Seeked(position)
+                self.seek_done.set()
+
+        async def seek(self, track, amount, relative):
+            # Serialize rapid taps. Phosh reads Position immediately after
+            # the method returns, including when its progress timer is off.
+            async with self.seek_lock:
+                value = sessions.selected
+                if not self.CanSeek or track_id(value) != track:
+                    return
+                position = self.Position
+                target = max(0, position + amount) if relative else amount
+                if value['duration'] and target > value['duration'] * 1000:
+                    if relative:
+                        invoke('next')
+                    return
+                if not 0 <= target <= MAX_MEDIA_MS * 1000 or target // 1000 == position // 1000:
+                    return
+                self.seek_done.clear()
+                self.target_us = target
+                try:
+                    send({'id': value['id'], 'command': 'seek', 'position': target // 1000})
+                    await asyncio.wait_for(self.seek_done.wait(), 1)
+                except asyncio.TimeoutError:
+                    pass  # Only Android can confirm a position change.
+                finally:
+                    self.target_us = None
 
         @method()
-        def SetPosition(self, track: 'o', position: 'x'):
-            pass
+        async def Seek(self, offset: 'x'):
+            if self.CanSeek:
+                await self.seek(track_id(current()), offset, True)
+
+        @method()
+        async def SetPosition(self, track: 'o', position: 'x'):
+            await self.seek(track, position, False)
 
         @method()
         def OpenUri(self, uri: 's'):
@@ -231,9 +293,7 @@ def interfaces(sessions, send):
             value = current()
             if not value:
                 return {}
-            identity = json.dumps([value.get(k) for k in ['id', 'title', 'artist', 'album', 'duration']], ensure_ascii=True)
-            track = hashlib.sha256(identity.encode()).hexdigest()
-            data = {'mpris:trackid': Variant('o', '/org/mpris/MediaPlayer2/track/' + track),
+            data = {'mpris:trackid': Variant('o', track_id(value)),
                     'xesam:title': Variant('s', value['title'] or self_root.Identity)}
             if sessions.art_url:
                 data['mpris:artUrl'] = Variant('s', sessions.art_url)
@@ -259,11 +319,7 @@ def interfaces(sessions, send):
             value = current()
             if not value:
                 return 0
-            position = value['position'] * 1000
-            if value['state'] == 3:
-                elapsed = max(0, time.clock_gettime(time.CLOCK_BOOTTIME) * 1000 - value['updated'])
-                position += int(elapsed * value['speed'] * 1000)
-            return min(position, value['duration'] * 1000) if value['duration'] else position
+            return position_us(value)
 
         @dbus_property(access=PropertyAccess.READ)
         def MinimumRate(self) -> 'd':
@@ -291,11 +347,11 @@ def interfaces(sessions, send):
 
         @dbus_property(access=PropertyAccess.READ)
         def CanSeek(self) -> 'b':
-            return False
+            return bool(current().get('actions', 0) & ACTION_SEEK_TO)
 
         @dbus_property(access=PropertyAccess.READ)
         def CanControl(self) -> 'b':
-            return any(sessions.command(command) is not None for command in ['play', 'pause', 'next', 'previous', 'stop', 'playpause'])
+            return self.CanSeek or any(sessions.command(command) is not None for command in ['play', 'pause', 'next', 'previous', 'stop', 'playpause'])
 
     self_root = Root()
     return self_root, Player()
@@ -317,7 +373,10 @@ async def publish():
     loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         while line := await reader.readline():
+            previous = sessions.selected
             sessions.update(json.loads(line))
+            if bus:
+                player.on_snapshot(previous)
             sessions.art_url = artwork.update(sessions.selected)
             if sessions.selected is None:
                 if bus:
@@ -334,7 +393,7 @@ async def publish():
                 if result != RequestNameReply.PRIMARY_OWNER:
                     raise RuntimeError('Another Android media bridge owns the player name')
             root_values = {'Identity': root.Identity, 'DesktopEntry': root.DesktopEntry}
-            player_values = {key: getattr(player, key) for key in ['PlaybackStatus', 'Metadata', 'CanGoNext', 'CanGoPrevious', 'CanPlay', 'CanPause', 'CanControl']}
+            player_values = {key: getattr(player, key) for key in ['PlaybackStatus', 'Metadata', 'CanGoNext', 'CanGoPrevious', 'CanPlay', 'CanPause', 'CanSeek', 'CanControl']}
             # Position advances from the existing timestamp; no progress timer.
             if root_values != old_root:
                 root.emit_properties_changed(root_values)

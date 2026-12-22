@@ -87,6 +87,43 @@ async def main():
         assert reply.message_type == MessageType.METHOD_RETURN
         command = json.loads(await asyncio.wait_for(p.stdout.readline(), 2))
         assert command == {'id': value['id'], 'command': 'pause'}
+        # A second player snapshot can add seeking without changing tracks.
+        iface = 'org.mpris.MediaPlayer2.Player'
+        async def call(member, signature, *args):
+            reply = await bus.call(Message(destination=NAME, path=PATH, interface=iface,
+                                           member=member, signature=signature, body=list(args)))
+            assert reply.message_type == MessageType.METHOD_RETURN, reply.error_name
+        async def prop(key):
+            reply = await bus.call(Message(destination=NAME, path=PATH,
+                interface='org.freedesktop.DBus.Properties', member='Get',
+                signature='ss', body=[iface, key]))
+            return reply.body[0].value
+
+        assert not await prop('CanSeek')
+        await call('Seek', 'x', 30000000)
+        value.update(state=2, position=20000, actions=value['actions'] | 256)
+        await update({'sessions': [value]})
+        await metadata_with_art(None)
+        assert await prop('CanSeek')
+        async def check_jump(member, args, ms):
+            pending = asyncio.create_task(call(member, 'x' if member == 'Seek' else 'ox', *args))
+            result = json.loads(await asyncio.wait_for(p.stdout.readline(), 2))
+            assert result == dict(id=value['id'], command='seek', position=ms), result
+            # An old Android snapshot may arrive before the seek callback.
+            await update({'sessions': [value]})
+            value['position'] = ms
+            await update({'sessions': [value]})
+            await asyncio.wait_for(pending, 2)
+            assert await prop('Position') == ms * 1000
+        await check_jump('Seek', [30000000], 50000)
+        await check_jump('Seek', [-10000000], 40000)
+        await check_jump('Seek', [-60000000], 0)
+        await call('SetPosition', 'ox', '/stale', 7000000)
+        await call('SetPosition', 'ox', track, -1)
+        await call('SetPosition', 'ox', track, 100000001)
+        await check_jump('SetPosition', [track, 90000000], 90000)
+        await call('Seek', 'x', 30000000)
+        assert json.loads(await asyncio.wait_for(p.stdout.readline(), 2)) == dict(id=value['id'], command='next')
         await update({'sessions': []})
         await wait_owner(False)
         assert not list(Path(runtime.name).iterdir())

@@ -11,9 +11,19 @@ import sys
 import uuid
 
 sys.dont_write_bytecode = True
-from bridge import validate, encode_snapshot
+from bridge import MAX_MEDIA_MS, validate, encode_snapshot
 
 COMMANDS = {'play', 'pause', 'playpause', 'next', 'previous', 'stop'}
+
+
+def allowed_control(value, allowed_ids):
+    if not isinstance(value, dict) or not isinstance(value.get('id'), str) or value['id'] not in allowed_ids:
+        return False
+    command = value.get('command')
+    if command == 'seek':
+        return (set(value) == {'id', 'command', 'position'} and
+                type(value['position']) is int and 0 <= value['position'] <= MAX_MEDIA_MS)
+    return set(value) == {'id', 'command'} and isinstance(command, str) and command in COMMANDS
 
 
 def validate_helper(frame, generation):
@@ -106,11 +116,7 @@ async def serve(args):
             async def controls():
                 while line := await publisher.stdout.readline():
                     value = json.loads(line)
-                    if not isinstance(value, dict) or set(value) != {'id', 'command'}:
-                        raise ValueError('Invalid media control')
-                    if not isinstance(value['id'], str) or not isinstance(value['command'], str):
-                        raise ValueError('Invalid media control values')
-                    if value['id'] not in allowed_ids or value['command'] not in COMMANDS:
+                    if not allowed_control(value, allowed_ids):
                         continue
                     helper.stdin.write(json.dumps(value, separators=(',', ':')).encode() + b'\n')
                     await helper.stdin.drain()
