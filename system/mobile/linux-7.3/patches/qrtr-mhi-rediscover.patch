@@ -1,0 +1,114 @@
+Subject: [PATCH] net: qrtr: mhi: allow one SDX55 directory refresh per binding
+
+Require the current operational MHI child generation and a completed
+initial exchange. Use only the existing QRTR endpoint handshake.
+
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/mhi.h>
++#include <linux/mhi-recovery-client.h>
+ #include <linux/module.h>
+ #include <linux/skbuff.h>
+ #include <linux/workqueue.h>
+@@ -22,6 +23,7 @@
+ 	struct device *dev;
+ 	bool needs_prepare;
+ 	atomic_t hello_pending;
++	atomic_t rediscovered;
+ 	struct work_struct addressed_hello;
+ };
+ 
+@@ -260,6 +262,82 @@
+ 				     qcom_mhi_qrtr_pm_resume_early)
+ };
+ 
++static bool qrtr_mhi_embedded(struct qrtr_mhi_dev *qdev)
++{
++	struct mhi_controller *c = qdev->mhi_dev->mhi_cntrl;
++
++	return c->recovery && c->name && !strcmp(c->name, "embedded-sdx55m");
++}
++
++static umode_t qrtr_mhi_visible(struct kobject *kobj, struct attribute *attr, int n)
++{
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(kobj_to_dev(kobj));
++
++	return qrtr_mhi_embedded(qdev) ? attr->mode : 0;
++}
++
++/* Driver groups are removed and drained before QRTR unregisters the endpoint.
++ * Request one new directory announcement on this binding. A successful write
++ * only queues the handshake. The owner must observe new service entries.
++ */
++static ssize_t rediscover_store(struct device *dev, struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
++	struct mhi_device *mhi_dev = qdev->mhi_dev;
++	struct mhi_controller *c = mhi_dev->mhi_cntrl;
++	char expected[24];
++	ssize_t ret;
++	int token;
++	u64 gen;
++
++	if (!qrtr_mhi_embedded(qdev))
++		return -ENODEV;
++
++	token = mhi_recovery_operation_get(c);
++	if (token <= 0)
++		return token ? token : -ENODEV;
++
++	gen = READ_ONCE(mhi_dev->recovery_generation);
++	ret = -ESTALE;
++	if (!gen || READ_ONCE(mhi_dev->recovery_retired) ||
++	    mhi_recovery_context_generation(c) != gen ||
++	    count != snprintf(expected, sizeof(expected), "%llu\n", gen) ||
++	    memcmp(buf, expected, count))
++		goto out;
++
++	ret = -EBUSY;
++	if (atomic_read(&qdev->hello_pending) || READ_ONCE(qdev->needs_prepare) ||
++	    mhi_recovery_blocked(c))
++		goto out;
++
++	ret = -EALREADY;
++	if (atomic_xchg(&qdev->rediscovered, 1))
++		goto out;
++
++	qrtr_endpoint_hello(&qdev->ep);
++	ret = count;
++out:
++	mhi_recovery_operation_put(c, token);
++	return ret;
++}
++static DEVICE_ATTR_WO(rediscover);
++
++static struct attribute *qrtr_mhi_attrs[] = {
++	&dev_attr_rediscover.attr,
++	NULL,
++};
++
++static const struct attribute_group qrtr_mhi_group = {
++	.attrs = qrtr_mhi_attrs,
++	.is_visible = qrtr_mhi_visible,
++};
++
++static const struct attribute_group *const qrtr_mhi_groups[] = {
++	&qrtr_mhi_group,
++	NULL,
++};
++
+ static struct mhi_driver qcom_mhi_qrtr_driver = {
+ 	.probe = qcom_mhi_qrtr_probe,
+ 	.remove = qcom_mhi_qrtr_remove,
+@@ -269,6 +347,7 @@
+ 	.driver = {
+ 		.name = "qcom_mhi_qrtr",
+ 		.pm = &qcom_mhi_qrtr_pm_ops,
++		.dev_groups = qrtr_mhi_groups,
+ 	},
+ };
+ 

@@ -214,21 +214,34 @@ let
                   inherit lib;
                   inherit (pkgs) python3 buildPackages;
                 };
+            operationalKernel =
+              import
+                "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/recovery/retained-modem"
+                {
+                  kernel = retainedKernel;
+                  inherit lib;
+                  inherit (pkgs) python3 buildPackages;
+                };
+            # The child generation and the recovery lease are only present
+            # after the retained modem kernel has been composed.
+            discoveryKernel = operationalKernel.overrideAttrs (old: {
+              postPatch = (old.postPatch or "") + ''
+                patch -p1 --fuzz=0 < ${../system/mobile/linux-7.3/patches/qrtr-mhi-rediscover.patch}
+                CC=${pkgs.buildPackages.stdenv.cc}/bin/cc ${pkgs.python3}/bin/python3 -B \
+                  ${../system/mobile/linux-7.3/tests/qrtr-rediscover.py} net/qrtr/mhi.c
+              '';
+            });
           in
           {
             mobile.boot.stage-1.kernel.package = lib.mkOverride 10 (
               # Keep the kernel's override API for boot.kernelPackages.
               # callPackage would replace it with this wrapper's arguments.
-              if operational then
-                import
-                  "${inputs.mobile-nixos-oneplus8}/devices/families/sm8250-mainline/kernel/recovery/retained-modem"
-                  {
-                    kernel = retainedKernel;
-                    inherit lib;
-                    inherit (pkgs) python3 buildPackages;
-                  }
-              else
+              if !operational then
                 voiceKernel
+              else if operationalKernel.version == "7.3.7" then
+                discoveryKernel
+              else
+                operationalKernel
             );
             # Buildable preparation only. Boot activation follows the
             # mailbox, firmware and transport lifecycle qualification.
