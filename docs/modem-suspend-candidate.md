@@ -6,6 +6,53 @@ is a separate setting. Incoming calls and texts have woken the test handset
 with this link active. Long-duration battery savings, repeat qualification on
 another handset and the occasional first-call audio startup failure remain open.
 
+## Modem service discovery on 22 December 2026
+
+An internal error opening a DMS client can mean the service has not been
+announced. It can also occur with a complete directory. There was no
+directory snapshot during the failed boot at `bf0d8ab`, so its cause is
+still open.
+
+An earlier SDX55 capture showed ten services at 538.60 seconds of uptime.
+WDS, DMS and NAS were all missing on node 3. A single addressed QRTR HELLO
+was followed by 19 services including all three at 538.69 seconds, then
+43 at 540.73 seconds. The previous startup sequence had already exited.
+
+The [startup coordinator](../pkgs/embedded-sdx55-boot/coordinator.py)
+now records `details.discovery` after the runtime firmware acknowledgement.
+Check this alongside `details.flow` in
+`/run/embedded-sdx55-boot/operational.json`. A request marked `submitted`
+means the kernel queued a HELLO. Look for the required service IDs, a
+readable operating mode and the ten service owners before counting success.
+The [directory check](../pkgs/embedded-sdx55-boot/discovery.py) allows one
+request only for the observed early service set with Cellular enabled,
+the modem router present, and the current firmware owners and generation
+verified. The matching [IPCR driver](../system/mobile/linux-7.3/patches/qrtr-mhi-rediscover.patch)
+rejects stale and repeated requests. No other IPCR device exposes the control.
+
+If all three services are present but allocation fails, the supervisor
+continues read-only probes. A late reply can allow startup even after the
+three-minute request window closes. A missing or ambiguous reply to a
+submitted request consumes that request. There is no automatic hardware
+reset for a directory or allocation error.
+
+Replaying the archived list through the coordinator with a simulated
+nine-minute delay and two supervisor restarts produced one request and
+one firmware transfer. Supplying the healthy 43-entry directory let all
+ten services start. A separate test with a complete directory and a failing
+DMS query issued no refresh.
+
+The first installed boot of `8c0d2fd` had 43 node 3 services and a readable
+operating mode. The live module matched the ARM build. Only the embedded
+modem exposed the write-only attribute. The online unit confirmed radio
+mode at about 59 seconds of uptime. All ten owners qualified by 81.34
+seconds with zero retries, resets or directory refreshes. The handset
+passed cellular HTTPS, IMS voice and SMS availability, AudioPD, both voice
+relays and the PCM helper checks. At 253 seconds the same ten service
+invocations were still present and the connectivity checks passed again.
+This was a normal startup. Recovery of a real stalled directory still
+needs an on-device observation.
+
 ## Voice service and modem startup on 22 December 2026
 
 A handset could still report working data and IMS registration after the voice
