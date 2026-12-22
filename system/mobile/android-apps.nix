@@ -77,10 +77,16 @@ in
             substituteInPlace tools/helpers/lxc.py \
               --replace-fail '@pidLimitHook@' '${pkgs.writeShellScript "waydroid-pid-limit" ''
                 set -eu
-                # pre-mount runs in the new PID namespace with the host proc mount.
-                # Refuse the host namespace and kernels with a global pid_max.
-                test "$(${pkgs.coreutils}/bin/readlink /proc/self/ns/pid)" != \
-                  "$(${pkgs.coreutils}/bin/readlink /proc/1/ns/pid)"
+                # LXC runs pre-mount in the new namespaces with the host proc mount.
+                # Android init needs per-service groups to restart netd after a
+                # framework exit. Keep the writable mount inside the payload.
+                for ns in pid cgroup; do
+                  child=$(${pkgs.coreutils}/bin/readlink "/proc/self/ns/$ns")
+                  host=$(${pkgs.coreutils}/bin/readlink "/proc/1/ns/$ns")
+                  test "$child" != "$host"
+                done
+                test "$(< /proc/self/cgroup)" = '0::/'
+                ${pkgs.gnugrep}/bin/grep -Eq ' - cgroup2 [^ ]+ [^ ]*,nsdelegate(,|$)' /proc/self/mountinfo
                 release=$(${pkgs.coreutils}/bin/uname -r)
                 major=''${release%%.*}
                 rest=''${release#*.}
@@ -91,6 +97,7 @@ in
                 fi
                 printf '65535\n' > /proc/sys/kernel/pid_max
               ''}'
+            ${pkgs.python3}/bin/python3 ${./tests/waydroid-process-groups.py} tools/helpers/lxc.py
           ''
           + lib.optionalString config.mobile.androidApps.fullUi ''
             substituteInPlace tools/actions/app_manager.py \

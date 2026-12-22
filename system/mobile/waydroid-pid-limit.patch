@@ -1,10 +1,11 @@
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -400,5 +400,6 @@
+@@ -400,5 +400,7 @@
  def start(args):
      command = ["lxc-start", "-P", tools.config.defaults["lxc"],
 -               "-F", "-n", "waydroid", "--", "/init"]
 +               "-F", "-n", "waydroid", "-s", "lxc.hook.pre-mount=@pidLimitHook@",
++               "-s", "lxc.mount.auto=cgroup:rw",
 +               "--", "/init"]
      tools.helpers.run.user(args, command, output="background")
      wait_for_running(args)
