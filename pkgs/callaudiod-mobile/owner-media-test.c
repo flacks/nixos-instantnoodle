@@ -318,6 +318,55 @@ static void automatic_headset_lost(gconstpointer data)
     g_clear_object(&media_policy);
 }
 
+static void headset_missing_during_prepare(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_media(&watch);
+    listed(owner, "1000");
+    select_route(owner, "bluetooth:1000");
+    assert_root("quiesce");
+    root_reply(TRUE);
+    assert_headset("headset:prepare");
+    GTask *task = g_steal_pointer(&headset_request);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Card disappeared");
+    g_object_unref(task);
+    flush();
+    assert_root("quiesce");
+    root_reply(TRUE);
+    assert_headset("headset:restore");
+    headset_reply(FALSE);
+    complete_phone_output(owner, FALSE, FALSE);
+    g_assert_cmpuint(selection_replies, ==, 1);
+    g_assert_false(selection_ok);
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
+static void headset_missing_during_mute(void)
+{
+    CadCallWatch *watch;
+    CadRouteOwner *owner = start_automatic_headset(&watch);
+    command(owner, CAD_OPERATION_MUTE_MIC, CALL_AUDIO_MIC_OFF);
+    assert_root("mute");
+    root_reply(TRUE);
+    assert_headset("headset:mute");
+    /* The selected source can disappear before the subscription event. */
+    GTask *task = g_steal_pointer(&headset_request);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Source disappeared");
+    g_object_unref(task);
+    flush();
+    assert_root("quiesce");
+    root_reply(TRUE);
+    assert_headset("headset:restore");
+    headset_reply(FALSE);
+    complete_phone_output(owner, FALSE, TRUE);
+    g_assert_true(last_success);
+    g_autoptr(GVariant) routes = cad_route_owner_get_routes(owner);
+    g_assert_cmpuint(g_variant_n_children(routes), ==, 2);
+    finish(owner, watch);
+    g_clear_object(&media_policy);
+}
+
 static void headset_lost_during_unmute(void)
 {
     CadCallWatch *watch;

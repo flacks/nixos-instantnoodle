@@ -280,7 +280,9 @@ static void card_info(pa_context *context, const pa_card_info *card, int eol, vo
     if (cancelled(task))
         return;
     if (eol) {
-        if (eol < 0 || (state->request != LIST && !state->seen)) {
+        if (eol < 0 && pa_context_errno(context) != PA_ERR_NOENTITY) {
+            finish(task, G_IO_ERROR_FAILED, "Could not inspect headset card");
+        } else if (eol < 0 || (state->request != LIST && !state->seen)) {
             finish(task, G_IO_ERROR_NOT_FOUND, "Headset card unavailable");
         } else if (state->retry) {
             stop_operation(state);
@@ -370,7 +372,11 @@ static void query_card(GTask *task)
 static void muted_source(pa_context *context, int success, void *data)
 {
     GTask *task = data;
-    if (!cancelled(task))
+    if (cancelled(task))
+        return;
+    if (!success && pa_context_errno(context) == PA_ERR_NOENTITY)
+        finish(task, G_IO_ERROR_NOT_FOUND, "Headset source disappeared during mute");
+    else
         finish(task, G_IO_ERROR_FAILED, success ? NULL : "Headset source mute failed");
 }
 
@@ -381,6 +387,10 @@ static void mute_source_info(pa_context *context, const pa_source_info *source, 
     if (cancelled(task))
         return;
     if (eol) {
+        if (eol < 0 && pa_context_errno(context) != PA_ERR_NOENTITY) {
+            finish(task, G_IO_ERROR_FAILED, "Could not inspect headset source");
+            return;
+        }
         if (eol < 0 || !state->seen) {
             finish(task, G_IO_ERROR_NOT_FOUND, "Headset source disappeared");
             return;

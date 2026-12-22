@@ -290,7 +290,10 @@ applies when the executor independently reports both streams closed. A stale
 media default or delayed card listing cannot select the headset again. A new
 selection can use a rediscovered, eligible card. A late desktop callback for
 the lost path yields to quiesce before any further audio setup or transmit
-release. Failed executor operations still require verified cleanup.
+release. A card or microphone can already be gone when its lookup or mute
+write completes, before Pulse reports removal. A missing or replaced device
+triggers the same recovery. Other errors still fail the
+operation. Failed executor operations still require verified cleanup.
 
 An unsolicited positive executor drain can recover once per call: restore the
 headset profile, bind the same live call through fresh runtime qualification,

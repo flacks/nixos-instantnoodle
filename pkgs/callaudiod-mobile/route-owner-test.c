@@ -904,6 +904,8 @@ int main(int argc, char **argv)
                          automatic_headset_lost);
     g_test_add_data_func("/owner/automatic-headset-drained", GINT_TO_POINTER(TRUE),
                          automatic_headset_lost);
+    g_test_add_func("/owner/headset-missing-during-prepare", headset_missing_during_prepare);
+    g_test_add_func("/owner/headset-missing-during-mute", headset_missing_during_mute);
     g_test_add_func("/owner/headset-lost-during-unmute", headset_lost_during_unmute);
     g_test_add_func("/owner/headset-lost-during-output", headset_lost_during_output);
     g_test_add_func("/owner/explicit-speaker-during-loss", explicit_speaker_during_headset_loss);

@@ -676,13 +676,20 @@ static void headset_done(GObject *object, GAsyncResult *result, gpointer data)
 {
     Completion *done = data;
     CadRouteOwner *self = done->self;
+    g_autoptr(GError) error = NULL;
     if (done->step == HEADSET_READY) {
-        self->headset_ready = cad_headset_prepare_finish(result, NULL);
+        self->headset_ready = cad_headset_prepare_finish(result, &error);
         done->success = self->headset_ready != NULL;
     } else if (done->step == HEADSET_RESTORE) {
         done->success = cad_headset_restore_finish(result, NULL);
     } else {
-        done->success = cad_headset_mute_finish(result, NULL);
+        done->success = cad_headset_mute_finish(result, &error);
+    }
+    /* A card lookup or source mute can see the loss before Pulse sends
+     * REMOVE. Keep the same drain ordering for either notification. */
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
+        forget_lost_headset(self);
+        cad_route_headset_lost(&self->control);
     }
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, completed, done, completion_free);
 }

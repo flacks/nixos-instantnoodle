@@ -3,6 +3,7 @@
 
 static pa_context *context = (pa_context *)0x100;
 static pa_context_state_t context_state;
+static int context_error;
 static pa_card_info_cb_t card_cb;
 static pa_source_info_cb_t source_cb;
 static guint source_writes;
@@ -29,6 +30,10 @@ void pa_context_unref(pa_context *ctx)
 pa_context_state_t pa_context_get_state(const pa_context *ctx)
 {
     return context_state;
+}
+int pa_context_errno(const pa_context *ctx)
+{
+    return context_error;
 }
 void pa_operation_cancel(pa_operation *operation)
 {
@@ -128,6 +133,7 @@ static void reset(void)
     select_cb = NULL;
     ready_cb = NULL;
     context_state = PA_CONTEXT_READY;
+    context_error = PA_OK;
     card = (pa_card_info){
         .index = 3,
         .name = "bluez_card.test",
@@ -247,12 +253,26 @@ static void test_stale(gconstpointer data)
     headset = snapshot(&card);
     lease = cad_headset_lease_new(context, headset);
     cad_headset_prepare_async(lease, NULL, completed, NULL);
-    if (GPOINTER_TO_INT(data))
-        card.active_profile2 = &narrow;
+    guint scenario = GPOINTER_TO_UINT(data);
+    if (scenario >= 2) {
+        context_error = scenario == 2 ? PA_ERR_NOENTITY : PA_ERR_INTERNAL;
+        card_cb(context, NULL, -1, callback_data);
+        iterate();
+    } else {
+        if (scenario == 1)
+            card.active_profile2 = &narrow;
+        else
+            pa_proplist_sets(card.proplist, "object.serial", "1002");
+        deliver_card();
+    }
+    g_autoptr(GError) error = NULL;
+    g_assert_null(cad_headset_prepare_finish(reply, &error));
+    if (scenario == 1)
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    else if (scenario == 3)
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_FAILED);
     else
-        pa_proplist_sets(card.proplist, "object.serial", "1002");
-    deliver_card();
-    g_assert_null(cad_headset_prepare_finish(reply, NULL));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
     g_assert_cmpuint(writes, ==, 0);
     cad_headset_free(headset);
     cad_headset_lease_unref(lease);
@@ -470,20 +490,31 @@ static void test_source_mute(gconstpointer data)
         source.card++;
     if (scenario == 3)
         g_cancellable_cancel(cancel);
-    if (scenario == 4)
+    if (scenario == 4 || scenario == 5) {
+        context_error = scenario == 4 ? PA_ERR_NOENTITY : PA_ERR_INTERNAL;
         source_cb(context, NULL, -1, callback_data);
-    else {
+    } else {
         source_cb(context, &source, 0, callback_data);
         if (!((HeadsetTask *)g_task_get_task_data(G_TASK(callback_data)))->finished) {
             source_cb(context, NULL, 1, callback_data);
             g_assert_cmpuint(source_writes, ==, 1);
             g_assert_true(source_muted);
-            select_cb(context, 1, callback_data);
+            context_error = scenario == 6 ? PA_ERR_NOENTITY : PA_ERR_INTERNAL;
+            select_cb(context, scenario == 0, callback_data);
         }
     }
     iterate();
-    g_assert_cmpint(cad_headset_mute_finish(reply, NULL), ==, scenario == 0);
-    g_assert_cmpuint(source_writes, ==, scenario == 0 ? 1 : 0);
+    g_autoptr(GError) error = NULL;
+    g_assert_cmpint(cad_headset_mute_finish(reply, &error), ==, scenario == 0);
+    if (scenario == 0)
+        g_assert_no_error(error);
+    else if (scenario == 3)
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    else if (scenario == 5 || scenario == 7)
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    else
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+    g_assert_cmpuint(source_writes, ==, (scenario == 0 || scenario >= 6) ? 1 : 0);
     g_assert_cmpuint(writes, ==, 0);
     g_assert_false(cad_headset_lease_has_pending_profile(lease));
     cad_native_ready_free(ready);
@@ -500,6 +531,9 @@ int main(int argc, char **argv)
     g_test_add_data_func("/headset/wrong-source-card", GUINT_TO_POINTER(2), test_source_mute);
     g_test_add_data_func("/headset/cancel-source-mute", GUINT_TO_POINTER(3), test_source_mute);
     g_test_add_data_func("/headset/missing-source", GUINT_TO_POINTER(4), test_source_mute);
+    g_test_add_data_func("/headset/source-query-error", GUINT_TO_POINTER(5), test_source_mute);
+    g_test_add_data_func("/headset/source-lost-at-write", GUINT_TO_POINTER(6), test_source_mute);
+    g_test_add_data_func("/headset/source-write-error", GUINT_TO_POINTER(7), test_source_mute);
     g_test_add_func("/headset/discovery", test_list);
     g_test_add_data_func("/headset/prepare", GUINT_TO_POINTER(0), test_prepare);
     g_test_add_data_func("/headset/already-selected", GUINT_TO_POINTER(1), test_prepare);
@@ -508,6 +542,8 @@ int main(int argc, char **argv)
     g_test_add_data_func("/headset/replaced-after-endpoints", GUINT_TO_POINTER(4), test_prepare);
     g_test_add_data_func("/headset/replaced-card", GUINT_TO_POINTER(0), test_stale);
     g_test_add_data_func("/headset/changed-profile", GUINT_TO_POINTER(1), test_stale);
+    g_test_add_data_func("/headset/missing-card", GUINT_TO_POINTER(2), test_stale);
+    g_test_add_data_func("/headset/card-query-error", GUINT_TO_POINTER(3), test_stale);
     g_test_add_data_func("/headset/restore", GUINT_TO_POINTER(0), test_restore);
     g_test_add_data_func("/headset/preserve-new-profile", GUINT_TO_POINTER(1), test_restore);
     g_test_add_data_func("/headset/already-restored", GUINT_TO_POINTER(2), test_restore);
