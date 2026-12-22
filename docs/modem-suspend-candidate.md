@@ -53,6 +53,28 @@ invocations were still present and the connectivity checks passed again.
 This was a normal startup. Recovery of a real stalled directory still
 needs an on-device observation.
 
+Two further ordinary restarts of the same image reached Online at 59.25
+and 58.14 seconds. The ten services were ready by 81.14 and 79.16 seconds.
+Each boot kept its original ten invocations through the last check at
+266.59 and 262.72 seconds respectively. Cellular and Wi-Fi HTTPS returned
+200 and IMS reported voice and SMS available. Neither restart needed a
+directory refresh or logged a DMS allocation error.
+
+A separate offline test exposed a gap in `8c0d2fd`. An unreadable
+NetworkManager policy at either final discovery check could strand
+startup with just the two firmware services. An incomplete settings file
+could also raise a parser error. The follow-up in `31dcbaf` waits for a
+valid policy and rechecks service ownership. A previously armed refresh
+remains spent. This change has only been tested offline.
+
+The package passed 294 tests locally and on ARM, plus nine local Online
+tests. A separate replay fed the packaged settings reader a missing
+section, a missing WWAN key and an invalid boolean at each of the three
+policy reads. All nine cases reached ten services after valid settings
+and a complete directory returned. Repeating the cases with a fresh
+coordinator reading the same journal produced the same result. No
+case repeated the modem start or sent a refresh.
+
 ## Voice service and modem startup on 22 December 2026
 
 A handset could still report working data and IMS registration after the voice
