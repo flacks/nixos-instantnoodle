@@ -21,7 +21,7 @@ import sys
 library = Path(sys.argv[1]).resolve(strict=True)
 sys.path.insert(0, str(library))
 for name in ('boot', 'kernel_control', 'firmware', 'provider', 'recovery', 'services',
-             'coordinator', 'readiness', 'voice_generation'):
+             'coordinator', 'discovery', 'readiness', 'voice_generation'):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve(strict=True) == library / (name + '.py')
 assert sys.modules['provider'].boot is sys.modules['boot']

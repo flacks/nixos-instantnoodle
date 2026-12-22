@@ -49,6 +49,19 @@ cgroup processes cannot produce a receipt. This module issues no reset, radio,
 service-start or service-restart commands. Its receipt does not establish
 DATA, IMS, voice or location readiness, and ordinary boot policy is unchanged.
 
+After the runtime firmware ACK, `discovery.py` checks the node 3 QRTR
+directory and a read-only DMS operating mode query before Online can start.
+With Cellular enabled it requires WDS, DMS and NAS. The low-power path
+needs only DMS. Failure to discover services does not consume Online starts.
+
+Only the observed early ten-service directory with the SDX55 router
+present, unchanged for at least five seconds, can trigger rediscovery.
+The coordinator rechecks ownership, generation and Cellular intent and
+records admission before a single IPCR HELLO request. An interrupted
+request is never repeated. After three minutes the coordinator continues
+read-only checks every 30 seconds. A late healthy directory can proceed
+without a firmware reload or radio reset.
+
 `recovery.py` supplies the coordinator's kernel-action transaction layer. It
 persists an immutable, generation-specific ticket atomically before spawning
 the isolated writer. The child inherits the exact ownership lock and rechecks

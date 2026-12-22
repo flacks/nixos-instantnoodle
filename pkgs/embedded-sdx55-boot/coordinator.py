@@ -17,6 +17,7 @@ import socket
 import time
 
 import boot
+import discovery
 import firmware
 import provider
 import recovery
@@ -30,7 +31,7 @@ START_ORDER = (
     "ModemManager.service", "oneplus8-ims.service", "oneplus8-voice-prepare.service",
     "oneplus8-voice-pcm.service", "oneplus8-voice-runtime.service", "oneplus8-voice-route.service",
 )
-PHASES = frozenset(("start", "transfer", "services", "ack", "drain", "qualify",
+PHASES = frozenset(("start", "transfer", "services", "ack", "discovery", "drain", "qualify",
                     "ready", "off", "waiting", "unavailable"))
 
 
@@ -338,6 +339,8 @@ class Machine:
         role = START_ORDER[flow.index]
         if role in ("embedded-sdx55-runtime.service", "embedded-sdx55-efs-service.service"):
             self.unavailable("Firmware provider failed; its effects will not be replayed")
+        elif role == "embedded-sdx55-online.service":
+            self.unavailable("Radio mode command outcome unknown; online service will not be replayed")
         elif flow.attempts < 2:
             # Keep the original phase deadline and re-enter normal admission,
             # including the current Cellular intent and old-owner checks.
@@ -379,6 +382,75 @@ class Machine:
         except boot.BootFailure:
             return False
         return True
+
+    def _discovery(self, flow, details, enabled):
+        """Only a cold or freshly recovered provider can request rediscovery."""
+        owner = provider.restore_owner(details["provider_owner"])
+        receipt = provider.ProviderReceipt(owner, boot.MODULE_SHA256,
+                                           sum(size for _, size in boot.MODULE_RANGES))
+        boot.require(flow.index == 2 and not flow.attempts
+                     and owner.attempt.generation == flow.generation
+                     and owner.attempt.unit == flow.unit(provider.UNIT)
+                     and details["runtime_receipt"] == asdict(receipt)
+                     and set(details["owners"]) == set(START_ORDER[:2])
+                     and not details.get("ready"), "Discovery outside initial modem startup")
+        provider._same_context(owner.attempt)
+        previous = details.get("discovery")
+        boot.require(type(previous) is dict
+                     and previous.get("refresh") in ("unused", "armed", "submitted", "unknown")
+                     and "early_ns" in previous and (previous["early_ns"] is None
+                         or provider._counter(previous["early_ns"], time.monotonic_ns())),
+                     "Invalid discovery record")
+        directory = discovery.observe()
+        now = time.monotonic_ns()
+        early = directory is not None and directory.partial_startup()
+        record = dict(ports=directory.ports if directory else None,
+                      required=sorted(directory.services & discovery.REQUIRED) if directory else [],
+                      early_ns=(previous["early_ns"] or now) if early else None,
+                      refresh=previous["refresh"], readable=False)
+        needed = discovery.REQUIRED if enabled else {2}
+        complete = directory is not None and needed <= directory.services
+        if complete:
+            record["readable"] = discovery.mode_readable()
+        refresh = (enabled and early and record["refresh"] == "unused"
+                   and record["early_ns"] + 5_000_000_000 <= now < flow.deadline_ns)
+        if record["readable"] or refresh:
+            try:
+                boot.require(all(self._owned(role, flow) for role in START_ORDER[:2]),
+                             "Firmware owner changed during discovery")
+                provider._same_owner(owner, provider._service(owner.attempt.unit))
+                if boot.desired_enabled() is not enabled:
+                    return
+            except boot.ObservationTimeout:
+                self.notice = "Waiting to recheck discovery ownership"
+                return
+            provider._same_context(owner.attempt)
+            if record["readable"]:
+                self.save(self.changed(flow, "services"), discovery=record)
+                return
+            # This is an advisory, idempotent directory request. Its durable
+            # admission is consumed even on a crash, timeout or lost reply.
+            firmware._lock(self.lock_fd)
+            self.save(flow, discovery=dict(record, refresh="armed"))
+            if time.monotonic_ns() >= flow.deadline_ns or discovery.observe() != directory:
+                return
+            try:
+                if boot.desired_enabled() is not True:
+                    return
+            except boot.ObservationTimeout:
+                return
+            provider._same_context(owner.attempt)
+            if time.monotonic_ns() >= flow.deadline_ns:
+                return
+            try:
+                submitted = discovery.request(flow)
+            except OSError:
+                submitted = False
+            record["refresh"] = "submitted" if submitted else "unknown"
+        if record != previous:
+            self.save(flow, discovery=record)
+        self.notice = ("Waiting for a readable modem operating mode" if complete else
+                       "Waiting for the modem service directory")
 
     def advance(self):
         self.poll_drain_now = False
@@ -517,6 +589,9 @@ class Machine:
             ticket = replace(ticket, deadline_us=min(ticket.deadline_us, flow.deadline_ns // 1000))
             services.dispatch(ticket, self.journal, self.lock_fd)
             return
+        if flow.phase == "discovery":
+            self._discovery(flow, state["details"], enabled)
+            return
         if flow.phase == "ack":
             details = state["details"]
             raw = details.get("provider_owner")
@@ -548,8 +623,10 @@ class Machine:
                     self.recover(status, failure=receipt)
                     return
                 if receipt is not None:
-                    self.save(self.changed(flow, "services", index=flow.index + 1),
-                              runtime_receipt=asdict(receipt))
+                    self.save(self.changed(flow, "discovery", index=flow.index + 1),
+                              runtime_receipt=asdict(receipt),
+                              discovery=dict(ports=None, required=[], early_ns=None,
+                                             refresh="unused", readable=False))
                     return
             boot.require(time.monotonic_ns() < flow.deadline_ns, "Current runtime module ACK deadline expired")
             self.notice = "Waiting for current-generation runtime firmware ACKs"
@@ -597,8 +674,12 @@ class Machine:
 
 def _poll_ms(machine):
     flow = machine.flow()
-    # Cleared on every advance. Pending jobs still wait after the first
-    # observation, and every next dispatch requires a verified stop.
+    if flow.phase == "discovery":
+        remaining = flow.deadline_ns - time.monotonic_ns()
+        if remaining <= 0:
+            return 30_000
+        return 1_000 if remaining > 165_000_000_000 else 5_000
+    # Cleared on every advance. Only a verified stop allows another dispatch.
     if flow.phase == "drain" and machine.poll_drain_now:
         return 0
     # The modem asks for its module shortly after EFS starts. A failed

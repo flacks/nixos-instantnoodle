@@ -85,6 +85,24 @@ class CoordinatorTests(unittest.TestCase):
 read_observation = boot.read_command
 
 
+EARLY = """Service Version Instance Node Port
+15 1 0 2 15 Test service
+66 1 165 3 2
+15 1 0 3 7
+21 1 0 3 9
+24 1 100 3 12
+22 1 32 3 14
+23 1 100 3 15
+36 1 0 3 16
+49 1 2 3 17
+17 1 0 3 21
+34 1 0 3 22"""
+COMPLETE = EARLY + """
+1 1 0 3 63 Wireless Data Service
+2 1 0 3 72 Device Management Service
+3 1 0 3 57 Network Access Service"""
+
+
 class LifecycleTests(unittest.TestCase):
     """Peers replace only the kernel effect, loader exec and manager bus."""
 
@@ -97,6 +115,8 @@ class LifecycleTests(unittest.TestCase):
         self.control.touch()
         self.status_path.write_bytes(raw(SAMPLES["booting"]))
         self.base = dict(self.service)
+        self.directory = COMPLETE
+        self.dms = (0, "[qrtr://3] Operating mode retrieved:\n\tMode: 'shutting-down'")
         self.machine = self.new_machine()
 
     def new_machine(self):
@@ -109,6 +129,8 @@ class LifecycleTests(unittest.TestCase):
 
     def read_command(self, argv):
         self.commands.append(list(argv))
+        if argv == ["qrtr-lookup"]:
+            return self.directory
         if argv[0] == "systemctl":
             return "\n".join(k + "=" + v for k, v in self.service_for(argv[2]).items())
         if argv[0] == "journalctl":
@@ -137,8 +159,11 @@ class LifecycleTests(unittest.TestCase):
         job = self.jobs.get(names[0], 0)
         return json.dumps({"type": "(uo)", "data": [job, services._job_path(job) if job else "/"]})
 
-    def command(self, argv, timeout, capture=False, pass_fds=()):
+    def command(self, argv, timeout, capture=False, pass_fds=(), quiet_stderr=False):
         self.commands.append(list(argv))
+        if argv[0] == "qmicli":
+            self.assertTrue(capture and quiet_stderr)
+            return self.dms
         if "--operational-transfer-child" in argv:
             result = self.loader_results.pop(0) if self.loader_results else 0
             if result == 0:
@@ -231,6 +256,217 @@ class LifecycleTests(unittest.TestCase):
         calls = [c for c in self.commands if "StartUnit" in c]
         self.assertEqual(len(calls), len(coordinator.START_ORDER))
         self.assertTrue(all("@g1-" in c[-2] for c in calls))
+
+    def discovery(self):
+        self.run_to(lambda: self.machine.flow().phase == "discovery")
+        ipcr = self.controller / (self.controller.name + "_IPCR")
+        ipcr.mkdir(exist_ok=True)
+        self.refresh = ipcr / "rediscover"
+        self.refresh.touch()
+        return self.machine.flow()
+
+    def test_missing_directory_refreshes_once_then_qualifies_after_nine_minutes(self):
+        flow = self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(self.journal.read()["details"]["discovery"]["ports"], 10)
+        self.machine = self.new_machine()
+        self.now_us += 5_000_000
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"1\n")
+        self.refresh.write_bytes(b"used")
+        self.machine = self.new_machine()
+        for _ in range(18):
+            self.now_us += 30_000_000
+            self.machine.advance()
+        self.assertEqual(self.machine.flow(), flow)
+        self.assertEqual(coordinator._poll_ms(self.machine), 30_000)
+        self.assertEqual(self.refresh.read_bytes(), b"used")
+        self.assertFalse(any(c[0] == "qmicli" for c in self.commands))
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1)])
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+        self.assertEqual(sum("--operational-transfer-child" in c for c in self.commands), 1)
+        record = self.journal.read()["details"]["discovery"]
+        self.assertEqual((record["refresh"], record["ports"]), ("submitted", 13))
+
+    def test_complete_directory_allocation_failure_does_not_authorize_refresh(self):
+        self.discovery()
+        self.dms = (1, "")
+        for _ in range(9):
+            self.machine.advance()
+            self.now_us += 2_000_000
+        self.now_us += 113_000_000
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "discovery")
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+        self.assertEqual(self.actions, [("start", 1)])
+        self.dms = (0, "Mode: 'online'\nMode: 'offline'")
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "discovery")
+        self.dms = (0, "Mode: 'offline'")
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertTrue(all(c == ["qmicli", "-d", "qrtr://3", "--dms-get-operating-mode"]
+                            for c in self.commands if c[0] == "qmicli"))
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+
+    def test_off_blocks_refresh_then_preserves_low_power_bootstrap(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 10_000_000
+        self.enabled = False
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = EARLY + "\n2 1 0 3 72"
+        self.run_to(lambda: self.machine.flow().phase == "off")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 4)
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_unknown_or_partial_directory_never_requests_refresh(self):
+        self.discovery()
+        for output in ("", EARLY + "\ninvalid", EARLY.replace(" 2 15", " 9 15"),
+                       EARLY + "\n2 1 0 3 72", EARLY + "\n2 1 0 3 7",
+                       EARLY.replace(" 3 21", " 4 21"), COMPLETE + "\n2 1 0 3 73"):
+            self.directory = output
+            for _ in range(2):
+                self.machine.advance()
+                self.now_us += 6_000_000
+            self.assertEqual(self.machine.flow().phase, "discovery")
+            self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+
+    def test_ambiguous_refresh_is_consumed_before_the_write(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 10_000_000
+        def interrupted(*args):
+            self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "armed")
+            raise SystemExit
+        with patch.object(coordinator.discovery, "request", side_effect=interrupted):
+            with self.assertRaises(SystemExit):
+                self.machine.advance()
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1)])
+
+    def test_refresh_rechecks_ownership_and_cellular_intent(self):
+        flow = self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 7_000_000
+        with patch.object(boot, "desired_enabled", side_effect=[True, False]):
+            self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.service_for(flow.unit(provider.UNIT))["InvocationID"] = "a" * 32
+        self.directory = COMPLETE
+        self.main_step()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+
+    def test_discovery_deadline_closes_refresh_but_keeps_observing(self):
+        flow = self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us = flow.deadline_ns // 1000 + 1
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_changed_directory_or_off_after_arming_avoids_any_write(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(boot, "desired_enabled", side_effect=[True, True, False]):
+            self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "armed")
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_directory_completes_during_final_probe(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(coordinator.discovery, "observe", side_effect=[
+                coordinator.discovery.parse(EARLY), coordinator.discovery.parse(COMPLETE)]):
+            self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 10)
+
+    def test_unavailable_interface_or_short_write_cannot_rearm(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        with patch.object(coordinator.discovery, "request", side_effect=OSError()) as request:
+            self.machine.advance()
+            self.machine = self.new_machine()
+            self.machine.advance()
+            self.assertEqual(request.call_count, 1)
+        self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "unknown")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+
+    def test_discovery_lost_reads_are_observations_only(self):
+        self.discovery()
+        with patch.object(boot, "read_command", side_effect=boot.ObservationTimeout()):
+            self.machine.advance()
+        with patch.object(boot, "command", side_effect=subprocess.TimeoutExpired("qmicli", 10)):
+            self.machine.advance()
+        self.dms = (0, "Mode: 'unknown'")
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "discovery")
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 2)
+        with patch.object(boot, "read_command", side_effect=boot.UnjoinedChildError()):
+            with self.assertRaises(boot.UnjoinedChildError):
+                self.machine.advance()
+
+    def test_hardware_request_preempts_stalled_discovery(self):
+        self.discovery()
+        self.directory = EARLY
+        self.machine.advance()
+        self.now_us += 6_000_000
+        fault = dict(json.loads(self.status_path.read_bytes()), requested=True,
+                     blocked=True, transport_ready=False)
+        self.status_path.write_bytes(raw(fault))
+        self.machine.advance()
+        self.assertEqual(self.refresh.read_bytes(), b"")
+        self.directory = COMPLETE
+        self.run_to(lambda: self.machine.flow().phase == "ready")
+        self.assertEqual(self.actions, [("start", 1), ("recover", 1), ("start", 2)])
+        self.assertEqual(self.journal.read()["details"]["discovery"]["refresh"], "unused")
+
+    def test_ambiguous_online_failure_never_replays_radio_command(self):
+        unit = self.machine.flow().unit("embedded-sdx55-online.service")
+        self.run_to(lambda: self.jobs.get(unit))
+        self.settle()
+        self.service_for(unit).update(ActiveState="failed", SubState="failed",
+                                     Result="exit-code", ExecMainStatus="1")
+        self.machine.advance()
+        self.machine = self.new_machine()
+        self.machine.advance()
+        self.assertEqual(self.machine.flow().phase, "unavailable")
+        self.assertEqual(sum("StartUnit" in c for c in self.commands), 3)
+        self.assertEqual(self.actions, [("start", 1)])
 
     def test_efs_activation_between_service_samples_does_not_delay_firmware(self):
         self.run_to(lambda: self.journal.read()["phase"] == "service-dispatch")
