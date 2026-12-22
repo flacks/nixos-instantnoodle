@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 from pathlib import Path
 import sys
@@ -61,6 +62,24 @@ class SessionTests(unittest.TestCase):
         line = bridge.encode_snapshot(values)
         self.assertLess(len(line), 65536)
         self.assertEqual(json.loads(line)['sessions'], values)
+
+    def test_thumbnail_survives_helper_and_publisher_validation(self):
+        value = entry(1, 2)
+        value['art'] = base64.b64encode(b'\xff\xd8\xfftest\xff\xd9').decode()
+        _, values = transport.validate_helper({'sessions': [value], 'pid': 42}, 'a' * 32)
+        selected = bridge.Sessions()
+        selected.update(json.loads(bridge.encode_snapshot(values)))
+        self.assertEqual(selected.selected['art'], value['art'])
+        selected.update({'sessions': [value, entry(2, 3)]})
+        self.assertNotIn('art', selected.selected)
+        self.assertIsNotNone(selected.command('pause'))
+
+    def test_bad_art_does_not_hide_controls_or_become_a_uri(self):
+        value = entry(1, 3)
+        for art in ['file:///bad', 'https://example.org', 'A' * 24001, 123, {}, '!!!!', 'dGVzdA==']:
+            clean, = bridge.validate({'sessions': [dict(value, art=art)]})
+            self.assertNotIn('art', clean)
+            self.assertEqual(clean['actions'], value['actions'])
 
     def test_large_helper_pid_is_valid_but_generation_must_match(self):
         frame = {'pid': 100000, 'sessions': [entry(1, 3)]}

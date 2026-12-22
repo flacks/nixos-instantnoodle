@@ -1,10 +1,16 @@
 """Android MediaSession to session-bus MPRIS, without playback polling."""
-import math
-import re
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
 import sys
+import tempfile
 import time
 
 ID = re.compile(r'[a-f0-9]{32}_s[1-9][0-9]{0,5}')
@@ -42,13 +48,59 @@ def validate(frame):
         if type(speed) not in (int, float) or not math.isfinite(speed) or not 0 <= speed <= 16:
             raise ValueError('Invalid playback rate')
         value['speed'] = speed
+        art = raw.get('art')
+        if isinstance(art, str) and 0 < len(art) <= 24000:
+            try:
+                jpeg = base64.b64decode(art, validate=True)
+            except (ValueError, binascii.Error):
+                pass
+            else:
+                if jpeg.startswith(b'\xff\xd8\xff') and jpeg.endswith(b'\xff\xd9'):
+                    value['art'] = art
         result.append(value)
     return result
+
+
+class Artwork:
+    """The desktop publisher owns one private, replaceable thumbnail."""
+    def __init__(self):
+        self.directory = None
+        self.path = None
+
+    def clear(self):
+        if self.directory is not None:
+            self.directory.cleanup()
+            self.directory = None
+            self.path = None
+
+    def update(self, value):
+        art = value.get('art') if value else None
+        if not art:
+            self.clear()
+            return None
+        try:
+            if self.directory is None:
+                self.directory = tempfile.TemporaryDirectory(
+                    dir=os.environ['XDG_RUNTIME_DIR'], prefix='waydroid-mpris-', ignore_cleanup_errors=True)
+            jpeg = base64.b64decode(art, validate=True)
+            path = Path(self.directory.name) / (hashlib.sha256(jpeg).hexdigest() + '.jpg')
+            if path != self.path:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'wb') as image:
+                    image.write(jpeg)
+                if self.path:
+                    self.path.unlink(missing_ok=True)
+                self.path = path
+            return path.as_uri()
+        except (KeyError, OSError, ValueError):
+            self.clear()
+            return None
 
 
 class Sessions:
     def __init__(self):
         self.selected = None
+        self.art_url = None
 
     def update(self, frame):
         values = validate(frame)
@@ -183,6 +235,8 @@ def interfaces(sessions, send):
             track = hashlib.sha256(identity.encode()).hexdigest()
             data = {'mpris:trackid': Variant('o', '/org/mpris/MediaPlayer2/track/' + track),
                     'xesam:title': Variant('s', value['title'] or self_root.Identity)}
+            if sessions.art_url:
+                data['mpris:artUrl'] = Variant('s', sessions.art_url)
             if value['artist']:
                 data['xesam:artist'] = Variant('as', [value['artist']])
             if value['album']:
@@ -252,15 +306,19 @@ async def publish():
     from dbus_next.constants import NameFlag, RequestNameReply
 
     reader = asyncio.StreamReader(limit=65536)
-    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    loop = asyncio.get_running_loop()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
     sessions = Sessions()
+    artwork = Artwork()
     bus = None
     root = player = None
     old_root = old_player = None
     send = lambda value: print(json.dumps(value, separators=(',', ':')), flush=True)
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         while line := await reader.readline():
             sessions.update(json.loads(line))
+            sessions.art_url = artwork.update(sessions.selected)
             if sessions.selected is None:
                 if bus:
                     bus.disconnect()
@@ -284,7 +342,11 @@ async def publish():
             if player_values != old_player:
                 player.emit_properties_changed(player_values)
                 old_player = player_values
+    except asyncio.CancelledError:
+        pass
     finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        artwork.clear()
         if bus:
             bus.disconnect()
 
