@@ -97,8 +97,7 @@ eight owners respectively. Restoring the file did not resume startup.
 The follow-up in `7e6de6a` keeps the original deadline, retry count
 and owners when the coordinator cannot verify policy before dispatch.
 Once it records dispatch, the ordinary job reconciliation rules apply.
-An unjoined child still blocks progress. The change has only been
-tested offline.
+An unjoined child still blocks progress.
 
 The revised package passed 297 tests locally and on ARM, seven installation
 checks and nine local Online tests. An offline replay interrupted the
@@ -106,6 +105,25 @@ second policy read with four different file states at each of the ten
 service starts. With the file restored, a fresh coordinator reading the
 same journal qualified all ten services exactly once in all 40 cases.
 The nine discovery cases passed both with and without coordinator restart.
+
+### Installed service admission check
+
+The test handset booted the package from `295cd59`, which includes
+`7e6de6a`. The running supervisor used the same three Python files
+checked in the ARM package. The kernel and firmware stayed unchanged.
+
+USB first showed all 43 modem entries and a readable mode at 56.35
+seconds of uptime. The radio came online at 58.70 seconds. Wi-Fi and
+USB saw all ten services ready at 80.79 and 80.80 seconds respectively.
+The same supervisor and ten service invocations were present at 119.71
+and 263.55 seconds. Cellular and Wi-Fi HTTPS returned 200, IMS reported
+voice and SMS available, and both voice relays passed. The online unit
+logged no DMS or QMI errors. No service restarted or requested a
+directory refresh.
+
+This was an ordinary boot. Recovery after an interrupted settings read
+or a stalled directory still needs observation on hardware. A complete
+directory with an unreadable modem mode remains a separate case.
 
 ## Voice service and modem startup on 22 December 2026
 
