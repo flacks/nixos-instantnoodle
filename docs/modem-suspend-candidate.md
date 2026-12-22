@@ -6,6 +6,50 @@ is a separate setting. Incoming calls and texts have woken the test handset
 with this link active. Long-duration battery savings, repeat qualification on
 another handset and the occasional first-call audio startup failure remain open.
 
+## Voice service and modem startup on 22 December 2026
+
+A handset could still report working data and IMS registration after the voice
+runtime had stopped. In one observed failure the two transport helpers timed
+out five times across three starts while asking systemd for the AudioPD owner.
+The first runtime exit did not record its cause. The timeout evidence explains
+the failed starts only.
+
+The [runtime and relays](../pkgs/oneplus8-voice-transport-diagnostic/audio_owner.py)
+now check the already qualified AudioPD invocation and sole live process in
+the systemd cgroup. This relies on the single-process Type=exec unit and the
+trusted invocation attribute. A failed check invalidates the qualification.
+Preparation still reads MainPID and InvocationID from systemd and the runtime
+still checks the real AudioPD UP response. A joined read timeout during
+service admission can be observed again within the same deadline. No extra
+service starts or hardware resets are authorized by that timeout.
+
+On each of two handsets an isolated copy of the earlier check raised the
+injected systemctl timeout. Over the next 50 seconds the new code completed
+51 runtime checks and 102 relay qualification checks without a subprocess
+or a leaked descriptor. Both observations agreed with the manager before
+and after. The live system bus remained operational throughout.
+
+Two ordinary boots of the same test image at `bf0d8ab` showed a separate
+startup failure. Both reached transport-ready with 603,100 runtime firmware
+bytes acknowledged. The online service began 4.80 and 4.78 seconds after
+the runtime firmware service started.
+
+| First boot | Second boot |
+| --- | --- |
+| All nine DMS client allocations failed with QMI error 3 before reading the radio mode. | The modem accepted the mode request and confirmed online. |
+| The same read still failed 113 seconds after the last service exit. Only two services qualified. | All ten services qualified without retries, overrides or modem resets. |
+| No radio mode write or voice startup occurred. | Cellular HTTPS, IMS voice and SMS registration and an outgoing call passed. |
+
+The call rang back, stopped ringing on answer and carried clear two-way
+speech. All ten owners remained unchanged. An audio warning followed the
+first termination event by 31 ms. HiFi returned, both PipeWire endpoints
+suspended and all ten ALSA PCM endpoints closed.
+
+A real prolonged manager outage, the original runtime exit and automatic
+recovery from persistent DMS allocation failure remain unqualified. A DMS
+error alone provides no proof of a missed firmware request or authority to
+reset the modem.
+
 ## Startup and wake checks on 18 December 2026
 
 Two temporary Linux 7.3.7 boots used the two-cell IOMMU map fix from
