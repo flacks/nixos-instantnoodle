@@ -43,7 +43,7 @@ stdenvNoCC.mkDerivation {
         --add-flags "-B $destination/$script.py" \
         --prefix PATH : ${lib.makeBinPath [ qrtr ]}
     done
-    install -m 0444 lifetime.py "$destination/"
+    install -m 0444 lifetime.py audio_owner.py "$destination/"
     install -m 0444 oneplus8-modem-ssctl.py "$destination/"
     install -m 0444 README.md "$destination/"
     runHook postInstall

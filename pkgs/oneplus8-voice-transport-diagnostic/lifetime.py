@@ -6,9 +6,10 @@ import os
 import select
 import stat
 import struct
-import subprocess
 import time
 from pathlib import Path
+
+import audio_owner
 
 CTRL = 0xFFFFFFFE
 SERVICES = {(66, 1 | (74 << 8)): (5, 3), (4101, 2): (5, None), (9, 2): (3, None)}
@@ -38,25 +39,7 @@ def check_qualification(path, boot, root=Path("/")):
     note = root / "sys/module/qrtr/notes/.note.gnu.build-id"
     if hashlib.sha256(note.read_bytes()).hexdigest() != config["modules"]["qrtr"]:
         raise RuntimeError("Qualified QRTR implementation changed")
-    properties = dict(
-        line.split("=", 1)
-        for line in subprocess.check_output(
-            [
-                "systemctl",
-                "show",
-                "oneplus8-audio-pd.service",
-                "-p",
-                "MainPID",
-                "-p",
-                "InvocationID",
-            ],
-            text=True,
-            timeout=5,
-        ).splitlines()
-    )
-    owner = {"pid": properties["MainPID"], "invocation": properties["InvocationID"]}
-    if owner["pid"] == "0" or not owner["invocation"] or owner != config["audio_pd"]:
-        raise RuntimeError("Qualified AudioPD owner changed")
+    audio_owner.require(config, root)
     check_mailbox(root / "sys/module")
 
 

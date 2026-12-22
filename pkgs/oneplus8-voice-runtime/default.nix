@@ -33,6 +33,7 @@ stdenvNoCC.mkDerivation {
     python3 -B generation-test.py
   '';
   postPatch = ''
+    cp ${../oneplus8-voice-transport-diagnostic/audio_owner.py} audio_owner.py
     cp ${../embedded-sdx55-boot/kernel_control.py} kernel_control.py
     cp ${../../system/mobile/oneplus8/audio/VoiceCall.conf} VoiceCall.conf
     substituteInPlace runtime.py \
@@ -44,7 +45,7 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$out/bin" "$out/share/oneplus8-voice-runtime"
     install -m 0444 runtime.py "$out/share/oneplus8-voice-runtime/"
     install -m 0444 prepare.py "$out/share/oneplus8-voice-runtime/"
-    install -m 0444 generation.py kernel_control.py "$out/share/oneplus8-voice-runtime/"
+    install -m 0444 generation.py kernel_control.py audio_owner.py "$out/share/oneplus8-voice-runtime/"
     makeWrapper ${python3}/bin/python3 "$out/bin/oneplus8-voice-runtime" \
       --add-flags "-B $out/share/oneplus8-voice-runtime/runtime.py" \
       --prefix PATH : ${

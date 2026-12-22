@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+import audio_owner
 import generation
 
 TRANSPORT = Path("@transport@")
@@ -121,7 +122,9 @@ def require_audio_owner(config, command=command):
 
 def require_voice_owner(config, root=Path("/")):
     generation.require_owner(config, root)
-    return require_audio_owner(config)
+    owner = audio_owner.require(config, root)
+    generation.require_owner(config, root)
+    return owner
 
 
 def read_configuration(path):
@@ -312,6 +315,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    stage = "calibration"
     try:
         # q6voiced owns PCM lifetime. Calls may request HiFi before q6voiced
         # sees hangup, so UCM must not tear down these busy DSP selectors.
@@ -336,6 +340,7 @@ def main():
             != config["provider_note_sha256"]
         ):
             raise RuntimeError("Loaded calibration identity differs")
+        stage = "transport-start"
         for kind in ("pdr-direct", "apr"):
             prefix = Path("/run/oneplus8-voice-" + kind + "-relay-runtime")
             prefix.with_suffix(".json").unlink(missing_ok=True)
@@ -368,6 +373,7 @@ def main():
             if time.monotonic() >= deadline:
                 raise RuntimeError("Modem audio handshake did not arrive")
             time.sleep(0.1)
+        stage = "voice-start"
         require_voice_owner(config)
         children.append(
             subprocess.Popen(
@@ -383,9 +389,12 @@ def main():
         save(state)
         notify("READY=1\nSTATUS=Call audio available; no test deadline")
         while not stopping:
+            stage = "helper-liveness"
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("Voice helper exited; audio unavailable")
+            stage = "mailbox"
             lifetime.check_mailbox()
+            stage = "voice-owner"
             require_voice_owner(config)
             time.sleep(1)
         state["phase"] = "stopped"
@@ -395,7 +404,8 @@ def main():
         if isinstance(error, RuntimeError):
             state["reason"] = str(error)
         print(
-            "Call audio unavailable: voice runtime stopped", file=sys.stderr, flush=True
+            f"Call audio unavailable: voice runtime stopped ({stage}, {type(error).__name__})",
+            file=sys.stderr, flush=True,
         )
         notify("STATUS=Call audio unavailable; inspect the voice runtime service")
     finally:

@@ -162,7 +162,7 @@ class RuntimeTests(unittest.TestCase):
                 )
             )
             stack.enter_context(
-                patch.object(runtime, "require_audio_owner", side_effect=ReadyForAudio)
+                patch.object(runtime.audio_owner, "require", side_effect=ReadyForAudio)
             )
             with self.assertRaisesRegex(expected_error or ReadyForAudio, message):
                 runtime.main()

@@ -8,7 +8,7 @@ import sys
 output = Path(sys.argv[1]).resolve(strict=True)
 library = output / "share/oneplus8-voice-runtime"
 sys.path.insert(0, str(library))
-for name in ("runtime", "prepare", "generation", "kernel_control"):
+for name in ("runtime", "prepare", "generation", "kernel_control", "audio_owner"):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve(strict=True) == library / (name + ".py")
 generation = sys.modules["generation"]

@@ -129,9 +129,20 @@ class CurrentGenerationTests(GenerationFixture, unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "generation"):
                 generation.observe(self.root)
 
+    def test_publication_changed_during_audio_check_is_rejected(self):
+        config = dict(operational_modem=True, modem=generation.observe(self.root))
+
+        def change_owner(*args):
+            self.publication["sequence"] = 2
+            self.write()
+
+        with patch.object(runtime.audio_owner, "require", side_effect=change_owner):
+            with self.assertRaisesRegex(RuntimeError, "publication changed"):
+                runtime.require_voice_owner(config, self.root)
+
     def test_runtime_checks_actual_generation_before_using_audio_owner(self):
         config = dict(operational_modem=True, modem=generation.observe(self.root))
-        with patch.object(runtime, "require_audio_owner", return_value="audio") as audio:
+        with patch.object(runtime.audio_owner, "require", return_value="audio") as audio:
             self.assertEqual(runtime.require_voice_owner(config, self.root), "audio")
             self.publication["sequence"] = 2
             self.write()

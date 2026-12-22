@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -33,7 +35,7 @@ class QualificationTests(unittest.TestCase):
             "boot": "current-boot",
             "kernel": str(self.root / "run/booted-system"),
             "modules": {"qrtr": hashlib.sha256(b"qualified module").hexdigest()},
-            "audio_pd": {"pid": "42", "invocation": "a" * 32},
+            "audio_pd": {"pid": str(os.getpid()), "invocation": "a" * 32},
         }
         self.path.write_text(json.dumps(self.config))
         self.path.chmod(0o600)
@@ -41,10 +43,53 @@ class QualificationTests(unittest.TestCase):
         self.owner.return_value = SimpleNamespace(
             st_uid=0, st_mode=stat.S_IFREG | 0o600
         )
-        self.process = self.enterContext(
-            patch.object(lifetime.subprocess, "check_output")
-        )
-        self.process.return_value = "MainPID=42\nInvocationID=" + "a" * 32 + "\n"
+        group = self.root / "sys/fs/cgroup/system.slice/oneplus8-audio-pd.service"
+        group.mkdir(parents=True)
+        self.members = group / "cgroup.procs"
+        self.members.write_text(f"{os.getpid()}\n")
+        self.invocation = self.enterContext(patch.object(os, "getxattr"))
+        self.invocation.return_value = b"a" * 32
+
+    def test_qualification_survives_repeated_manager_timeouts(self):
+        with patch("subprocess.Popen", side_effect=subprocess.TimeoutExpired("systemctl", 5)) as spawn:
+            for _ in range(50):
+                self.check()
+            spawn.assert_not_called()
+        self.invocation.assert_called_with(self.members.parent, "trusted.invocation_id")
+
+    def test_missing_replaced_or_ambiguous_member_is_rejected(self):
+        for members in ("", "42\n", f"{os.getpid()}\n99\n"):
+            self.members.write_text(members)
+            with self.assertRaises(RuntimeError):
+                self.check()
+
+    def test_owner_change_during_read_is_rejected(self):
+        self.invocation.side_effect = [b"a" * 32, b"b" * 32]
+        with self.assertRaises(RuntimeError):
+            self.check()
+
+    def test_observation_failure_is_not_cached(self):
+        self.check()
+        self.invocation.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            self.check()
+
+    def test_dead_member_fails_even_with_matching_group_snapshot(self):
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            self.members.write_text(f"{child.pid}\n")
+            self.config["audio_pd"]["pid"] = str(child.pid)
+            self.path.write_text(json.dumps(self.config))
+            with self.assertRaisesRegex(RuntimeError, "owner changed"):
+                self.check()
+
+    def test_invalid_owner_is_rejected_before_opening_pid(self):
+        for pid, token in (("0", "a" * 32), (True, "a" * 32), ("1", "0" * 32), ("1", "")):
+            self.config["audio_pd"] = dict(pid=pid, invocation=token)
+            self.path.write_text(json.dumps(self.config))
+            with patch.object(os, "pidfd_open", side_effect=AssertionError):
+                with self.assertRaises(RuntimeError):
+                    self.check()
 
     def check(self):
         lifetime.check_qualification(self.path, "current-boot", self.root)
@@ -79,7 +124,7 @@ class QualificationTests(unittest.TestCase):
             self.check()
 
     def test_reused_pid_with_new_invocation_is_rejected(self):
-        self.process.return_value = "MainPID=42\nInvocationID=" + "b" * 32 + "\n"
+        self.invocation.return_value = b"b" * 32
         with self.assertRaisesRegex(RuntimeError, "owner changed"):
             self.check()
 
