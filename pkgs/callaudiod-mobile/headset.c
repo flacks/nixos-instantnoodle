@@ -253,11 +253,16 @@ static void selected(pa_context *context, int success, void *data)
     HeadsetTask *state = g_task_get_task_data(task);
     if (cancelled(task))
         return;
-    stop_operation(state);
     if (!success) {
-        finish(task, G_IO_ERROR_FAILED, "Headset profile selection failed");
+        /* The card or requested profile may have vanished since card_info.
+         * Keep the failed write uncertain even when falling back to the phone. */
+        if (pa_context_errno(context) == PA_ERR_NOENTITY)
+            finish(task, G_IO_ERROR_NOT_FOUND, "Headset profile unavailable");
+        else
+            finish(task, G_IO_ERROR_FAILED, "Headset profile selection failed");
         return;
     }
+    stop_operation(state);
     if (state->lease->profile_phase == APPLY_PENDING)
         state->lease->profile_phase = APPLY_ACKED;
     else if (state->lease->profile_phase == RESTORE_PENDING)

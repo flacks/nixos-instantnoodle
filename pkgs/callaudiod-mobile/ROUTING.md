@@ -292,8 +292,10 @@ selection can use a rediscovered, eligible card. A late desktop callback for
 the lost path yields to quiesce before any further audio setup or transmit
 release. A card or microphone can already be gone when its lookup or mute
 write completes, before Pulse reports removal. A missing or replaced device
-triggers the same recovery. Other errors still fail the
-operation. Failed executor operations still require verified cleanup.
+triggers the same recovery. If the profile write reports a missing card
+or profile, recover phone audio but keep the uncertain headset lease
+blocked. Other errors still fail the operation. Failed executor operations
+still require verified cleanup.
 
 An unsolicited positive executor drain can recover once per call: restore the
 headset profile, bind the same live call through fresh runtime qualification,

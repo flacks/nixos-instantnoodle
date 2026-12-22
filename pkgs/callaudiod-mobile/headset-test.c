@@ -312,6 +312,31 @@ static void test_restore(gconstpointer data)
     clean();
 }
 
+static void test_profile_write_failure(gconstpointer data)
+{
+    gboolean missing = GPOINTER_TO_INT(data);
+    g_autoptr(GError) error = NULL;
+    reset();
+    CadHeadset *headset = snapshot(&card);
+    CadHeadsetLease *lease = cad_headset_lease_new(context, headset);
+    cad_headset_prepare_async(lease, NULL, completed, NULL);
+    deliver_card();
+    g_assert_cmpuint(writes, ==, 1);
+    context_error = missing ? PA_ERR_NOENTITY : PA_ERR_INTERNAL;
+    select_cb(context, 0, callback_data);
+    iterate();
+    g_assert_null(cad_headset_prepare_finish(reply, &error));
+    if (missing)
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+    else
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    g_assert_null(ready_cb);
+    g_assert_cmpint(lease->profile_phase, ==, UNCERTAIN);
+    cad_headset_free(headset);
+    cad_headset_lease_unref(lease);
+    clean();
+}
+
 static void test_pending_write(void)
 {
     g_autoptr(GCancellable) cancel = g_cancellable_new();
@@ -548,6 +573,10 @@ int main(int argc, char **argv)
     g_test_add_data_func("/headset/preserve-new-profile", GUINT_TO_POINTER(1), test_restore);
     g_test_add_data_func("/headset/already-restored", GUINT_TO_POINTER(2), test_restore);
     g_test_add_data_func("/headset/delayed-restore", GUINT_TO_POINTER(3), test_restore);
+    g_test_add_data_func("/headset/card-lost-at-write", GINT_TO_POINTER(TRUE),
+                         test_profile_write_failure);
+    g_test_add_data_func("/headset/profile-write-error", GINT_TO_POINTER(FALSE),
+                         test_profile_write_failure);
     g_test_add_func("/headset/pending-write-cancel", test_pending_write);
     g_test_add_func("/headset/overlapping-requests", test_overlapping_requests);
     g_test_add_data_func("/headset/cancel-after-ack", GINT_TO_POINTER(0), test_cancel_after_ack);
