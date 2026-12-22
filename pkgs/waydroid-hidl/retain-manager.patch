@@ -1,0 +1,12 @@
+--- a/transport/ServiceManagement.cpp
++++ b/transport/ServiceManagement.cpp
+@@ -271,5 +271,6 @@
+         }
+-    }
+-
+-    return gDefaultServiceManager;
++
++        // The next lookup clears this shared sp. Retain our result before unlocking.
++        return gDefaultServiceManager;
++    }
+ }
