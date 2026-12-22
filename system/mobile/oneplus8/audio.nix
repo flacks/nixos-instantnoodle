@@ -54,6 +54,12 @@ in
           ];
         };
       }
+      {
+        # Keep one extra 10 ms hardware period queued when a 256-frame
+        # client starts the idle speaker. Leave other routes at their defaults.
+        matches = [ { "node.name" = "alsa_output.platform-sound.HiFi__Speaker__sink"; } ];
+        actions.update-props."api.alsa.headroom" = 480;
+      }
     ];
   };
 
