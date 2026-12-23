@@ -5,7 +5,7 @@ media continued playing. The program counter in three reports corresponds to
 the timestamp store inside onComposerHalVsync with no display object. The
 original trigger for the missing object is still unknown.
 
-In the [LineageOS 20 reference callback](https://github.com/LineageOS/android_frameworks_native/blob/366f0d22a2af53aa7ed02aa8ae77ee59108a51ef/services/surfaceflinger/SurfaceFlinger.cpp#L1878-L1899),
+In the [LineageOS 20 reference callback](https://github.com/LineageOS/android_frameworks_native/blob/915ad642e331e0f8ea107b5f5519f2c6f1e7e01c/services/surfaceflinger/SurfaceFlinger.cpp#L1878-L1899),
 a physical ID can outlive its Android token or DisplayDevice. Both lookups
 can return empty under the existing lock. The patch drops a refresh only
 when a mapped ID has no live display. A later refresh looks the device up
@@ -21,9 +21,46 @@ deterministically on the old source. The patched callback must skip both
 missing-token and missing-device samples, recover on reattachment and
 retain existing behavior for active, secondary, rejected and unknown displays.
 
-This is a candidate for the Android frameworks/native tree. It has no effect
-on either phone closure. Verify the actual Android image source and build
-the compositor there before a test on the development phone. Check focus
-changes between a native app and Waydroid during playback, rotation, screen
-off/on, sustained frame delivery and compositor uptime. Check the gesture
-hint separately since the System UI overlay loop occurred during recovery.
+## Development image trial
+
+The September 27, 2026 Android image lists frameworks/native revision
+`e63e83b33ab6cad28d4cca33b67d7c2a71490235`. That revision could not be
+retrieved from the public mirror. The reference used above predates the
+image and has the same SurfaceFlinger.cpp as the later public revision
+`366f0d22a2af53aa7ed02aa8ae77ee59108a51ef`. Use the C++ patch when building
+from the matching Android sources.
+
+A separate opt-in trial tests the equivalent check in the exact arm64
+executable from the pinned OTA. Nothing imports it into a phone profile.
+From this repository with the operator checkout and an ARM builder available,
+build the temporary launcher with
+
+```sh
+export OPERATOR="$HOME/Sources/nixos"
+nix build --no-link --print-out-paths --impure --expr '
+  let
+    op = builtins.getFlake ("git+file://" + builtins.getEnv "OPERATOR"
+      + "?rev=41f295d4128331fb4495a3b6f6b3aaa6e51ab669");
+    hostPkgs = import op.inputs.nixpkgs { system = "x86_64-linux"; };
+    arm = import op.inputs.nixpkgs { system = "aarch64-linux"; };
+    waydroid = op.nixosConfigurations.chimera.config.virtualisation.waydroid.package;
+  in import ./pkgs/waydroid-surfaceflinger/trial.nix {
+    inherit waydroid hostPkgs;
+    inherit (arm) python3;
+  }'
+```
+
+The build checks the system image and both executable hashes. It replaces
+56 bytes in a separate copy. The build ID is unchanged, so compare the
+SHA-256 of the running executable with the hashes in guard-image.py.
+The QEMU test runs just that block with synthetic display and token handles.
+It checks the original fault address, the normal and early return paths,
+timestamp ordering and reference releases. The launcher checks the original
+file again before binding one read-only file inside the guest namespace.
+
+Test focus changes between native and Android apps during playback, rotation
+and display sleep/wake. Compare process lifetimes and display events.
+A stable run alone cannot establish that the missing-display case occurred.
+Keep the navigation hint setting fixed during this comparison. Restart with
+the installed launcher afterward and verify the original executable and
+absence of a bind mount.
