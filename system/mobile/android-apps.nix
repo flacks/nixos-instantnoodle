@@ -50,6 +50,16 @@ in
         changing images restores their stock library until requalified.
       '';
     };
+    displayReconnectFix = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.displayFocusFix;
+      defaultText = lib.literalExpression "config.mobile.androidApps.displayFocusFix";
+      description = ''
+        Protect Android 13 against displays disappearing during rotation and
+        app switches. Uses the display focus fix's image checks and two
+        read-only guest mounts. Other images keep their own display files.
+      '';
+    };
     legacyGpuAllocator = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -107,13 +117,20 @@ in
             substituteInPlace tools/actions/app_manager.py \
               --replace-fail '@wlrctl@' '${lib.getExe pkgs.wlrctl}'
             ${pkgs.python3}/bin/python3 ${./tests/waydroid-full-ui.py} tools/actions/app_manager.py
-          '';
+          ''
+          + lib.optionalString cfg.displayReconnectFix (
+            import ../../pkgs/waydroid-surfaceflinger { inherit pkgs; }
+          );
       })
     );
 
     # Bionic's 32-bit recursive mutexes store the owner TID in 16 bits. The
     # namespace-local limit needs Linux 6.14; older kernels change the host too.
     assertions = [
+      {
+        assertion = !cfg.displayReconnectFix || cfg.displayFocusFix;
+        message = "The Waydroid reconnect fix requires displayFocusFix to verify the Android images.";
+      }
       {
         assertion = !cfg.displayFocusFix || pkgs.stdenv.hostPlatform.isAarch64;
         message = "The qualified Waydroid display focus fix requires ARM64 images.";
@@ -157,12 +174,17 @@ in
       (pkgs.writeShellScript "waydroid-display-density-overlay" ''
         set -eu
         root=/var/lib/waydroid/overlay/vendor/etc
-        ${if cfg.displayFocusFix then ''
-          ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.rc} "$root/init/mobile-display-density.rc"
-          ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.sh} "$root/mobile-display-density.sh"
-        '' else ''
-          ${pkgs.coreutils}/bin/rm -f "$root/init/mobile-display-density.rc" "$root/mobile-display-density.sh"
-        ''}
+        ${
+          if cfg.displayFocusFix then
+            ''
+              ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.rc} "$root/init/mobile-display-density.rc"
+              ${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-display-density.sh} "$root/mobile-display-density.sh"
+            ''
+          else
+            ''
+              ${pkgs.coreutils}/bin/rm -f "$root/init/mobile-display-density.rc" "$root/mobile-display-density.sh"
+            ''
+        }
       '')
       (pkgs.writeShellScript "waydroid-gpu-composition-overlay" ''
         set -eu

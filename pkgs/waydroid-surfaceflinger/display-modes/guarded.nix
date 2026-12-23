@@ -4,7 +4,7 @@ let
   archives = builtins.fromJSON (builtins.readFile ../../waydroid-hwcomposer/archives.json);
   images = builtins.fromJSON (builtins.readFile ../../waydroid-hwcomposer/supported-images.json);
 in
-pkgs.runCommand "waydroid-display-policy-trial-20260927"
+pkgs.runCommand "waydroid-display-policy-20260927"
   {
     nativeBuildInputs = with pkgs; [
       unzip

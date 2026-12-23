@@ -1,10 +1,9 @@
-# Development handset trial only. No reference from system packages.
 { pkgs }:
 let
   archives = builtins.fromJSON (builtins.readFile ../waydroid-hwcomposer/archives.json);
   images = builtins.fromJSON (builtins.readFile ../waydroid-hwcomposer/supported-images.json);
 in
-pkgs.runCommand "waydroid-surfaceflinger-trial-20260927"
+pkgs.runCommand "waydroid-surfaceflinger-20260927"
   {
     nativeBuildInputs = with pkgs; [
       unzip

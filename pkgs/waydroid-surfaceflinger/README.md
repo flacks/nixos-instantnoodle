@@ -52,7 +52,7 @@ only the refresh patch it must still fail on the missing display. With
 both patches the tests cover startup, replacement, missing and ambiguous
 tokens, ordering and duplicates.
 
-## Combined development trial for the compositor and display policy
+## OnePlus 8 compositor and display policy
 
 The September 27, 2026 Android image lists frameworks/native revision
 `e63e83b33ab6cad28d4cca33b67d7c2a71490235`. That revision could not be
@@ -61,26 +61,21 @@ image and has the same SurfaceFlinger.cpp as the later public revision
 `366f0d22a2af53aa7ed02aa8ae77ee59108a51ef`. Use the C++ patches when building
 from the matching Android sources.
 
-The opt-in trial guards both paths in the exact arm64 executable from the
-pinned OTA and pairs it with the framework change described below. It is specific to the single-display Waydroid configuration.
-Nothing imports it into a phone profile.
-From this repository with the operator checkout and an ARM builder available,
-build the temporary launcher with
+The OnePlus 8 enables `mobile.androidApps.displayReconnectFix` with
+`displayFocusFix`. Disable the reconnect option to use the image's stock
+compositor and display policy on the next container launch. The Nix build
+extracts both originals from the pinned system image. Only the guest
+receives the two read-only mounts. This leaves the OTA images, the Android
+data partition and the writable overlay alone.
 
-```sh
-export OPERATOR="$HOME/Sources/nixos"
-nix build --no-link --print-out-paths --impure --expr '
-  let
-    op = builtins.getFlake ("git+file://" + builtins.getEnv "OPERATOR"
-      + "?rev=9981144eed9bb752a13885ebc948d5d2198e256e");
-    hostPkgs = import op.inputs.nixpkgs { system = "x86_64-linux"; };
-    arm = import op.inputs.nixpkgs { system = "aarch64-linux"; };
-    waydroid = op.nixosConfigurations.chimera.config.virtualisation.waydroid.package;
-  in import ./pkgs/waydroid-surfaceflinger/trial.nix {
-    inherit waydroid hostPkgs;
-    inherit (arm) python3;
-  }'
-```
+At each start the launcher checks the existing HWC image digest cache
+against the current files. This fix requires the September 27 system
+and October 22 MAINLINE vendor, even though HWC also supports an older
+vendor. A missing cache, changed image identity, alternate image location
+or different mounted original skips both mounts. Requalify the pair and
+check both running processes before extending support to another image.
+A session restart after an OTA may need a full container service restart
+to refresh the image cache.
 
 The build checks the system image and both executable hashes. It replaces
 56 bytes for refresh and 208 for enumeration in a separate copy.
@@ -95,8 +90,8 @@ binding two read-only files inside the guest namespace.
 Test focus changes between native and Android apps during playback, rotation
 and display sleep/wake. Compare process lifetimes and display events.
 A stable run alone cannot establish that the missing-display case occurred.
-Keep the navigation hint setting fixed during this comparison. Restart with
-the installed launcher afterward and verify the original executable,
+Keep the navigation hint setting fixed during this comparison. For a rollback, restart with
+the previous generation and verify the original executable,
 original services.jar and the absence of both mounts.
 
 ## Missing mode settings during a reconnect
@@ -113,7 +108,7 @@ the null read but does not identify which native error occurred.
 the existing invalid-mode check. Android schedules a traversal to reapply
 the policy and still publishes any changed dimensions. Apply this patch in
 `frameworks/base` when building the corresponding Android framework.
-The combined trial exercises the equivalent branch in a copy of services.jar.
+The packaged launcher uses the equivalent branch in a copy of services.jar.
 
     nix build --no-link -L .#checks.x86_64-linux.waydroid-display-modes
 
@@ -133,11 +128,11 @@ both base mode reads. In updateDisplayModesLocked, PC 0x14d branches to
 the normal retry at 0x18b if v15 is null. The existing invalid base mode
 at 0x14b still skips the policy check. The DEX line 388 marker moves by
 two code units. Method size, other DEX entries and ZIP alignment stay
-fixed. The input and output hashes restrict the trial to this exact build.
+fixed. The input and output hashes restrict the changes to this exact build.
 The build checks the old and new decisions for 18 synthetic inputs.
 
 Check the live system_server file mappings against the mounted framework.
-Reject a trial that still executes the original services.odex or loads
+Reject a build that still executes the original services.odex or loads
 its old app image, even if the JAR hash is correct. Check the original
 mappings again after restoring the installed launcher. Android may need
 extra time on first startup to process the changed framework. Compare

@@ -1,0 +1,52 @@
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -469,1 +469,45 @@
++def display_mounts(args):
++    """Use both display fixes only on the image pair qualified on the phone."""
++    import hashlib
++    import json
++
++    work = Path(tools.config.defaults["work"])
++    root = Path(tools.config.defaults["rootfs"])
++    images = work / "images"
++    if Path(tools.config.load(args)["waydroid"]["images_path"]) != images:
++        return []
++
++    # ExecStartPre hashes the HWC images. Recheck the identity on every
++    # launch, including a container restart after an in-place OTA.
++    try:
++        state = json.loads((work / ".mobile-hwcomposer/state.json").read_text())
++        for name, digest in (
++            ("system.img", "ba4da2882999bc09a63eab5f2b02a77cdce13df0b72b98fea58a4d7ccb125f4d"),
++            ("vendor.img", "6dbf79ef655804c3f5d6eebbcac13108fe3bb8c2448bae4c04528a63920ff533"),
++        ):
++            entry = state["images"][name]
++            info = (images / name).stat()
++            key = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
++            if entry["identity"] != key or entry["observed"] != digest:
++                return []
++
++        binds = []
++        for target, digest, replacement in (
++            ("system/bin/surfaceflinger",
++             "78a4b240ff23b049f3bb5ba0ccf40fdcac83758cabc1eb9d2ec7b6e705503ce9", "@compositor@"),
++            ("system/framework/services.jar",
++             "2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb", "@framework@"),
++        ):
++            original = root / target
++            if original.resolve(strict=True) != original or not original.is_file():
++                return []
++            with original.open("rb") as stream:
++                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
++                    return []
++            binds.extend(["-s", f"lxc.mount.entry={replacement} {target} none bind,ro 0 0"])
++        return binds
++    except (OSError, ValueError, KeyError, TypeError):
++        return []
++
++
+ def start(args):
+@@ -474,2 +518,3 @@
+                "-s", "lxc.mount.auto=cgroup:rw",
++               *display_mounts(args),
+                "--", "/init"]
