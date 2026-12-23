@@ -34,8 +34,7 @@ diff --git a/src/gst/meson.build b/src/gst/meson.build
 index d66c2c6..1f117ce 100644
 --- a/src/gst/meson.build
 +++ b/src/gst/meson.build
-@@ -59,3 +59,11 @@ if get_option('tests').allowed() and get_option('spa-plugins').allowed() and get
-       pipewire_module_protocol_native, pipewire_module_client_node, pipewire_module_access ],
+@@ -58,4 +58,12 @@ if get_option('tests').allowed() and get_option('spa-plugins').allowed() and get
      env : [ 'G_DEBUG=fatal-warnings' ])
  endif
 +
@@ -46,6 +45,8 @@ index d66c2c6..1f117ce 100644
 +    dependencies : [ spa_dep, gst_dep, mathlib ]),
 +    env : [ 'G_DEBUG=fatal-warnings' ])
 +endif
+ 
+ plugins = [pipewire_gst]
 diff --git a/src/gst/test-format.c b/src/gst/test-format.c
 new file mode 100644
 index 0000000..4ad5ee9

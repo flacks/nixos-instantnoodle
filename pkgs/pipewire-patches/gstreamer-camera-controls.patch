@@ -1151,10 +1151,9 @@ index 1e39bcf..d66c2c6 100644
    'gstpipewireclock.h',
    'gstpipewirecore.h',
    'gstpipewiredeviceprovider.h',
-@@ -33,3 +37,25 @@ pipewire_gst = shared_library('gstpipewire',
+@@ -32,4 +36,26 @@ pipewire_gst = shared_library('gstpipewire',
+     install_dir : '@0@/gstreamer-1.0'.format(get_option('libdir')),
  )
- 
- plugins = [pipewire_gst]
 +
 +if get_option('tests').allowed() and get_option('spa-plugins').allowed() and libcamera_dep.found()
 +  test('gst-cameraformat', executable('test-gst-cameraformat',
@@ -1177,6 +1176,8 @@ index 1e39bcf..d66c2c6 100644
 +      pipewire_module_protocol_native, pipewire_module_client_node, pipewire_module_access ],
 +    env : [ 'G_DEBUG=fatal-warnings' ])
 +endif
+ 
+ plugins = [pipewire_gst]
 diff --git a/src/gst/test-camera-lifecycle.sh b/src/gst/test-camera-lifecycle.sh
 new file mode 100644
 index 0000000..8520077
