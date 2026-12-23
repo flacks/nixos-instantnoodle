@@ -1,13 +1,16 @@
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
-@@ -603,5 +603,11 @@
+@@ -603,5 +603,14 @@
      displayIds.reserve(mPhysicalDisplayTokens.size());
  
 -    const auto defaultDisplayId = getDefaultDisplayDeviceLocked()->getPhysicalId();
 +    const auto defaultDisplay = getDefaultDisplayDeviceLocked();
-+    // During replacement even the primary display may be detached. The first
-+    // ID denotes the default, so do not substitute an arbitrary token.
 +    if (!defaultDisplay) {
++        // On Waydroid the sole registered port 0 can outlive its DisplayDevice.
++        // Screen capture still needs a token during a resize.
++        constexpr auto port = PhysicalDisplayId::fromPort(0);
++        if (mPhysicalDisplayTokens.size() == 1 && getPhysicalDisplayTokenLocked(port))
++            return {port};
 +        return {};
 +    }
 +    const auto defaultDisplayId = defaultDisplay->getPhysicalId();

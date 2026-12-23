@@ -19,4 +19,15 @@ for src in original guarded; do
         qemu-aarch64 ./simulate "${args[@]}" display present
     done
     echo "PASS $src display present/absent with and without a token"
+    llvm-mc -triple=aarch64-linux-android -filetype=obj "$2" -o ids-replay.o
+    ld.lld -m aarch64elf -static -o simulate-ids ids-replay.o
+    rc=0
+    qemu-aarch64 ./simulate-ids || rc=$?
+    if [[ "$src" == original ]]; then
+        test "$rc" = 42  # getId called with no receiver
+        echo "PASS original reproduced missing display lookup"
+    else
+        test "$rc" = 0
+        echo "PASS guarded inline and heap display tables, registered port, ordering and growth"
+    fi
 done

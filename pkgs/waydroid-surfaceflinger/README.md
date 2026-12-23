@@ -31,20 +31,28 @@ default display. The [reference implementation](https://github.com/LineageOS/and
 also dereferences the result without checking it. Both the active display
 lookup and the fallback to the primary display can fail during replacement.
 
-`skip-missing-display-ids.patch` returns an empty list for that query if
-the default is absent. This avoids promoting an arbitrary or stale token
-to the first entry. The next query performs the lookup again under the
-same lock. When a default exists the original order is preserved.
+The pinned guest's `framework.jar` and `services.jar` show why a blanket
+empty result is problematic. `LocalDisplayAdapter` checks the array length,
+and `SurfaceControl.getInternalDisplayToken` converts an empty list to null.
+ColorFade and display white balance check that token. However,
+`DisplayContent.screenshotDisplayLocked` and `UiAutomationConnection.takeScreenshot`
+pass it to a capture builder whose build method rejects a null token.
+
+This Waydroid guest uses physical ID 0. During replacement the registration
+can remain valid while its device is missing. `skip-missing-display-ids.patch`
+retains that ID only for a single registered port 0 with a non-null token.
+The patch never caches tokens. A later query rechecks the map. A request to
+capture a temporarily missing device can still fail. A genuine disconnect
+or ambiguous registration returns an empty list, and callers that require
+a token must still handle that condition. Live displays retain their usual
+ordering and deduplication.
 
 The command above also exercises the extracted enumeration method. With
 only the refresh patch it must still fail on the missing display. With
-both patches the tests cover startup, stale tokens, replacement, ordering
-and duplicates. These tests use synthetic handles. They do not establish
-why the display disappeared or whether every Android client tolerates
-a transient empty list. Check the guest's display consumers and switching
-behavior before deploying this change.
+both patches the tests cover startup, replacement, missing and ambiguous
+tokens, ordering and duplicates.
 
-## Development image trial for refresh only
+## Development image trial for both callbacks
 
 The September 27, 2026 Android image lists frameworks/native revision
 `e63e83b33ab6cad28d4cca33b67d7c2a71490235`. That revision could not be
@@ -53,8 +61,8 @@ image and has the same SurfaceFlinger.cpp as the later public revision
 `366f0d22a2af53aa7ed02aa8ae77ee59108a51ef`. Use the C++ patches when building
 from the matching Android sources.
 
-The opt-in trial guards only the refresh callback in the exact arm64
-executable from the pinned OTA. It leaves display ID queries unchanged.
+The opt-in trial guards both paths in the exact arm64 executable from the
+pinned OTA. It is specific to the single-display Waydroid configuration.
 Nothing imports it into a phone profile.
 From this repository with the operator checkout and an ARM builder available,
 build the temporary launcher with
@@ -64,7 +72,7 @@ export OPERATOR="$HOME/Sources/nixos"
 nix build --no-link --print-out-paths --impure --expr '
   let
     op = builtins.getFlake ("git+file://" + builtins.getEnv "OPERATOR"
-      + "?rev=41f295d4128331fb4495a3b6f6b3aaa6e51ab669");
+      + "?rev=9981144eed9bb752a13885ebc948d5d2198e256e");
     hostPkgs = import op.inputs.nixpkgs { system = "x86_64-linux"; };
     arm = import op.inputs.nixpkgs { system = "aarch64-linux"; };
     waydroid = op.nixosConfigurations.chimera.config.virtualisation.waydroid.package;
@@ -75,11 +83,13 @@ nix build --no-link --print-out-paths --impure --expr '
 ```
 
 The build checks the system image and both executable hashes. It replaces
-56 bytes in a separate copy. The build ID is unchanged, so compare the
+56 bytes for refresh and 208 for enumeration in a separate copy.
+The build ID is unchanged, so compare the
 SHA-256 of the running executable with the hashes in guard-image.py.
-The QEMU test runs just that block with synthetic display and token handles.
-It checks the original fault address, the normal and early return paths,
-timestamp ordering and reference releases. The launcher checks the original
+QEMU runs the two blocks with synthetic display and token handles. The
+refresh test checks the original fault address and timestamp ordering. The
+enumeration test detects the unguarded getter and checks both SmallMap
+layouts, vector growth, default ordering and reference releases. The launcher checks the original
 file again before binding one read-only file inside the guest namespace.
 
 Test focus changes between native and Android apps during playback, rotation
