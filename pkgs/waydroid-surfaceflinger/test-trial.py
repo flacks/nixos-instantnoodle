@@ -10,7 +10,7 @@ from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
 
-helper, compositor = sys.argv[1:]
+helper, compositor, framework = sys.argv[1:]
 
 
 class Trial(TestCase):
@@ -25,6 +25,8 @@ class Trial(TestCase):
         root = Path(tmp.name).resolve()
         self.original = root / "system/bin/surfaceflinger"
         self.original.parent.mkdir(parents=True)
+        self.jar = root / "system/framework/services.jar"
+        self.jar.parent.mkdir(parents=True)
         self.run = Mock()
         ns = {
             "Path": Path,
@@ -55,14 +57,34 @@ class Trial(TestCase):
             digest.assert_not_called()
         self.run.assert_not_called()
 
-    def test_single_read_only_bind(self):
-        self.original.write_bytes(b"fixture")
-        with patch("hashlib.sha256") as digest:
-            digest.return_value.hexdigest.return_value = (
-                "78a4b240ff23b049f3bb5ba0ccf40fdcac83758cabc1eb9d2ec7b6e705503ce9"
-            )
+    def valid_images(self):
+        digests = {
+            b"compositor": "78a4b240ff23b049f3bb5ba0ccf40fdcac83758cabc1eb9d2ec7b6e705503ce9",
+            b"framework": "2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb",
+        }
+        return patch("hashlib.sha256", side_effect=lambda b:
+                     SimpleNamespace(hexdigest=lambda: digests.get(b, "")))
+
+    def test_reject_unqualified_framework(self):
+        self.original.write_bytes(b"compositor")
+        with self.valid_images():
+            with self.assertRaises(FileNotFoundError):
+                self.launch()
+            self.jar.write_bytes(b"wrong image")
+            with self.assertRaises(RuntimeError):
+                self.launch()
+            other = self.jar.rename(self.jar.with_suffix(".other"))
+            other.write_bytes(b"framework")
+            self.jar.symlink_to(other)
+            with self.assertRaises(RuntimeError):
+                self.launch()
+        self.run.assert_not_called()
+
+    def test_read_only_binds(self):
+        self.original.write_bytes(b"compositor")
+        self.jar.write_bytes(b"framework")
+        with self.valid_images():
             self.launch()
-            digest.assert_called_once_with(b"fixture")
         self.run.assert_called_once()
         command = self.run.call_args.args[1]
         self.assertEqual(command[:6], ["lxc-start", "-P", "/test/lxc", "-F", "-n", "waydroid"])
@@ -71,9 +93,11 @@ class Trial(TestCase):
         self.assertEqual(command[8:], [
             "-s", "lxc.mount.auto=cgroup:rw",
             "-s", f"lxc.mount.entry={compositor} system/bin/surfaceflinger none bind,ro 0 0",
+            "-s", f"lxc.mount.entry={framework} system/framework/services.jar none bind,ro 0 0",
             "--", "/init",
         ])
-        self.assertEqual(self.original.read_bytes(), b"fixture")
+        self.assertEqual(self.original.read_bytes(), b"compositor")
+        self.assertEqual(self.jar.read_bytes(), b"framework")
 
 
 if __name__ == "__main__":

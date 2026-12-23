@@ -75,7 +75,7 @@ class DisplayModesTest {
     }
 
     private static final String TAG = "fixture";
-    private static final int INVALID_MODE_ID = 0;
+    private static final int INVALID_MODE_ID = -1;
     private static final class Range { float min, max; }
     private static final class Specs {
         int baseModeId = INVALID_MODE_ID;
@@ -86,8 +86,9 @@ class DisplayModesTest {
     private final Modes mSupportedModes = new Modes();
     private final Specs mDisplayModeSpecs = new Specs();
     private boolean mDisplayModeSpecsInvalid, mIsBootDisplayModeSupported;
-    private int mActiveModeId, mUserPreferredModeId, mSystemPreferredModeId;
-    private int mDefaultModeId, mDefaultModeGroup, traversals;
+    private int mActiveModeId = INVALID_MODE_ID, mUserPreferredModeId = INVALID_MODE_ID;
+    private int mSystemPreferredModeId = INVALID_MODE_ID;
+    private int mDefaultModeId = INVALID_MODE_ID, mDefaultModeGroup, traversals;
     private Display.Mode mUserPreferredMode;
     private SurfaceControl.DisplayMode mActiveSfDisplayMode;
     private SurfaceControl.DisplayMode[] mSfDisplayModes;
@@ -110,7 +111,7 @@ class DisplayModesTest {
     }
 
     private void run() {
-        SurfaceControl.DisplayMode portrait = new SurfaceControl.DisplayMode(7, 1080, 2400);
+        SurfaceControl.DisplayMode portrait = new SurfaceControl.DisplayMode(0, 1080, 2400);
         SurfaceControl.DisplayMode landscape = new SurfaceControl.DisplayMode(8, 2400, 1080);
         SurfaceControl.DesiredDisplayModeSpecs specs = new SurfaceControl.DesiredDisplayModeSpecs();
         specs.defaultMode = portrait.id;

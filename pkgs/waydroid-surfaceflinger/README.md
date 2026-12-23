@@ -52,7 +52,7 @@ only the refresh patch it must still fail on the missing display. With
 both patches the tests cover startup, replacement, missing and ambiguous
 tokens, ordering and duplicates.
 
-## Development image trial for both callbacks
+## Combined development trial for the compositor and display policy
 
 The September 27, 2026 Android image lists frameworks/native revision
 `e63e83b33ab6cad28d4cca33b67d7c2a71490235`. That revision could not be
@@ -62,7 +62,7 @@ image and has the same SurfaceFlinger.cpp as the later public revision
 from the matching Android sources.
 
 The opt-in trial guards both paths in the exact arm64 executable from the
-pinned OTA. It is specific to the single-display Waydroid configuration.
+pinned OTA and pairs it with the framework change described below. It is specific to the single-display Waydroid configuration.
 Nothing imports it into a phone profile.
 From this repository with the operator checkout and an ARM builder available,
 build the temporary launcher with
@@ -89,15 +89,15 @@ SHA-256 of the running executable with the hashes in guard-image.py.
 QEMU runs the two blocks with synthetic display and token handles. The
 refresh test checks the original fault address and timestamp ordering. The
 enumeration test detects the unguarded getter and checks both SmallMap
-layouts, vector growth, default ordering and reference releases. The launcher checks the original
-file again before binding one read-only file inside the guest namespace.
+layouts, vector growth, default ordering and reference releases. The launcher checks both originals before
+binding two read-only files inside the guest namespace.
 
 Test focus changes between native and Android apps during playback, rotation
 and display sleep/wake. Compare process lifetimes and display events.
 A stable run alone cannot establish that the missing-display case occurred.
 Keep the navigation hint setting fixed during this comparison. Restart with
-the installed launcher afterward and verify the original executable and
-absence of a bind mount.
+the installed launcher afterward and verify the original executable,
+original services.jar and the absence of both mounts.
 
 ## Missing mode settings during a reconnect
 
@@ -113,7 +113,7 @@ the null read but does not identify which native error occurred.
 the existing invalid-mode check. Android schedules a traversal to reapply
 the policy and still publishes any changed dimensions. Apply this patch in
 `frameworks/base` when building the corresponding Android framework.
-The compositor trial above does not change services.jar.
+The combined trial exercises the equivalent branch in a copy of services.jar.
 
     nix build --no-link -L .#checks.x86_64-linux.waydroid-display-modes
 
@@ -124,3 +124,22 @@ field. The patched method must handle a first connection, missing settings
 with and without a rotation, recovery and a change in refresh rate limits.
 The reference is a source match for the failing statement. Qualifying the
 framework change on a device still requires a compatible Android build.
+
+### Check the code running in the guest
+
+For the pinned image, `display-modes/build-jar.py` reuses the final
+mDisplayModeSpecs reference in v7 to make room for the null check. It keeps
+both base mode reads. In updateDisplayModesLocked, PC 0x14d branches to
+the normal retry at 0x18b if v15 is null. The existing invalid base mode
+at 0x14b still skips the policy check. The DEX line 388 marker moves by
+two code units. Method size, other DEX entries and ZIP alignment stay
+fixed. The input and output hashes restrict the trial to this exact build.
+The build checks the old and new decisions for 18 synthetic inputs.
+
+Check the live system_server file mappings against the mounted framework.
+Reject a trial that still executes the original services.odex or loads
+its old app image, even if the JAR hash is correct. Check the original
+mappings again after restoring the installed launcher. Android may need
+extra time on first startup to process the changed framework. Compare
+system_server and SurfaceFlinger lifetimes during the stress test. Record
+any restart even if the UI recovers on its own.
