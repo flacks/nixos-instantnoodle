@@ -74,6 +74,39 @@ It cannot establish whether Android's original framework crash is fixed.
 A separate crash during codec shutdown in `LWOmx::~LWOmx` remains
 unexplained. Keep that failure distinct from manager lookup during setup.
 
+## Android button sound comparison
+
+One Android 13 framework crash during shutdown named the Vorbis decoder.
+On a healthy start, Android's audio service recorded six built-in effects
+loading at the same time as three pairs of Vorbis decoder starts. To
+exercise this path, build the independent `sound-probe.nix` with the
+operator flake above. Use the builder's native system for the SDK
+(e.g. `system = "x86_64-linux";`) and replace the last expression with
+
+```nix
+  in pkgs.callPackage ./pkgs/waydroid-hidl/sound-probe.nix {}
+```
+
+On the pinned Android 13 image, use the shell UID and normal Android
+runtime environment, including the boot classpath. In a private shell
+directory under `/data/local/tmp`, put the verified `classes.dex` and
+`libhidlbase.so` together, both read-only. Remove them and the directory
+on exit. From that directory run
+
+```sh
+export CLASSPATH="$PWD/classes.dex"
+timeout -k 1 8 env -u LD_LIBRARY_PATH app_process64 /system/bin SoundProbe
+timeout -k 1 8 env LD_LIBRARY_PATH="$PWD" app_process64 /system/bin SoundProbe
+```
+
+Require both processes to exit successfully. Check the library paths as
+above, six distinct `loaded` indexes (0–5, callback order may vary), and
+`released=6`. The probe uses SoundPool to load only the six system effects.
+It never asks for playback. Use the printed PID to match six OMX client
+starts per process to Vorbis activity in the decoder service. A callback
+reports a successful load. It cannot identify the cause of a previous
+shutdown failure, or prove the absence of an intermittent race.
+
 ## Temporary whole-container check
 
 `trial.nix` builds a separate launcher for a reversible experiment. It
