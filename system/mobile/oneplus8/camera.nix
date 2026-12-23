@@ -41,41 +41,43 @@ let
   };
   # The OnePlus autofocus, exposure and GPU patches share the 0.7.2
   # simple IPA layout. Rebase them together before moving to 0.8's softisp.
-  baseLibcamera = pkgs.libcamera.overrideAttrs (final: old: {
-    version = "0.7.2";
-    src = pkgs.fetchFromGitLab {
-      domain = "gitlab.freedesktop.org";
-      owner = "camera";
-      repo = "libcamera";
-      tag = "v${final.version}";
-      hash = "sha256-vhFkeT1j2KKm+CVvGrtH5BEYJSEdaX7N7DRdA0a9EWk=";
-    };
-    patches =
-      (old.patches or [ ])
-      ++ [
-        ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
-        ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
-        ../../../pkgs/libcamera-patches/native-range-size.patch
-        ../../../pkgs/libcamera-patches/uhd-viewfinder-size.patch
-        ../../../pkgs/libcamera-patches/simple-frame-controls.patch
-        ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
-      ]
-      ++ lib.optional cfg.ultrawideStream.enable ../../../pkgs/oneplus8-camera/libcamera-imx481-gain.patch;
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      # Run the upstream stream-format test without enabling virtual camera
-      # pipelines and unrelated hardware tests in the production library.
-      "$CXX" -std=c++20 -DLIBCAMERA_BASE_PRIVATE -include "$PWD/config.h" \
-        -I../include -Iinclude -I../test/libtest \
-        ../test/stream/stream_formats.cpp ../test/libtest/test.cpp \
-        -Lsrc/libcamera -Lsrc/libcamera/base -lcamera -lcamera-base \
-        -o stream-formats-check
-      LD_LIBRARY_PATH="$PWD/src/libcamera:$PWD/src/libcamera/base" \
-        ./stream-formats-check
-      runHook postCheck
-    '';
-  });
+  baseLibcamera = pkgs.libcamera.overrideAttrs (
+    final: old: {
+      version = "0.7.2";
+      src = pkgs.fetchFromGitLab {
+        domain = "gitlab.freedesktop.org";
+        owner = "camera";
+        repo = "libcamera";
+        tag = "v${final.version}";
+        hash = "sha256-vhFkeT1j2KKm+CVvGrtH5BEYJSEdaX7N7DRdA0a9EWk=";
+      };
+      patches =
+        (old.patches or [ ])
+        ++ [
+          ../../../pkgs/oneplus8-camera/libcamera-imx471-gain.patch
+          ../../../pkgs/oneplus8-camera/libcamera-imx586-gain.patch
+          ../../../pkgs/libcamera-patches/native-range-size.patch
+          ../../../pkgs/libcamera-patches/uhd-viewfinder-size.patch
+          ../../../pkgs/libcamera-patches/simple-frame-controls.patch
+          ../../../pkgs/libcamera-patches/sensor-mode-frame-rates.patch
+        ]
+        ++ lib.optional cfg.ultrawideStream.enable ../../../pkgs/oneplus8-camera/libcamera-imx481-gain.patch;
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        # Run the upstream stream-format test without enabling virtual camera
+        # pipelines and unrelated hardware tests in the production library.
+        "$CXX" -std=c++20 -DLIBCAMERA_BASE_PRIVATE -include "$PWD/config.h" \
+          -I../include -Iinclude -I../test/libtest \
+          ../test/stream/stream_formats.cpp ../test/libtest/test.cpp \
+          -Lsrc/libcamera -Lsrc/libcamera/base -lcamera -lcamera-base \
+          -o stream-formats-check
+        LD_LIBRARY_PATH="$PWD/src/libcamera:$PWD/src/libcamera/base" \
+          ./stream-formats-check
+        runHook postCheck
+      '';
+    }
+  );
   autofocusLibcamera = baseLibcamera.overrideAttrs (old: {
     patches = old.patches ++ [
       ../../../pkgs/oneplus8-camera/libcamera-contrast-af.patch
