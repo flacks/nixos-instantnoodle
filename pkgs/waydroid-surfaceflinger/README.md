@@ -21,17 +21,41 @@ deterministically on the old source. The patched callback must skip both
 missing-token and missing-device samples, recover on reattachment and
 retain existing behavior for active, secondary, rejected and unknown displays.
 
-## Development image trial
+## Display ID queries during rotation
+
+A separate crash occurred in an Android 13 guest during repeated app switches
+and auto-rotation with navigation and music active. The stack showed a null
+receiver at `DisplayDevice::getId()` from `SurfaceComposerAIDL::getPhysicalDisplayIds`.
+The installed executable calls the getter immediately after looking up the
+default display. The [reference implementation](https://github.com/LineageOS/android_frameworks_native/blob/915ad642e331e0f8ea107b5f5519f2c6f1e7e01c/services/surfaceflinger/SurfaceFlinger.cpp#L601-L615)
+also dereferences the result without checking it. Both the active display
+lookup and the fallback to the primary display can fail during replacement.
+
+`skip-missing-display-ids.patch` returns an empty list for that query if
+the default is absent. This avoids promoting an arbitrary or stale token
+to the first entry. The next query performs the lookup again under the
+same lock. When a default exists the original order is preserved.
+
+The command above also exercises the extracted enumeration method. With
+only the refresh patch it must still fail on the missing display. With
+both patches the tests cover startup, stale tokens, replacement, ordering
+and duplicates. These tests use synthetic handles. They do not establish
+why the display disappeared or whether every Android client tolerates
+a transient empty list. Check the guest's display consumers and switching
+behavior before deploying this change.
+
+## Development image trial for refresh only
 
 The September 27, 2026 Android image lists frameworks/native revision
 `e63e83b33ab6cad28d4cca33b67d7c2a71490235`. That revision could not be
 retrieved from the public mirror. The reference used above predates the
 image and has the same SurfaceFlinger.cpp as the later public revision
-`366f0d22a2af53aa7ed02aa8ae77ee59108a51ef`. Use the C++ patch when building
+`366f0d22a2af53aa7ed02aa8ae77ee59108a51ef`. Use the C++ patches when building
 from the matching Android sources.
 
-A separate opt-in trial tests the equivalent check in the exact arm64
-executable from the pinned OTA. Nothing imports it into a phone profile.
+The opt-in trial guards only the refresh callback in the exact arm64
+executable from the pinned OTA. It leaves display ID queries unchanged.
+Nothing imports it into a phone profile.
 From this repository with the operator checkout and an ARM builder available,
 build the temporary launcher with
 

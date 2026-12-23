@@ -15,13 +15,22 @@ pkgs.runCommand "waydroid-surfaceflinger-vsync"
   }
   ''
     export CXX=c++
-    check() { bash ${./test.sh} "$1" ${./callback-test.cpp}; }
-    if check ${source} >before 2>&1; then
+    check_vsync() { bash ${./test.sh} vsync "$1" ${./callback-test.cpp}; }
+    check_ids() { bash ${./test.sh} ids "$1" ${./display-ids-test.cpp}; }
+    if check_vsync ${source} >before 2>&1; then
       echo 'Expected unpatched callback to use a missing display' >&2
       exit 1
     fi
     grep -Fx 'timestamp write through missing display' before
     cp ${source} original.cpp
-    patch --batch --fuzz=0 -o fixed.cpp original.cpp <${./skip-detached-vsync.patch}
-    check fixed.cpp >"$out"
+    chmod u+w original.cpp
+    patch --batch --fuzz=0 -o vsync.cpp original.cpp <${./skip-detached-vsync.patch}
+    if check_ids vsync.cpp >before-ids 2>&1; then
+      echo 'Expected the refresh guard alone to leave enumeration unprotected' >&2
+      exit 1
+    fi
+    grep -Fx 'id read through missing display' before-ids
+    patch --batch --fuzz=0 -o fixed.cpp vsync.cpp <${./skip-missing-display-ids.patch}
+    check_vsync fixed.cpp >"$out"
+    check_ids fixed.cpp >>"$out"
   ''

@@ -8,4 +8,17 @@ run_callback() {
     "$CXX" -std=c++17 -Wall -Wextra -Werror -I. "$2" -o callback-test
     ./callback-test
 }
-run_callback "$1" "$2"
+
+# Check display enumeration separately so a failure in one method cannot
+# hide the original null dereference in the other.
+run_display_ids() {
+    sed -n '/^std::vector<PhysicalDisplayId> SurfaceFlinger::getPhysicalDisplayIdsLocked() const {$/,/^}$/p' "$1" >display-ids.inc
+    test "$(grep -c 'SurfaceFlinger::getPhysicalDisplayIdsLocked()' display-ids.inc)" = 1
+    "$CXX" -std=c++17 -Wall -Wextra -Werror -I. "$2" -o display-ids-test
+    ./display-ids-test
+}
+case "$1" in
+    vsync) run_callback "$2" "$3" ;;
+    ids) run_display_ids "$2" "$3" ;;
+    *) exit 2 ;;
+esac

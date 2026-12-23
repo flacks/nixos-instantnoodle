@@ -1,0 +1,15 @@
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -603,5 +603,11 @@
+     displayIds.reserve(mPhysicalDisplayTokens.size());
+ 
+-    const auto defaultDisplayId = getDefaultDisplayDeviceLocked()->getPhysicalId();
++    const auto defaultDisplay = getDefaultDisplayDeviceLocked();
++    // During replacement even the primary display may be detached. The first
++    // ID denotes the default, so do not substitute an arbitrary token.
++    if (!defaultDisplay) {
++        return {};
++    }
++    const auto defaultDisplayId = defaultDisplay->getPhysicalId();
+     displayIds.push_back(defaultDisplayId);
+ 
