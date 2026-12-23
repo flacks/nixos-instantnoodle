@@ -15,6 +15,7 @@
             python3 -B ${../pkgs/qseecom-utc-probe}/test.py
             python3 -B ${../pkgs/sdx55-handoff-trace}/test.py
             python3 -B ${../pkgs/sdx55-handoff-trace}/test_kernel_log.py
+            python3 -B ${../pkgs/waydroid-network-check}/test.py
             python3 -B ${../pkgs/mobile-nixos-root-fixture}/physical-proof-test.py
             python3 -B ${../system/nixos/modules/services/oneplus8-fingerprint-development}/test_prepare.py
         python3 -B ${../.}/tests/mobile-nixos-rebuild.py

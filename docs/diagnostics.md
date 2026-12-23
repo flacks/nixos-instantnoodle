@@ -146,3 +146,43 @@ runs this check before bootloader installation or any service transition. It
 permits boot-only installation and ordinary switches on a matching boot. It only
 reads mode files and, for older legacy kernels, the command line; it changes no
 modem state.
+
+## Waydroid network snapshot
+
+While the problem is present, run this once from the repository root.
+Use an SSH alias for the affected handset. The script runs from stdin
+and requires root to query LXC on NixOS. It leaves frozen Android alone.
+
+```sh
+ssh "$phone" 'sudo -n bash -s' < pkgs/waydroid-network-check/check.sh
+```
+
+The default reads local state only. The uplink is a route lookup for
+a documentation address. A VPN or policy route can give a different
+path to an actual destination. For a live comparison, each invocation
+below also contacts Cloudflare over IPv4 from Linux and, if running,
+Android. It may use mobile data. Replies, addresses and app details are
+omitted from the summary.
+
+```sh
+ssh "$phone" 'sudo -n bash -s -- --https' < pkgs/waydroid-network-check/check.sh
+```
+
+- `guest=skipped` means the container was stopped, frozen or its state
+  could not be verified. Check again with the affected app open.
+- `guest_incomplete` indicates an attach or command failure. A timeout
+  can occur if Android freezes during collection. Only interpret a full
+  snapshot ending in `guest=complete`. Completion describes collection,
+  independent of the HTTP results.
+- A changed framework PID, services stuck stopping and no Android default
+  route suggest a failed framework restart. Compare two samples before
+  restarting anything. Validation refers only to the active Android
+  network. On other Android versions the field may be unknown.
+- Android's shell UID uses group `inet` for the two HTTPS checks. If normal
+  resolution fails with curl code 6 and the Linux-resolved address works,
+  check Android DNS. Both requests retain TLS hostname verification.
+  If Linux succeeds and both Android paths fail, check the bridge, route
+  and service state. Success on new connections leaves individual apps,
+  long-lived sessions and other endpoints untested.
+
+Run `python3 pkgs/waydroid-network-check/test.py` for offline fixtures.
