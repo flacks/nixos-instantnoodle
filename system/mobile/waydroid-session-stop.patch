@@ -1,0 +1,100 @@
+--- a/tools/actions/container_manager.py
++++ b/tools/actions/container_manager.py
+@@ -166,9 +166,10 @@
+                "/data/scripts/waydroid-net.sh", "start"]
+     tools.helpers.run.user(args, command)
+ 
+-    # Sensors
+-    if which("waydroid-sensord"):
+-        tools.helpers.run.user(
++    # Keep the child handle across a failed LXC start and its retry.
++    sensor = getattr(args, "sensor_process", None)
++    if which("waydroid-sensord") and (sensor is None or sensor.poll() is not None):
++        args.sensor_process = tools.helpers.run.user(
+             args, ["waydroid-sensord", "/dev/" + args.HWBINDER_DRIVER], output="background")
+ 
+     # Cgroup hacks
+@@ -220,6 +221,25 @@
+ 
+     args.session = session
+ 
++def stop_sensor(args):
++    import subprocess
++    # The container manager owns this process. A name lookup can find
++    # unrelated processes and pidof may be absent from the service PATH.
++    sensor = getattr(args, "sensor_process", None)
++    if sensor is None:
++        return
++    try:
++        if sensor.poll() is None:
++            sensor.terminate()
++            try:
++                sensor.wait(timeout=2)
++            except subprocess.TimeoutExpired:
++                sensor.kill()
++                sensor.wait(timeout=2)
++        del args.sensor_process
++    except (OSError, subprocess.TimeoutExpired) as e:
++        logging.warning("Error stopping Waydroid sensor process: %s", e)
++
+ def stop(args, quit_session=True):
+     if not actions.initializer.is_initialized(args):
+         raise RuntimeError("Waydroid is not initialized")
+@@ -233,7 +253,13 @@
+             helpers.lxc.stop(args)
+             while helpers.lxc.status(args) != "STOPPED":
+                 pass
++    except Exception as e:
++        logging.warning("Error while stopping container: %s", e)
++        return
+ 
++    # LXC is stopped. Cleanup failures must not strand the desktop session.
++    stop_sensor(args)
++    try:
+         # Networking
+         command = [tools.config.tools_src +
+                    "/data/scripts/waydroid-net.sh", "stop"]
+@@ -246,30 +272,22 @@
+         elif which("systemctl") and (tools.helpers.run.user(args, ["systemctl", "is-enabled", "-q", "nfcd"], check=False) == 0):
+             command = ["systemctl", "start", "nfcd"]
+             tools.helpers.run.user(args, command, check=False)
++    except Exception as e:
++        logging.warning("Error restoring host services: %s", e)
+ 
+-        # Sensors
+-        if which("waydroid-sensord"):
+-            command = ["pidof", "waydroid-sensord"]
+-            pid = tools.helpers.run.user(args, command, check=False, output_return=True).strip()
+-            if pid:
+-                command = ["kill", "-9", pid]
+-                tools.helpers.run.user(args, command, check=False)
+-
+-        # Umount rootfs
++    try:
+         helpers.images.umount_rootfs(args)
+-
+-        # Backwards compatibility
+-        with suppress(Exception):
+-            helpers.mount.umount_all(args, tools.config.defaults["data"])
+-
+-        if "session" in args:
+-            if quit_session:
+-                logging.info("Terminating session because the container was stopped")
+-                with suppress(OSError):
+-                    os.kill(int(args.session["pid"]), signal.SIGUSR1)
+-            del args.session
+     except Exception as e:
+-        logging.debug("Error while stopping container: %s", e)
++        logging.warning("Error unmounting Waydroid rootfs: %s", e)
++    with suppress(Exception):
++        helpers.mount.umount_all(args, tools.config.defaults["data"])
++
++    if "session" in args:
++        if quit_session:
++            logging.info("Terminating session because the container was stopped")
++            with suppress(OSError):
++                os.kill(int(args.session["pid"]), signal.SIGUSR1)
++        del args.session
+ 
+ def restart(args):
+     status = helpers.lxc.status(args)

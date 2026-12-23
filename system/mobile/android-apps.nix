@@ -67,7 +67,10 @@ in
       pkgs.waydroid-nftables.overrideAttrs (old: {
         patches =
           (old.patches or [ ])
-          ++ [ ./waydroid-pid-limit.patch ]
+          ++ [
+            ./waydroid-pid-limit.patch
+            ./waydroid-session-stop.patch
+          ]
           ++ cfg.extraPatches
           ++ lib.optional config.mobile.androidApps.fullUi ./waydroid-full-ui.patch
           ++ lib.optional config.mobile.androidApps.legacyGpuAllocator ./waydroid-legacy-gbm.patch;
@@ -98,6 +101,7 @@ in
                 printf '65535\n' > /proc/sys/kernel/pid_max
               ''}'
             ${pkgs.python3}/bin/python3 ${./tests/waydroid-process-groups.py} tools/helpers/lxc.py
+            ${pkgs.python3}/bin/python3 ${./tests/waydroid-session-stop.py} tools/actions/container_manager.py
           ''
           + lib.optionalString config.mobile.androidApps.fullUi ''
             substituteInPlace tools/actions/app_manager.py \
