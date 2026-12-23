@@ -1,0 +1,14 @@
+--- a/services/core/java/com/android/server/display/LocalDisplayAdapter.java
++++ b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+@@ -381,7 +381,10 @@
+             // Check whether surface flinger spontaneously changed display config specs out from
+             // under us. If so, schedule a traversal to reapply our display config specs.
+             if (mDisplayModeSpecs.baseModeId != INVALID_MODE_ID) {
+-                int activeBaseMode = findMatchingModeIdLocked(modeSpecs.defaultMode);
++                // A rapid hotplug can remove the device between the dynamic info and
++                // policy queries. Reapply policy but still publish the new geometry.
++                int activeBaseMode = modeSpecs == null ? INVALID_MODE_ID
++                        : findMatchingModeIdLocked(modeSpecs.defaultMode);
+                 // If we can't map the defaultMode index to a mode, then the physical display
+                 // modes must have changed, and the code below for handling changes to the
+                 // list of available modes will take care of updating display mode specs.

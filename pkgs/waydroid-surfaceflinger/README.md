@@ -98,3 +98,29 @@ A stable run alone cannot establish that the missing-display case occurred.
 Keep the navigation hint setting fixed during this comparison. Restart with
 the installed launcher afterward and verify the original executable and
 absence of a bind mount.
+
+## Missing mode settings during a reconnect
+
+During rotation and rapid switching the trial compositor survived but
+Android's system_server restarted. A hotplug callback read `defaultMode` from
+a null `DesiredDisplayModeSpecs`. The guest's services.jar maps that read to
+[LocalDisplayAdapter.java line 384](https://github.com/LineageOS/android_frameworks_base/blob/1e98e743ad0498b80e0f4a2b168ad2ad64858da0/services/core/java/com/android/server/display/LocalDisplayAdapter.java#L381-L401).
+The native query can fail when a device disappears after Android has
+already obtained its geometry. JNI then returns null. The trace establishes
+the null read but does not identify which native error occurred.
+
+`display-modes/missing-mode-specs.patch` routes a missing policy through
+the existing invalid-mode check. Android schedules a traversal to reapply
+the policy and still publishes any changed dimensions. Apply this patch in
+`frameworks/base` when building the corresponding Android framework.
+The compositor trial above does not change services.jar.
+
+    nix build --no-link -L .#checks.x86_64-linux.waydroid-display-modes
+
+This host test extracts the complete update method and its mode helpers
+from the pinned LineageOS 20 reference. It supplies synthetic display events
+and counts traversal requests. The original method must fail on the named
+field. The patched method must handle a first connection, missing settings
+with and without a rotation, recovery and a change in refresh rate limits.
+The reference is a source match for the failing statement. Qualifying the
+framework change on a device still requires a compatible Android build.
