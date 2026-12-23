@@ -36,6 +36,23 @@ in
       # Session startup only needs these schemas in a Phosh session. Its stock
       # wrapper otherwise retains the GNOME Shell runtime a second time.
       gnome-session = previous.gnome-session.override { gnome-shell = final.gnome-shell-schemas; };
+      # Keep the settings panels compatible with phosh-mobile-minimal's
+      # Phosh 0.58 schemas and the wvkbd panel. Settings 0.59 expects the
+      # migrated mobi.phosh.shell schema and a different OSK selection path.
+      phosh-mobile-settings = previous.phosh-mobile-settings.overrideAttrs (
+        finalAttrs: _: {
+          version = "0.54.0";
+          src = final.fetchFromGitLab {
+            domain = "gitlab.gnome.org";
+            group = "World";
+            owner = "Phosh";
+            repo = "phosh-mobile-settings";
+            rev = "v${finalAttrs.version}";
+            hash = "sha256-TuwxzzalNhNJwPmmPJmxsHebzksPYv8jV6K0vYntQIw=";
+            forceFetchGit = true;
+          };
+        }
+      );
       phosh = final.callPackage ../../../pkgs/gvc-reconnect {
         package = final.callPackage ../../../pkgs/phosh-mobile-minimal { phosh = previous.phosh; };
       };
