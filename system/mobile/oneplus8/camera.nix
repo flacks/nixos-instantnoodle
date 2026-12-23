@@ -39,7 +39,17 @@ let
     inherit kernel lib qcomteeProbe;
     h264Level52 = true;
   };
-  baseLibcamera = pkgs.libcamera.overrideAttrs (old: {
+  # The OnePlus autofocus, exposure and GPU patches share the 0.7.2
+  # simple IPA layout. Rebase them together before moving to 0.8's softisp.
+  baseLibcamera = pkgs.libcamera.overrideAttrs (final: old: {
+    version = "0.7.2";
+    src = pkgs.fetchFromGitLab {
+      domain = "gitlab.freedesktop.org";
+      owner = "camera";
+      repo = "libcamera";
+      tag = "v${final.version}";
+      hash = "sha256-vhFkeT1j2KKm+CVvGrtH5BEYJSEdaX7N7DRdA0a9EWk=";
+    };
     patches =
       (old.patches or [ ])
       ++ [
