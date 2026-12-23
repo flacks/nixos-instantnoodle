@@ -1,0 +1,13 @@
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -1880,6 +1880,10 @@
+     if (displayId) {
+         const auto token = getPhysicalDisplayTokenLocked(*displayId);
+         const auto display = getDisplayDeviceLocked(token);
++        // A refresh can arrive while a display is being recreated.
++        if (!display) {
++            return;
++        }
+         display->onVsync(timestamp);
+     }
+ 
