@@ -1,0 +1,24 @@
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -469,2 +469,17 @@
+ def start(args):
++    # Scope both files to the same guest launch and known Android image.
++    import hashlib
++    root = Path(tools.config.defaults["rootfs"])
++    binds = []
++    for target, digest, trial in (
++        ("system/bin/surfaceflinger",
++         "78a4b240ff23b049f3bb5ba0ccf40fdcac83758cabc1eb9d2ec7b6e705503ce9", "@trialCompositor@"),
++        ("system/framework/services.jar",
++         "2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb", "@trialFramework@"),
++    ):
++        original = root / target
++        if (original.resolve(strict=True) != original or
++                hashlib.sha256(original.read_bytes()).hexdigest() != digest):
++            raise RuntimeError(f"Unexpected Waydroid image at {target}")
++        binds.extend(["-s", f"lxc.mount.entry={trial} {target} none bind,ro 0 0"])
+     refresh_camera_nodes(args)
+@@ -474,2 +489,3 @@
+                "-s", "lxc.mount.auto=cgroup:rw",
++               *binds,
+                "--", "/init"]
