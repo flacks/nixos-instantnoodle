@@ -118,6 +118,7 @@ stdenv.mkDerivation {
     patch --fuzz=0 -d source -p1 < ${./calibrate-before-dispatch.patch}
     patch --fuzz=0 -d source -p1 < ${./follow-display-scale.patch}
     patch --fuzz=0 -d source -p1 < ${./retain-host-hidl-pool.patch}
+    patch --fuzz=0 -d source -p1 < ${./async-full-ui.patch}
     mkdir prereqs dependency-sources
     ${lib.concatStringsSep "\n" (
       lib.mapAttrsToList (
@@ -176,6 +177,7 @@ stdenv.mkDerivation {
     python3 ${./test-configure.py} source/hwcomposer/wayland-hwc.cpp
     python3 ${./test-display-scale.py} source/hwcomposer/wayland-hwc.cpp
     python3 ${./test-calibration.py} source/hwcomposer
+    python3 ${./test-full-ui.py} source/hwcomposer
     runHook postCheck
   '';
   installPhase = ''

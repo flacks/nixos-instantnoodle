@@ -1,0 +1,116 @@
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -207,5 +207,8 @@
+     std::string taskID;
+ 
+-    std::atomic<bool> configured;
++    std::atomic<bool> configured{false};
++    bool async_configure = false;
++    bool background_pending = false;
++    bool ready_for_layer();
+ 
+     // Reset every hwc_set cycle
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -129,5 +129,8 @@
+     xdg_surface_ack_configure(surface, serial);
+ 
+-    window->configured = true;
++    // Once we publish readiness the next frame can be submitted immediately.
++    const auto *procs = window->async_configure ? window->display->procs : nullptr;
++    if (!window->configured.exchange(true) && procs && procs->invalidate)
++        procs->invalidate(procs);
+ }
+ 
+@@ -577,13 +580,19 @@
+     window->set_app_id(std::move(appID));
+ 
++    // Live full UI has a dispatcher already. A roundtrip on its queue can
++    // lose the sync wakeup, and waiting here also holds windowsMutex.
++    // Let the dispatcher acknowledge the initial configure and redraw.
++    window->async_configure = !calibrating && window->xdg_surface &&
++        window->appID == "Waydroid" && display->procs && display->procs->invalidate;
+     wl_surface_commit(window->surface);
+-    // Wait for first configure event
+-    do {
+-        if (wl_display_roundtrip(display->display) < 0 && calibrating) {
+-            wl_shm_pool_destroy(pool);
+-            munmap(shm_data, 4);
+-            return nullptr;
+-        }
+-    } while (!window->configured);
++    if (!window->async_configure) {
++        do {
++            if (wl_display_roundtrip(display->display) < 0 && calibrating) {
++                wl_shm_pool_destroy(pool);
++                munmap(shm_data, 4);
++                return nullptr;
++            }
++        } while (!window->configured);
++    }
+ 
+     if (calibrating) {
+@@ -644,5 +653,7 @@
+         window->layers.emplace_back(window->surface, window->viewport);
+         wl_shm_pool_destroy(pool);
+-        wl_surface_commit(window->surface);
++        munmap(shm_data, 4);
++        if (!window->async_configure)
++            wl_surface_commit(window->surface);
+         return window;
+     } else if (!use_subsurfaces) {
+@@ -659,13 +670,29 @@
+     wl_shm_pool_destroy(pool);
+ 
+-    wl_surface_attach(window->surface, window->bg_buffer, 0, 0);
+-    wl_surface_damage(window->surface, 0, 0, INT32_MAX, INT32_MAX);
+-    wp_viewport_set_source(window->viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
+-    wp_viewport_set_destination(window->viewport, display->width, display->height);
+-    wl_surface_commit(window->surface);
+-
++    munmap(shm_data, 4);
++    window->background_pending = true;
++    if (!window->async_configure) {
++        window->ready_for_layer();
++        wl_surface_commit(window->surface);
++    }
+     return window;
+ }
+ 
++// Called on the composing thread only. Never attach a buffer to an XDG
++// surface before its initial configure has been acknowledged.
++bool window::ready_for_layer() {
++    if (!configured)
++        return false;
++    if (background_pending) {
++        wl_surface_attach(surface, bg_buffer, 0, 0);
++        wl_surface_damage(surface, 0, 0, INT32_MAX, INT32_MAX);
++        wp_viewport_set_source(viewport, wl_fixed_from_int(0), wl_fixed_from_int(0),
++                               wl_fixed_from_int(1), wl_fixed_from_int(1));
++        wp_viewport_set_destination(viewport, display->width, display->height);
++        background_pending = false;
++    }
++    return true;
++}
++
+ surface_context::surface_context(wl_surface *surface, wp_viewport *viewport) : surface(surface), viewport(viewport) {}
+ surface_context::~surface_context() {
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -385,4 +385,9 @@
+ 
+ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, window *window) {
++    if (!window->ready_for_layer()) {
++        if (hwc_layer->acquireFenceFd != -1)
++            close(hwc_layer->acquireFenceFd);
++        return 0;
++    }
+     buffer *buf = get_wl_buffer(pdev, hwc_layer, hwc_layer_index);
+     if (!buf) {
+@@ -475,4 +480,6 @@
+ 
+     for (auto& [key, window] : pdev->display->windows) {
++        if (!window->configured)
++            continue;
+         if (window->input_region) {
+             wl_surface_set_input_region(window->surface, window->input_region);

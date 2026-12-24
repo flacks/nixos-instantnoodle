@@ -88,3 +88,18 @@ normal input afterward. Restart the whole Waydroid container to load or remove
 an overlay; an in-container framework restart has previously left orphaned
 services. Do not switch to per-app windows as part of this fix: their independent
 focus-lock deadlock remains bypassed by the existing full-UI launcher patch.
+
+## First frame in the shared window
+
+During a live launch, the Wayland dispatch thread can already be reading the
+default queue. Do not wait for a synchronous roundtrip under the compositor's
+window lock. The shared XDG window submits an empty initial commit, then the
+dispatcher acknowledges the first configure and requests one redraw. The
+composing thread defers buffer attachment until that acknowledgement. An early
+frame still releases its acquire fence. Startup calibration keeps its synchronous
+handshake because it runs before the dispatcher starts.
+
+`test-full-ui.py` checks the actual handshake, callbacks and frame gate with a
+delayed configure. On device, check both a cold Waydroid launch from Home and
+a direct app shortcut. Rotate both ways, background the window, then check that
+the framework and compositor processes survive and still answer display queries.
