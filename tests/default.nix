@@ -102,6 +102,15 @@ in
   waydroid-display-modes = import ../pkgs/waydroid-surfaceflinger/display-modes/check.nix {
     inherit pkgs;
   };
+  waydroid-location =
+    pkgs.runCommand "waydroid-location-check" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        mkdir -p mobile/tests
+        cp ${../system/mobile/waydroid-location.py} mobile/waydroid-location.py
+        cp ${../system/mobile/tests/waydroid-location.py} mobile/tests/waydroid-location.py
+        python3 -IBS mobile/tests/waydroid-location.py
+        touch "$out"
+      '';
   waydroid-surfaceflinger-vsync = import ../pkgs/waydroid-surfaceflinger/check.nix { inherit pkgs; };
   phosh-home-bar = import ../system/mobile/tests/phosh-home-bar.nix { inherit inputs pkgs; };
   phosh-keyboard-visibility = import ../system/mobile/tests/phosh-keyboard-visibility.nix {

@@ -8,7 +8,10 @@ let
   cfg = config.mobile.androidApps.location;
   phosh = config.services.xserver.desktopManager.phosh;
   hal = pkgs.callPackage ../../pkgs/waydroid-gnss-hal { };
-  python = pkgs.python3.withPackages (p: [ p.dbus-next p.pygobject3 ]);
+  python = pkgs.python3.withPackages (p: [
+    p.dbus-next
+    p.pygobject3
+  ]);
   desktop = pkgs.makeDesktopItem {
     name = "org.mobilelinux.waydroid-location";
     desktopName = "Waydroid Location";
@@ -21,7 +24,10 @@ let
   };
   bridge = pkgs.writeShellApplication {
     name = "waydroid-location";
-    runtimeInputs = [ python pkgs.dconf ];
+    runtimeInputs = [
+      python
+      pkgs.dconf
+    ];
     text = ''
       export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$UID}"
       export GI_TYPELIB_PATH=${pkgs.glib}/lib/girepository-1.0
@@ -41,8 +47,8 @@ in
       type = lib.types.ints.positive;
       default = 600;
       description = ''
-        How long the GeoClue client waits for a position before exiting.
-        Android restarts the client when it still wants location.
+        Seconds between GeoClue client renewals. The Android socket stays
+        connected while the bridge replaces a stalled or expired client.
       '';
     };
   };
@@ -75,7 +81,13 @@ in
       desktop
       (pkgs.writeShellApplication {
         name = "waydroid-restart";
-        runtimeInputs = [ pkgs.systemd pkgs.procps pkgs.waydroid pkgs.sudo pkgs.util-linux ];
+        runtimeInputs = [
+          pkgs.systemd
+          pkgs.procps
+          pkgs.waydroid
+          pkgs.sudo
+          pkgs.util-linux
+        ];
         text = builtins.readFile ./waydroid-restart.sh;
       })
     ];

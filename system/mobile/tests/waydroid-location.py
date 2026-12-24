@@ -9,6 +9,7 @@ import socket
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'waydroid-location.py'
 
@@ -76,18 +77,27 @@ def main():
         else:
             raise AssertionError(f'accepted malformed location {bad}')
 
-    # The switch reader treats only an explicit "false" as off, so a missing
-    # dconf or key keeps location working.
+    # An unset key keeps the default. A failed read must withhold the fix.
     class Result:
-        def __init__(self, stdout):
+        def __init__(self, stdout, returncode=0):
+            self.returncode = returncode
             self.stdout = stdout
 
     for output, expected in (('true\n', True), ('false\n', False), ('', True)):
         module.subprocess.run = lambda *args, output=output, **kwargs: Result(output)
         assert module.location_enabled() is expected, output
 
-    asyncio.run(serves_one_client(module))
-    asyncio.run(renews_client(module))
+    module.subprocess.run = lambda *a, **kw: Result('', 1)
+    assert not module.location_enabled()
+    module.subprocess.run = lambda *a, **kw: Result('true')
+    # The Nix build namespace has no Android GPS group. Exercise the
+    # unprivileged branch while keeping the actual sockets and permissions.
+    with patch.object(module.os, 'chown', side_effect=PermissionError) as chown:
+        asyncio.run(serves_one_client(module))
+        chown.assert_called_once()
+        assert chown.call_args.args[1:] == (-1, 1021)
+        asyncio.run(renews_client(module))
+        asyncio.run(asyncio.wait_for(recovery(module), 4))
     print('PASS: NMEA formatting covers both hemispheres, movement state and malformed updates; '
           'the bridge serves a bounded socket between GeoClue start and stop')
 
@@ -104,6 +114,10 @@ async def serves_one_client(module):
 
         def on_location_updated(self, callback):
             self.updated = callback
+
+        def off_location_updated(self, callback):
+            assert self.updated == callback
+            self.updated = None
 
         async def set_desktop_id(self, value):
             assert value == 'org.mobilelinux.waydroid-location'
@@ -229,7 +243,11 @@ async def renews_client(module):
         starts = stops = 0
 
         def on_location_updated(self, callback):
-            pass
+            self.updated = callback
+
+        def off_location_updated(self, callback):
+            assert self.updated == callback
+            self.updated = None
 
         async def set_desktop_id(self, value):
             pass
@@ -272,6 +290,142 @@ async def renews_client(module):
         stop.set()
         await asyncio.wait_for(task, 5)
     assert Client.starts >= 2 and Client.stops >= 1, (Client.starts, Client.stops)
+
+
+async def recovery(module):
+    """Keep one HAL stream across a stalled renewal, read, and provider loss."""
+    module.START_TIMEOUT = module.STOP_TIMEOUT = module.READ_TIMEOUT = 0.05
+    module.HEALTH_INTERVAL = 0.035
+    module.RETRY_MIN = module.RETRY_MAX = 0.01
+    callbacks = set()
+    starts = []
+    buses = []
+    reads = []
+    failed = set()
+    release_read = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def hang(stage):
+        failed.add(stage)
+        await asyncio.Event().wait()
+
+    class Provider:
+        def __init__(self):
+            self.number = len(buses)
+            self.active = True
+            self.checks = 0
+            self.disconnected = False
+            self.stopped = False
+
+        def get_interface(self, name):
+            return self
+
+        async def call_get_client(self):
+            return '/client'
+
+        async def set_desktop_id(self, name):
+            pass
+
+        async def set_requested_accuracy_level(self, level):
+            assert level == 8
+
+        def on_location_updated(self, callback):
+            assert not callbacks, 'handler survived its client'
+            callbacks.add(callback)
+
+        def off_location_updated(self, callback):
+            callbacks.remove(callback)
+
+        async def call_start(self):
+            if self.number == 0:
+                await hang('start')
+            starts.append(self)
+
+        async def get_active(self):
+            self.checks += 1
+            return self.active
+
+        async def call_stop(self):
+            self.stopped = True
+            if self.number in (1, 4):
+                await hang('stop')
+
+        def disconnect(self):
+            self.disconnected = True
+
+    async def connector(name, path, bus=None):
+        if bus is None:
+            bus = Provider()
+            buses.append(bus)
+        return bus, bus
+
+    async def read_location(bus, path):
+        reads.append(path)
+        if path == '/stalled':
+            await hang('read')
+        if path == '/first':
+            blocked.set()
+            await release_read.wait()
+        if path == '/bad':
+            raise ValueError('bad sample')
+        return path + '\n'
+
+    async def until(test):
+        while not test():
+            if bridge.done():
+                await bridge
+                raise AssertionError('bridge exited before recovery')
+            await asyncio.sleep(0.001)
+
+    def send(path):
+        callback, = callbacks
+        callback('/', path)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = directory + '/nmea.sock'
+        stop = asyncio.Event()
+        original = module.read_location
+        module.read_location = read_location
+        bridge = asyncio.create_task(module.serve(path, 0.35, connector, stop))
+        writer = None
+        try:
+            await until(lambda: Path(path).exists())
+            reader, writer = await asyncio.open_unix_connection(path)
+            await until(lambda: len(starts) == 1)
+            await until(lambda: starts[0].checks >= 2)
+            assert len(starts) == 1, 'no fix with an active client is not a failure'
+            send('/first')
+            await blocked.wait()
+            for i in range(100):
+                send('/update' + str(i))
+            release_read.set()
+            assert await reader.readline() == b'/first\n'
+            assert await reader.readline() == b'/update99\n'
+            assert reads == ['/first', '/update99']
+            await until(lambda: len(starts) == 2)
+            assert starts[0].stopped and starts[0].disconnected
+            send('/bad')
+            await until(lambda: '/bad' in reads)
+            send('/stalled')
+            await until(lambda: len(starts) == 3)
+            send('/after_read')
+            assert await reader.readline() == b'/after_read\n'
+            starts[-1].active = False
+            await until(lambda: len(starts) == 4)
+            send('/after_loss')
+            assert await reader.readline() == b'/after_loss\n'
+            assert failed == {'start', 'stop', 'read'}
+            stop.set()
+            await asyncio.wait_for(bridge, 0.25)
+            assert not callbacks and all(bus.disconnected for bus in buses)
+            assert not Path(path).exists() and not await reader.read()
+        finally:
+            module.read_location = original
+            stop.set()
+            if writer:
+                writer.close()
+                await writer.wait_closed()
+            await asyncio.wait_for(bridge, 1)
 
 
 if __name__ == '__main__':

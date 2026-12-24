@@ -20,8 +20,15 @@ timeout 15 dbus-run-session -- bash -seu -- "${1:?pass the waydroid-location exe
 
   # The private bus has no GeoClue. Its first request proves the bridge woke.
   dconf write "$key" true
-  if wait "$pid"; then exit 1; fi
-  grep -q "org.freedesktop.GeoClue2" "$2/bridge.log" || { cat "$2/bridge.log"; exit 1; }
+  for _ in $(seq 1 60); do
+    grep -q 'GeoClue client failed' "$2/bridge.log" && break
+    sleep 0.1
+  done
+  grep -q 'GeoClue client failed' "$2/bridge.log" || { cat "$2/bridge.log"; exit 1; }
+  test -S "$2/nmea.sock"
+  kill "$pid"
+  wait "$pid"
+  test ! -e "$2/nmea.sock"
   trap - EXIT
 PRIVATE
 echo "PASS: enabling desktop location wakes the waiting Waydroid bridge"

@@ -111,13 +111,13 @@ async def read_location(bus, path):
 
 
 def location_enabled():
-    """Read Phosh's location switch; a missing dconf or key means enabled."""
+    """Respect an unset key, but do not forward if the check itself fails."""
     try:
         result = subprocess.run(LOCATION_ENABLED, capture_output=True, text=True,
-                                timeout=5, check=False)
+                                timeout=2, check=False)
     except (OSError, subprocess.SubprocessError):
-        return True
-    return result.stdout.strip() != 'false'
+        return False
+    return result.returncode == 0 and result.stdout.strip() in ('', 'true')
 
 
 def wait_for_location():
@@ -135,68 +135,141 @@ def wait_for_location():
         settings.disconnect(handler)
 
 
+# A hung GeoClue request must not outlive the service's stop deadline.
+START_TIMEOUT = 10
+STOP_TIMEOUT = 3
+READ_TIMEOUT = 5
+HEALTH_INTERVAL = 15
+RETRY_MIN = 1
+RETRY_MAX = 30
+
+
 async def dbus_connect(name, path, bus=None):
     from dbus_next.aio import MessageBus
     from dbus_next.constants import BusType
 
-    bus = bus or await MessageBus(bus_type=BusType.SYSTEM).connect()
-    obj = bus.get_proxy_object(name, path, await bus.introspect(name, path))
-    return bus, obj
+    owned = bus is None
+    if owned:
+        bus = MessageBus(bus_type=BusType.SYSTEM)
+    try:
+        if owned:
+            await bus.connect()
+        obj = bus.get_proxy_object(name, path, await bus.introspect(name, path))
+        return bus, obj
+    except BaseException:
+        if owned:
+            bus.disconnect()
+        raise
+
+
+async def session(connector, timeout, clients, delivered):
+    """One bus owner, one subscription and at most one outstanding fix read."""
+    loop = asyncio.get_running_loop()
+    updates = asyncio.Queue(maxsize=1)
+    bus = iface = None
+    subscribed = started = False
+
+    def updated(_, path):
+        # GeoClue discards old location objects. Keep only the newest pending one.
+        if updates.full():
+            updates.get_nowait()
+        updates.put_nowait(path)
+
+    try:
+        async with asyncio.timeout(START_TIMEOUT):
+            bus, manager = await connector(GEOCLUE, '/org/freedesktop/GeoClue2/Manager')
+            manager = manager.get_interface(GEOCLUE + '.Manager')
+            path = await manager.call_get_client()
+            _, client = await connector(GEOCLUE, path, bus=bus)
+            iface = client.get_interface(GEOCLUE + '.Client')
+            await iface.set_desktop_id('org.mobilelinux.waydroid-location')
+            await iface.set_requested_accuracy_level(8)  # EXACT, including satellite GPS
+            iface.on_location_updated(updated)
+            subscribed = True
+            await iface.call_start()
+            started = True
+
+        print('GeoClue client started', file=sys.stderr, flush=True)
+        deadline = loop.time() + timeout
+        while (remaining := deadline - loop.time()) > 0:
+            try:
+                path = await asyncio.wait_for(updates.get(), min(remaining, HEALTH_INTERVAL))
+            except TimeoutError:
+                if loop.time() >= deadline:
+                    break
+                # Cold starts and tunnels can be silent. Check the actual client
+                # before disturbing a working receiver that has no fix yet.
+                if not await asyncio.wait_for(iface.get_active(), READ_TIMEOUT):
+                    raise ConnectionError('inactive client')
+                continue
+
+            if not clients:
+                continue
+            try:
+                line = await asyncio.wait_for(read_location(bus, path), READ_TIMEOUT)
+            except (ValueError, OverflowError):
+                # A malformed sample does not invalidate the subscription.
+                continue
+            if not location_enabled():
+                continue
+            for client in list(clients):
+                try:
+                    # A frozen Android reader must not block the bridge. The HAL
+                    # reconnects on EOF, so discard any partially written stream.
+                    client.sendall(line.encode())
+                except OSError:
+                    clients.remove(client)
+                    client.close()
+                else:
+                    if not delivered.is_set():
+                        print('GNSS update forwarded', file=sys.stderr, flush=True)
+                        delivered.set()
+    finally:
+        if bus is not None:
+            try:
+                if subscribed:
+                    iface.off_location_updated(updated)
+                if started:
+                    await asyncio.wait_for(iface.call_stop(), STOP_TIMEOUT)
+            except Exception as error:
+                # Do not turn a shutdown cancellation into a retry if Stop hangs.
+                print(f'GeoClue cleanup failed ({type(error).__name__})',
+                      file=sys.stderr, flush=True)
+            finally:
+                bus.disconnect()
+
+
+async def forward(connector, timeout, clients):
+    delay = RETRY_MIN
+    while True:
+        if not location_enabled():
+            # On the next start the process waits in GLib for a settings change.
+            # This also covers a switch-off during recovery.
+            return
+        delivered = asyncio.Event()
+        try:
+            await session(connector, timeout, clients, delivered)
+        except Exception as error:
+            # Do not put location objects or D-Bus error payloads in the journal.
+            if delivered.is_set():
+                delay = RETRY_MIN
+            print(f'GeoClue client failed ({type(error).__name__}), retry in {delay}s',
+                  file=sys.stderr, flush=True)
+            await asyncio.sleep(delay)
+            delay = min(RETRY_MAX, delay * 2)
+        else:
+            delay = RETRY_MIN
+            print('renewing the GeoClue client', file=sys.stderr, flush=True)
 
 
 async def serve(path, timeout, connector=dbus_connect, stop=None):
-    queue = asyncio.Queue(maxsize=8)
-    pending = set()
     stop = stop or asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
 
-    bus, manager = await connector(GEOCLUE, '/org/freedesktop/GeoClue2/Manager')
-    iface = None
-
-    async def consume(path):
-        try:
-            line = await read_location(bus, path)
-        except Exception as error:  # DBus errors and malformed locations
-            print(f'rejecting GeoClue update: {error}', file=sys.stderr, flush=True)
-            return
-        if queue.full():
-            queue.get_nowait()
-        queue.put_nowait(line.encode())
-
-    def updated(_, path):
-        task = asyncio.create_task(consume(path))
-        pending.add(task)
-        task.add_done_callback(pending.discard)
-
-    async def connect():
-        """Get this UID's GeoClue client and start it."""
-        nonlocal iface
-        # GetClient reuses this UID's client and is the only manager call that
-        # does not block when an older client still holds GeoClue.
-        client_path = await asyncio.wait_for(
-            manager.get_interface('org.freedesktop.GeoClue2.Manager').call_get_client(), 10)
-        _, client = await connector(GEOCLUE, client_path, bus=bus)
-        iface = client.get_interface('org.freedesktop.GeoClue2.Client')
-        await iface.set_desktop_id('org.mobilelinux.waydroid-location')
-        # 8 is EXACT: only the satellite source can satisfy it. Lower levels
-        # let GeoClue skip GPS when a coarse source is available.
-        await iface.set_requested_accuracy_level(8)
-        iface.on_location_updated(updated)
-        await iface.call_start()
-
-    async def release():
-        if iface is None:
-            return
-        try:
-            await iface.call_stop()
-        except Exception as error:  # The client may already be gone.
-            print(f'releasing GeoClue client: {error}', file=sys.stderr, flush=True)
-
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-    # A killed predecessor may leave its socket behind; the HAL reconnects,
-    # so replacing it is safe and avoids a restart loop.
+    # A killed predecessor may leave its socket behind; the HAL reconnects.
     try:
         server.bind(path)
     except OSError as error:
@@ -204,8 +277,6 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
             raise
         os.unlink(path)
         server.bind(path)
-    # Android's gps HAL runs as uid/gid 1021 and must read the socket; apps
-    # cannot reach it because only the containing directory is mounted.
     os.chmod(path, 0o660)
     try:
         os.chown(path, -1, 1021)
@@ -214,52 +285,31 @@ async def serve(path, timeout, connector=dbus_connect, stop=None):
     server.listen(4)
     server.setblocking(False)
     clients = []
+
+    async def accept():
+        while True:
+            client, _ = await loop.sock_accept(server)
+            client.setblocking(False)
+            if len(clients) >= 4:
+                clients.pop(0).close()
+            clients.append(client)
+
+    tasks = [asyncio.create_task(accept()), asyncio.create_task(stop.wait()),
+             asyncio.create_task(forward(connector, timeout, clients))]
     try:
-        await connect()
-        deadline = loop.time() + timeout
-        while not stop.is_set():
-            if loop.time() >= deadline:
-                # The client expires by design; reconnect rather than leave
-                # Android with a silent, stale fix.
-                print('renewing the GeoClue client', file=sys.stderr, flush=True)
-                await release()
-                await connect()
-                deadline = loop.time() + timeout
-            tasks = [asyncio.create_task(loop.sock_accept(server)),
-                     asyncio.create_task(queue.get()),
-                     asyncio.create_task(stop.wait())]
-            done, waiting = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()),
-                                              return_when=asyncio.FIRST_COMPLETED)
-            for task in waiting:
-                task.cancel()
-            for task in done:
-                if task is tasks[0]:
-                    client_socket, _ = task.result()
-                    clients.append(client_socket)
-                elif task is tasks[1]:
-                    line = task.result()
-                    # The Phosh location switch is authoritative even for this
-                    # system client: hold updates back instead of serving a
-                    # stale fix while it is off.
-                    if not location_enabled():
-                        continue
-                    for client_socket in clients[:]:
-                        try:
-                            client_socket.sendall(line)
-                        except (BrokenPipeError, ConnectionResetError):
-                            client_socket.close()
-                            clients.remove(client_socket)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
-        for client_socket in clients:
-            client_socket.close()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for client in clients:
+            client.close()
         server.close()
         os.unlink(path)
-        # A restarting GeoClue may never answer; shutdown must not hang.
-        try:
-            await asyncio.wait_for(release(), 5)
-        except Exception as error:
-            print(f'releasing GeoClue client: {error}', file=sys.stderr, flush=True)
-        bus.disconnect()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.remove_signal_handler(sig)
 
 
 def main():
