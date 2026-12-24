@@ -1,15 +1,12 @@
 --- a/tools/actions/app_manager.py
 +++ b/tools/actions/app_manager.py
-@@ -3,6 +3,7 @@
- import logging
+@@ -4,4 +4,5 @@
  import os
  import shutil
 +import subprocess
  import time
  import tools.config
- import tools.helpers.props
-@@ -71,12 +72,30 @@
-         logging.error("Starting waydroid session")
+@@ -72,18 +73,34 @@
          tools.actions.session_manager.start(args, launchNow, background=False)
  
 +def focusSharedWindow():
@@ -27,35 +24,71 @@
 +    except subprocess.TimeoutExpired:
 +        logging.debug("Waydroid window unavailable for activation")
 +
++def prepareSharedWindow(platformService):
++    # One policy for the launcher, app shortcuts and notification taps.
++    multiwin = platformService.getprop("persist.waydroid.multi_windows", "false")
++    policy = "immersive.status=*" if multiwin == "false" else "immersive.full=*"
++    platformService.settingsPutString(2, "policy_control", policy)
++    platformService.setprop("waydroid.active_apps", "Waydroid")
++
++
  def launch(args):
      def justLaunch():
          platformService = IPlatform.get_service(args)
          if platformService:
 -            platformService.setprop("waydroid.active_apps", args.PACKAGE)
-+            # Keep Android focus changes inside one display. Per-task Wayland
-+            # focus can deadlock HWC against Android's window/display locks.
-+            platformService.setprop("waydroid.active_apps", "Waydroid")
++            prepareSharedWindow(platformService)
              platformService.launchApp(args.PACKAGE)
-+            focusSharedWindow()
-             multiwin = platformService.getprop(
-                 "persist.waydroid.multi_windows", "false")
-             if multiwin == "false":
-@@ -127,6 +146,7 @@
-                 statusBarService.expand()
-                 time.sleep(0.5)
-                 statusBarService.collapse()
+-            multiwin = platformService.getprop(
+-                "persist.waydroid.multi_windows", "false")
+-            if multiwin == "false":
+-                platformService.settingsPutString(
+-                    2, "policy_control", "immersive.status=*")
+-            else:
+-                platformService.settingsPutString(
+-                    2, "policy_control", "immersive.full=*")
 +            focusSharedWindow()
          else:
              logging.error("Failed to access IPlatform service")
-     maybeLaunchLater(args, justShow)
-@@ -138,8 +158,8 @@
-             ret = platformService.launchIntent(args.ACTION, args.URI)
+@@ -120,12 +137,16 @@
+         platformService = IPlatform.get_service(args)
+         if platformService:
+-            platformService.setprop("waydroid.active_apps", "Waydroid")
+-            platformService.settingsPutString(2, "policy_control", "null*")
+-            # HACK: Refresh display contents
+-            statusBarService = IStatusBarService.get_service(args)
+-            if statusBarService:
+-                statusBarService.expand()
+-                time.sleep(0.5)
+-                statusBarService.collapse()
++            prepareSharedWindow(platformService)
++            # A property write alone need not schedule a frame on an idle
++            # Android desktop. Keep the upstream redraw only on cold launch.
++            if platformService.getprop("waydroid.open_windows", "0") == "0":
++                statusBarService = IStatusBarService.get_service(args)
++                if statusBarService:
++                    statusBarService.expand()
++                    try:
++                        time.sleep(0.5)
++                    finally:
++                        statusBarService.collapse()
++            focusSharedWindow()
+         else:
+             logging.error("Failed to access IPlatform service")
+@@ -139,14 +160,6 @@
              if ret == "":
                  return
 -            pkg = ret if ret != "android" else "Waydroid"
 -            platformService.setprop("waydroid.active_apps", pkg)
-+            platformService.setprop("waydroid.active_apps", "Waydroid")
+-            multiwin = platformService.getprop(
+-                "persist.waydroid.multi_windows", "false")
+-            if multiwin == "false":
+-                platformService.settingsPutString(
+-                    2, "policy_control", "immersive.status=*")
+-            else:
+-                platformService.settingsPutString(
+-                    2, "policy_control", "immersive.full=*")
++            prepareSharedWindow(platformService)
 +            focusSharedWindow()
-             multiwin = platformService.getprop(
-                 "persist.waydroid.multi_windows", "false")
-             if multiwin == "false":
+         else:
+             logging.error("Failed to access IPlatform service")

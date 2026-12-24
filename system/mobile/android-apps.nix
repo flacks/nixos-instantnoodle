@@ -82,7 +82,10 @@ in
             ./waydroid-session-stop.patch
           ]
           ++ cfg.extraPatches
-          ++ lib.optional config.mobile.androidApps.fullUi ./waydroid-full-ui.patch
+          ++ lib.optionals config.mobile.androidApps.fullUi [
+            ./waydroid-full-ui.patch
+            ./waydroid-notification-focus.patch
+          ]
           ++ lib.optional config.mobile.androidApps.legacyGpuAllocator ./waydroid-legacy-gbm.patch;
         postPatch =
           (old.postPatch or "")
@@ -117,6 +120,7 @@ in
             substituteInPlace tools/actions/app_manager.py \
               --replace-fail '@wlrctl@' '${lib.getExe pkgs.wlrctl}'
             ${pkgs.python3}/bin/python3 ${./tests/waydroid-full-ui.py} tools/actions/app_manager.py
+            ${pkgs.python3}/bin/python3 ${./tests/waydroid-notification-focus.py} tools/services/notification_manager.py
           ''
           + lib.optionalString cfg.displayReconnectFix (
             import ../../pkgs/waydroid-surfaceflinger { inherit pkgs; }

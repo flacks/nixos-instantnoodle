@@ -1,0 +1,98 @@
+--- a/tools/services/notification_manager.py
++++ b/tools/services/notification_manager.py
+@@ -3,4 +3,6 @@
+ import logging
+ import os
++import subprocess
++import sys
+ import threading
+ import tools.config
+@@ -14,6 +16,25 @@
+ def start(args, session):
+ 
++    # A tap already sends the exact PendingIntent to Android. Present the
++    # shared display without relaunching the app or changing the target task.
++    # The CLI thaws the container if needed. Keep Binder and GLib responsive
++    # even if the guest has stopped answering.
++    presenting = threading.Lock()
++
++    def present():
++        try:
++            subprocess.run([sys.argv[0], "show-full-ui"], timeout=10,
++                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                           stderr=subprocess.DEVNULL, check=True)
++        except (OSError, subprocess.SubprocessError):
++            logging.warning("Unable to present Android notification window")
++        finally:
++            presenting.release()
++
+     def onListenerDeath(listener):
+         listeners.remove(listener)
++        if not listeners:
++            posted.clear()
++            pending_tokens.clear()
+ 
+     def registerListener(listener):
+@@ -48,10 +69,24 @@
+             ])
+         try:
+-            return dbus_proxy.Notify(app_name, replaces_id, app_icon, summary, body, actions_flat, hints, expire_timeout)
++            if replaces_id not in posted:
++                replaces_id = 0
++            nid = dbus_proxy.Notify(app_name, replaces_id, app_icon, summary, body, actions_flat, hints, expire_timeout)
++            if nid:
++                forget(replaces_id)
++                forget(nid)
++                posted[int(nid)] = frozenset(action.id for action in actions)
++            return nid
+         except dbus.DBusException as e:
+             logging.warning(f"Failed to post notification: {e}")
+             return INotifications.ID_NONE
+ 
++    def forget(notification_id, *_):
++        pending_tokens.pop(int(notification_id), None)
++        posted.pop(int(notification_id), None)
++
+     def closeNotification(notification_id):
++        if notification_id not in posted:
++            return
++        forget(notification_id)
+         try:
+             dbus_proxy.CloseNotification(notification_id)
+@@ -60,10 +95,16 @@
+ 
+     def onActivationToken(notification_id, token):
+-        pending_tokens[int(notification_id)] = str(token)
++        if notification_id in posted:
++            pending_tokens[int(notification_id)] = str(token)
+ 
+     def onActionInvoked(notification_id, action_id):
+-        token = pending_tokens.pop(int(notification_id), "")
+-        for listener in listeners:
+-            listener.onActionInvoked(int(notification_id), str(action_id), str(token))
++        nid, action = int(notification_id), str(action_id)
++        token = pending_tokens.pop(nid, "")
++        if stopping or not listeners or action not in posted.get(nid, ()):
++            return
++        for listener in tuple(listeners):
++            listener.onActionInvoked(nid, action, token)
++        if action == "default" and presenting.acquire(blocking=False):
++            threading.Thread(target=present, daemon=True).start()
+ 
+     def service_thread():
+@@ -79,5 +120,9 @@
+ 
+     listeners = []
++    # DBusProxy is bound to this notification server's unique bus owner.
++    # Keep no titles, bodies, pictures or Android package names here.
++    posted = {}
+     pending_tokens = dict()
++    bus_signals.append(dbus_proxy.connect_to_signal("NotificationClosed", forget))
+     bus_signals.append(dbus_proxy.connect_to_signal("ActivationToken", onActivationToken))
+     bus_signals.append(dbus_proxy.connect_to_signal("ActionInvoked", onActionInvoked))
+@@ -93,4 +138,5 @@
+     for signal in bus_signals:
+         signal.remove()
++    bus_signals.clear()
+     try:
+         if args.notificationLoop:
