@@ -11,9 +11,23 @@ Run `bash test.sh` to check the output filter, then `bash observe.sh 60` in a
 terminal as the phone's desktop user. This assumes the operator can already
 use noninteractive sudo for the two fixed LXC status commands. Missing
 permissions produce an unknown mode. The default is 60 seconds, up to 120.
-Times are seconds since boot, sampled at least half a second apart. Probes
-are sequential. Do not infer exact ordering within a sample or exclude
-shorter disconnects.
+Times are wall-clock seconds relative to the start. Samples begin at least
+half a second apart. Probes are sequential. Do not infer exact ordering
+within a sample or exclude shorter disconnects. Discard comparisons across
+a clock change.
+
+After sampling, the same command prints a second section of radio events
+from the current boot within that time window. It uses the desktop user's
+journal access. Only a timestamp and fixed event type leave the filter.
+No controller dump is requested or read. A missing or incomplete journal
+is flagged. Silence cannot rule out events that the system did not log.
+
+Look for `dump-start` followed by `handsfree-disconnected` and `uart-ready`.
+This sequence occurred during a reported car call. A lone UART setup can
+also happen during normal power-on. Check when Bluetooth playback and
+capture actually resume relative to setup. A missing media endpoint or
+profile describes a problem restoring media. It cannot establish whether
+the headset microphone was connected.
 
 ## Parked comparison
 
