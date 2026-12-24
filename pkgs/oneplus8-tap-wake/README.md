@@ -42,3 +42,9 @@ gesture devices share sensing ownership, so closing one cannot disable the
 other. The fingerprint input rule must match the touchscreen input ancestor and
 `ID_INPUT_TOUCHSCREEN=1`; matching only the I2C ancestor name also selects the
 wake-gesture device and breaks scan setup.
+
+During startup the proxy can cache an absent sensor before discovery finishes.
+The daemon claims proximity when the pocket guard needs a reading, then asks
+the current provider for both properties. A failed or incomplete read keeps
+the guard closed until the daemon releases and retries. Each new claim starts
+a fresh uncovered interval.

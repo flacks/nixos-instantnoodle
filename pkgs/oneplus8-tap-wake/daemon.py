@@ -17,6 +17,7 @@ from policy import Policy
 SAVER = "org.gnome.ScreenSaver"
 SAVER_PATH = "/org/gnome/ScreenSaver"
 SENSOR = "net.hadess.SensorProxy"
+READ_SENSOR = "org.freedesktop.DBus.Properties.GetAll"
 SENSOR_PATH = "/net/hadess/SensorProxy"
 EVENT = struct.Struct("llHHi")
 EVIOCSCLOCKID = 0x400445A0
@@ -138,6 +139,7 @@ class WakeService:
     def sensor_owner_changed(self, *_args):
         # A new owner invalidates every prior claim and reading.
         self.claimed = False
+        self.claim_failed = False
         self.policy.sensor(False, None, time.monotonic())
         self.reconcile()
 
@@ -148,7 +150,8 @@ class WakeService:
     def update_proximity(self):
         present = self.sensor.get_cached_property("HasProximity")
         near = self.sensor.get_cached_property("ProximityNear")
-        valid = bool(self.sensor.get_name_owner() and present and present.unpack()
+        valid = bool(self.policy.wants_sensor and not self.sleeping and
+                     self.sensor.get_name_owner() and present and present.unpack()
                      and self.claimed and near is not None)
         self.policy.sensor(valid, near.unpack() if valid else None, time.monotonic())
 
@@ -167,8 +170,9 @@ class WakeService:
             self.policy.sensor(False, None, time.monotonic())
         if self.sensor_pending or self.sensor_retry or not self.sensor.get_name_owner():
             return
-        present = self.sensor.get_cached_property("HasProximity")
-        wanted = self.policy.wants_sensor and bool(present and present.unpack())
+        # An initial HasProximity=false can predate driver discovery. The
+        # proxy only sends changes to claimants, so never gate the claim on it.
+        wanted = self.policy.wants_sensor
         method = None
         if self.claim_failed or (self.claimed and not wanted):
             method = "ReleaseProximity"
@@ -186,17 +190,34 @@ class WakeService:
         method, owner = operation
         self.sensor_pending = False
         try:
-            proxy.call_finish(result)
+            reply = proxy.call_finish(result)
             if proxy.get_name_owner() != owner:
                 self.reconcile()
                 return
-            self.claimed = method == "ClaimProximity"
+            if method == "ClaimProximity" and self.policy.wants_sensor and not self.sleeping:
+                # Read both values after Claim's first measurement. The last
+                # cached near/far value may belong to a previous screen cycle.
+                self.sensor_pending = True
+                proxy.call(READ_SENSOR, GLib.Variant("(s)", (SENSOR,)),
+                           Gio.DBusCallFlags.NO_AUTO_START, 3000, None,
+                           self.sensor_done, (READ_SENSOR, owner))
+                return
+            if method == READ_SENSOR:
+                properties, = reply.unpack()
+                if (properties.get("HasProximity") is not True or
+                        type(properties.get("ProximityNear")) is not bool):
+                    raise ValueError("No valid proximity reading")
+                for key in ("HasProximity", "ProximityNear"):
+                    proxy.set_cached_property(key, GLib.Variant("b", properties[key]))
+            self.claimed = method != "ReleaseProximity"
             self.claim_failed = False
-            # SensorProxy delays Claim's reply until its first fresh measurement.
             self.update_proximity()
-        except GLib.Error:
+        except (GLib.Error, ValueError):
+            if proxy.get_name_owner() != owner:
+                self.reconcile()
+                return
             self.claimed = False
-            self.claim_failed = method == "ClaimProximity"
+            self.claim_failed = method != "ReleaseProximity"
             self.policy.sensor(False, None, time.monotonic())
             self.sensor_retry = GLib.timeout_add_seconds(5, self.retry_sensor)
             log("proximity-unavailable")

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from daemon import EVENT, WakeService
+from daemon import EVENT, READ_SENSOR, WakeService
 from policy import Policy
 
 
@@ -35,6 +35,65 @@ class Callbacks(unittest.TestCase):
         s.sensor.get_cached_property.side_effect = lambda name: Value(
             {"HasProximity": True, "ProximityNear": False}[name]
         )
+
+    def start_claim(self):
+        s = self.service
+        cache = {"HasProximity": Value(False), "ProximityNear": Value(False)}
+        s.sensor.get_cached_property.side_effect = cache.get
+        s.sensor.set_cached_property.side_effect = cache.__setitem__
+        s.reconcile()
+        self.assertEqual(s.sensor.call.call_args.args[0], "ClaimProximity")
+        s.sensor_done(s.sensor, None, ("ClaimProximity", ":1.2"))
+        self.assertEqual(s.sensor.call.call_args.args[0], READ_SENSOR)
+        self.assertFalse(s.policy.claimed)
+        s.sensor_changed()
+        self.assertEqual(s.sensor.call.call_count, 2)
+        return s
+
+    def test_late_sensor_discovery_without_property_signal(self):
+        s = self.start_claim()
+        s.sensor.call_finish.return_value = Value(({"HasProximity": True, "ProximityNear": False},))
+        with patch("daemon.time.monotonic", return_value=10):
+            s.sensor_done(s.sensor, None, (READ_SENSOR, ":1.2"))
+        self.assertFalse(s.policy.tap(1, 10.2))
+        self.assertTrue(s.policy.tap(1, 10.3))
+
+    def test_covered_after_previous_far(self):
+        s = self.start_claim()
+        s.sensor.call_finish.return_value = Value(({"HasProximity": True, "ProximityNear": True},))
+        s.sensor_done(s.sensor, None, (READ_SENSOR, ":1.2"))
+        self.assertTrue(s.policy.near)
+        self.assertFalse(s.policy.tap(1, float("inf")))
+
+    def test_invalid_read_fails_closed_and_releases_before_retry(self):
+        s = self.start_claim()
+        s.sensor.call_finish.return_value = Value(({"HasProximity": True},))
+        with patch("daemon.GLib.timeout_add_seconds", return_value=9) as timer:
+            s.sensor_done(s.sensor, None, (READ_SENSOR, ":1.2"))
+        timer.assert_called_once_with(5, s.retry_sensor)
+        self.assertFalse(s.policy.claimed)
+        self.assertFalse(s.policy.tap(1, float("inf")))
+        s.retry_sensor()
+        self.assertEqual(s.sensor.call.call_args.args[0], "ReleaseProximity")
+        s.sensor_done(s.sensor, None, ("ReleaseProximity", ":1.2"))
+        self.assertEqual(s.sensor.call.call_args.args[0], "ClaimProximity")
+
+    def test_late_read_after_unblank_releases_and_does_not_arm(self):
+        s = self.start_claim()
+        s.policy.blank = False
+        s.sensor.call_finish.return_value = Value(({"HasProximity": True, "ProximityNear": False},))
+        s.sensor_done(s.sensor, None, (READ_SENSOR, ":1.2"))
+        self.assertFalse(s.policy.claimed)
+        self.assertEqual(s.sensor.call.call_args.args[0], "ReleaseProximity")
+
+    def test_read_from_replaced_owner_is_ignored(self):
+        s = self.start_claim()
+        s.sensor.get_name_owner.return_value = ":1.3"
+        s.sensor_owner_changed()
+        s.sensor_done(s.sensor, None, (READ_SENSOR, ":1.2"))
+        s.sensor.set_cached_property.assert_not_called()
+        self.assertFalse(s.policy.claimed)
+        self.assertEqual(s.sensor.call.call_args.args[-1], ("ClaimProximity", ":1.3"))
 
     def test_late_screen_reply_cannot_reblank_power_wake(self):
         s = self.service
