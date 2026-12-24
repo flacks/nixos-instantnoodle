@@ -9,6 +9,7 @@ let
   wakeScreen = config.mobile.phosh.wakeScreenOnResume;
   resumeTimeout = config.mobile.phosh.backgroundResumeIdleTimeout;
   fingerprint = config.mobile.phosh.fingerprint.enable;
+  sharedAndroid = (config.mobile.androidApps.enable or false) && config.mobile.androidApps.fullUi;
   playbackTests = ../../pkgs/phosh-playback-suspend;
   resumePhosh = config.mobile.phosh.basePackage.overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.dbus ];
@@ -20,6 +21,7 @@ let
         ./patches/phosh-proximity-async-state.patch
         ./patches/phosh-proximity-audio-route.patch
       ]
+      ++ lib.optional sharedAndroid ./patches/phosh-waydroid-notification.patch
       ++ lib.optional (!wakeScreen) ./patches/phosh-explicit-power-wake.patch
       ++ [ ./patches/phosh-lockscreen-idle.patch ]
       ++ lib.optional (!wakeScreen) ./patches/phosh-suspend-delay.patch;

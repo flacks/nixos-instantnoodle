@@ -113,6 +113,21 @@ in
       '';
   waydroid-surfaceflinger-vsync = import ../pkgs/waydroid-surfaceflinger/check.nix { inherit pkgs; };
   phosh-home-bar = import ../system/mobile/tests/phosh-home-bar.nix { inherit inputs pkgs; };
+  phosh-waydroid-notification =
+    let
+      phosh = pkgs.callPackage ../pkgs/phosh-mobile-minimal {
+        gnome-shell-schemas = pkgs.gnome-shell;
+        gnome-control-center-schemas = pkgs.gnome-control-center;
+      };
+    in
+    pkgs.runCommand "phosh-waydroid-notification"
+      { nativeBuildInputs = [ pkgs.stdenv.cc pkgs.python3 pkgs.patch pkgs.xz ]; }
+      ''
+        tar -xf ${phosh.src} --strip-components=1
+        patch -p1 --fuzz=0 < ${../system/mobile/patches/phosh-waydroid-notification.patch}
+        python3 -B ${../system/mobile/tests/phosh-waydroid-notification.py} .
+        touch "$out"
+      '';
   phosh-keyboard-visibility = import ../system/mobile/tests/phosh-keyboard-visibility.nix {
     inherit inputs pkgs;
   };

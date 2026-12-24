@@ -1,0 +1,150 @@
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -63,4 +63,5 @@
+ void                 phosh_shell_get_area        (PhoshShell *self, int *width, int *height);
+ void                 phosh_shell_set_locked      (PhoshShell *self, gboolean locked);
++void                 phosh_shell_present_waydroid (PhoshShell *self);
+ void                 phosh_shell_lock            (PhoshShell *self);
+ void                 phosh_shell_unlock          (PhoshShell *self);
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -172,4 +172,5 @@
+   PhoshOskManager            *osk_manager;
+   PhoshToplevelManager       *toplevel_manager;
++  gint64                      waydroid_deadline;
+   PhoshWifiManager           *wifi_manager;
+   PhoshPolkitAuthAgent       *polkit_auth_agent;
+@@ -479,4 +480,6 @@
+ 
+   priv->locked = locked;
++  if (locked)
++    priv->waydroid_deadline = 0;
+   phosh_shell_set_state (self, PHOSH_STATE_LOCKED, priv->locked);
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_LOCKED]);
+@@ -694,6 +697,46 @@
+ 
+ 
+-static void
+-on_toplevel_added (PhoshShell *self, PhoshToplevel *unused, PhoshToplevelManager *toplevel_manager)
++/* Android receives the PendingIntent from the Waydroid bridge. A foreign
++ * toplevel activation alone leaves Home above the shared Android surface. */
++static gboolean
++present_waydroid_window (PhoshShell *self, PhoshToplevel *toplevel)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (g_strcmp0 (phosh_toplevel_get_app_id (toplevel), "Waydroid") != 0)
++    return FALSE;
++
++  priv->waydroid_deadline = 0;
++  if (priv->locked || !priv->home)
++    return FALSE;
++
++  phosh_toplevel_activate (toplevel, phosh_wayland_get_wl_seat (phosh_wayland_get_default ()));
++  phosh_home_set_state (PHOSH_HOME (priv->home), PHOSH_HOME_STATE_FOLDED);
++  return TRUE;
++}
++
++
++void
++phosh_shell_present_waydroid (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  PhoshToplevelManager *manager = priv->toplevel_manager;
++
++  priv->waydroid_deadline = 0;
++  if (priv->locked || !priv->home || !manager)
++    return;
++
++  for (guint i = 0; i < phosh_toplevel_manager_get_num_toplevels (manager); i++) {
++    if (present_waydroid_window (self, phosh_toplevel_manager_get_toplevel (manager, i)))
++      return;
++  }
++
++  /* A thaw or cold launch may still be mapping the first window. */
++  priv->waydroid_deadline = g_get_monotonic_time () + 4 * G_USEC_PER_SEC;
++}
++
++
++static void
++on_toplevel_added (PhoshShell *self, PhoshToplevel *toplevel, PhoshToplevelManager *toplevel_manager)
+ {
+   PhoshShellPrivate *priv;
+@@ -703,4 +746,7 @@
+ 
+   priv = phosh_shell_get_instance_private (self);
++  if (priv->waydroid_deadline > g_get_monotonic_time () &&
++      present_waydroid_window (self, toplevel))
++    return;
+   if (phosh_toplevel_manager_get_num_toplevels (toplevel_manager) == 1)
+     phosh_home_set_state (PHOSH_HOME (priv->home), PHOSH_HOME_STATE_FOLDED);
+--- a/src/notifications/notify-manager.c
++++ b/src/notifications/notify-manager.c
+@@ -179,4 +179,5 @@
+ {
+   guint id;
++  gboolean present;
+ 
+   id = phosh_notification_get_id (notification);
+@@ -185,5 +186,12 @@
+   g_debug ("Emitting ActionInvoked: %d, %s", id, action);
+ 
++  /* Only follow a tap on the body. Reply and other inline actions should
++   * never raise an application. The lock screen defers default actions. */
++  present = g_strcmp0 (action, PHOSH_NOTIFICATION_DEFAULT_ACTION) == 0 &&
++            g_object_get_data (G_OBJECT (notification), "phosh-waydroid") != NULL;
++
+   phosh_notification_do_action (notification, id, action);
++  if (present)
++    phosh_shell_present_waydroid (phosh_shell_get_default ());
+ 
+   /* Resident notifications stay after being actioned */
+@@ -259,4 +267,5 @@
+   id = phosh_notification_get_id (notification);
+ 
++  g_object_set_data (G_OBJECT (notification), "phosh-waydroid", NULL);
+   g_debug ("Emitting NotificationClosed: %d, %d", id, reason);
+ 
+@@ -398,4 +407,20 @@
+   g_settings_set_strv (self->settings, NOTIFICATIONS_KEY_APP_CHILDREN,
+                        (const char * const *)new_apps->pdata);
++}
++
++
++static gboolean
++is_waydroid_target (const char *desktop_id, const char *const *actions)
++{
++  if (!desktop_id || !g_str_has_prefix (desktop_id, "waydroid.") ||
++      !desktop_id[sizeof ("waydroid.") - 1])
++    return FALSE;
++
++  /* The notification protocol interleaves action names and visible labels. */
++  for (guint i = 0; actions && actions[i] && actions[i + 1]; i += 2) {
++    if (g_strcmp0 (actions[i], PHOSH_NOTIFICATION_DEFAULT_ACTION) == 0)
++      return TRUE;
++  }
++  return FALSE;
+ }
+ 
+@@ -427,4 +452,5 @@
+   g_autoptr (GIcon) app_gicon = NULL;
+   g_autoptr (GIcon) old_data_gicon = NULL;
++  gboolean android;
+   gboolean transient = FALSE;
+   gboolean resident = FALSE;
+@@ -527,5 +553,9 @@
+   escaped_body = phosh_util_escape_markup (body, TRUE);
+ 
++  /* The shared window has app id Waydroid even when the individual
++   * package does not export a launchable desktop entry. */
++  android = is_waydroid_target (desktop_id, actions);
+   if (notification) {
++    g_object_set_data (G_OBJECT (notification), "phosh-waydroid", GINT_TO_POINTER (android));
+     id = replaces_id;
+ 
+@@ -563,4 +593,5 @@
+                                                      profile,
+                                                      NULL);
++    g_object_set_data (G_OBJECT (dbus_notification), "phosh-waydroid", GINT_TO_POINTER (android));
+     phosh_notification_set_sound_file (PHOSH_NOTIFICATION (dbus_notification), sound_file);
+ 
