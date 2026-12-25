@@ -21,5 +21,6 @@ in
   quic-teec = pkgs.callPackage ./pkgs/quic-teec { };
   lpac-private-input = pkgs.callPackage ./pkgs/lpac-private-input { };
   lpac-private-input-qrtr = pkgs.callPackage ./pkgs/lpac-private-input { enableQrtr = true; };
+  waydroid-call-route = pkgs.callPackage ./pkgs/waydroid-call-route { };
   mobile-nixos-rebuild = pkgs.callPackage ./pkgs/mobile-nixos-rebuild { };
 }

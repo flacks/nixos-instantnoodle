@@ -1,48 +1,81 @@
-# Waydroid call routing experiment
+# Android Call Audio
 
-While testing a Signal call on an Android 13 guest, the Android device list
-contained only Speaker. Linux sent the audio to an A2DP headset and used
-the phone microphone. Moving the guest playback and capture streams
-individually allowed speaker playback and hands-free operation. During the
-return to A2DP a sample showed a brief link to the handset speaker. The
-duration and audibility are unknown.
+This optional Phosh launcher picks audio routes for a live Waydroid
+communication session. The Android 13 guest in our tests offered only
+Speaker even when Linux was already sending the call to Bluetooth.
+The picker runs on Linux alongside Signal. Signal's menu is unchanged.
 
-This optional WirePlumber 0.5 hook keeps a selected Bluetooth output on the
-same accessory as its sink disappears and reappears during profile changes.
-No phone configuration loads it. Run `bash test.sh` with WirePlumber
-0.5.21, PipeWire 1.6.12, dbus-run-session, jq and coreutils. It uses an
-isolated policy daemon, silent playback and synthetic sources only.
+| Picker row | Playback | Microphone |
+| --- | --- | --- |
+| Bluetooth | Selected Bluetooth device | Phone |
+| Hands-free | Selected Bluetooth device | Same Bluetooth device |
+| Speaker | OnePlus loudspeaker | Phone |
 
-## Contract for the future host control
+Launch during a call. Tap Refresh after a hardware or call change.
+The checkmark reflects active links at the last check. It does not track
+changes while the window sits idle. A hands-free check also requires a
+running hardware input on the same card. Speaker can play speech aloud.
+Start at low volume, away from your ear, in a private space.
 
-The client supplies a per-node string on default metadata under
-`waydroid.call.route`. The value is
-`stream-object-serial:kind:initial-target-object-serial`. The subject is
-the stream's live node ID. Only a matching guest ALSA stream can participate.
-The keys are independent of WirePlumber's saved stream targets. Nothing
-sets a global default. Valid kinds are
+## Development setup
 
-- `bluetooth` for a selected BlueZ playback sink. Preserve its BlueZ device
-  identity in memory as sink serials change.
-- `speaker` for the OnePlus HiFi speaker, only after explicit selection.
-- `headset` for the matching BlueZ microphone loopback. Normal WirePlumber
-  policy handles the hands-free profile switch.
+Build with `nix build .#waydroid-call-route` at the repository root.
+The output contains a launcher and an inactive WirePlumber 0.5 policy
+under `share/waydroid-call-route`. No phone profile enables either.
+For a controlled test, prepend that directory to the user WirePlumber
+service's existing XDG_DATA_DIRS. Preserve the installed search paths.
+Check the effective override order, restart WirePlumber while idle and
+verify the missing-device guard with a silent test stream before placing
+a call. Remove the override and restore WirePlumber while idle afterward.
 
-Set and verify the output selection before requesting the microphone.
-Clear the microphone request first. Wait for stereo playback to settle or
-the call stream to end before releasing the output guard. Clearing a key
-restores ordinary routing, including normal fallback. The hook does not
-create an earpiece path. That needs separate gain and amplifier qualification.
+The picker runs as the desktop user. The existing operator environment
+needs noninteractive access to check LXC state and read Android's actual
+audio mode via dumpsys. No privilege changes are installed. The only
+stdout used from the Android check is the mode line. No audio is recorded.
+A permanent build should expose a narrowly scoped mode check to the UI.
 
-The test monitors link additions through a simulated stereo to hands-free
-round trip. The selected microphone disappears and returns while another
-accessory is available. The test rejects even temporary links from the
-protected streams to other devices. It also checks ambiguous replacements,
-wrong stream serials, release, an unrelated app and a new guest stream
-after teardown.
+## Policy and limits
 
-Metadata and session flags end with the stream. The caller still needs to
-detect call boundaries and revalidate nodes after restarts. Waydroid can
-share streams between apps, so host labels cannot identify an individual
-Android caller. Use this only as routing policy. It does not prevent
-controller resets, and unguarded new streams follow normal policy.
+The controller requires communication mode and exactly one Waydroid ALSA
+playback and capture pair. On each request it rechecks the live node IDs
+and object serials. It won't change global defaults or override a saved
+target. It guards playback before requesting a headset microphone and
+selects the phone microphone before allowing loudspeaker output.
+
+The client writes a per-node string under `waydroid.call.route` on default
+metadata. Its format is `stream-serial:kind:target-serial`. The policy
+matches the stream, resolves the endpoint and acknowledges the same string
+under `waydroid.call.accepted`. The client checks the actual links too.
+
+- `bluetooth` retains the BlueZ device identity across profile changes.
+- `headset` targets the matching BlueZ microphone loopback.
+- `phone` selects the built-in Mic1 input.
+- `speaker` selects the OnePlus HiFi speaker only on explicit request.
+
+Missing or ambiguous selected endpoints leave the stream unlinked. The
+guard cannot prevent controller resets. Changes take effect one stream
+at a time. If a switch fails midway, check the current devices before
+continuing. Closing the picker leaves the selection on those streams.
+Removing a key releases its guard and allows normal fallback. Stream
+teardown removes the selection. Newly created streams follow normal
+policy until explicitly selected. Android can mix apps on a shared
+stream. These settings cannot isolate a single Android app or follow
+a call across a guest restart. Earpiece audio needs separate hardware
+and gain qualification.
+
+## Tests
+
+Run `python3 -B -m unittest` for routing fixtures. Run `bash test.sh` with
+WirePlumber 0.5.21, PipeWire 1.6.12, dbus-run-session, jq and coreutils.
+This creates a private session with only synthetic audio devices. The
+test watches link changes through profile replacement, competing targets,
+mic loss, release and stream reuse. For the controller and automated GTK
+test, run the following in this directory with a test display and an
+absolute path to the built output in PKG.
+
+```sh
+PAIR_PYTHON="$(command -v python3)" PICKER_TEST="$PKG/libexec/test/python" bash test.sh
+```
+
+For manual testing set PICKER_MODE to `--interactive`. Use an absolute
+Wayland socket path because the test isolates the runtime directory.

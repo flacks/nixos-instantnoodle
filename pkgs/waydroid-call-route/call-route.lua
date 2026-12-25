@@ -4,6 +4,7 @@
 local common = require ("common-utils")
 local linking = require ("linking-utils")
 local key = "waydroid.call.route"
+local ack = "waydroid.call.accepted"
 
 local function endpoint (item, kind)
   if item == nil then return nil end
@@ -13,6 +14,10 @@ local function endpoint (item, kind)
   if kind == "speaker" then
     if p["node.name"] == "alsa_output.platform-sound.HiFi__Speaker__sink" then
       return "speaker"
+    end
+  elseif kind == "phone" then
+    if p["node.name"] == "alsa_input.platform-sound.HiFi__Mic1__source" then
+      return "phone"
     end
   elseif kind == "bluetooth" and (p["node.name"] or ""):match ("^bluez_output%.") then
     return p["api.bluez5.address"]
@@ -39,27 +44,36 @@ SimpleEventHook {
     local capture = p["media.class"] == "Stream/Input/Audio" and p["media.name"] == "ALSA Capture"
     if not playback and not capture then return end
     local md = common.get_default_metadata_object ()
-    local request = md and md:find (props["node.id"], key)
-    if not request then
+    if not md then return end
+    local request = md:find (props["node.id"], key)
+    local route = flags.waydroid_route
+    if not request or not route or route.request ~= request then
+      if md:find (props["node.id"], ack) then
+        md:set (props["node.id"], ack, nil, nil)
+      end
       flags.waydroid_route = nil
-      return
+      route = nil
     end
+    if not request then return end
 
     local serial, kind, target_serial = request:match ("^(%d+):(%a+):(%d+)$")
     if serial ~= p["object.serial"] then return end
     if not ((playback and (kind == "bluetooth" or kind == "speaker")) or
-            (capture and kind == "headset")) then return end
+            (capture and (kind == "headset" or kind == "phone"))) then return end
 
     -- Remember the endpoint only for the lifetime of the session item. The
     -- A2DP and hands-free sinks of the same headset have different serials.
-    local route = flags.waydroid_route
-    if not route or route.request ~= request then
+    if not route then
       local initial = om:lookup {
         type = "SiLinkable",
         Constraint { "object.serial", "=", target_serial, type = "pw-global" },
       }
       route = { request = request, identity = endpoint (initial, kind) }
       flags.waydroid_route = route
+      -- The picker must see both acknowledgement and an actual link.
+      if route.identity then
+        md:set (props["node.id"], ack, "Spa:String", request)
+      end
     end
     local target
     if route.identity then

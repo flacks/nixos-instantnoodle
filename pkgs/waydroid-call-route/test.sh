@@ -14,7 +14,7 @@ unset PIPEWIRE_REMOTE PIPEWIRE_CORE PIPEWIRE_PROPS PULSE_SERVER PIPEWIRE_CONFIG_
 unset WIREPLUMBER_CONFIG_DIR WIREPLUMBER_DATA_DIR WIREPLUMBER_CONFIG_FILE
 mkdir -p "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d" "$XDG_DATA_HOME/wireplumber/scripts" "$work/empty"
 cleanup(){
-  for pid in ${ordinary:-} ${mon:-} ${play:-} ${cap:-} ${wp:-} ${pw:-}; do kill "$pid" 2>/dev/null || :; done
+  for pid in ${hardware:-} ${ordinary:-} ${mon:-} ${play:-} ${cap:-} ${wp:-} ${pw:-}; do kill "$pid" 2>/dev/null || :; done
   wait || :
   rm -rf "$work"
 }
@@ -58,10 +58,10 @@ clear_route(){
 speaker=alsa_output.platform-sound.HiFi__Speaker__sink
 mic=alsa_input.platform-sound.HiFi__Mic1__source
 sink "$speaker" 100
-sink bluez_output.mock.1 150 'api.bluez5.address=mock'
+sink bluez_output.mock.1 150 'api.bluez5.address=mock device.id=88'
 pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$mic media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=100 }"
 headset_input(){
-  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=$2 bluez5.loopback=true }"
+  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=$2 bluez5.loopback=true device.id=88 }"
   sleep 0.2
 }
 headset_input bluez_input.mock 80
@@ -76,12 +76,26 @@ start_guest
 pw-cat -r --raw --channels 1 -P '{ application.process.host = "waydroid" media.name = "ALSA Capture" node.name = "guest-input" }' - >/dev/null 2>"$work/input" & cap=$!
 expect '|-> bluez_output.mock.1:'
 expect "|<- $mic:"
+if [[ -n ${PAIR_PYTHON:-} ]]; then
+  pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=bluez_input.mock.0 media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=1 device.id=88 }'
+  sleep 0.25
+  pw-cat -r --raw --channels 1 --target bluez_input.mock.0 - >/dev/null 2>"$work/physical" & hardware=$!
+  sleep 0.25
+  "$PAIR_PYTHON" -B test_pair.py
+  if [[ -n ${PICKER_TEST:-} ]]; then "$PICKER_TEST" "$PWD/test_picker.py" "${PICKER_MODE:---auto}"; fi
+  exit
+fi
 # Wrong serial cannot retarget a reused node ID.
 pw-metadata "$(field guest-stream id)" waydroid.call.route "0:speaker:$(field "$speaker" serial)" Spa:String >/dev/null
 sleep 0.2
 expect '|-> bluez_output.mock.1:'
 request guest-stream speaker "$speaker"
 expect "|-> $speaker:"
+# A missing replacement cannot retain the old speaker acknowledgement.
+pw-metadata "$(field guest-stream id)" waydroid.call.route "$(field guest-stream serial):bluetooth:4294967294" Spa:String >/dev/null
+sleep 0.2
+test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
+pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.accepted")]|length==0' >/dev/null
 request guest-stream bluetooth bluez_output.mock.1
 expect '|-> bluez_output.mock.1:'
 request guest-input headset bluez_input.mock
@@ -94,7 +108,7 @@ pw-cli destroy "$(field bluez_output.mock.1 id)"
 sink bluez_output.other.1 200 'api.bluez5.address=other'
 test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
 expect '|<- bluez_input.mock:'
-sink bluez_output.mock.2 90 'api.bluez5.address=mock'
+sink bluez_output.mock.2 90 'api.bluez5.address=mock device.id=88'
 expect '|-> bluez_output.mock.2:'
 # Losing the selected input must not open the handset mic, even if another
 # headset starts advertising a suitable loopback in the meantime.
@@ -104,12 +118,14 @@ test -z "$(pw-link -l | grep -F 'guest-input:' || :)"
 headset_input bluez_input.mock 80
 expect '|<- bluez_input.mock:'
 # As on the phone, release the mic before returning the output to stereo.
-clear_route guest-input
+request guest-input phone "$mic"
 expect "|<- $mic:"
+pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.accepted")]|length==2' >/dev/null
+clear_route guest-input
 pw-cli destroy "$(field bluez_output.mock.2 id)"
 sleep 0.2
 test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
-sink bluez_output.mock.1 90 'api.bluez5.address=mock'
+sink bluez_output.mock.1 90 'api.bluez5.address=mock device.id=88'
 expect '|-> bluez_output.mock.1:'
 kill "$mon"
 wait "$mon" || :
@@ -153,7 +169,7 @@ expect '|-> bluez_output.mock.1:'
 test -z "$(pw-link -l | grep -F "$speaker:" || :)"
 clear_route ordinary
 # Multiple outputs advertising the selected identity are ambiguous.
-sink bluez_output.mock.3 95 'api.bluez5.address=mock'
+sink bluez_output.mock.3 95 'api.bluez5.address=mock device.id=88'
 test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
 pw-cli destroy "$(field bluez_output.mock.3 id)"
 expect '|-> bluez_output.mock.1:'
@@ -176,6 +192,6 @@ start_guest
 expect '|-> bluez_output.other.1:'
 test "$(field guest-stream serial)" != "$old"
 test -z "$(pw-link -l | grep -F "$speaker:" || :)"
-pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.route")]|length==0' >/dev/null
+pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.route" or .key=="waydroid.call.accepted")]|length==0' >/dev/null
 if grep -Ei 'lua.*error|stack traceback' "$work/wp"; then exit 1; fi
 echo "Virtual speaker, stereo round trip, competing devices, mic loss, release and teardown passed"

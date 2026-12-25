@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Android Call Audio
+Comment=Choose the output and microphone for an active Waydroid call
+Exec=waydroid-call-route
+Icon=audio-headset
+Type=Application
+Categories=AudioVideo;Audio;
+StartupNotify=true
