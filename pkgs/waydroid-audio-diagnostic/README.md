@@ -50,3 +50,49 @@ Cellular uses a separate Voice Call profile with earpiece controls and DSP
 call levels. Test a dedicated communication route with independent levels
 before advertising an earpiece to Android. Do not hand Android control of
 the host Bluetooth radio or assume that a media profile has a microphone.
+
+## Distinguishing routes and levels
+
+`defaults` lists the current PipeWire choices for input and output. A stream
+may follow a different device. `direct` follows active stream links to their
+first peer. It reports only direction, a coarse stream type and endpoint
+category. Multiple channels collapse to one path. An ALSA client using the
+Pulse plugin is consistent with this Waydroid HAL, though Linux apps can
+use it too. Neither class nor name authenticates a client. Filters and
+loopbacks may hide the final hardware. A Bluetooth loopback is a potential
+route, not evidence that the headset microphone is on. The capture count
+excludes monitor and Bluetooth loopback streams. An open Sound settings
+panel can keep a sink running even on an idle phone.
+
+## Optional Android 12+ check
+
+The separate `communication` test asks Android which devices it can offer
+during communication mode. It never selects a route, opens a stream or
+places a call. The XML grants only MODIFY_AUDIO_SETTINGS. The DUMP
+permission on the activity restricts launching it to privileged test tools.
+Use an idle test session. Audio mode can affect other apps temporarily.
+
+Use a JDK, Android SDK platform 35 or newer, build-tools 35 and zip. The
+script signs an ephemeral APK and checks its permission list. Supply
+absolute paths for the SDK jar and a new output file.
+
+```sh
+bash communication/build.sh "$ANDROID_HOME/platforms/android-36/android.jar" /tmp/route-test.apk
+```
+
+Check first that the package is absent for all users. Install the APK on
+the test guest only. From its privileged Android shell, start the activity
+while the display is awake. Read only the probe's log tag from that run.
+
+```sh
+am start -W -n org.example.oneplus.communication/.Probe
+sleep 5
+logcat -d -b main -v raw -s Op8RouteProbe:I
+```
+
+Expect a baseline, two samples and a release. Check that mode returns to
+normal. Repeat with the headset selected on Linux, then uninstall only the
+test package. Compare the Android choices with the host observer. Android
+may revert a request from an app with no active streams. Only count samples
+where the reported mode is 3. Test two-way audio separately with a willing
+caller. A silent mode request cannot test microphone-triggered switching.

@@ -13,8 +13,8 @@ check=$(jq -ce -f snapshot.jq <<'JSON'
 ]
 JSON
 )
-test "$check" = '{"profiles":["a2dp","headset"],"handset":["earpiece"],"capture":1,"bt_playback":1,"bt_microphone":1}'
-test "$(echo '[]' | jq -ce -f snapshot.jq)" = '{"profiles":[],"handset":[],"capture":0,"bt_playback":0,"bt_microphone":0}'
+test "$check" = '{"defaults":[],"direct":[],"profiles":["a2dp","headset"],"handset":["earpiece"],"capture":1,"bt_playback":1,"bt_microphone":1}'
+test "$(echo '[]' | jq -ce -f snapshot.jq)" = '{"defaults":[],"direct":[],"profiles":[],"handset":[],"capture":0,"bt_playback":0,"bt_microphone":0}'
 
 # Preserve only fixed categories from known producers. A reset can arrive
 # entirely between successive link samples.
@@ -49,3 +49,39 @@ offset=$(jq -r --argjson origin 1900000 -f events.jq <<'JSON'
 JSON
 )
 test "$offset" = '0.20054 radio=controller-timeout'
+
+# A2DP output with phone microphone. The Sound panel's two monitor streams
+# and idle Bluetooth input loopback do not establish a real headset mic.
+graph=$(jq -ce -f snapshot.jq <<'JSON'
+[
+  {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+    {"subject":0,"key":"default.audio.sink","value":{"name":"bluez_output.private"}},
+    {"subject":0,"key":"default.audio.source","value":{"name":"alsa_input.platform-sound.HiFi"}},
+    {"subject":5,"key":"default.audio.source","value":{"name":"private"}}]},
+  {"type":"PipeWire:Interface:Node","id":1,"info":{"state":"running","props":{"media.class":"Audio/Source","node.name":"alsa_input.platform-sound.HiFi"}}},
+  {"type":"PipeWire:Interface:Node","id":2,"info":{"state":"running","props":{"media.class":"Stream/Input/Audio","application.name":"ALSA plug-in [private]"}}},
+  {"type":"PipeWire:Interface:Node","id":3,"info":{"state":"running","props":{"media.class":"Stream/Input/Audio","stream.monitor":true}}},
+  {"type":"PipeWire:Interface:Node","id":4,"info":{"state":"running","props":{"media.class":"Audio/Sink","node.name":"bluez_output.private"}}},
+  {"type":"PipeWire:Interface:Node","id":5,"info":{"state":"running","props":{"media.class":"Stream/Output/Audio","media.name":"ALSA Playback"}}},
+  {"type":"PipeWire:Interface:Node","id":6,"info":{"state":"running","props":{"media.class":"Audio/Source","node.name":"bluez_input.private","bluez5.loopback":"true"}}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":1,"input-node-id":2}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":4,"input-node-id":3}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":5,"input-node-id":4}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":5,"input-node-id":4}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"paused","output-node-id":6,"input-node-id":2}}
+]
+JSON
+)
+test "$graph" = '{"defaults":["in/handset","out/bluetooth"],"direct":["capture/alsa/handset","playback/alsa/bluetooth"],"profiles":[],"handset":[],"capture":1,"bt_playback":1,"bt_microphone":0}'
+
+# WirePlumber presents a loopback and the actual SCO source as distinct nodes.
+loop=$(jq -ce -f snapshot.jq <<'JSON'
+[
+  {"type":"PipeWire:Interface:Node","id":1,"info":{"state":"running","props":{"media.class":"Audio/Source","node.name":"bluez_input.private","bluez5.loopback":true}}},
+  {"type":"PipeWire:Interface:Node","id":2,"info":{"state":"running","props":{"media.class":"Stream/Input/Audio","media.name":"ALSA Capture","application.process.host":"WayDroid"}}},
+  {"type":"PipeWire:Interface:Node","id":3,"info":{"state":"running","props":{"media.class":"Audio/Source/Internal","node.name":"bluez_input.private.0","device.api":"bluez5"}}},
+  {"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":1,"input-node-id":2}}
+]
+JSON
+)
+test "$loop" = '{"defaults":[],"direct":["capture/waydroid/bt-loopback"],"profiles":[],"handset":[],"capture":1,"bt_playback":0,"bt_microphone":1}'
