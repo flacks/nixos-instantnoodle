@@ -96,3 +96,26 @@ test package. Compare the Android choices with the host observer. Android
 may revert a request from an app with no active streams. Only count samples
 where the reported mode is 3. Test two-way audio separately with a willing
 caller. A silent mode request cannot test microphone-triggered switching.
+
+## Short route changes
+
+Run `bash links.sh 60` alongside the sampled observer when checking a
+profile change. It follows [PipeWire graph updates](https://github.com/pipewire/pipewire/blob/1.6.12/doc/dox/programs/pw-dump.1.md)
+for up to 120 seconds. Each line reports the time since this monitor
+started and the current set of active direct routes for guest ALSA streams.
+The input stays in a pipe. Only fixed categories and elapsed times are
+printed. Use the phone's desktop session. No microphone access is needed.
+
+- `playback/speaker` means a direct link to the OnePlus HiFi speaker.
+  A link alone cannot establish what someone heard.
+- `capture/bt-loopback` identifies the virtual input. Confirm the physical
+  headset source separately using the sampled observer.
+- `unresolved` means an endpoint has not appeared yet. An empty array
+  means no matching active direct link is visible at that point.
+
+Stream labels can cover multiple Android apps. Channel duplicates
+collapse into one entry. Timestamps reflect receipt of a batch. Several
+events may be batched together. Raw events are never written to disk.
+Treat a failed monitor, a clock change or a missing initial playback
+route as an incomplete comparison. Run `bash test.sh` to replay synthetic
+updates including an ID reused after device removal.

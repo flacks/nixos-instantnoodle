@@ -85,3 +85,5 @@ loop=$(jq -ce -f snapshot.jq <<'JSON'
 JSON
 )
 test "$loop" = '{"defaults":[],"direct":["capture/waydroid/bt-loopback"],"profiles":[],"handset":[],"capture":1,"bt_playback":0,"bt_microphone":1}'
+
+bash ./test-links.sh
