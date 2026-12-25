@@ -87,3 +87,6 @@ JSON
 test "$loop" = '{"defaults":[],"direct":["capture/waydroid/bt-loopback"],"profiles":[],"handset":[],"capture":1,"bt_playback":0,"bt_microphone":1}'
 
 bash ./test-links.sh
+
+test "$(printf 'Device first\n\033[1;30mDevice second\033[0m\n[CHG] Device third\n' | awk -f connected.awk)" = 2
+test "$(awk -f connected.awk </dev/null)" = 0

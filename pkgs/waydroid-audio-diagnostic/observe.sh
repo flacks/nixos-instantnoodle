@@ -29,7 +29,7 @@ previous=
 while read -r now _ </proc/uptime && (( ${now%.*} < end )); do
   sampled=$(date +%s%6N)
   n=$(timeout 2 bluetoothctl devices Connected 2>/dev/null |
-        awk '/^Device / {n++} END {print n+0}') || n=unknown
+        awk -f "$root/connected.awk") || n=unknown
   state=$(guest_mode 2>/dev/null) || state=unknown
   graph=$(timeout 2 pw-dump 2>/dev/null | jq -ce -f "$root/snapshot.jq" 2>/dev/null) || graph=unknown
   current="links=$n android=$state pipewire=$graph"
