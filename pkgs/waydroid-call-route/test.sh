@@ -60,8 +60,11 @@ mic=alsa_input.platform-sound.HiFi__Mic1__source
 sink "$speaker" 100
 sink bluez_output.mock.1 150 'api.bluez5.address=mock'
 pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$mic media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=100 }"
-pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=bluez_input.mock media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=80 bluez5.loopback=true }'
-sleep 0.3
+headset_input(){
+  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=Audio/Source/Virtual object.linger=true audio.position=[ MONO ] priority.session=$2 bluez5.loopback=true }"
+  sleep 0.2
+}
+headset_input bluez_input.mock 80
 # Refuse to run if this graph has any source outside the test.
 pw-dump | jq -e --arg mic "$mic" '
   [.[]|select(.type=="PipeWire:Interface:Node")|.info.props
@@ -93,33 +96,70 @@ test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
 expect '|<- bluez_input.mock:'
 sink bluez_output.mock.2 90 'api.bluez5.address=mock'
 expect '|-> bluez_output.mock.2:'
+# Losing the selected input must not open the handset mic, even if another
+# headset starts advertising a suitable loopback in the meantime.
+pw-cli destroy "$(field bluez_input.mock id)"
+headset_input bluez_input.other 95
+test -z "$(pw-link -l | grep -F 'guest-input:' || :)"
+headset_input bluez_input.mock 80
+expect '|<- bluez_input.mock:'
+# As on the phone, release the mic before returning the output to stereo.
 clear_route guest-input
 expect "|<- $mic:"
+pw-cli destroy "$(field bluez_output.mock.2 id)"
+sleep 0.2
+test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
+sink bluez_output.mock.1 90 'api.bluez5.address=mock'
+expect '|-> bluez_output.mock.1:'
 kill "$mon"
 wait "$mon" || :
 unset mon
-grep -Fq '|-> bluez_output.mock.2:' "$work/changes"
-if grep -E '^[+] +[|]-> (alsa_output|bluez_output[.]other)' "$work/changes"; then
-  echo 'Unexpected playback fallback' >&2
-  exit 1
-fi
+# Inspect additions, including short-lived links between snapshots. Expect
+# both playback profiles, the new mic and exactly one explicit mic release.
+awk '
+  /^[+*-][^ ]/ {
+    out = /^[+*]guest-stream:/
+    capture = /^[+*]guest-input:/
+    next
+  }
+  out && /^[+] +[|]-> / {
+    if (/bluez_output[.]mock[.]1:/) {
+      if (!voice) stereo++
+      else if (handset) restored++
+      else bad++
+    }
+    else if (/bluez_output[.]mock[.]2:/ && stereo && !restored) voice++
+    else bad++
+  }
+  capture && /^[+] +[|]<- / {
+    if (/bluez_input[.]mock:/) headset++
+    else if (/alsa_input[.]/ && headset >= 2) handset++
+    else bad++
+  }
+  END {
+    if (bad || !stereo || !voice || !restored || headset < 2 || handset != 1) {
+      print "Unexpected or incomplete profile transition trace"
+      exit 1
+    }
+  }
+' "$work/changes"
 # A different stream, even with a copied request, must retain normal routing.
 pw-cat -p --raw -P '{ application.process.host = "desktop" media.name = "ALSA Playback" node.name = "ordinary" }' - </dev/zero >"$work/ordinary" 2>&1 & ordinary=$!
 expect '|-> bluez_output.other.1:'
 request ordinary speaker "$speaker"
 sleep 0.15
 expect '|-> bluez_output.other.1:'
-expect '|-> bluez_output.mock.2:'
+expect '|-> bluez_output.mock.1:'
 test -z "$(pw-link -l | grep -F "$speaker:" || :)"
 clear_route ordinary
 # Multiple outputs advertising the selected identity are ambiguous.
 sink bluez_output.mock.3 95 'api.bluez5.address=mock'
 test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
 pw-cli destroy "$(field bluez_output.mock.3 id)"
-expect '|-> bluez_output.mock.2:'
+expect '|-> bluez_output.mock.1:'
 clear_route guest-stream
 expect '|<- guest-stream:'
-test -z "$(pw-link -l | grep -F 'bluez_output.mock.2:' || :)"
+test -z "$(pw-link -l | grep -F 'bluez_output.mock.1:' || :)"
 expect '|-> bluez_output.other.1:'
 # End the original stream with a speaker selection still set. No route
 # may be applied to the next Android stream, even when IDs are recycled.
@@ -138,4 +178,4 @@ test "$(field guest-stream serial)" != "$old"
 test -z "$(pw-link -l | grep -F "$speaker:" || :)"
 pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.route")]|length==0' >/dev/null
 if grep -Ei 'lua.*error|stack traceback' "$work/wp"; then exit 1; fi
-echo "Virtual speaker, two headset profiles, competing output, mic, release and teardown passed"
+echo "Virtual speaker, stereo round trip, competing devices, mic loss, release and teardown passed"

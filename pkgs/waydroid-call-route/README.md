@@ -34,11 +34,15 @@ the call stream to end before releasing the output guard. Clearing a key
 restores ordinary routing, including normal fallback. The hook does not
 create an earpiece path. That needs separate gain and amplifier qualification.
 
-The test checks a missing sink, a competing output, a replacement on the
-same headset, an ambiguous replacement, wrong stream serial, release,
-an unrelated app and a new guest stream after teardown. Metadata and
-session flags end with the stream. The caller still needs to detect call
-boundaries and revalidate nodes after restarts. Waydroid can share streams
-between apps, so host labels cannot identify an individual Android caller.
-Use it only as routing policy. It does not prevent
+The test monitors link additions through a simulated stereo to hands-free
+round trip. The selected microphone disappears and returns while another
+accessory is available. The test rejects even temporary links from the
+protected streams to other devices. It also checks ambiguous replacements,
+wrong stream serials, release, an unrelated app and a new guest stream
+after teardown.
+
+Metadata and session flags end with the stream. The caller still needs to
+detect call boundaries and revalidate nodes after restarts. Waydroid can
+share streams between apps, so host labels cannot identify an individual
+Android caller. Use this only as routing policy. It does not prevent
 controller resets, and unguarded new streams follow normal policy.
