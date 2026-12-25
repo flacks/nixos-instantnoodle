@@ -43,6 +43,18 @@ class Battery(unittest.TestCase):
         self.data[TARGET][DEVICE]["UUIDs"] = Variant("as", ["unrelated"])
         self.assertEqual(frame(self.data, TARGET), b"BAT1 -\n")
 
+    def test_resolved_service_without_advertising_uuids(self):
+        d = self.data[TARGET][DEVICE]
+        # Stock serial service UUID in the firmware's byte order.
+        b = bytes.fromhex("00 00 fe 60 cc 7a 48 2a 98 4a 7f 2e d5 b3 e5 8f")
+        from uuid import UUID
+        d["UUIDs"] = Variant("as", [str(UUID(bytes=b[::-1])).upper()])
+        self.assertEqual(frame(self.data, TARGET), b"BAT1 64\n")
+        d["UUIDs"] = Variant("as", [str(UUID(bytes=b))])
+        self.assertEqual(frame(self.data, TARGET), b"BAT1 -\n")
+        d["UUIDs"] = Variant("as", ["0000180f-0000-1000-8000-00805f9b34fb"])
+        self.assertEqual(frame(self.data, TARGET), b"BAT1 -\n")
+
     def test_radio_loss(self):
         del self.data["/org/bluez/hci0"][ADAPTER]
         self.assertEqual(frame(self.data, TARGET), b"BAT1 -\n")

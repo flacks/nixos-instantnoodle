@@ -49,6 +49,9 @@ resident listener, pairing prompt, scan, GATT request or app installation.
 * `battery.py --read-selected` reads one BlueZ device object path from stdin
   and checks the current snapshot. The radio must be powered, the accessory
   paired, connected, unblocked and resolved, and its services must match.
+  Accept the stock advertising family or the resolved
+  [serial service UUID](https://github.com/flipperdevices/flipperzero-firmware/blob/dev/targets/f7/ble_glue/services/serial_service_uuid.inc).
+  A generic battery service alone cannot match.
   The [BlueZ battery property](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Battery.rst)
   may be absent or cached. Do not assume a reading is fresh.
 * A percentage from 0 through 100 is sent as `BAT1 64` plus a

@@ -6,6 +6,10 @@ from dbus_next.aio import MessageBus
 
 from discovery import ADAPTER, DEVICE, MANAGER, SERVICES, prop
 
+# The advertising UUID may disappear when BlueZ replaces it with the
+# resolved services. The serial profile stores the GATT UUID LSB first.
+SERIAL = "8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000"
+MATCHING = SERVICES | {SERIAL}
 BATTERY = "org.bluez.Battery1"
 UNKNOWN = b"BAT1 -\n"
 
@@ -18,7 +22,7 @@ def frame(objects, selected):
     a = objects.get(adapter, {}).get(ADAPTER, {})
     if (prop(a, "Powered", "b") is not True or prop(d, "Blocked", "b") is not False
             or not all(prop(d, k, "b") is True for k in ("Paired", "Connected", "ServicesResolved"))
-            or not any(x.lower() in SERVICES for x in prop(d, "UUIDs", "as") or [])):
+            or not any(x.lower() in MATCHING for x in prop(d, "UUIDs", "as") or [])):
         return UNKNOWN
     level = prop(item.get(BATTERY, {}), "Percentage", "y")
     if type(level) is not int or not 0 <= level <= 100:
