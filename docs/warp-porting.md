@@ -2,12 +2,44 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-Updated: 2026-11-16
+Updated 2026-12-25
 
 This is a source map for the already approved
 [adaptive-current/PD/Warp design](superpowers/specs/2026-11-14-oneplus8-adaptive-current-pd-warp-design.md).
 It does not enable Warp or qualify a new electrical mode. The accepted normal
 5 V charging path remains installed on both phones.
+
+## What the handset can verify
+
+One stock boot exposed the controller's application comparison window.
+All 184 packaged rows matched the version 5 application shared by 19811,
+19821 and 19823. This identifies the observed application on one handset.
+The resident boot code and other handsets remain unverified.
+
+The [OnePlus 8 manual](https://service.oneplus.com/content/dam/support/user-manuals/common/OnePlus_8_User_Manual_EN.pdf#page=15)
+describes the original 5 V / 6 A Warp kit. The stock adapter model selects a
+nominal power class. In the stock capture the battery gained an estimated
+19.08 W over 69 seconds. Neither measurement bounds connector current.
+The PM8150B input sensor measures the ordinary charging branch. The direct
+path reaches the battery separately, and an unavailable stock current read
+can appear as zero.
+
+A supervised **ordinary** charging trial on that kit reached a median
+1.986 A at 4.85 V or higher, with 9.64 W input and 7.14 W net battery
+power at the 2 A step. The diagnostic returned to 500 mA. The observed
+legacy port classification is shared by unrelated sources and cannot
+identify the kit for automatic admission.
+
+| Phase | Observed on stock | Evidence still needed |
+| --- | --- | --- |
+| Entry | The first host current reply began 2.484 s after the initial route command. The controller can start the power path earlier. | A connector current bound from before routing through the entire transition. A lower first reply cannot limit the preceding interval. |
+| Stop | The final clock level preceded a route change by about 2.07 s in one run. | Time to electrical cutoff with the adapter still attached, including an interrupted exchange. |
+| Gauge return | Two captures showed 60 and 25 successful host reads before the absence message. | An independent indication that the controller released the shared bus. A successful transfer or a quiet sampling window alone cannot establish ownership. |
+
+Keep the direct path disabled until all three questions are resolved. A
+faster poll of the same battery or PMIC properties cannot fill those gaps.
+Preserve the stock reference for comparisons. No firmware, private traces,
+board drawings or handset identities are needed in this repository.
 
 ## Exact reference sources
 

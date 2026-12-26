@@ -74,6 +74,22 @@ leave the service unchanged; a later lower request stays respected through those
 switches and resumes. Declarative mode applies again to a new driver instance or
 boot. A future GNOME control needs its own persisted user-intent interface.
 
+## USB data power
+
+The configured USB 2.0 gadget requests 500 mA. A port with a higher data
+rate still needs a matching cable, negotiated link and power budget. The
+[USB-IF guidance](https://compliance.usb.org/index.asp?Format=Standard&UpdateFile=Policies)
+distinguishes standard downstream ports from explicitly advertised charging
+sources. Check the link speed, gadget allowance and charger limit together.
+
+In Linux 7.3, `drivers/usb/gadget/composite.c` encodes SuperSpeed power in
+8 mA units. A 900 mA configuration advertises 896 mA but can pass 900 mA
+to the controller. The current SMBX policy rounds 896 mA down to the
+500 mA step. Changing just the gadget setting cannot provide a verified
+higher rate. Prefer a data port with explicit 5 V Type-C current or USB PD
+and confirm the actual contract. An increased budget cannot recover an
+input that the charger has shut down for protection.
+
 ## Battery draining while plugged in
 
 The charging policy starts `oneplus8-usb-drain.service` in the graphical user
