@@ -26,6 +26,7 @@ let
     inherit kernel;
     higherInputCurrent = cfg.maximumInputCurrent;
   };
+  monitor = pkgs.callPackage ../../../pkgs/oneplus8-usb-drain { };
   executable = "${helper}/bin/oneplus8-charging-policy";
   attribute = "/sys/class/power_supply/pm8150b-charger/input_current_limit";
   device = "${utils.escapeSystemdPath "/sys/class/power_supply/pm8150b-charger"}.device";
@@ -131,6 +132,19 @@ in
         services.udev.extraRules = ''
           ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="pm8150b-charger", TAG+="systemd", ENV{SYSTEMD_ALIAS}="/sys/class/power_supply/pm8150b-charger", ENV{SYSTEMD_WANTS}+="oneplus8-charging-policy.service"
         '';
+        system.build.oneplus8UsbDrain = monitor;
+        systemd.user.services.oneplus8-usb-drain = {
+          description = "Warn about sustained battery drain while connected to USB";
+          wantedBy = [ "graphical-session.target" ];
+          partOf = [ "graphical-session.target" ];
+          after = [ "graphical-session-pre.target" ];
+          serviceConfig = {
+            ExecStart = "${monitor}/bin/oneplus8-usb-drain";
+            NoNewPrivileges = true;
+            Restart = "on-failure";
+            RestartSec = 60;
+          };
+        };
         systemd.services.oneplus8-charging-policy = {
           description = "Apply the guarded OnePlus 8 charging ceiling";
           # Coldplug covers an already-present charger at boot. The device owns

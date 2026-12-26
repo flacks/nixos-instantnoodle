@@ -31,8 +31,10 @@ mobile.oneplus8 = {
 };
 ```
 
-Standard requests at most 900 mA input. Higher requests at most 1.8 A input at
-fixed 5 V, with the independently guarded 2 A battery-current allowance. Actual
+Standard requests at most 900 mA input. Higher defaults to 1.8 A input at
+fixed 5 V. The qualified 3 A input profile requires an explicit
+`maximumInputCurrent = 3000000` and matching kernel support. Both higher
+profiles have an independently guarded 2 A battery-current allowance. Actual
 current can be lower because of source capability, temperature, phone load or
 threshold holding. An accepted request is reported separately from its effective
 readback. This does not enable higher-voltage PD or Warp charging.
@@ -71,6 +73,30 @@ that treats a lower measured rate as lost intent. Unrelated configuration change
 leave the service unchanged; a later lower request stays respected through those
 switches and resumes. Declarative mode applies again to a new driver instance or
 boot. A future GNOME control needs its own persisted user-intent interface.
+
+## Battery draining while plugged in
+
+The charging policy starts `oneplus8-usb-drain.service` in the graphical user
+session. It reads the Type-C partner and power role once a minute. A connected
+sink can keep its USB data link even after the PMIC suspends power input.
+Conversely, the phone can supply power to a keyboard. Neither the data role
+nor the PMIC online flag alone establishes that a source is attached.
+
+The monitor checks signed net battery current over six samples spanning
+five minutes. It warns once when mean discharge reaches 50 mA and at least
+five samples show more than 25 mA of discharge, including the first and last
+two readings. A disconnect, a source role or a percentage above a newly
+lowered charge target resets the window. Missing readings and long gaps break
+the sequence. Three consecutive readings with at most 25 mA discharge clear
+the warning. The monitor requests no wake alarms.
+
+If USB still supplies power, the alert suggests reducing load. If input has
+stopped, the monitor requests only the latest kernel charger cutoff or
+recovery message from this boot. It names a voltage, current or timeout
+cutoff only if the driver reported a successful stop. A missing journal,
+recovery or unsuccessful stop gives a generic warning. No extra privileges
+are required. The monitor cannot reset a fault or change a charge limit.
+Keep the existing protection active even if a data connection remains useful.
 
 ## Identity and failures
 

@@ -245,7 +245,9 @@ in
           pairedPatchAppliedExactlyOnce = true;
         }
       );
+  usb-drain-tests = pkgs.callPackage ../pkgs/oneplus8-usb-drain { };
   charging-policy-contract =
+    assert !(base.config.systemd.user.services ? oneplus8-usb-drain);
     if !(base.config.mobile.boot.stage-1.kernel.package.features.qcomSmbxHigherCurrent or false) then
       assert !base.config.mobile.oneplus8.charging.enable;
       assert !(base.config.systemd.services ? oneplus8-charging-policy);
@@ -261,6 +263,9 @@ in
     else
       assert !base.config.mobile.oneplus8.charging.enable;
       assert !(base.config.systemd.services ? oneplus8-charging-policy);
+      assert higher.systemd.user.services.oneplus8-usb-drain.wantedBy == [ "graphical-session.target" ];
+      assert higher.systemd.user.services.oneplus8-usb-drain.partOf == [ "graphical-session.target" ];
+      assert higher.systemd.user.services.oneplus8-usb-drain.serviceConfig.NoNewPrivileges;
       assert higher.mobile.oneplus8.charging.mode == "higher";
       assert higher.mobile.hardware.charging.oneplus8HigherCurrent;
       assert failed higher == [ ];
