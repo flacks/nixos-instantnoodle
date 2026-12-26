@@ -1,0 +1,142 @@
+--- a/plugins/location-quick-setting/qs.ui
++++ b/plugins/location-quick-setting/qs.ui
+@@ -80,5 +80,5 @@
+     <property name="focus-on-click">0</property>
+     <property name="action-name">panel.launch-panel</property>
+-    <property name="action-target">(&quot;privacy&quot;, [&lt;&quot;&quot;&gt;])</property>
++    <property name="action-target">(&quot;privacy&quot;, [&lt;&quot;location&quot;&gt;])</property>
+     <child>
+       <object class="GtkLabel">
+--- a/plugins/scaling-quick-setting/qs.ui
++++ b/plugins/scaling-quick-setting/qs.ui
+@@ -28,5 +28,5 @@
+     <property name="hexpand">1</property>
+     <property name="action-name">panel.launch-panel</property>
+-    <property name="action-target">(&quot;displays&quot;, [&lt;&quot;&quot;&gt;])</property>
++    <property name="action-target">(&quot;display&quot;, @av [])</property>
+     <property name="focus-on-click">0</property>
+     <child>
+--- a/plugins/wifi-hotspot-quick-setting/status-page.ui
++++ b/plugins/wifi-hotspot-quick-setting/status-page.ui
+@@ -78,5 +78,5 @@
+     <property name="focus-on-click">0</property>
+     <property name="action-name">panel.launch-panel</property>
+-    <property name="action-target">(&quot;wifi&quot;, [&lt;&quot;&quot;&gt;])</property>
++    <property name="action-target">(&quot;wifi&quot;, @av [])</property>
+     <child>
+       <object class="GtkLabel">
+--- a/src/ui/audio-settings.ui
++++ b/src/ui/audio-settings.ui
+@@ -129,6 +129,6 @@
+                   <object class="GtkButton">
+                     <property name="visible">1</property>
+-                    <property name="action-name">panel.launch-mobile-panel</property>
+-                    <property name="action-target">(&quot;sound&quot;, [&lt;&quot;&quot;&gt;])</property>
++                    <property name="action-name">panel.launch-panel</property>
++                    <property name="action-target">(&quot;sound&quot;, @av [])</property>
+                     <child>
+                       <object class="GtkLabel">
+--- a/src/ui/brightness-settings.ui
++++ b/src/ui/brightness-settings.ui
+@@ -113,5 +113,5 @@
+                     <property name="visible">1</property>
+                     <property name="action-name">panel.launch-panel</property>
+-                    <property name="action-target">(&quot;power&quot;, [&lt;&quot;&quot;&gt;])</property>
++                    <property name="action-target">(&quot;power&quot;, @av [])</property>
+                     <child>
+                       <object class="GtkLabel">
+--- a/src/ui/bt-status-page.ui
++++ b/src/ui/bt-status-page.ui
+@@ -45,6 +45,6 @@
+     <property name="visible">1</property>
+     <property name="hexpand">1</property>
+-    <property name="action-name">panel.launch-mobile-panel</property>
+-    <property name="action-target">(&quot;bluetooth&quot;, [&lt;&quot;&quot;&gt;])</property>
++    <property name="action-name">panel.launch-panel</property>
++    <property name="action-target">(&quot;bluetooth&quot;, @av [])</property>
+     <property name="focus-on-click">0</property>
+     <child>
+--- a/src/ui/quick-settings.ui
++++ b/src/ui/quick-settings.ui
+@@ -13,6 +13,6 @@
+             <property name="sensitive" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">wwaninfo</property>
+-            <property name="long-press-action-name">panel.launch-mobile-panel</property>
+-            <property name="long-press-action-target">(&quot;wwan&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-name">panel.launch-panel</property>
++            <property name="long-press-action-target">(&quot;wwan&quot;, @av [])</property>
+             <signal name="clicked" handler="on_wwan_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -24,6 +24,6 @@
+             <property name="status-icon">wifiinfo</property>
+             <property name="status-page">wifi_status_page</property>
+-            <property name="long-press-action-name">panel.launch-mobile-panel</property>
+-            <property name="long-press-action-target">(&quot;wifi&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-name">panel.launch-panel</property>
++            <property name="long-press-action-target">(&quot;wifi&quot;, @av [])</property>
+             <signal name="clicked" handler="on_wifi_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -35,6 +35,6 @@
+             <property name="status-icon">btinfo</property>
+             <property name="status-page">bt_status_page</property>
+-            <property name="long-press-action-name">panel.launch-mobile-panel</property>
+-            <property name="long-press-action-target">(&quot;bluetooth&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-name">panel.launch-panel</property>
++            <property name="long-press-action-target">(&quot;bluetooth&quot;, @av [])</property>
+             <signal name="clicked" handler="on_bt_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -46,5 +46,5 @@
+             <property name="status-icon">batteryinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+-            <property name="long-press-action-target">(&quot;power&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-target">(&quot;power&quot;, @av [])</property>
+             <signal name="clicked" handler="on_battery_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -74,5 +74,5 @@
+             <property name="status-icon">torchinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+-            <property name="long-press-action-target">(&quot;power&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-target">(&quot;power&quot;, @av [])</property>
+             <signal name="clicked" handler="on_torch_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -83,5 +83,5 @@
+             <property name="status-icon">dockedinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+-            <property name="long-press-action-target">(&quot;display&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-target">(&quot;display&quot;, @av [])</property>
+             <signal name="clicked" handler="on_docked_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+@@ -91,6 +91,6 @@
+             <property name="visible" bind-source="vpninfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">vpninfo</property>
+-            <property name="long-press-action-name">panel.launch-mobile-panel</property>
+-            <property name="long-press-action-target">(&quot;network&quot;, [&lt;&quot;&quot;&gt;])</property>
++            <property name="long-press-action-name">panel.launch-panel</property>
++            <property name="long-press-action-target">(&quot;network&quot;, @av [])</property>
+             <signal name="clicked" handler="on_vpn_clicked" object="PhoshQuickSettings" swapped="yes"/>
+           </object>
+--- a/src/ui/wifi-status-page.ui
++++ b/src/ui/wifi-status-page.ui
+@@ -81,6 +81,6 @@
+     <property name="hexpand">1</property>
+     <property name="focus-on-click">0</property>
+-    <property name="action-name">panel.launch-mobile-panel</property>
+-    <property name="action-target">(&quot;wifi&quot;, [&lt;&quot;&quot;&gt;])</property>
++    <property name="action-name">panel.launch-panel</property>
++    <property name="action-target">(&quot;wifi&quot;, @av [])</property>
+     <child>
+       <object class="GtkLabel">
+--- a/src/quick-settings.c
++++ b/src/quick-settings.c
+@@ -99,9 +99,9 @@
+   GActionGroup *group;
+ 
+-  group = gtk_widget_get_action_group (GTK_WIDGET (self), "settings");
++  group = gtk_widget_get_action_group (GTK_WIDGET (self), "panel");
+   g_return_if_fail (group);
+   g_action_group_activate_action (group,
+                                   "launch-panel",
+-                                  g_variant_new ("(s@av)", "power", g_variant_new ("av", NULL)));
++                                  g_variant_new_parsed ("(\"power\", @av [])"));
+ }
+ 
