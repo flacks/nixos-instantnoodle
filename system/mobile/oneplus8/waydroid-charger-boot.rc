@@ -1,0 +1,5 @@
+# Waydroid starts inside a running desktop, even when the bootloader left
+# androidboot.mode=charger on the host command line. Ask Android init to
+# finish startup via its own charger exit action, once per charger boot.
+on charger && property:ro.bootmode=charger
+    setprop sys.boot_from_charger_mode 1

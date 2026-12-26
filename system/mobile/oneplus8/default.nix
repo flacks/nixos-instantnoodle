@@ -72,6 +72,19 @@
   mobile.androidApps.legacyGpuAllocator = lib.mkDefault true;
   mobile.androidApps.displayFocusFix = lib.mkDefault true;
   mobile.androidApps.displayPowerSync = lib.mkDefault true;
+
+  # Keep the charger-mode workaround local to this guest. Remove the init
+  # overlay on stop so a rollback does not leave the rule enabled.
+  systemd.services.waydroid-container.serviceConfig = lib.mkIf config.mobile.androidApps.enable (
+    let
+      target = "/var/lib/waydroid/overlay/vendor/etc/init/mobile-charger-boot.rc";
+    in
+    {
+      ExecStartPre = [ "${pkgs.coreutils}/bin/install -Dm644 ${./waydroid-charger-boot.rc} ${target}" ];
+      ExecStopPost = [ "${pkgs.coreutils}/bin/rm -f ${target}" ];
+    }
+  );
+
   mobile.terminal.enable = lib.mkDefault config.mobile.oneplus8.apps.daily.enable;
   mobile.phosh.remoteDesktop.enable = lib.mkDefault config.mobile.oneplus8.apps.daily.enable;
   mobile.oneplus8.touchWake.enable = lib.mkDefault true;
