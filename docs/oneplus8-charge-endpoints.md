@@ -385,6 +385,58 @@ the 3810 mAh Linux reading or use either to rate battery health.
 [gauge-map]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.c#L3873-L3950
 [gauge-defs]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.h#L84-L106
 
+### Can one rounding rule explain the discrepancy?
+
+The [offline check][ratio] compares the fresh percentage with
+100 × remaining / full, adding a constant offset between 0 inclusive
+and 1 exclusive before rounding down. It caps the result at 100%.
+
+On the second phone, the complete continuation of the wall recording
+contains 3,552 fresh readings. Rounding down disagreed 192 times,
+rounding to nearest 393 times and rounding up 1,177 times. No single
+offset worked for every exact reading. An offset could fit the 2,586
+stable readings alone, or all readings allowing ±1 mAh on each counter.
+There were 88 disagreements between cached and fresh percentages.
+
+An earlier, interrupted recording on the same boot gives a stronger
+counterexample. Two windows of five matching snapshots each, spaced
+half a second apart within each window, showed 82% and 3810 mAh full.
+The cached
+
+| Remaining | Battery current at center | Required offset allowing ±1 mAh on both counters |
+| ---: | ---: | --- |
+| 3111 mAh | +989 mA | At least 1138/3809 (about 0.299) |
+| 3155 mAh | +492 mA | Below 913/3811 (about 0.240) |
+
+These ranges do not overlap. The individual windows survived in the
+raw file. The offline tool rejects the interrupted file as a complete
+capture. No samples were interpolated across the interruption.
+
+In another pair of adjacent readings just 0.500 s apart, current fell
+from +991 to +89 mA while both capacity estimates rose from 3120 to
+3130 mAh. At the higher measured current this interval would add only
+0.14 mAh. The gauge still reported 82%. This is evidence that a change
+in the counter can accompany a change in load. It does not reveal the
+internal calculation. Keep the fresh percentage, current integral and
+both counters separate when comparing different finish currents.
+
+To check how common this was, take consecutive, nonoverlapping samples
+400–600 ms apart within each file. Require both currents to be positive
+and the absolute current change to be at least 100 mA. Compare the
+direction of that change with the change in remaining capacity.
+
+| Wall recordings | Pairs | Opposite directions | Unchanged capacity | Same direction |
+| --- | ---: | ---: | ---: | ---: |
+| First phone, both Maximum Charge runs and the 75/80 run | 142 | 13 | 112 | 17 |
+| Second phone, Maximum Charge with the lower finish | 75 | 68 | 6 | 1 |
+
+At cutoffs of 80 and 150 mA the second phone still showed opposite
+changes in 72 of 82 and 54 of 59 pairs respectively. Adjacent pairs
+can share a reading. The runs cover different loads and charge ranges.
+This comparison describes those recordings only.
+
+[ratio]: https://git.4ray.co/jean/mobile-nixos/commit/e202665147317a456613edbe2f709a32f27b3083
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80
