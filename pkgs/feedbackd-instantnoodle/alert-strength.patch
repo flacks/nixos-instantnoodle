@@ -6,23 +6,30 @@
 +#include "oneplus8-rumble.h"
  
  #include <gio/gio.h>
-@@ -49,4 +50,7 @@
+@@ -49,4 +50,8 @@
    gint fd;
    gint id; /* currently used id */
 +  gboolean alert_gain;
++  gboolean full_range;
 +  gboolean elevated;
 +  gboolean retry_erase;
  
    FbdDevVibraFeatureFlags features;
-@@ -157,5 +161,7 @@
+@@ -157,4 +162,13 @@
                   "Unable to set gain of '%s': %s",
                   filename, g_strerror (errno));
 +      return FALSE;
-     }
++    }
 +    self->alert_gain = g_strcmp0 (g_udev_device_get_property (self->device, "ONEPLUS8_ALERT_GAIN"), "1") == 0;
++    if (ONEPLUS8_FULL_RANGE &&
++        !g_strcmp0 (g_udev_device_get_property (self->device, "ID_PATH"), "platform-a8c000.i2c")) {
++      char name[80] = { 0 };
++
++      self->full_range = ioctl (self->fd, EVIOCGNAME (sizeof name), name) > 0 &&
++                         !strcmp (name, "Awinic AW8697 haptics");
+     }
    } else {
-     g_debug ("Gain unsupported");
-@@ -182,4 +188,27 @@
+@@ -182,4 +196,27 @@
  }
  
 +/* The gain is shared by all effects on this input device. Change it
@@ -50,13 +57,13 @@
 +
  static void
  fbd_dev_vibra_finalize (GObject *object)
-@@ -188,4 +217,5 @@
+@@ -188,4 +225,5 @@
  
    if (self->fd >= 0) {
 +    set_alert_gain (self, FALSE);
      close (self->fd);
      self->fd = -1;
-@@ -234,10 +264,17 @@
+@@ -234,10 +272,17 @@
  
  gboolean
 -fbd_dev_vibra_rumble (FbdDevVibra *self, double magnitude, guint duration, gboolean upload)
@@ -76,16 +83,17 @@
 +    return FALSE;
  
    memset(&effect, 0, sizeof(effect));
-@@ -245,4 +282,8 @@
+@@ -245,4 +290,9 @@
    effect.id = -1;
    effect.u.rumble.strong_magnitude = 0xFFFF * magnitude;
-+  alert = self->alert_gain && upload &&
-+          oneplus8_alert (effect.u.rumble.strong_magnitude, duration, event_name);
++  alert = upload && (self->full_range
++    ? oneplus8_pulse (effect.u.rumble.strong_magnitude, duration, event_name)
++    : self->alert_gain && oneplus8_alert (effect.u.rumble.strong_magnitude, duration, event_name));
 +  if (alert)
 +    effect.u.rumble.strong_magnitude = oneplus8_alert_level (effect.u.rumble.strong_magnitude);
    effect.u.rumble.weak_magnitude = 0;
    effect.replay.length = duration;
-@@ -258,4 +299,7 @@
+@@ -258,4 +308,7 @@
    }
  
 +  /* If raising gain fails, play the same bounded effect at normal gain. */
@@ -93,7 +101,7 @@
 +    g_debug ("Using normal gain for this alert");
    g_debug("Playing rumbling vibra effect id %d", effect.id);
    event.type = EV_FF;
-@@ -263,5 +307,6 @@
+@@ -263,5 +316,6 @@
    event.code = self->id;
  
 -  if (write (self->fd, (const void*) &event, sizeof (event)) < 0) {
@@ -101,7 +109,7 @@
 +    fbd_dev_vibra_remove_effect (self);
      g_warning ("Failed to play rumbling vibra effect.");
      return FALSE;
-@@ -283,4 +328,7 @@
+@@ -283,4 +337,7 @@
  
    g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
 +
@@ -109,7 +117,7 @@
 +    return FALSE;
  
    effect.type = FF_PERIODIC;
-@@ -326,15 +374,22 @@
+@@ -326,15 +383,22 @@
    g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
  
 -  if (self->id == -1)
@@ -142,7 +150,7 @@
 +  return set_alert_gain (self, FALSE);
  }
  
-@@ -347,4 +402,7 @@
+@@ -347,4 +411,7 @@
    g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
  
 +  /* EVIOCRMFF stops playback and the cleanup also resets device gain. */
@@ -150,7 +158,7 @@
 +    return fbd_dev_vibra_remove_effect (self);
    if (self->id == -1)
      return TRUE;
-@@ -386,4 +444,9 @@
+@@ -386,4 +453,9 @@
    g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), TRUE);
  
 +  /* A final pulse has no following timer to retry a failed erase.

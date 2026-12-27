@@ -40,18 +40,40 @@ no RAM waveform firmware, interrupt handling, or factory calibration support.
 Core register fault tests run during native builds. `test_dtb.py` exercises the
 DT transformation using the diagnostic fixture; the Nix DT derivation runs it.
 
-## Experimental alert strength
+## Full-range haptics
 
-With OnePlus 8 haptics already enabled, set
-`mobile.oneplus8.haptics.strongerAlerts = true;` to try a different feedbackd
-gain curve. The option defaults to false. It applies only to the built-in
-AW8697 and only to 150–250 ms pattern pulses for incoming calls, generic
-notifications, instant messages, SMS and email. Key presses, fingerprint
-feedback and slider levels through 60% keep the usual gain.
+Enable the built-in haptic driver and select the full range with
+
+```nix
+mobile.oneplus8.haptics = {
+  enable = true;
+  fullRange = true;
+};
+```
+
+**Mobile Settings → Feedback → Haptic strength** sets a shared limit.
+The default remains 60%. Adjust it while typing to find a comfortable
+level. The separate **Vibrate on keypress** switch still controls whether
+the on-screen keyboard requests haptics at all.
+
+The full-range theme applies the same limit to the keyboard, Phosh buttons
+and PIN pad, fingerprint results, call and message alerts, timers and
+other native feedback events. The keyboard and PIN pad use 35 ms pulses.
+The two 28 ms fingerprint rejection pulses stay distinct from the single
+success pulse. Alarm and demo effects use two 250 ms pulses with gaps.
+The device theme inherits sounds and silent mode. Applications that do
+not send feedback events may use a different vibration path.
+
+The daemon checks the onboard I²C path and motor name. Only named rumble
+patterns with individual pulses of 1–250 ms can request extra gain.
+Anonymous patterns and custom continuous effects are excluded. Both
+`fullRange` and `strongerAlerts` default to false. To boost just the original
+five incoming call and message patterns, use `strongerAlerts` on its own.
+If both are enabled, `fullRange` takes precedence.
 
 For a full-magnitude theme pulse, the calculated register values follow.
 
-| Slider | Standard | With stronger alerts |
+| Slider | Standard | Eligible pulse |
 | --- | ---: | ---: |
 | 60% | 25 | 25 |
 | 70% | 29 | 32 |

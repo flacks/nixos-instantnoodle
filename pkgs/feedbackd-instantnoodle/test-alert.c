@@ -20,6 +20,14 @@ int main (void)
     assert (!oneplus8_alert (i, 150, NULL));
     assert (!oneplus8_alert (i, 149, alert));
     assert (!oneplus8_alert (i, 251, alert));
+    assert (oneplus8_pulse (i, 35, "key-pressed") == eligible);
+    assert (oneplus8_pulse (i, 35, "button-pressed") == eligible);
+    assert (oneplus8_pulse (i, 28, "fingerprint-rejected") == eligible);
+    assert (oneplus8_pulse (i, 250, "phone-incoming-call") == eligible);
+    assert (!oneplus8_pulse (i, 35, NULL));
+    assert (!oneplus8_pulse (i, 35, ""));
+    assert (!oneplus8_pulse (i, 0, "key-pressed"));
+    assert (!oneplus8_pulse (i, 251, "phone-incoming-call"));
     prev = level;
   }
   assert (prev == 65535);

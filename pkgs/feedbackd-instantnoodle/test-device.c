@@ -9,7 +9,7 @@
 #include <gio/gio.h>
 #include "fbd-dev-vibra.h"
 
-static const char *tag;
+static const char *tag, *path, *motor;
 static int gain, no_gain, fail_gain, absent, playing;
 static int fail_play, fail_erase, interrupt_gain, interrupt_erase;
 static struct ff_effect last;
@@ -25,6 +25,11 @@ static int mock_open (void)
 
 static int mock_ioctl (unsigned long request, unsigned long arg)
 {
+  if (request == EVIOCGNAME (80)) {
+    if (!motor)
+      return -1;
+    return 1 + g_strlcpy ((char *) arg, motor, 80);
+  }
   if (request == EVIOCSFF) {
     struct ff_effect *effect = (struct ff_effect *) arg;
     assert (effect->id == -1);
@@ -85,7 +90,7 @@ static ssize_t mock_write (const struct input_event *ev)
 #define ioctl(fd, request, arg) mock_ioctl (request, (unsigned long) (arg))
 #define write(fd, p, n) mock_write (p)
 #define g_udev_device_get_device_file(d) "/unavailable"
-#define g_udev_device_get_property(d, key) (strcmp (key, "ONEPLUS8_ALERT_GAIN") == 0 ? tag : NULL)
+#define g_udev_device_get_property(d, key) (strcmp (key, "ONEPLUS8_ALERT_GAIN") == 0 ? tag : path)
 #undef G_LOG_DOMAIN
 #include "fbd-dev-vibra.c"
 
@@ -118,6 +123,28 @@ int main (void)
   dev = make_device (TRUE);
   assert (gain == 0xc000);
   check (dev, alert, 1.0, 0xc000);
+  g_object_unref (dev);
+
+  path = "platform-a8c000.i2c";
+  for (int i = 0; i < 3; i++) {
+    motor = i == 0 ? NULL : i == 1 ? "Other motor" : "Awinic AW8697 haptics";
+    dev = make_device (TRUE);
+    const int high = i == 2 && ONEPLUS8_FULL_RANGE ? 0xffff : 0xc000;
+    check (dev, alert, 1.0, high);
+    check (dev, NULL, 1.0, 0xc000);
+    for (int pulse = 0; pulse < 64; pulse++) {
+      assert (fbd_dev_vibra_rumble (dev, 1.0, 35, TRUE, "key-pressed"));
+      assert (playing && gain == high);
+      assert (fbd_dev_vibra_stop (dev) && gain == 0xc000 && !playing);
+    }
+    assert (fbd_dev_vibra_rumble (dev, 1.0, 1000, TRUE, alert));
+    assert (gain == 0xc000 && fbd_dev_vibra_stop (dev));
+    check (dev, "button-pressed", 0.6, 0xc000);
+    g_object_unref (dev);
+  }
+  path = "other";
+  dev = make_device (TRUE);
+  check (dev, "key-pressed", 1.0, 0xc000);
   g_object_unref (dev);
 
   tag = "1";

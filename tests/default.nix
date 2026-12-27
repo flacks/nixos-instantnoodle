@@ -104,23 +104,57 @@ in
   haptic-alerts =
     let
       phone =
-        strongerAlerts:
+        mode:
         (base.eval.extendModules {
           modules = [
             {
               mobile.oneplus8.haptics = {
                 enable = true;
-                inherit strongerAlerts;
-              };
+              }
+              // mode;
             }
           ];
         }).config;
-      normal = phone false;
-      stronger = phone true;
+      normal = phone { };
+      stronger = phone { strongerAlerts = true; };
+      full = phone { fullRange = true; };
+      feedback = import ../system/mobile/oneplus8/full-range-feedback.nix { inherit (pkgs) lib; };
+      patterns = (builtins.head feedback.profiles).feedbacks;
+      events = map (f: f.event-name) patterns;
       hasRule = cfg: pkgs.lib.hasInfix ''ENV{ONEPLUS8_ALERT_GAIN}="1"'' cfg.services.udev.extraRules;
       service = cfg: cfg.programs.feedbackd.package;
     in
-    assert !c.mobile.oneplus8.haptics.strongerAlerts;
+    assert !c.mobile.oneplus8.haptics.strongerAlerts && !c.mobile.oneplus8.haptics.fullRange;
+    assert !hasRule full && service full != service stronger && service full != service normal;
+    assert builtins.elem (service full) full.services.dbus.packages;
+    assert normal.system.build.oneplus8HapticsModule == full.system.build.oneplus8HapticsModule;
+    assert normal.system.build.oneplus8FeedbackTheme != full.system.build.oneplus8FeedbackTheme;
+    assert builtins.length (pkgs.lib.unique events) == builtins.length patterns;
+    assert builtins.all (event: builtins.elem event events) [
+      "button-pressed"
+      "key-pressed"
+      "fingerprint-success"
+      "fingerprint-rejected"
+      "phone-incoming-call"
+      "message-new-sms"
+    ];
+    assert builtins.all (
+      p:
+      p.type == "VibraPattern"
+      && builtins.length p.durations == builtins.length p.magnitudes
+      && builtins.all (v: v) (
+        pkgs.lib.imap0 (
+          i: ms:
+          ms > 0
+          && (
+            if pkgs.lib.mod i 2 == 0 then
+              (ms <= 250 && builtins.elemAt p.magnitudes i == 1.0)
+            else
+              builtins.elemAt p.magnitudes i == 0.0
+          )
+        ) p.durations
+      )
+    ) patterns;
     assert !hasRule normal && hasRule stronger;
     assert service normal != service stronger;
     assert builtins.elem (service stronger) stronger.services.dbus.packages;

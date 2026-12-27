@@ -1,8 +1,12 @@
-{ feedbackd }:
+{
+  feedbackd,
+  fullRange ? false,
+}:
 feedbackd.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [ ./alert-strength.patch ];
   postPatch = (old.postPatch or "") + ''
-    cp ${./oneplus8-rumble.h} src/oneplus8-rumble.h
+    echo '#define ONEPLUS8_FULL_RANGE ${if fullRange then "1" else "0"}' > src/oneplus8-rumble.h
+    cat ${./oneplus8-rumble.h} >> src/oneplus8-rumble.h
   '';
   postCheck = (old.postCheck or "") + ''
     $CC -std=c11 -Wall -Wextra -Werror -UNDEBUG -I../src ${./test-alert.c} -o check-alert

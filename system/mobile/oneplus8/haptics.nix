@@ -13,12 +13,19 @@ let
     development = false;
     qcomteeProbe = import ../../../pkgs/qcomtee-probe-module { inherit kernel lib; };
   };
+  themeFile =
+    if cfg.fullRange then
+      pkgs.writeText "oneplus8-full-range.json" (
+        builtins.toJSON (import ./full-range-feedback.nix { inherit lib; })
+      )
+    else
+      ./feedback.json;
   feedbackTheme = pkgs.runCommand "oneplus8-feedback-theme" { } ''
     export GSETTINGS_BACKEND=memory
     export XDG_DATA_DIRS=${pkgs.feedbackd}/share
-    ${pkgs.feedbackd}/bin/fbd-theme-validate ${./feedback.json}
+    ${pkgs.feedbackd}/bin/fbd-theme-validate ${themeFile}
     mkdir -p "$out/share/feedbackd/themes"
-    cp ${./feedback.json} "$out/share/feedbackd/themes/oneplus,instantnoodle.json"
+    cp ${themeFile} "$out/share/feedbackd/themes/oneplus,instantnoodle.json"
     ln -s oneplus,instantnoodle.json "$out/share/feedbackd/themes/oneplus,instantnoodlet.json"
   '';
   dtb =
@@ -42,6 +49,10 @@ in
 {
   options.mobile.oneplus8.haptics = {
     enable = lib.mkEnableOption "OnePlus 8 AW8697 haptic feedback";
+    fullRange = lib.mkEnableOption ''
+      use the existing Mobile Settings strength control for full-range
+      keyboard, shell, fingerprint and notification feedback on the AW8697
+    '';
     strongerAlerts = lib.mkEnableOption ''
       experimental stronger incoming call and message vibrations above
       60% in Mobile Settings on the built-in AW8697
@@ -62,13 +73,13 @@ in
     boot.extraModulePackages = [ haptics ];
     boot.kernelModules = [ "aw8697_haptics" ];
     services.udev.packages = [ haptics ];
-    # Tag only the onboard device. Keep the system libfeedback and existing
-    # Phosh clients unchanged while testing the replacement daemon.
-    services.udev.extraRules = lib.mkIf cfg.strongerAlerts ''
+    # The older alerts-only mode needs its explicit udev tag. Full range
+    # checks both the existing I2C path and the input device name instead.
+    services.udev.extraRules = lib.mkIf (cfg.strongerAlerts && !cfg.fullRange) ''
       SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="input", ATTRS{name}=="Awinic AW8697 haptics", ENV{ONEPLUS8_ALERT_GAIN}="1"
     '';
-    programs.feedbackd.package = lib.mkIf cfg.strongerAlerts (
-      pkgs.callPackage ../../../pkgs/feedbackd-instantnoodle { }
+    programs.feedbackd.package = lib.mkIf (cfg.strongerAlerts || cfg.fullRange) (
+      pkgs.callPackage ../../../pkgs/feedbackd-instantnoodle { inherit (cfg) fullRange; }
     );
     # The shared default remains adjustable in Mobile Settings.
     programs.dconf.profiles.user.databases = [

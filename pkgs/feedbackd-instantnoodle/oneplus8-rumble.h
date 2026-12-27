@@ -18,6 +18,15 @@ oneplus8_alert (unsigned int level, unsigned int duration, const char *event)
          !strcmp (event, "message-new-email");
 }
 
+/* Full range covers the named pulses emitted by the phone theme.
+ * Leave anonymous app patterns and long or indefinite effects alone. */
+static inline int
+oneplus8_pulse (unsigned int level, unsigned int duration, const char *event)
+{
+  return event && *event && level > ONEPLUS8_DEFAULT_LEVEL &&
+         duration > 0 && duration <= 250;
+}
+
 /* Linear ramp from the existing default after ff-memless gain to full scale.
  * The caller has already applied the theme and user limits. */
 static inline unsigned int
