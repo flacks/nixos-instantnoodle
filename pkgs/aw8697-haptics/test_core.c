@@ -66,12 +66,35 @@ static struct aw8697_io io_for(struct fake *f)
 	return (struct aw8697_io){ f, read_reg, write_reg, reset, delay };
 }
 
+/* Sweep the full FF_RUMBLE domain through the production register writes.
+ * Zero is a stop, never a request to run at the minimum drive. */
+static void check_levels(const struct aw8697_profile *profile)
+{
+	struct fake f = { .reg = { [0] = 0x97 } };
+	struct aw8697_io io = io_for(&f);
+	unsigned int previous = 0;
+
+	assert(aw8697_initialize(&io) == 0);
+	for (unsigned int magnitude = 1; magnitude <= 65535; magnitude++) {
+		assert(aw8697_start(&io, profile, magnitude) == 0);
+		assert(f.drive > 0 && f.drive >= previous && f.drive <= previous + 1);
+		assert(f.drive == f.overdrive && f.drive <= profile->drive);
+		if (magnitude == 29491 || magnitude == 49152)
+			assert(f.drive == (magnitude == 29491 ? 25 : 41));
+		assert(f.go_count == (int)magnitude && !f.reset);
+		previous = f.drive;
+		assert(aw8697_stop(&io) == 0);
+	}
+	assert(previous == profile->drive);
+}
+
 int main(void)
 {
 	struct aw8697_profile profile = { .frequency_hz = 170, .drive = 54, .overdrive = 54 };
 	struct fake f = { .reg = { [0] = 0x97 } };
 	struct aw8697_io io = io_for(&f);
 	int count, n;
+	check_levels(&profile);
 	assert(aw8697_initialize(&io) == 0);
 	assert(aw8697_start(&io, &profile, 0x3000) == 0);
 	assert(f.go_count == 1 && !f.reset);

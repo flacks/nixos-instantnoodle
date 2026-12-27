@@ -5,14 +5,26 @@ contains only the driver and its udev rule. The optional development package als
 contains a manually loaded wiring fixture and a bounded pulse tool.
 
 The OnePlus 8 integration uses I2C11 at address `0x5a`, reset GPIO 72 active low,
-and the stock actuator's nominal 170 Hz frequency. Both drive ceilings use the
-stock OnePlus 8 value of 54. Mobile Settings → Feedback → Haptic strength limits
-effects within this ceiling. The shared default is 60%, selected in a handset trial after confirming
-that Mobile Settings adjusts strength correctly. This is an
-unlocked user preference; 100% permits the stock ceiling. Pulse timing comes from
-the device feedback theme. Per-device resonance calibration and sustained
-full-strength use remain unqualified; no calibration or boost changes are made.
-The device tree supplies the ceiling without a runtime driver override.
+and a nominal frequency of 170 Hz. The device tree limits drive and overdrive
+to 54, following the older OnePlus LRA_0619 continuous mode profile. There is
+no runtime driver override. The OxygenOS 13.1 driver also supports prerecorded
+waveforms. Its duration settings do not directly specify Linux drive levels.
+
+Mobile Settings → Feedback → Haptic strength caps the theme's pulse magnitude.
+The shared default of 60% can be changed per user. Upstream feedbackd 0.8.11
+also sets the input device's master gain to `0xc000`. For a single full-scale
+rumble pulse, the input subsystem scales the request before the driver rounds
+up to the next register step.
+
+| Slider | Requested magnitude | After master gain | Drive and overdrive |
+| --- | ---: | ---: | ---: |
+| 60% | 39321 | 29491 | 25 |
+| 100% | 65535 | 49152 | 41 |
+
+These are calculated values. Actual motor acceleration, individual resonance
+and sustained full-strength operation remain unqualified. Avoid reading the
+vendor `f0` and `cali` attributes as passive telemetry. Their read handlers
+can start a measurement and change motor registers.
 
 `dtb.py` transforms only the selected kernel's device tree. It first verifies the
 stock-proven GPIO 61 conflict, removes that pin from the panel AVDD regulator,
