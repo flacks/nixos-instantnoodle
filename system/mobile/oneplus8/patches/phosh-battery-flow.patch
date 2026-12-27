@@ -1,0 +1,30 @@
+--- a/src/battery-manager.c
++++ b/src/battery-manager.c
+@@ -55,5 +55,4 @@
+   uint percent;
+   gboolean is_charging;
+-  gboolean is_charged;
+   g_autofree char *icon_name = NULL;
+ 
+@@ -62,14 +61,13 @@
+   is_charging = state == UP_DEVICE_STATE_CHARGING;
+   smallest_ten = floor (percentage / 10.0) * 10;
+-  is_charged = state == UP_DEVICE_STATE_FULLY_CHARGED || (is_charging && smallest_ten == 100);
+ 
+-  if (is_charged) {
++  /* Adwaita's 100-charged icon has a lightning bolt. Keep it only
++   * while UPower reports charging, even if the gauge is at 100%. */
++  if (is_charging && smallest_ten == 100)
+     icon_name = g_strdup ("battery-level-100-charged-symbolic");
+-  } else {
+-    if (is_charging)
+-      icon_name = g_strdup_printf ("battery-level-%d-charging-symbolic", smallest_ten);
+-    else
+-      icon_name = g_strdup_printf ("battery-level-%d-symbolic", smallest_ten);
+-  }
++  else if (is_charging)
++    icon_name = g_strdup_printf ("battery-level-%d-charging-symbolic", smallest_ten);
++  else
++    icon_name = g_strdup_printf ("battery-level-%d-symbolic", smallest_ten);
+ 
+   if (g_strcmp0 (self->icon_name, icon_name)) {

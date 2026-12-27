@@ -335,6 +335,20 @@ All 40 discharge observations retained their direction, including
 brief draws while still plugged in. This was an offline replay. It
 does not show when a live desktop will refresh or predict termination.
 
+The phone's [Phosh battery manager patch](../system/mobile/oneplus8/patches/phosh-battery-flow.patch)
+uses the lightning bolt only when UPower reports Charging. Adwaita
+names its top charging icon `battery-level-100-charged-symbolic`.
+Phosh previously selected that bolt for Fully Charged too. A switch
+from Charging to Fully Charged now removes the bolt even if the
+label stays at 100%. At a lower charge limit a stop keeps the actual
+battery level visible. The icon describes the reported charge state.
+It cannot tell whether a cable is attached or why charging stopped.
+
+Run `nix build .#checks.x86_64-linux.phosh-battery` to exercise the
+patched callback with an offline UPower device. The check covers icon
+and percentage notifications across state changes at 100% and an 80%
+hold. It runs without a desktop or connection to a phone.
+
 ### Two batteries report capacity differently
 
 On the second battery, 6,808 valid snapshots from wall charging,

@@ -123,6 +123,30 @@ in
         touch "$out"
       '';
   waydroid-surfaceflinger-vsync = import ../pkgs/waydroid-surfaceflinger/check.nix { inherit pkgs; };
+  phosh-battery =
+    let
+      phosh = c.services.xserver.desktopManager.phosh.package;
+      flow = ../system/mobile/oneplus8/patches/phosh-battery-flow.patch;
+    in
+    assert builtins.elem flow phosh.patches;
+    pkgs.runCommand "phosh-battery"
+      {
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.stdenv.cc
+        ];
+        buildInputs = [ pkgs.upower ];
+      }
+      ''
+        tar -xf ${phosh.src} --strip-components=1
+        patch -p1 --fuzz=0 < ${flow}
+        touch src/phosh-config.h
+        ulimit -c 0
+        $CC -Isrc -Wall -Werror ${../system/mobile/tests/phosh-battery.c} src/manager.c \
+          $(pkg-config --cflags --libs upower-glib) -lm -o check-battery
+        G_DEBUG=fatal-warnings ./check-battery
+        touch "$out"
+      '';
   phosh-home-bar = import ../system/mobile/tests/phosh-home-bar.nix { inherit inputs pkgs; };
   phosh-waydroid-notification =
     let

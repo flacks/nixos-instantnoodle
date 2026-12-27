@@ -30,6 +30,7 @@ in
           ./patches/phosh-cutout-wifi-slot.patch
           ./patches/phosh-landscape-home-bar.patch
           ./patches/phosh-settings-destinations.patch
+          ./patches/phosh-battery-flow.patch
         ];
         postPatch = (old.postPatch or "") + ''
           ${pkgs.buildPackages.python3}/bin/python3 -B ${../tests/phosh-settings-destinations.py} .
