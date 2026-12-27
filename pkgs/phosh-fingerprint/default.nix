@@ -6,6 +6,7 @@
   gdk-pixbuf,
   librsvg,
   dbus,
+  python3,
 }:
 phosh.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [ ./lockscreen.patch ];
@@ -24,6 +25,7 @@ phosh.overrideAttrs (old: {
     pkg-config
     xvfb-run
     dbus
+    python3
   ];
   doCheck = true;
   checkPhase = ''
@@ -31,6 +33,7 @@ phosh.overrideAttrs (old: {
     export XDG_DATA_DIRS="${adwaita-icon-theme}/share:''${XDG_DATA_DIRS:-}"
     export GDK_PIXBUF_MODULE_FILE="${librsvg}/${gdk-pixbuf.binaryDir}/loaders.cache"
     mkdir fingerprint-tests
+    python3 ${./test-info.py} ../src/ui/lockscreen.ui fingerprint-info.ui
     cp ${./auth.c} fingerprint-tests/auth.c
     cp ${./test-auth.c} fingerprint-tests/test-auth.c
     cp ${./fingerprint.c} fingerprint-tests/fingerprint.c

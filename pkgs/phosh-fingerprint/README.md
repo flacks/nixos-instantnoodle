@@ -9,7 +9,11 @@ fractional scale maps that geometry to the lock screen; GTK's integer buffer
 scale does not. Retry feedback is a separate, wrapping, non-interactive overlay
 above the sensor so it cannot be clipped by the shrinking sensor touch target
 or overlap Phosh's swipe-up hint below it.
-Rendered widget checks cover 200%, 250% and 300%.
+The swipe hint reserves space for the sensor and the taller translated prompt.
+The notification list scrolls above this area, including when the player or a
+call is visible. The reservation stays in place during a swipe to the PIN page
+and its return. Missing enrollment releases the space. Rendered widget checks
+use the shell's info page with sixteen synthetic rows at 200%, 250% and 300%.
 
 Geometry alone does not enable the target. When the lock screen becomes
 eligible, it asynchronously asks fprintd for the current user's enrolled
@@ -20,12 +24,15 @@ cancels the query, and stale replies cannot show the target. Lock/wake checks
 refresh enrollment instead of relying on device-wide configuration or another
 user's saved fingers. PAM still performs all authentication and account checks.
 
-The idle target uses only Adwaita's symbolic fingerprint icon, retaining its
-accessible name and tooltip. Scan instructions appear above the sensor.
-Rejected attempts show “Try again” on screen, and the attempt limit shows
-“Use PIN”; these are visible and accessible labels, not only tooltips. The
-package includes the icon theme and SVG loader explicitly. The full optical
-circle is still painted solid white while a scan is active.
+The idle target places Adwaita's symbolic fingerprint on a dark circular
+surface with a light rim. It retains its accessible name and tooltip. After an
+unsuccessful attempt the centered prompt shows “Try again” or “Use PIN” and
+stays visible when the finger lifts. With animations enabled, a short shake
+moves only the icon. Phosh requests one pulse after the final unlock checks
+and two for an unsuccessful helper exit. An interrupted scan or a quick tap
+requests neither. The device theme honors silent mode and the user's feedback
+strength. The package includes the icon theme and SVG loader explicitly.
+During a scan the full optical circle is painted solid white.
 
 The target appears after GTK completes the current layout. Showing it directly
 from the lock screen's size-allocation callback can leave it mapped at 1 × 1

@@ -8,17 +8,39 @@
  src/home.c
  src/idle-manager.c
  src/layersurface.c
+--- a/src/feedback-manager.c
++++ b/src/feedback-manager.c
+@@ -136,6 +136,10 @@
+ 
+   g_return_val_if_fail (event_name, TRUE);
+ 
++  /* Buttons with outcome-specific feedback must not also buzz on release. */
++  if (g_object_get_data (g_value_get_object (&param_values[0]), "phosh-custom-feedback"))
++    return TRUE;
++
+   phosh_trigger_feedback (event_name, FALSE);
+   return TRUE;
+ }
 --- a/src/lockscreen.c
 +++ b/src/lockscreen.c
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,8 @@
  #define G_LOG_DOMAIN "phosh-lockscreen"
  
  #include "auth.h"
++#include "feedback-manager.h"
 +#include "fingerprint.h"
  #include "call-notification.h"
  #include "calls-manager.h"
  #include "keypad.h"
-@@ -124,11 +125,84 @@
+@@ -80,6 +82,7 @@
+ 
+   /* info page */
+   GtkWidget          *box_info;
++  GtkWidget          *box_unlock_hint;
+   GtkWidget          *box_datetime;
+   GtkListBox         *list_calls;
+   GtkWidget          *lbl_clock;
+@@ -124,12 +127,94 @@
    PhoshCallsManager *calls_manager;
    char *active;              /* opaque handle to the active call */
  
@@ -28,7 +50,7 @@
  
  G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
  
-+
+ 
 +static void
 +on_fingerprint_scan_active_changed (PhoshFingerprint *fingerprint,
 +                                    GParamSpec       *pspec,
@@ -59,20 +81,21 @@
 +{
 +  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
 +  GtkAllocation position;
-+  gboolean allowed;
++  gboolean allowed, on_info;
 +
 +  if (!priv->fingerprint)
 +    return;
 +  allowed = priv->require_unlock && !priv->auth &&
 +    !phosh_shell_get_blanked (phosh_shell_get_default ()) &&
-+    fabs (hdy_carousel_get_position (HDY_CAROUSEL (priv->carousel))) < 0.001 &&
-+    hdy_deck_get_visible_child (priv->deck) == priv->box_info &&
-+    !hdy_deck_get_transition_running (priv->deck) &&
 +    phosh_fingerprint_position (priv->fingerprint,
 +                                gtk_widget_get_allocated_width (GTK_WIDGET (self)),
 +                                gtk_widget_get_allocated_height (GTK_WIDGET (self)),
 +                                fingerprint_scale (), &position);
-+  phosh_fingerprint_set_allowed (priv->fingerprint, allowed);
++  on_info = fabs (hdy_carousel_get_position (HDY_CAROUSEL (priv->carousel))) < 0.001 &&
++    hdy_deck_get_visible_child (priv->deck) == priv->box_info &&
++    !hdy_deck_get_transition_running (priv->deck);
++  phosh_fingerprint_set_paging (priv->fingerprint, allowed && !on_info);
++  phosh_fingerprint_set_allowed (priv->fingerprint, allowed && on_info);
 +}
 +
 +static gboolean
@@ -97,13 +120,22 @@
 +  /* Recheck visibility, page and blanking at the actual unlock boundary. */
 +  update_fingerprint (self);
 +  if (priv->fingerprint && gtk_widget_get_visible (GTK_WIDGET (priv->fingerprint)) &&
-+      gtk_widget_get_mapped (GTK_WIDGET (self)) && !priv->auth)
++      gtk_widget_get_mapped (GTK_WIDGET (self)) && !priv->auth) {
++    phosh_trigger_feedback ("fingerprint-success", FALSE);
 +    g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
++  }
 +}
- 
++
++static void
++fingerprint_rejected (PhoshFingerprint *fingerprint)
++{
++  phosh_trigger_feedback ("fingerprint-rejected", FALSE);
++}
++
  static gboolean
  is_valid (PhoshLockscreen *self, GtkGesture *gesture, double *x_center)
-@@ -571,6 +632,7 @@
+ {
+@@ -571,6 +656,7 @@
  {
    PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
    g_clear_handle_id (&priv->idle_timer, g_source_remove);
@@ -111,7 +143,7 @@
  }
  
  static void
-@@ -952,6 +1014,34 @@
+@@ -952,6 +1038,37 @@
    on_deck_visible_child_changed (self, NULL, priv->deck);
    on_info_reveal_child_changed (self);
  
@@ -126,7 +158,10 @@
 +    gtk_container_add (GTK_CONTAINER (self), overlay);
 +    g_signal_connect_object (priv->fingerprint, "notify::scan-active",
 +                             G_CALLBACK (on_fingerprint_scan_active_changed), shell, 0);
++    g_object_set_data (G_OBJECT (priv->fingerprint), "phosh-custom-feedback", GINT_TO_POINTER (1));
++    g_signal_connect (priv->fingerprint, "rejected", G_CALLBACK (fingerprint_rejected), NULL);
 +    phosh_fingerprint_attach_mask (priv->fingerprint, GTK_OVERLAY (overlay));
++    phosh_fingerprint_attach_hint (priv->fingerprint, priv->box_unlock_hint);
 +    gtk_overlay_add_overlay (GTK_OVERLAY (overlay), GTK_WIDGET (priv->fingerprint));
 +    g_signal_connect (overlay, "get-child-position", G_CALLBACK (position_fingerprint), self);
 +    g_signal_connect_swapped (self, "size-allocate", G_CALLBACK (update_fingerprint), self);
@@ -146,7 +181,7 @@
    phosh_lockscreen_add_background (self);
  }
  
-@@ -981,6 +1071,11 @@
+@@ -981,6 +1098,11 @@
    PhoshLockscreen *self = PHOSH_LOCKSCREEN (object);
    PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
  
@@ -158,16 +193,35 @@
    g_clear_object (&priv->notification_settings);
    g_clear_handle_id (&priv->idle_timer, g_source_remove);
    g_clear_object (&priv->calls_manager);
-@@ -1030,6 +1125,9 @@
-   length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
+@@ -1031,6 +1153,9 @@
    if (length == 0)
      return;
-+
+ 
 +  if (priv->fingerprint)
 +    phosh_fingerprint_cancel (priv->fingerprint);
- 
++
    input = gtk_entry_get_text (GTK_ENTRY (priv->entry_pin));
  
+   phosh_lockscreen_set_unlock_status (self, _("Checking…"));
+@@ -1171,6 +1296,7 @@
+ 
+   /* info page */
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, box_info);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, box_unlock_hint);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, box_datetime);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_clock);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_date);
+--- a/src/ui/lockscreen.ui
++++ b/src/ui/lockscreen.ui
+@@ -73,7 +73,7 @@
+                 <property name="hexpand">1</property>
+                 <property name="vexpand">1</property>
+                 <child>
+-                  <object class="GtkBox">
++                  <object class="GtkBox" id="box_unlock_hint">
+                     <property name="visible">1</property>
+                     <property name="orientation">vertical</property>
+                     <child>
 --- a/src/meson.build
 +++ b/src/meson.build
 @@ -410,6 +410,7 @@

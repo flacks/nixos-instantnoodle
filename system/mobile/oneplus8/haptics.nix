@@ -14,6 +14,7 @@ let
     qcomteeProbe = import ../../../pkgs/qcomtee-probe-module { inherit kernel lib; };
   };
   feedbackTheme = pkgs.runCommand "oneplus8-feedback-theme" { } ''
+    export GSETTINGS_BACKEND=memory
     export XDG_DATA_DIRS=${pkgs.feedbackd}/share
     ${pkgs.feedbackd}/bin/fbd-theme-validate ${./feedback.json}
     mkdir -p "$out/share/feedbackd/themes"

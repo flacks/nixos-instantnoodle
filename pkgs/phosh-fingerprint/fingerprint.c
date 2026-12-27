@@ -17,6 +17,9 @@ struct _PhoshFingerprint {
   GCancellable *enrollment_query;
   GtkWidget   *label;
   GtkWidget   *mask;
+  GtkWidget   *hint;
+  guint        layout_idle;
+  gboolean     paging;
   gboolean     mask_painted;
   gboolean     scan_active;
   guint        start_timer;
@@ -40,7 +43,7 @@ enum {
 };
 static GParamSpec *props[PROP_LAST_PROP];
 
-static guint authenticated_signal;
+static guint authenticated_signal, rejected_signal;
 
 static gboolean
 mask_draw (GtkWidget *widget, cairo_t *cr, PhoshFingerprint *self)
@@ -70,6 +73,70 @@ update_label_visibility (PhoshFingerprint *self)
                           *gtk_label_get_text (GTK_LABEL (self->label)));
 }
 
+/* The optical target cannot follow a scrolling tray. Reserve the space above
+ * the bottom swipe hint instead. Include the taller of the two prompts even
+ * while idle so a failed attempt never scrolls the notifications. */
+static gboolean
+reserve_reader_space (gpointer data)
+{
+  PhoshFingerprint *self = data;
+  GtkWidget *overlay = gtk_widget_get_parent (GTK_WIDGET (self));
+  const char *messages[] = { _("Try again"), _("Use PIN") };
+  int width, top, footer, prompt = 0;
+
+  self->layout_idle = 0;
+  if (self->paging || self->enrollment_query)
+    return G_SOURCE_REMOVE;
+  if (!overlay || !gtk_widget_get_visible (GTK_WIDGET (self))) {
+    gtk_widget_set_margin_top (self->hint, 0);
+    return G_SOURCE_REMOVE;
+  }
+  width = gtk_widget_get_allocated_width (overlay);
+  top = floor ((self->y - self->radius) * (double) width / self->width);
+  for (guint i = 0; i < G_N_ELEMENTS (messages); i++) {
+    g_autoptr (PangoLayout) layout = gtk_widget_create_pango_layout (self->label, messages[i]);
+    int height;
+
+    pango_layout_set_wrap (layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_width (layout, MAX (1, width - 32 - 24) * PANGO_SCALE);
+    pango_layout_get_pixel_size (layout, NULL, &height);
+    prompt = MAX (prompt, height);
+  }
+  /* The preferred height includes our own margin. Keep the swipe hint in its
+   * original position. Allow 8px label padding and 8px above the button. */
+  gtk_widget_get_preferred_height_for_width (self->hint, width, NULL, &footer);
+  footer -= gtk_widget_get_margin_top (self->hint);
+  gtk_widget_set_margin_top (self->hint, MAX (0, gtk_widget_get_allocated_height (overlay) -
+                                              footer - top + prompt + 16));
+  return G_SOURCE_REMOVE;
+}
+
+static void
+queue_reader_space (PhoshFingerprint *self)
+{
+  /* A resize requested inside size-allocate can be lost. */
+  if (self->hint && !self->layout_idle)
+    self->layout_idle = g_idle_add (reserve_reader_space, self);
+}
+
+void
+phosh_fingerprint_set_paging (PhoshFingerprint *self, gboolean paging)
+{
+  if (self->paging == paging)
+    return;
+  self->paging = paging;
+  queue_reader_space (self);
+}
+
+void
+phosh_fingerprint_attach_hint (PhoshFingerprint *self, GtkWidget *hint)
+{
+  g_return_if_fail (!self->hint);
+  self->hint = g_object_ref (hint);
+  g_signal_connect_swapped (self, "notify::visible", G_CALLBACK (queue_reader_space), self);
+  g_signal_connect_swapped (self, "size-allocate", G_CALLBACK (queue_reader_space), self);
+}
+
 static gboolean
 position_label (GtkOverlay *overlay, GtkWidget *widget,
                 GtkAllocation *allocation, PhoshFingerprint *self)
@@ -83,8 +150,9 @@ position_label (GtkOverlay *overlay, GtkWidget *widget,
   /* The label is an independent, non-interactive overlay. Its size must not
    * enlarge the physical scan target or be clipped to the sensor's diameter.
    */
-  allocation->x = 16;
-  allocation->width = MAX (1, width - 32);
+  gtk_widget_get_preferred_width (widget, NULL, &allocation->width);
+  allocation->width = MIN (allocation->width, MAX (1, width - 32));
+  allocation->x = (width - allocation->width) / 2;
   gtk_widget_get_preferred_height_for_width (widget, allocation->width, NULL, &height);
   /* This sibling can be allocated before the target. Use this allocation's
    * viewport, not the scale cached by the target's previous allocation.
@@ -134,12 +202,32 @@ update_feedback (PhoshFingerprint *self, gboolean rejected)
 {
   const char *text = self->attempts >= MAX_ATTEMPTS ? _("Use PIN") :
     rejected ? _("Try again") : "";
+  GtkWidget *icon;
 
   if (!self->label)
     return;
+  icon = gtk_bin_get_child (GTK_BIN (self));
+  if (icon)
+    gtk_style_context_remove_class (gtk_widget_get_style_context (icon), "retry");
   gtk_label_set_text (GTK_LABEL (self->label), text);
   atk_object_set_description (gtk_widget_get_accessible (GTK_WIDGET (self)), text);
   update_label_visibility (self);
+}
+
+static void
+scan_rejected (PhoshFingerprint *self)
+{
+  GtkWidget *icon = gtk_bin_get_child (GTK_BIN (self));
+
+  if (icon) {
+    GtkStyleContext *style = gtk_widget_get_style_context (icon);
+    gboolean animate = FALSE;
+
+    g_object_get (gtk_widget_get_settings (icon), "gtk-enable-animations", &animate, NULL);
+    if (animate)
+      gtk_style_context_add_class (style, "retry");
+  }
+  g_signal_emit (self, rejected_signal, 0);
 }
 
 static gboolean
@@ -187,7 +275,9 @@ helper_finished (GObject *source, GAsyncResult *result, gpointer data)
   if (success) {
     g_message ("Fingerprint PAM authentication and account check succeeded");
     g_signal_emit (self, authenticated_signal, 0);
-  } else {
+  } else if (!cancelled && can_authenticate (self)) {
+    if (g_subprocess_get_if_exited (G_SUBPROCESS (source)))
+      scan_rejected (self);
     gtk_widget_set_tooltip_text (GTK_WIDGET (self), self->attempts >= MAX_ATTEMPTS ?
                                  "Use your PIN to unlock" :
                                  "Fingerprint not accepted; try again or use your PIN");
@@ -242,6 +332,14 @@ pressed (GtkButton *button)
   gtk_widget_queue_draw (GTK_WIDGET (self));
   /* Give the solid white target a frame before asking the sensor to capture. */
   self->start_timer = g_timeout_add (150, start_authentication, self);
+}
+
+static void
+released (PhoshFingerprint *self)
+{
+  /* Once a result is visible, lifting the finger must not erase it. */
+  if (self->armed || self->child || self->start_timer)
+    phosh_fingerprint_cancel (self);
 }
 
 static gboolean
@@ -305,6 +403,8 @@ enrollment_query_finished (EnrollmentQuery *query, gboolean enrolled)
     g_clear_object (&self->enrollment_query);
     self->enrolled = enrolled;
     update_visibility (self);
+    if (!enrolled)
+      queue_reader_space (self);
   }
   g_weak_ref_clear (&query->owner);
   g_clear_object (&query->cancellable);
@@ -392,6 +492,8 @@ phosh_fingerprint_set_allowed (PhoshFingerprint *self, gboolean allowed)
     g_bus_get (G_BUS_TYPE_SYSTEM, query->cancellable, fingerprint_bus_ready, query);
   }
   update_visibility (self);
+  if (changed && !allowed)
+    queue_reader_space (self);
 }
 
 gboolean
@@ -428,6 +530,7 @@ fingerprint_destroy (GtkWidget *widget)
   cancel_enrollment_query (self);
   phosh_fingerprint_cancel (self);
   GTK_WIDGET_CLASS (phosh_fingerprint_parent_class)->destroy (widget);
+  g_clear_handle_id (&self->layout_idle, g_source_remove);
 }
 
 static void
@@ -441,6 +544,8 @@ fingerprint_dispose (GObject *object)
   g_clear_object (&self->child);
   g_clear_object (&self->label);
   g_clear_object (&self->mask);
+  g_clear_handle_id (&self->layout_idle, g_source_remove);
+  g_clear_object (&self->hint);
   G_OBJECT_CLASS (phosh_fingerprint_parent_class)->dispose (object);
 }
 
@@ -474,6 +579,9 @@ phosh_fingerprint_class_init (PhoshFingerprintClass *klass)
     g_param_spec_boolean ("scan-active", "", "", FALSE,
                           G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties (object_class, PROP_LAST_PROP, props);
+  rejected_signal = g_signal_new ("rejected", G_TYPE_FROM_CLASS (klass),
+                                 G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                                 G_TYPE_NONE, 0);
   authenticated_signal = g_signal_new ("authenticated", G_TYPE_FROM_CLASS (klass),
                                        G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
                                        G_TYPE_NONE, 0);
@@ -488,7 +596,19 @@ phosh_fingerprint_init (PhoshFingerprint *self)
 
   gtk_css_provider_load_from_data (style,
                                    "button { padding: 0; margin: 0; border: 0;"
-                                   " min-width: 0; min-height: 0; background: none; box-shadow: none; }",
+                                   " min-width: 0; min-height: 0; border-radius: 50%;"
+                                   " background: rgba(20, 26, 34, 0.76); color: white;"
+                                   " box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.38); }"
+                                   "label { border-radius: 18px; padding: 4px 12px;"
+                                   " background: rgba(20, 26, 34, 0.88); color: white; font-weight: 600; }"
+                                   "image { color: white; -gtk-icon-shadow: none; }"
+                                   "image.retry { animation: retry-shake 240ms ease-out; }"
+                                   "@keyframes retry-shake {"
+                                   " 0% { -gtk-icon-transform: translateX(0); }"
+                                   " 20% { -gtk-icon-transform: translateX(-4px); }"
+                                   " 45% { -gtk-icon-transform: translateX(4px); }"
+                                   " 70% { -gtk-icon-transform: translateX(-2px); }"
+                                   " 100% { -gtk-icon-transform: translateX(0); } }",
                                    -1, NULL);
   gtk_style_context_add_provider (gtk_widget_get_style_context (GTK_WIDGET (self)),
                                   GTK_STYLE_PROVIDER (style),
@@ -505,14 +625,17 @@ phosh_fingerprint_init (PhoshFingerprint *self)
   gtk_label_set_line_wrap_mode (GTK_LABEL (self->label), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_justify (GTK_LABEL (self->label), GTK_JUSTIFY_CENTER);
   gtk_widget_set_no_show_all (self->label, TRUE);
-  gtk_style_context_add_class (gtk_widget_get_style_context (self->label), "dim-label");
+  gtk_style_context_add_provider (gtk_widget_get_style_context (self->label),
+                                  GTK_STYLE_PROVIDER (style), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  gtk_style_context_add_provider (gtk_widget_get_style_context (icon),
+                                  GTK_STYLE_PROVIDER (style), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   gtk_widget_show (icon);
   update_feedback (self, FALSE);
   gtk_widget_set_no_show_all (GTK_WIDGET (self), TRUE);
   gtk_widget_set_tooltip_text (GTK_WIDGET (self), "Hold your finger here to unlock");
   atk_object_set_name (gtk_widget_get_accessible (GTK_WIDGET (self)), "Unlock with fingerprint");
   g_signal_connect (self, "pressed", G_CALLBACK (pressed), NULL);
-  g_signal_connect_swapped (self, "released", G_CALLBACK (phosh_fingerprint_cancel), self);
+  g_signal_connect_swapped (self, "released", G_CALLBACK (released), self);
   g_signal_connect_swapped (self, "notify::visible", G_CALLBACK (update_label_visibility), self);
 }
 

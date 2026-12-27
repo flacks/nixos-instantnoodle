@@ -5,7 +5,7 @@
 #include <string.h>
 #include <handy.h>
 
-static guint accepted;
+static guint accepted, rejected;
 static guint scan_started, scan_stopped;
 
 static void
@@ -70,6 +70,12 @@ has_label (GtkWidget *widget, const char *text)
 }
 
 static void
+on_rejected (void)
+{
+  rejected++;
+}
+
+static void
 authenticated (void)
 {
   accepted++;
@@ -125,6 +131,7 @@ window (GtkWidget **toplevel)
   self->x = 540; self->y = 1910; self->radius = 127;
   self->scale = 2;
   phosh_fingerprint_set_allowed (self, TRUE);
+  g_signal_connect (self, "rejected", G_CALLBACK (on_rejected), NULL);
   g_signal_connect (self, "authenticated", G_CALLBACK (authenticated), NULL);
   g_signal_connect (self, "notify::scan-active", G_CALLBACK (scan_active_changed), NULL);
   gtk_widget_show_all (*toplevel);
@@ -154,6 +161,17 @@ overlay_allocated (GtkWidget *top, GtkAllocation *allocation, PhoshFingerprint *
                                                              allocation->height, 1, &position));
 }
 
+#include "test-enrollment.c"
+
+static int
+bottom_edge (GtkWidget *widget, GtkWidget *overlay)
+{
+  int x, y;
+
+  g_assert_true (gtk_widget_translate_coordinates (widget, overlay, 0, 0, &x, &y));
+  return y + gtk_widget_get_allocated_height (widget);
+}
+
 static void
 test_scaled_layout (void)
 {
@@ -175,7 +193,27 @@ test_scaled_layout (void)
     g_assert_true (phosh_fingerprint_position (self, width, height, scale, &position));
     gtk_window_set_default_size (GTK_WINDOW (top), width, height);
     gtk_container_add (GTK_CONTAINER (top), overlay);
-    gtk_container_add (GTK_CONTAINER (overlay), gtk_drawing_area_new ());
+    g_autoptr (GtkBuilder) ui = gtk_builder_new_from_file ("fingerprint-info.ui");
+    GtkWidget *info = GTK_WIDGET (gtk_builder_get_object (ui, "box_info"));
+    GtkWidget *hint = GTK_WIDGET (gtk_builder_get_object (ui, "box_unlock_hint"));
+    GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW (gtk_builder_get_object (ui, "sw_notifications"));
+    GtkAdjustment *scroll = gtk_scrolled_window_get_vadjustment (sw);
+    GtkWidget *list = GTK_WIDGET (gtk_builder_get_object (ui, "list_notifications"));
+    GtkRevealer *rev = GTK_REVEALER (gtk_builder_get_object (ui, "rev_notifications"));
+    GtkWidget *last = NULL;
+    GtkRevealer *media = GTK_REVEALER (gtk_builder_get_object (ui, "rev_media_player"));
+    GtkRevealer *calls = GTK_REVEALER (gtk_builder_get_object (ui, "rev_call_notifications"));
+    GtkWidget *player = GTK_WIDGET (gtk_builder_get_object (ui, "media_player"));
+    GtkWidget *call_list = GTK_WIDGET (gtk_builder_get_object (ui, "list_calls"));
+
+    gtk_container_add (GTK_CONTAINER (overlay), info);
+    gtk_widget_set_size_request (GTK_WIDGET (gtk_builder_get_object (ui, "lbl_clock")), -1, 96);
+    gtk_revealer_set_transition_duration (rev, 0);
+    gtk_revealer_set_transition_duration (media, 0);
+    gtk_revealer_set_transition_duration (calls, 0);
+    gtk_widget_set_size_request (player, -1, 110);
+    gtk_container_add (GTK_CONTAINER (call_list), gtk_label_new ("Call"));
+    phosh_fingerprint_attach_hint (self, hint);
     phosh_fingerprint_attach_mask (self, GTK_OVERLAY (overlay));
     gtk_overlay_add_overlay (GTK_OVERLAY (overlay), GTK_WIDGET (self));
     g_signal_connect (overlay, "get-child-position", G_CALLBACK (overlay_position), &scale);
@@ -184,11 +222,35 @@ test_scaled_layout (void)
     spin (150);
     g_assert_true (gtk_widget_get_mapped (GTK_WIDGET (self)));
     g_assert_false (gtk_widget_get_visible (self->label));
+    /* Start empty, then add enough notifications to require scrolling. */
+    for (guint row = 0; row < 16; row++) {
+      g_autofree char *text = g_strdup_printf ("Notification %u", row + 1);
+      last = gtk_label_new (text);
+      gtk_widget_set_size_request (last, -1, 80);
+      gtk_container_add (GTK_CONTAINER (list), last);
+    }
+    gtk_widget_show_all (list);
+    gtk_revealer_set_reveal_child (media, TRUE);
+    gtk_revealer_set_reveal_child (calls, TRUE);
+    gtk_revealer_set_reveal_child (rev, TRUE);
+    spin (100);
+    int bottom = bottom_edge (GTK_WIDGET (sw), overlay);
+    g_assert_cmpint (bottom, <, position.y);
+    g_assert_cmpfloat (gtk_adjustment_get_upper (scroll), >, gtk_adjustment_get_page_size (scroll));
+    gtk_adjustment_set_value (scroll, gtk_adjustment_get_upper (scroll));
+    spin (100);
+    g_assert_cmpint (bottom_edge (last, overlay), <=, bottom);
+    g_assert_cmpint (bottom_edge (last, overlay), >, bottom - 16);
     save_preview (overlay, name);
     update_feedback (self, TRUE);
     spin (100);
     g_assert_true (gtk_widget_get_mapped (self->label));
     g_assert_true (gtk_widget_translate_coordinates (self->label, overlay, 0, 0, &x, &y));
+    g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay), ==, bottom);
+    g_assert_cmpint (bottom + 8, <=, y);
+    g_assert_cmpint (gtk_widget_get_allocated_width (self->label), <, width - 32);
+    g_autofree char *retry = g_strdup_printf ("lockscreen-retry-%.1f.png", scale);
+    save_preview (overlay, retry);
     gtk_label_get_layout_offsets (GTK_LABEL (self->label), &offset_x, &offset_y);
     pango_layout_get_pixel_extents (gtk_label_get_layout (GTK_LABEL (self->label)), &ink, NULL);
     g_assert_cmpint (offset_x + ink.x, >=, 0);
@@ -209,6 +271,7 @@ test_scaled_layout (void)
     gtk_window_resize (GTK_WINDOW (top), width, height);
     spin (150);
     g_assert_true (gtk_widget_translate_coordinates (self->label, overlay, 0, 0, &x, &y));
+    g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay) + 8, <=, y);
     g_assert_cmpint (y + gtk_widget_get_allocated_height (self->label), ==,
                      (int) floor ((self->y - self->radius) / scale) - 8);
     g_assert_cmpint (y + gtk_widget_get_allocated_height (self->label), <, height);
@@ -216,6 +279,32 @@ test_scaled_layout (void)
     g_assert_false (gtk_widget_get_visible (self->label));
     phosh_fingerprint_cancel (self);
     g_assert_false (gtk_widget_get_visible (self->label));
+    self->attempts = MAX_ATTEMPTS;
+    update_feedback (self, TRUE);
+    spin (100);
+    g_assert_true (has_label (self->label, "Use PIN"));
+    g_assert_true (gtk_widget_translate_coordinates (self->label, overlay, 0, 0, &x, &y));
+    int reserved = bottom_edge (GTK_WIDGET (sw), overlay);
+    g_assert_cmpint (reserved + 8, <=, y);
+    /* A swipe away from the info page cancels input immediately. A cancelled
+     * swipe must keep the same viewport through the new enrollment query. */
+    phosh_fingerprint_set_paging (self, TRUE);
+    phosh_fingerprint_set_allowed (self, FALSE);
+    spin (100);
+    g_assert_false (gtk_widget_get_visible (GTK_WIDGET (self)));
+    g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay), ==, reserved);
+    defer_enrollment = TRUE;
+    phosh_fingerprint_set_paging (self, FALSE);
+    phosh_fingerprint_set_allowed (self, TRUE);
+    spin (100);
+    g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay), ==, reserved);
+    enrolled_count = 0;
+    finish_pending_enrollment ();
+    spin (100);
+    g_assert_false (gtk_widget_get_visible (GTK_WIDGET (self)));
+    g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay), >, reserved);
+    enrolled_count = 1;
+    defer_enrollment = FALSE;
     gtk_widget_destroy (top);
     spin (100);
   }
@@ -304,7 +393,6 @@ test_overlay_resize (void)
   spin (50); /* Destruction also cancels pending visibility work. */
 }
 
-#include "test-enrollment.c"
 
 int
 main (int argc, char **argv)
@@ -340,6 +428,7 @@ main (int argc, char **argv)
   }
   start_fingerprint_service ();
   gtk_init (&argc, &argv);
+  g_type_ensure (HDY_TYPE_CLAMP);
   g_object_set (gtk_settings_get_default (), "gtk-application-prefer-dark-theme", TRUE, NULL);
   g_assert_true (gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), "auth-fingerprint-symbolic"));
   {
@@ -461,7 +550,12 @@ main (int argc, char **argv)
   g_signal_emit_by_name (self, "pressed");
   wait_for_scan_end (self);
   g_assert_null (self->child);
+  /* Cancellation and success are not rejection feedback. */
+  g_assert_cmpuint (rejected, ==, 1);
+  g_signal_emit_by_name (self, "released");
   g_assert_true (has_label (self->label, "Try again"));
+  g_assert_true (gtk_style_context_has_class (
+    gtk_widget_get_style_context (gtk_bin_get_child (GTK_BIN (self))), "retry"));
   save_preview (GTK_WIDGET (self), "oneplus8-fingerprint-polish-retry.png");
   g_signal_emit_by_name (self, "pressed");
   g_assert_false (self->armed);
@@ -474,6 +568,7 @@ main (int argc, char **argv)
 
   self = window (&top);
   g_setenv ("PHOSH_FINGERPRINT_TEST_CHILD", "reject", TRUE);
+  g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
   for (guint i = 0; i < MAX_ATTEMPTS; i++) {
     self->retry_after = 0;
     g_signal_emit_by_name (self, "pressed");
@@ -484,6 +579,9 @@ main (int argc, char **argv)
   g_signal_emit_by_name (self, "pressed");
   g_assert_false (self->armed);
   g_assert_cmpuint (self->attempts, ==, MAX_ATTEMPTS);
+  g_assert_cmpuint (rejected, ==, 1 + MAX_ATTEMPTS);
+  g_assert_false (gtk_style_context_has_class (
+    gtk_widget_get_style_context (gtk_bin_get_child (GTK_BIN (self))), "retry"));
   g_assert_true (has_label (self->label, "Use PIN"));
   save_preview (GTK_WIDGET (self), "oneplus8-fingerprint-polish-pin.png");
   g_assert_cmpuint (accepted, ==, 1);

@@ -87,7 +87,7 @@ start_fingerprint_service (void)
 static void
 finish_pending_enrollment (void)
 {
-  const char *fingers[] = { "left-thumb", NULL };
+  const char *fingers[] = { enrolled_count ? "left-thumb" : NULL, NULL };
 
   g_assert_nonnull (pending_enrollment);
   g_dbus_method_invocation_return_value (pending_enrollment,

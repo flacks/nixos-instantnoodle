@@ -12,6 +12,18 @@
           "durations": [35]
         },
         {
+          "event-name": "fingerprint-success",
+          "type": "VibraPattern",
+          "magnitudes": [1.0],
+          "durations": [35]
+        },
+        {
+          "event-name": "fingerprint-rejected",
+          "type": "VibraPattern",
+          "magnitudes": [0.7, 0.0, 0.7],
+          "durations": [28, 55, 28]
+        },
+        {
           "event-name": "phone-incoming-call",
           "type": "VibraPattern",
           "magnitudes": [1.0, 0.0, 1.0, 0.0],
