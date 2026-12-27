@@ -33,7 +33,7 @@ stdenvNoCC.mkDerivation {
   '';
   installPhase = ''
     mkdir -p "$out/bin" "$out/libexec" "$out/share/applications"
-    cp router.py picker.py "$out/libexec/"
+    cp router.py picker.py watch.py "$out/libexec/"
     # Only an explicit operator trial should load the policy.
     policy="$out/share/waydroid-call-route/wireplumber"
     mkdir -p "$policy/scripts" "$policy/wireplumber.conf.d"

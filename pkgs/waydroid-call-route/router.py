@@ -5,6 +5,7 @@ import time
 
 KEY = "waydroid.call.route"
 ACK = "waydroid.call.accepted"
+TARGETS = ("target.object", "target.node", "node.target")
 SPEAKER = "alsa_output.platform-sound.HiFi__Speaker__sink"
 MIC = "alsa_input.platform-sound.HiFi__Mic1__source"
 CHOICES = {"stereo": ("bluetooth", "phone"), "headset": ("bluetooth", "headset"),
@@ -20,8 +21,10 @@ def check(condition, message="The call or audio devices changed. Refresh to chec
         raise RouteError(message)
 
 
-def only(values):
+def only(values, empty_message=None):
     items = list(values)
+    if empty_message and not items:
+        raise RouteError(empty_message)
     check(len(items) == 1)
     return items[0]
 
@@ -41,12 +44,13 @@ class Graph:
                       and o["info"]["state"] == "active"}
         pair = []
         for direction, media in (("Output", "Playback"), ("Input", "Capture")):
-            stream = only(i for i, p in self.nodes.items()
-                          if p.get("media.class") == "Stream/" + direction + "/Audio"
-                          and str(p.get("application.process.host")).lower() == "waydroid"
-                          and p.get("media.name") == "ALSA " + media
-                          and str(p.get("stream.monitor")).lower() != "true")
-            for k in ("target.object", "target.node", "node.target"):
+            streams = (i for i, p in self.nodes.items()
+                       if p.get("media.class") == "Stream/" + direction + "/Audio"
+                       and str(p.get("application.process.host")).lower() == "waydroid"
+                       and p.get("media.name") == "ALSA " + media
+                       and str(p.get("stream.monitor")).lower() != "true")
+            stream = only(streams, "Waiting for an Android call.")
+            for k in TARGETS:
                 check((stream, k) not in self.meta and self.nodes[stream].get(k) is None)
             pair.append((stream, self.serial(stream)))
         self.session = tuple(pair)
@@ -91,6 +95,16 @@ class Graph:
         idx = self.session[side][0]
         return {pair[1-side] for pair in self.links if pair[side] == idx}
 
+    def can_switch(self):
+        for side, (stream, _) in enumerate(self.session):
+            peers = self.peers(side)
+            request = self.meta.get((stream, KEY))
+            if not peers and request and request == self.meta.get((stream, ACK)):
+                continue  # A guarded stream can be redirected after device loss.
+            if len(peers) != 1:
+                return False
+        return True
+
     def microphone_ready(self, choice, node):
         if choice != "headset":
             return node in self.running
@@ -120,11 +134,7 @@ def apply(choice, session, read, send, in_call, timeout=6):
     start = live()
     endpoints = start.endpoints(choice)
     serials = tuple(start.serial(node) for node in endpoints)
-    check(all(len(start.peers(side)) == 1 or (
-        not start.peers(side) and start.meta.get((session[side][0], KEY)) and
-        start.meta.get((session[side][0], KEY)) == start.meta.get((session[side][0], ACK))
-    ) for side in (0, 1)),
-          "Waiting for both call streams.")
+    check(start.can_switch(), "Waiting for both call streams.")
     for side in ((0, 1) if choice != "speaker" else (1, 0)):
         check(in_call(), "Call ended.")
         current = live()

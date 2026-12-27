@@ -129,10 +129,12 @@ class Routes(unittest.TestCase):
             dict(subject=5, key=KEY, value="50:bluetooth:30"),
             dict(subject=5, key=ACK, value="50:speaker:10"),
         ]
+        self.assertFalse(Graph(self.objects).can_switch())
         with self.assertRaises(RouteError):
             self.choose("speaker")
         self.assertFalse(self.calls)
         self.objects[-1]["metadata"][1]["value"] = "50:bluetooth:30"
+        self.assertTrue(Graph(self.objects).can_switch())
         def relink(idx, value):
             self.send(idx, value)
             if idx == 5:

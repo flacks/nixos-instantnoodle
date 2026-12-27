@@ -11,10 +11,13 @@ The picker runs on Linux alongside Signal. Signal's menu is unchanged.
 | Hands-free | Selected Bluetooth device | Same Bluetooth device |
 | Speaker | OnePlus loudspeaker | Phone |
 
-Launch during a call. Tap Refresh after a hardware or call change.
-The checkmark reflects active links at the last check. It does not track
-changes while the window sits idle. A hands-free check also requires a
-running hardware input on the same card. Speaker can play speech aloud.
+Keep the window open across calls. Its checkmark follows active links.
+A hands-free check also requires a running hardware input on the same card.
+Only tapping a route changes the selection. A new call follows the usual
+system policy until you choose a route. Tap Refresh to reconnect if the
+audio service restarts.
+
+Speaker can play speech aloud.
 Start at low volume, away from your ear, in a private space.
 
 ## Development setup
@@ -33,6 +36,12 @@ needs noninteractive access to check LXC state and read Android's actual
 audio mode via dumpsys. No privilege changes are installed. The only
 stdout used from the Android check is the mode line. No audio is recorded.
 A permanent build should expose a narrowly scoped mode check to the UI.
+
+While the window is open, a user-level `pw-dump -mN` monitor coalesces
+graph changes into read-only checks. Only a candidate Android stream pair
+triggers a guest mode check. The picker repeats that check after four
+seconds while both streams exist because an Android mode transition may
+leave the graph unchanged. Closing the window stops the monitor and timer.
 
 ## Policy and limits
 
@@ -69,8 +78,9 @@ Run `python3 -B -m unittest` for routing fixtures. Run `bash test.sh` with
 WirePlumber 0.5.21, PipeWire 1.6.12, dbus-run-session, jq and coreutils.
 This creates a private session with only synthetic audio devices. The
 test watches link changes through profile replacement, competing targets,
-mic loss, release and stream reuse. For the controller and automated GTK
-test, run the following in this directory with a test display and an
+mic loss, release and stream reuse. The GTK test also exercises automatic
+updates on device loss, guest mode changes, hangup and a second call
+without writing another route. Run it in this directory with a test display and an
 absolute path to the built output in PKG.
 
 ```sh
