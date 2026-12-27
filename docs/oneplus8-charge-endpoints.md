@@ -102,8 +102,54 @@ runs. The matched readings were all at or below 4.318 V on the external
 gauge. Neither run observed the lower setting at the 4.357–4.358 V of
 the earlier stops. Starting voltages, temperatures and timing differed.
 The 73% repeat had already passed 73% before the lower step took effect.
-These observations support a further comparison under Maximum Charge.
-They do not justify adjusting the reported percentage or raising float.
+These observations do not justify adjusting the reported percentage
+or raising float.
+
+## Maximum Charge with both capacity estimates
+
+On December 26 the same handset ran the installed charging policy at
+0/100 with extra BQ27411 readings and the normal 1000 mA taper limit.
+The regular USB-C PD source advertised 5 V and 3 A throughout the wall
+interval. The phone started at 73%, 3.950 V and 32.0 °C. These starting
+conditions differed from the stock run. Times start at the first sample
+with that supply present.
+
+* At 21 min 24 s the external gauge first reached 4.340 V with charging
+  enabled. The level was 83% and the PMIC read 4.385 V.
+* At 24 min 32 s the PMIC reported termination (0x45) at 84% and 32.2 °C.
+  It read 4.404 V while the external gauge read 4.359 V. The enable bit
+  stayed set for three readings. Gauge current went from +968 mA before
+  the event to +714 mA at the first reading and zero one second later.
+* The driver logged the early stop and the first clear enable bit followed
+  1.50 s after the first 0x45. Charging stayed off for the rest of the
+  recording. The 80% policy was inactive. The status shows the order of
+  events but cannot identify the internal termination criterion.
+
+At 970 ±30 mA after five seconds at a stable setting, the PMIC read a
+median 45.2 mV higher across 1,529 samples. Two PMIC voltage samples
+were unavailable after the stop. All 3,003 external gauge snapshots were
+valid. The longest interval between readings was under 0.505 s.
+
+From attachment through the first 0x45, remaining capacity rose from
+2155 to 2518 mAh (+363 mAh). Integrating signed battery current over
+those same timestamps gave +363.47 mAh. Nominal available capacity rose
+by 334 mAh. Over the following 30 s the corresponding changes were
+−1 mAh, −0.88 mAh and +14 mAh, with the percentage steady at 84%.
+
+At every sample the change in remaining capacity stayed within 1.62 mAh
+of integrated current since attachment. Nominal capacity dropped 25 mAh
+in half a second during a brief input pause at 78% and rose 15 mAh in
+half a second after termination at 84%. The gauge percentage held steady
+across both changes.
+
+Rounding 100 × remaining / full up reproduced the gauge percentage in
+every snapshot. At termination this was 2518 / 3001, giving 84%.
+Substituting nominal available capacity gave 2969 / 3001, or 99% rounded
+up, and failed to reproduce the gauge percentage throughout this run.
+The cached Linux percentage trailed the fresh gauge reading by one point
+in 59 samples. Neither percentage jumped by more than one point. This
+checks consistency within the gauge. It cannot establish usable capacity
+or explain a low-battery drop.
 
 ## Compare equivalent measurements
 
@@ -123,11 +169,11 @@ They do not justify adjusting the reported percentage or raising float.
   stock counter on USB before reboot was 2963 mAh. These were separate
   observations. Neither this ratio nor the static 4320 mAh Android power
   profile measures usable pack capacity.
-* In the next comparison, match the initial voltage, temperature, source
-  and load. Record all four gauge values, signed current, both voltage
-  readings, charge enable and PMIC state across the stop. Compare counter
-  changes with integrated current across the same intervals. Record any gap
-  or transition between reads.
+* For the next Maximum Charge comparison, vary only the optional 500 mA
+  step at 4.340 V. Match initial voltage, temperature, source and load as
+  closely as possible. Check for continued net charge near 4.359 V and
+  record the first hardware stop, even if the percentage differs. Preserve
+  the existing voltage, thermal and termination protections.
 
 See [charging policy](charging-policy.md) for USB input above the target
 and [Warp porting](warp-porting.md) for the limits of stock charger labels.
