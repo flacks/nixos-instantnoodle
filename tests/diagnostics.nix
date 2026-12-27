@@ -18,6 +18,7 @@
             python3 -B ${../pkgs/sdx55-handoff-trace}/test_kernel_log.py
             python3 -B ${../pkgs/mobile-nixos-root-fixture}/physical-proof-test.py
             python3 -B ${../system/nixos/modules/services/oneplus8-fingerprint-development}/test_prepare.py
+            python3 -B ${../system/nixos/modules/services/oneplus8-fingerprint-development}/test_calibration.py
         python3 -B ${../.}/tests/mobile-nixos-rebuild.py
             touch "$out"
       '';
