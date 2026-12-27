@@ -18,6 +18,33 @@ casts and consistency, but are not known colorimetric references. Do not fit
 a color matrix to their assumed RGB values. Sensor exposure/gain metadata
 and factory-calibration provenance must be collected separately.
 
+## Offline flat-field comparison
+
+Use two independent JSON outputs of `camera-quality-statistics` from the same
+rear module, full field and orientation. Fill the frame with a uniformly lit
+matte neutral target. Keep the light, geometry, focus and exposure fixed.
+Check actual exposure time, gain and white balance separately. Repeat each
+measurement to estimate drift before comparing changes.
+
+```sh
+python3 flat_field.py --matched-setup reference.json candidate.json
+python3 -B test_flat_field.py
+```
+
+The flag confirms those conditions. The files cannot establish them. Each
+file must contain the complete 3992 × 3000 grid with the expected stride
+sample counts, zero clipped samples and RGB means from 32 to 249 in every
+tile. Each center channel's higher mean must be at most 1.10 times the lower
+one. These screening limits help catch poor exposure and setup changes.
+
+For each processed RGB channel, the report gives the central 2 × 2 mean and
+each 2 × 2 corner as a percentage of that mean. Signed side differences use
+the outer two columns or rows in the same units. Each tile has equal weight.
+`delta_pp` is candidate minus reference in percentage points. Nonuniform light,
+automatic controls and tone mapping can all affect these results. They cannot
+establish absolute lens correction or stock equivalence. The command never
+opens a camera, changes tuning or writes images.
+
 ## Flash timing qualification
 
 `camera-flash-qualify PIPEWIRE_CAMERA_NODE V4L2_FLASH_SUBDEVICE` performs one

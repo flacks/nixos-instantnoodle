@@ -101,6 +101,12 @@ in
     assert !(hasInfix "stage1_notice" (stage silent));
     assert hasInfix before (stage withoutLogger) && !(hasInfix after (stage withoutLogger));
     pkgs.writeText "oneplus8-early-boot-console" "pass\n";
+  camera-flat-field =
+    pkgs.runCommand "oneplus8-camera-flat-field" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        python3 -B ${../pkgs/oneplus8-camera-quality}/test_flat_field.py
+        touch "$out"
+      '';
   haptic-alerts =
     let
       phone =
