@@ -101,6 +101,20 @@ in
     assert !(hasInfix "stage1_notice" (stage silent));
     assert hasInfix before (stage withoutLogger) && !(hasInfix after (stage withoutLogger));
     pkgs.writeText "oneplus8-early-boot-console" "pass\n";
+  nfc-preflight =
+    pkgs.runCommand "oneplus8-nfc-preflight"
+      {
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.dtc
+        ];
+        PYTHONPATH = ../pkgs/oneplus8-input-discovery;
+      }
+      ''
+        python3 -B ${../pkgs/oneplus8-nfc}/test_preflight.py
+        python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
+        touch "$out"
+      '';
   camera-flat-field =
     pkgs.runCommand "oneplus8-camera-flat-field" { nativeBuildInputs = [ pkgs.python3 ]; }
       ''
