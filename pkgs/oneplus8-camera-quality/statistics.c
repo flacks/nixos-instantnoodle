@@ -2,10 +2,11 @@
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
 #include <locale.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "exposure.h"
+#include "field-stream.h"
 
 /* Print coarse statistics only. No images are written or returned. */
 static gboolean summarize(GstSample *sample)
@@ -60,6 +61,52 @@ static gboolean summarize(GstSample *sample)
 	return fflush(stdout) == 0 && !ferror(stdout);
 }
 
+static volatile sig_atomic_t cancelled;
+
+static void cancel(int signal)
+{
+	(void)signal;
+	cancelled = 1;
+}
+
+static gboolean camera_control_supported(GstElement *source)
+{
+	GSignalQuery q = { 0 };
+	g_signal_query(g_signal_lookup("set-camera-controls", G_OBJECT_TYPE(source)), &q);
+	return q.n_params == 4 && q.return_type == G_TYPE_BOOLEAN &&
+	       q.param_types[0] == G_TYPE_UINT64 && q.param_types[1] == G_TYPE_UINT64 &&
+	       q.param_types[2] == G_TYPE_UINT64 && q.param_types[3] == GST_TYPE_STRUCTURE;
+}
+
+static gboolean submit(GstElement *source, const struct exposure *initial, guint64 cookie,
+		       gboolean automatic)
+{
+	g_autoptr(GstStructure) controls = field_controls(automatic);
+	gboolean accepted = FALSE;
+	g_signal_emit_by_name(source, "set-camera-controls", initial->selection,
+			      initial->stream, cookie, controls, &accepted);
+	return accepted;
+}
+
+static GstSample *pull(const struct field_stream *s)
+{
+	return gst_app_sink_try_pull_sample(GST_APP_SINK(s->sink), 2 * GST_SECOND);
+}
+
+static gboolean read_frame(const struct field_stream *s, GstSample *sample, struct exposure *measured)
+{
+	/* The result may follow its buffer on the PipeWire main loop. */
+	for (guint i = 0; i < 16; i++) {
+		if (i)
+			g_usleep(2000);
+		g_autoptr(GstStructure) state = NULL;
+		g_object_get(s->source, "camera-state", &state, NULL);
+		if (read_exposure(gst_sample_get_buffer(sample), state, s->target, measured))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 int main(int argc, char **argv)
 {
 	GError *error = NULL;
@@ -68,20 +115,24 @@ int main(int argc, char **argv)
 	const char *node;
 	guint64 target = 0;
 	struct exposure measured = { 0 };
-	gboolean ok = FALSE;
+	gboolean ok = FALSE, fixed = FALSE;
 
 	gst_init(&argc, &argv);
 	/* Keep decimal points in both JSON records regardless of user locale. */
 	setlocale(LC_NUMERIC, "C");
 	if (argc == 2 && argv[1][0] != '-') {
 		node = argv[1];
-	} else if (argc == 3 && !strcmp(argv[1], "--exposure") &&
+	} else if (argc == 3 && (!strcmp(argv[1], "--exposure") ||
+				 !strcmp(argv[1], "--fixed-field")) &&
 		   g_ascii_string_to_unsigned(argv[2], 10, 1, G_MAXUINT64, &target, NULL)) {
 		node = argv[2];
+		fixed = !strcmp(argv[1], "--fixed-field");
 	} else {
-		fprintf(stderr, "Usage: %s [--exposure] PIPEWIRE_CAMERA_NODE\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--exposure|--fixed-field] PIPEWIRE_CAMERA_NODE\n", argv[0]);
 		return 2;
 	}
+	if (fixed && (signal(SIGTERM, cancel) == SIG_ERR || signal(SIGINT, cancel) == SIG_ERR))
+		return 1;
 	pipeline = gst_parse_launch("pipewiresrc name=camera ! "
 		"video/x-raw,format=BGRx,width=3992,height=3000 ! "
 		"appsink name=statistics sync=false max-buffers=1 drop=true enable-last-sample=false", &error);
@@ -106,31 +157,26 @@ int main(int argc, char **argv)
 	if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
 		goto out;
 
-	/* Allow exposure and white balance to settle before measuring one frame. */
-	for (guint n = 0; n < 120; n++) {
-		GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 2 * GST_SECOND);
-		if (!sample)
-			goto out;
-		if (last)
-			gst_sample_unref(last);
-		last = sample;
+	const struct field_stream stream = {
+		.source = source, .sink = sink, .target = target, .cancelled = &cancelled,
+		.pull = pull, .read = read_frame, .submit = submit,
+	};
+	last = settled_sample(&stream, &measured);
+	if (!last) {
+		fprintf(stderr, "No settled sample with matching metadata\n");
+		goto out;
 	}
-	if (target) {
-		/* The result may follow its buffer on the PipeWire main loop. */
-		gboolean found = FALSE;
-		for (guint i = 0; i < 16 && !found; i++) {
-			if (i)
-				g_usleep(2000);
-			g_autoptr(GstStructure) state = NULL;
-			g_object_get(source, "camera-state", &state, NULL);
-			found = read_exposure(gst_sample_get_buffer(last), state, target, &measured);
-		}
-		if (!found) {
-			fprintf(stderr, "No matching exposure for the measured frame\n");
+	if (fixed) {
+		if (!camera_control_supported(source))
+			goto out;
+		gst_sample_unref(last);
+		last = controlled_field(&stream, &measured);
+		if (!last) {
+			fprintf(stderr, "Could not verify controlled exposure\n");
 			goto out;
 		}
 	}
-	ok = summarize(last) && (!target || print_exposure(&measured));
+	ok = !cancelled && summarize(last) && (!target || print_exposure(&measured));
 out:
 	if (last)
 		gst_sample_unref(last);

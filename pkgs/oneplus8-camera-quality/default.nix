@@ -13,6 +13,7 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ./statistics.c
       ./exposure.h
+      ./field-stream.h
       ./exposure-test.c
       ./flash.c
       ./flash.h
@@ -39,8 +40,11 @@ stdenv.mkDerivation {
       $(pkg-config --cflags --libs gstreamer-1.0) -o exposure-test
     G_DEBUG=fatal-warnings ./exposure-test >grid.out 2>exposure.out
     test ! -s grid.out
+    test "$(grep -c '^Cannot confirm change back to automatic exposure$' exposure.out)" = 2
+    sed -i '/^Cannot confirm change back to automatic exposure$/d' exposure.out
     printf '%s\n' '{"exposure_us":20000,"analogue_gain":2.5}' | cmp - exposure.out
-    for args in '--exposure' '--exposure 0' '--exposure -1' '--exposure 12x'; do
+    for args in '--exposure' '--exposure 0' '--exposure -1' '--exposure 12x' \
+      '--fixed-field' '--fixed-field 0' '--fixed-field abc' '--fixed-field 1 2'; do
       rc=0
       ./camera-quality-statistics $args >grid.out 2>usage.out || rc=$?
       test "$rc" = 2

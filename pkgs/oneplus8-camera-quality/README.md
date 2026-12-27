@@ -40,6 +40,30 @@ values fail the opt-in run without printing a grid. Check the exit status
 before comparing captures. If the white target clips, try evenly lit matte
 gray and repeat the measurement under the same conditions.
 
+## Fixed exposure for a bright target
+
+When the automatic exposure clips a flat target, close all camera clients
+and confirm that the rear source is idle. Use this option only in an
+exclusive temporary test stream with the patched plugin. Keep the light,
+target and phone fixed across both readings.
+
+```sh
+timeout -k 6s 25s camera-quality-statistics --fixed-field "$serial" >grid.json 2>exposure.log
+```
+
+This mode requests manual exposure at 16,667 µs and 5× analogue gain.
+It requires a matching camera, stream, request cookie and frame, and
+accepts at most 50 µs and 0.1× deviation for sensor quantization. Check
+the actual reported numbers on both runs. Automatic white balance and
+focus may still vary. This preset can be too dark for other scenes.
+
+Before printing a grid, the tool requests automatic exposure again and
+requires a new matching result with exposure or gain outside the manual
+range. This conservative check can reject an automatic result close to the
+preset. SIGINT and SIGTERM request cleanup. A kill or stream failure can
+prevent confirmation. Check that the camera returns to idle after each
+run. Neither ordinary mode nor `--exposure` submits any controls.
+
 ## Offline flat-field comparison
 
 Use two independent JSON outputs of `camera-quality-statistics` from the same

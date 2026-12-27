@@ -7,6 +7,7 @@
 struct exposure {
 	gint time_us;
 	gfloat gain;
+	guint64 selection, stream, cookie;
 };
 
 static const GstStructure *nested(const GstStructure *parent, const char *key)
@@ -26,7 +27,7 @@ static gboolean read_exposure(GstBuffer *buffer, const GstStructure *state,
 	guint64 serial, selection, stream;
 	guint frame;
 	gboolean active, valid;
-	struct exposure e;
+	struct exposure e = { 0 };
 
 	if (!values || !gst_structure_get_uint64(state, "target-serial", &serial) ||
 	    !serial || serial != target ||
@@ -39,6 +40,9 @@ static gboolean read_exposure(GstBuffer *buffer, const GstStructure *state,
 	    !gst_structure_get(values, "AnalogueGain", G_TYPE_FLOAT, &e.gain, NULL) ||
 	    !isfinite(e.gain) || e.gain <= 0)
 		return FALSE;
+	e.selection = selection;
+	e.stream = stream;
+	gst_structure_get_uint64(result, "cookie", &e.cookie);
 	*out = e;
 	return TRUE;
 }
@@ -47,4 +51,31 @@ static gboolean print_exposure(const struct exposure *e)
 {
 	return fprintf(stderr, "{\"exposure_us\":%d,\"analogue_gain\":%.9g}\n",
 		       e->time_us, e->gain) > 0 && fflush(stderr) == 0 && !ferror(stderr);
+}
+
+/* Lower than the auto values observed on a clipped target. Account
+ * for quantization to whole sensor lines and analogue gain steps. */
+#define FIELD_TIME_US 16667
+#define FIELD_GAIN 5.0f
+
+static gboolean at_field_exposure(const struct exposure *e)
+{
+	return ABS(e->time_us - FIELD_TIME_US) <= 50 && fabsf(e->gain - FIELD_GAIN) <= 0.1f;
+}
+
+static gboolean same_request(const struct exposure *e, const struct exposure *initial,
+			     guint64 cookie)
+{
+	return cookie && e->cookie == cookie && e->selection == initial->selection &&
+	       e->stream == initial->stream;
+}
+
+static GstStructure *field_controls(gboolean automatic)
+{
+	GstStructure *controls = gst_structure_new("controls", "AeEnable", G_TYPE_BOOLEAN,
+						  automatic, NULL);
+	if (!automatic)
+		gst_structure_set(controls, "ExposureTime", G_TYPE_INT, FIELD_TIME_US,
+				  "AnalogueGain", G_TYPE_FLOAT, FIELD_GAIN, NULL);
+	return controls;
 }
