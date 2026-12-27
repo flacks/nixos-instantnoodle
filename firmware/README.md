@@ -10,12 +10,16 @@ catalogue; a hash mismatch is an unsupported input, not permission to bypass che
 The modem package contains the 15 generic boot files and the
 `lib/firmware/.oneplus8-sdx55-set-id` marker. The marker identifies the
 firmware set. Each handset serves EFS/NV from its own local partitions.
-The five runtime files have a separate provenance limitation described below.
+The pinned owner tools can extract the five runtime files from the same
+supported stock `modem_b` image as the boot and sensor files.
 
-Build or run the tool from this flake:
+Run these commands from this flake. Keep the image and both output directories
+outside the checkout. Start with paths that do not yet exist for the outputs.
 
 ```sh
-nix run .#instantnoodle-firmware -- --help
+nix run .#oneplus8-owner-tools -- export-modem-runtime \
+  --modem-image /private/stock-modem.img \
+  --output /private/extracted-runtime
 nix run .#instantnoodle-firmware -- extract \
   --modem-image /private/stock-modem.img \
   --sensors-image /private/stock-modem.img \
@@ -38,11 +42,11 @@ ignored and never copied. Existing output directories are never overwritten.
 Publication is atomic on Linux; output directories are mode 0700 and files 0600.
 The resulting payload bytes are unchanged, including MCFG CRLF line endings.
 
-The runtime directory must contain the existing qualified `firmware.bin`,
-`mbn_hw.dig`, `mbn_hw.txt`, `mbn_sw.dig` and `mbn_sw.txt` payloads. Its current
-provenance is the owner-extracted development backup, not a fresh stock-B image
-reproduction. The importer proves identity with the catalogue. It does not yet
-locate these five files automatically in arbitrary Android vendor/ODM images.
+The runtime exporter verifies the image and reads only the five FAT paths
+listed in `support/oneplus-instantnoodle/stock-modem-runtime.json` in the pinned
+Mobile NixOS source. It produces `firmware.bin`, `mbn_hw.dig`, `mbn_hw.txt`,
+`mbn_sw.dig` and `mbn_sw.txt` (620,597 bytes total). The importer independently
+checks the size and SHA-256 of each file against [the catalogue](catalogue.json).
 
 Bundle layout:
 

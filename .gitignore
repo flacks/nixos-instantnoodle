@@ -2,3 +2,8 @@ result
 result-*
 __pycache__/
 *.pyc
+
+# Local stock images and owner-tool output
+*.img
+owner-firmware/
+extracted-runtime/

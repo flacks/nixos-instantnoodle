@@ -57,6 +57,17 @@ let
 in
 {
   firmware-import =
+    let
+      ownerTools = inputs.mobile-nixos-oneplus8 + "/support/oneplus-instantnoodle";
+      runtime = builtins.fromJSON (builtins.readFile (ownerTools + "/stock-modem-runtime.json"));
+      catalogue = builtins.fromJSON (builtins.readFile ../firmware/catalogue.json);
+      exported = builtins.mapAttrs (_: file: {
+        size = file.bytes;
+        inherit (file) sha256;
+      }) runtime.files;
+    in
+    assert pkgs.lib.assertMsg (exported == catalogue.groups.runtime.files)
+      "The pinned modem runtime exporter and firmware catalogue disagree on names, sizes or hashes";
     pkgs.runCommand "instantnoodle-firmware-import-tests"
       {
         nativeBuildInputs = [

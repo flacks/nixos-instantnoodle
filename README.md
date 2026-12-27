@@ -227,8 +227,8 @@ Hardware/kernel changes still require their own recovery and acceptance checks.
 
 The device kernel and boot framework come from the `mobile-nixos-oneplus8`
 input in [flake.lock](flake.lock). This repository owns the shared modules,
-packages, patches and tests. Existing component license declarations and
-patch authorship apply to their respective sources.
+packages, patches and tests. Report issues with this configuration in the
+[downstream issue tracker](https://git.4ray.co/jean/nixos-instantnoodle/issues).
 
 The [hardware and installation notes](system/mobile/oneplus8/README.md)
 describe native voice, power profiles, generation selection and recovery.
@@ -237,3 +237,14 @@ hardware experiments. In particular, `mobile.development.sdx55ResumeWakeVote`
 and `mobile.development.geniSerialSuspendIrqGuard` default to off and require
 their own resume tests. Open release work includes qualifying clean-machine
 builds, fresh vendor/ODM runtime extraction and a stock-to-NixOS installer.
+
+## License
+
+Jean Lucas's original code and documentation in this repository are available
+under the [MIT License](LICENSE) unless otherwise marked. Existing component
+licenses and notices apply to their respective files. Patches and other
+derivative works follow the licenses of the corresponding upstream projects.
+
+The MIT grant excludes third-party code and data, including stock-derived
+camera tuning tables. Firmware and device-specific calibration are separate
+inputs supplied by the owner.
