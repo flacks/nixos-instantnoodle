@@ -54,6 +54,34 @@ def input_files(registry_archive, config_archive):
     return result
 
 
+def unique_fields(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError('Duplicate field in sensor manifest')
+    return obj
+
+
+def verified_manifest(owner, values, receipt):
+    if not 4 <= len(values) <= 8192:
+        raise ValueError('Invalid sensor input count')
+    manifest = {'format': 1, 'owner': owner,
+                'files': {n: hashlib.sha256(data).hexdigest() for n, data in sorted(values.items())}}
+    if receipt is not None:
+        # Check the bytes we will actually write, before creating any state.
+        # A trusted prior installation supplies the reference independently.
+        if not stat.S_ISREG(receipt.lstat().st_mode):
+            raise ValueError('Sensor manifest must be a regular file')
+        limit = 4 * 1024 * 1024
+        with receipt.open('rb') as source:
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError('Sensor manifest too large')
+        saved = json.loads(data, object_pairs_hook=unique_fields)
+        if saved != manifest or type(saved['format']) is not int:
+            raise ValueError('Sensor manifest does not match the intended phone and inputs')
+    return manifest
+
+
 def private_directory(path):
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
@@ -65,7 +93,18 @@ def main():
     parser.add_argument('registry_archive', type=Path)
     parser.add_argument('configuration_archive', type=Path)
     parser.add_argument('--directory', type=Path, default=Path('/var/lib/oneplus8-sensors'))
+    parser.add_argument('--restore-manifest', type=Path,
+                        help='Require the trusted manifest.json from a prior installation')
+    parser.add_argument('--check-for', metavar='HOSTNAME',
+                        help='Check a restore for this hostname offline without writing state')
     args = parser.parse_args()
+    if args.check_for is not None:
+        if not args.check_for or args.restore_manifest is None:
+            parser.error('--check-for requires a hostname and --restore-manifest')
+        values = input_files(args.registry_archive, args.configuration_archive)
+        verified_manifest(args.check_for, values, args.restore_manifest)
+        print(f'Checked {len(values)} sensor files against the saved manifest')
+        return
     if os.geteuid() != 0:
         parser.error('Run as root on the phone being provisioned')
     if b'oneplus,instantnoodle\0' not in Path('/sys/firmware/devicetree/base/compatible').read_bytes():
@@ -77,6 +116,7 @@ def main():
         private_directory(root)
         parser.error('State already exists; refuse to replace calibration')
     values = input_files(args.registry_archive, args.configuration_archive)
+    manifest = verified_manifest(socket.gethostname(), values, args.restore_manifest)
     os.umask(0o077)
     staging = root.with_name(root.name + '.provisioning')
     staging.mkdir(mode=0o700)
@@ -90,8 +130,6 @@ def main():
                 os.fsync(output.fileno())
         for name in ('config', 'odm-config'):
             (staging / 'root/sensors' / name).mkdir(mode=0o700)
-        manifest = {'format': 1, 'owner': socket.gethostname(),
-                    'files': {n: hashlib.sha256(data).hexdigest() for n, data in sorted(values.items())}}
         with (staging / 'manifest.json').open('x') as output:
             json.dump(manifest, output, indent=2)
             output.write('\n')

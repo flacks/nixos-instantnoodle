@@ -88,6 +88,37 @@ not install anything on a phone or add dependencies to the base profile. Keep
 raw captures and per-unit calibration private; supported extraction does not
 qualify arbitrary firmware replacement or an automated installer.
 
+### Restore sensor calibration
+
+Save the working handset’s `/var/lib/oneplus8-sensors/manifest.json` privately
+alongside an independent record of its hostname. Keep it separate from any
+replacement archives. It lists the installed files and their hashes. The
+exporter's source receipt has a different format.
+
+From this checkout, compare both archives to that trusted manifest before
+installing. The offline check needs neither a phone nor root access.
+
+```sh
+python3 -IB system/mobile/oneplus8/sensor-state.py \
+  --check-for "$PHONE_HOSTNAME" --restore-manifest /private/manifest.json \
+  /private/sensor-registry.tar.gz /private/sensor-config.tar.gz
+```
+
+For a fresh state directory on the original handset, use the same two archives
+and manifest with the updated provisioner. The provisioner checks the running
+hostname and hashes the exact sensor files it will install before writing.
+It refuses to replace existing state.
+
+```sh
+sudo oneplus8-provision-sensors --restore-manifest /private/manifest.json \
+  /private/sensor-registry.tar.gz /private/sensor-config.tar.gz
+```
+
+The original two-archive command remains available for first provisioning.
+Without a prior trusted manifest, it cannot detect another phone’s calibration.
+The manifest check assumes a unique, unchanged hostname. It cannot establish
+the physical origin of a bundle without reliable backup records.
+
 ## Compose a configuration
 
 From the root of this checkout, create a consuming flake in a new directory:
