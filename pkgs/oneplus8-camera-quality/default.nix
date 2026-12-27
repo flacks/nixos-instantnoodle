@@ -12,6 +12,8 @@ stdenv.mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [
       ./statistics.c
+      ./exposure.h
+      ./exposure-test.c
       ./flash.c
       ./flash.h
       ./flash-test.c
@@ -33,6 +35,17 @@ stdenv.mkDerivation {
   '';
   doCheck = true;
   checkPhase = ''
+    $CC -std=c11 -O2 -Wall -Wextra -Werror exposure-test.c \
+      $(pkg-config --cflags --libs gstreamer-1.0) -o exposure-test
+    G_DEBUG=fatal-warnings ./exposure-test >grid.out 2>exposure.out
+    test ! -s grid.out
+    printf '%s\n' '{"exposure_us":20000,"analogue_gain":2.5}' | cmp - exposure.out
+    for args in '--exposure' '--exposure 0' '--exposure -1' '--exposure 12x'; do
+      rc=0
+      ./camera-quality-statistics $args >grid.out 2>usage.out || rc=$?
+      test "$rc" = 2
+      test ! -s grid.out
+    done
     $CC -std=c11 -O2 -Wall -Wextra -Werror flash-test.c flash.c -o flash-test
     ./flash-test
   '';

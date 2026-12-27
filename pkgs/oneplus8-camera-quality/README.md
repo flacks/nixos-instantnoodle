@@ -12,11 +12,33 @@ camera's PipeWire object serial to `camera-quality-statistics`; obtain it from
 Close other camera clients first and use an outer timeout for unattended runs.
 The tool releases its sample and stops its pipeline before exiting.
 
-These are processed-pixel measurements, not raw sensor statistics or a color
-calibration. Approximate white/red/green/blue objects can reveal clipping,
-casts and consistency, but are not known colorimetric references. Do not fit
-a color matrix to their assumed RGB values. Sensor exposure/gain metadata
-and factory-calibration provenance must be collected separately.
+These measurements describe processed pixels. Approximate white, red, green
+and blue objects can reveal clipping, casts and consistency. They lack a
+known colorimetric reference. Do not fit a color matrix to their assumed
+RGB values. Establish factory calibration provenance separately.
+
+## Exposure for the measured frame
+
+Use the camera app's patched `pipewiresrc` plugin with the `camera-state`
+property. The system plugin may lack it. Opt in with a positive rear camera
+object serial. The grid on stdout stays compatible with `flat_field.py`.
+
+```sh
+camera-quality-statistics --exposure "$serial" >grid.json 2>exposure.log
+```
+
+On success, the tool writes one line such as
+`{"exposure_us":20000,"analogue_gain":2.5}` to stderr. Library diagnostics
+can also appear on stderr. The report contains only the measured exposure
+in microseconds and the linear analogue gain factor. No camera controls
+are written. The report does not establish fixed white balance or focus.
+
+The source publishes completed request metadata asynchronously. The tool
+checks the target serial, active stream, validity and exact frame sequence
+against the measured buffer. Missing support, skipped results and invalid
+values fail the opt-in run without printing a grid. Check the exit status
+before comparing captures. If the white target clips, try evenly lit matte
+gray and repeat the measurement under the same conditions.
 
 ## Offline flat-field comparison
 
