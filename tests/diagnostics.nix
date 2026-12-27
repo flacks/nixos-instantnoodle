@@ -20,6 +20,7 @@
             python3 -B ${../system/nixos/modules/services/oneplus8-fingerprint-development}/test_prepare.py
             python3 -B ${../system/nixos/modules/services/oneplus8-fingerprint-development}/test_calibration.py
             python3 -IB ${../pkgs/oneplus8-camera-tuning}/test_restore_calibration.py
+            python3 -IB ${../.}/pkgs/waydroid-offline-images/test_prepare.py
         python3 -B ${../.}/tests/mobile-nixos-rebuild.py
             touch "$out"
       '';

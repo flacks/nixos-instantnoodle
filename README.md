@@ -246,11 +246,19 @@ no blanket flash/wipe command. Automatic vendor/ODM runtime discovery and a
 qualified stock-to-NixOS installer remain follow-ups. The current importer proves
 identity with accepted owner payloads; it does not qualify arbitrary stock builds.
 
+For the Android guest, [prepare the offline Waydroid image pair](pkgs/waydroid-offline-images/README.md)
+before first login. The optional initializer checks the exact base images
+and stages the container configuration without downloading an OTA.
+Keep existing Waydroid installations and app data separate from this process.
+
 On a provisioned encrypted installation, enable
 `mobile.oneplus8.bootloader.enable`, its generation menu and automatic recovery
 only after setting the handset's verified `partitionUuid`. The existing installer
 binds boot images to system generations and retains the previous image. Preserve
-an independent LUKS recovery password and a verified USB recovery path. Never
+an independent LUKS recovery password and a verified USB recovery path.
+Automatic recovery needs a previously confirmed, generation-bound image.
+A blank boot state has no such fallback. Preserve the boot records with the
+matching releases and verify a first-install path before changing storage. Never
 infer that another handset's keyslots or boot policy apply to your device.
 
 Build and inspect the consuming flake before switching it. Unrelated configuration
