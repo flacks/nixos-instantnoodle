@@ -28,6 +28,7 @@ STATE = Path("/var/lib/mobile-nixos/boot")
 ROOTS = Path("/nix/var/nix/gcroots")
 BOOTED = Path("/run/booted-system")
 CURRENT_SYSTEM = Path("/run/current-system")
+PROFILE = Path("/nix/var/nix/profiles/system")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 CMDLINE = Path("/proc/cmdline")
 SYSTEM = re.compile(r"/nix/store/[a-z0-9]{32}-nixos-system-[A-Za-z0-9+_.-]+")
@@ -496,6 +497,12 @@ def install(system, policy, bootstrap=False):
             not (STATE / "transaction.json").exists(),
             "An interrupted boot transaction requires explicit recovery",
         )
+        # The adopted image has no confirmed, bound predecessor. Refuse
+        # before copying or retaining anything from the partition.
+        require(
+            not bootstrap or policy.get("maximumBootAttempts", 0) == 0,
+            "Bootstrap requires automatic recovery disabled until the first bound boot is confirmed",
+        )
         temporary = STATE / ".candidate.img"
         temporary.unlink(missing_ok=True)
         if bootstrap:
@@ -505,13 +512,9 @@ def install(system, policy, bootstrap=False):
                     not current["bound"] and current["system"] == system,
                     "Boot state is already initialized",
                 )
-            for link in [
-                "/run/current-system",
-                "/run/booted-system",
-                "/nix/var/nix/profiles/system",
-            ]:
+            for link in (CURRENT_SYSTEM, BOOTED, PROFILE):
                 require(
-                    str(Path(link).resolve()) == system,
+                    str(link.resolve()) == system,
                     "Bootstrap requires the unchanged running generation",
                 )
             direct_copy(part, temporary)

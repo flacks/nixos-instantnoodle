@@ -251,9 +251,10 @@ before first login. The optional initializer checks the exact base images
 and stages the container configuration without downloading an OTA.
 Keep existing Waydroid installations and app data separate from this process.
 
-On a provisioned encrypted installation, enable
-`mobile.oneplus8.bootloader.enable`, its generation menu and automatic recovery
-only after setting the handset's verified `partitionUuid`. The existing installer
+On a provisioned encrypted installation, set the handset's verified
+`partitionUuid` before enabling `mobile.oneplus8.bootloader.enable`. Follow
+[one-time adoption](system/mobile/oneplus8/README.md#one-time-adoption)
+before enabling the generation menu and automatic recovery. The existing installer
 binds boot images to system generations and retains the previous image. Preserve
 an independent LUKS recovery password and a verified USB recovery path.
 Automatic recovery needs a previously confirmed, generation-bound image.

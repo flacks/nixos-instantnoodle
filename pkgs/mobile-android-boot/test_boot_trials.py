@@ -33,6 +33,8 @@ class BootTrialTests(unittest.TestCase):
         self.boot.BOOT_ID.write_text("00000000-0000-0000-0000-000000000001")
         self.boot.BOOTED = self.root / "booted"
         self.boot.CURRENT_SYSTEM = self.root / "running"
+        self.boot.PROFILE = self.root / "profile"
+        self.boot.direct_copy = shutil.copyfile
         self.boot.CMDLINE = self.root / "cmdline"
         self.part = self.root / "partition"
         self.policy = {
@@ -145,6 +147,42 @@ class BootTrialTests(unittest.TestCase):
     def begin(self):
         self.boot.begin_boot(self.new["system"], self.output, self.policy)
         return self.boot.json_read(self.output)
+
+    def test_first_adoption_needs_a_policy_without_automatic_fallback(self):
+        for name in ("current", "previous", "confirmed"):
+            (self.boot.STATE / (name + ".json")).unlink()
+        self.boot.PROFILE.symlink_to(self.new["system"])
+        before = set(self.boot.STATE.iterdir())
+        with self.assertRaisesRegex(self.boot.BootError, "automatic recovery disabled"):
+            self.boot.install(self.new["system"], self.policy, bootstrap=True)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(set(self.boot.STATE.iterdir()), before)
+        self.assertEqual(self.boot.file_hash(self.part), self.new["sha256"])
+
+    def test_adoption_and_confirmation_from_an_empty_boot_history(self):
+        for path in self.boot.STATE.iterdir():
+            path.unlink()
+        system = self.new["system"]
+        policy = dict(self.policy, maximumBootAttempts=0)
+        self.boot.PROFILE.symlink_to(system)
+        self.part.unlink()
+        self.boot.render(*self.systems[system], self.part, bound=False)
+        original = self.boot.file_hash(self.part)
+        self.boot.CMDLINE.write_text("quiet")
+        self.boot.install(system, policy, bootstrap=True)
+        self.assertEqual(self.writes, [self.new["sha256"]])
+        self.assertEqual(
+            self.state("previous"),
+            {"system": system, "bound": False, "sha256": original},
+        )
+        self.assertEqual(self.state("current"), self.new)
+        self.boot.mark_good(policy)
+        self.assertFalse((self.boot.STATE / "confirmed.json").exists())
+        self.next_boot(2)
+        self.running(self.new)
+        self.boot.mark_good(policy)
+        self.assertEqual(self.state("confirmed"), self.new)
+        self.assertEqual(self.state("last-success")["bootId"], self.boot.boot_identity())
 
     def test_distinct_boots_count_once_then_restore_verified_confirmed_image(self):
         self.assertEqual(self.begin()["attempts"], 1)

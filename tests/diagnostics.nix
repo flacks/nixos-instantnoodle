@@ -12,6 +12,7 @@
       ''
             export PYTHONDONTWRITEBYTECODE=1
             python3 -B ${../system/mobile/oneplus8}/tests/sensor-restore.py
+            python3 -IBS ${../pkgs/mobile-android-boot}/test_boot_trials.py
             python3 -B ${../pkgs/qcom-secure-state-probe}/test.py
             python3 -B ${../pkgs/qseecom-utc-probe}/test.py
             python3 -B ${../pkgs/sdx55-handoff-trace}/test.py

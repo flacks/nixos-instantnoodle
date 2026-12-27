@@ -373,8 +373,22 @@ once its build source, private inputs and remote builders are accessible there.
 ## One-time adoption
 
 `mobile.oneplus8.bootloader.enable` enables the NixOS external bootloader hook.
-For an existing manual installation, copy the candidate closure first, then run
-the candidate's helper **before changing the system profile**:
+Adoption assumes a working manual installation, a matching boot image, its
+own private account and encrypted root, and a tested independent recovery path.
+Preserve the existing boot records on managed phones. Never use adoption to
+repair missing records on a managed installation.
+
+For first adoption, leave both
+`mobile.oneplus8.bootloader.generationMenu.enable` and
+`mobile.oneplus8.bootloader.automaticRecovery.enable` off. The helper's policy
+must have `maximumBootAttempts = 0`. There is no confirmed fallback yet.
+Keep generation cleanup off until two distinct bound releases are confirmed.
+For a password-only first boot also set
+`mobile.oneplus8.encryptedRoot.automaticUnlock = false` and verify the recovery
+password independently. Preserve all battery and partition checks.
+
+Copy the matching helper closure first, then run the helper **before changing
+the system profile**.
 
 ```sh
 sudo "$SYSTEM/sw/bin/mobile-android-boot" \
@@ -385,6 +399,20 @@ sudo "$SYSTEM/sw/bin/mobile-android-boot" \
 The running, booted and profile generations must agree. Adoption compares the
 existing boot payloads with that generation and the qualified device tree before
 adding its immutable generation selector. It retains the original image.
+The unbound boot cannot acknowledge the newly bound image.
+
+After a separately scheduled restart into the same generation, wait for Phosh
+to start. Use the same helper and policy to run `mark-good`, then `status`.
+Check that `current` is bound and matches both `confirmed` and
+`last-success.image`. Check that `last-success.bootId` matches this boot's
+`/proc/sys/kernel/random/boot_id`. A zero exit code alone can mean that the
+helper skipped acknowledgement. Keep the profile unchanged if any check fails.
+
+Only then enable the menu and automatic recovery on the next signed
+generation. A fallback to a menu-free first system still requires manual
+attention. Verify the booted image and profile separately, inspect the
+selection marker with the helper's `menu` command (which consumes it) and
+acknowledge the recovered boot before attempting another managed update.
 
 An initial privileged SSH import may be necessary before the phone trusts the
 controller's public key. Legacy `nix-store --export/--import` drops signatures;
@@ -431,7 +459,7 @@ sudo mobile-android-boot recover
 verifies it. It does not change the NixOS profile; reconcile that profile before
 the next install. A failed recovery keeps the journal and images for diagnosis.
 
-The manually installed generation adopted during bootstrap has no external
+A legacy manual generation built without the external bootloader has no
 installer hook. Its retained image remains available for recovery, but ordinary
 `nixos-rebuild --rollback` cannot reinstall that legacy generation. Standard
 rollback must target a generation built with this installer enabled; qualify
@@ -449,8 +477,11 @@ the retained previous generation verifies its image and store payloads, installs
 that matching boot image, and reboots through the OEM loader. It changes the
 default boot image persistently, while leaving the NixOS system profile unchanged.
 Run the normal signed `nixos-rebuild boot` workflow to install a desired default
-again. This menu retains two generations and provides no automatic failed-boot
-fallback.
+again. The menu retains two images. Automatic fallback requires the separate
+`mobile.oneplus8.bootloader.automaticRecovery.enable` option. With its default
+limit, two unacknowledged attempts trigger selection of the last confirmed
+image at the next boot check. A hang before the desktop timer starts may
+require a manual restart.
 
 The backend runs from the unlocked installed root in private mount and UTS
 namespaces. Physical root UUID, model, slot and partition checks still apply;
