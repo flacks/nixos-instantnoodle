@@ -59,6 +59,26 @@ one point per completed ten minutes asleep. A separate low-voltage check
 normally starts below 2% and can keep the display at 1%. This charging
 trace provides no evidence about a sudden low-battery drop.
 
+## Voltage at similar battery current
+
+Take stock wall samples within 10 mA of +970 mA and the last ten stable
+charging samples before each Linux stop. All twenty Linux readings fall
+in that band. Voltages below are the reported battery values. The Linux
+PMIC voltage is a separate channel.
+
+| Run | Samples | Median current | Median voltage | Median temperature | Display |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| OxygenOS, still charging | 32 | +970 mA | 4.392 V | 28.5 °C | 81% |
+| Linux, Maximum Charge | 10 | +968 mA | 4.357 V | 31.6 °C | 81% |
+| Linux, 75/80 | 10 | +969 mA | 4.357 V | 31.2 °C | 73% |
+
+The 35 mV difference matches the difference in configured float voltage.
+Widening the band to ±20 or ±30 mA leaves these medians unchanged. The
+stock voltage property reads a cached field. The stock run was cooler,
+and its effective PMIC setting was unavailable. This comparison suggests
+checking both voltage channels during taper. It cannot establish why
+the PMIC terminated.
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80
