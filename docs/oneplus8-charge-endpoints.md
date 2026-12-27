@@ -5,6 +5,22 @@ point where Linux had stopped on two earlier cycles. The stock percentage,
 Android's Full status and the end of measured battery current occurred at
 different times. Keep those events separate when diagnosing an early stop.
 
+## A full label below 100%
+
+One phone on external power reported 93%, zero battery current and
+`Not charging`. UPower 1.91.6 published the same percentage together with
+`Fully charged` on the battery and the display device. It normally treats
+pending charge at 90% or higher as full. GNOME Settings uses this state
+for its label.
+
+The [phone daemon patch](../pkgs/upower-instantnoodle/charge-state.patch)
+preserves pending charge below 100% on `bq27411-0`. The label then reads
+`Not charging`, and Phosh shows the percentage without a charging bolt.
+The driver can still explicitly report full. Other batteries retain the
+upstream rule. This change only affects reporting. To diagnose why a
+charge stopped, compare current, power input, charge limits and charger
+state separately.
+
 ## Ordinary wall charger, December 26
 
 The phone used the same USB-C PD charger and cable as the Linux tests.

@@ -74,7 +74,10 @@ in
     };
 
     accounts-daemon.enable = true;
-    upower.enable = true;
+    upower = {
+      enable = true;
+      package = pkgs.callPackage ../../../pkgs/upower-instantnoodle { };
+    };
     udisks2.enable = true;
 
     # The trimmed GNOME closure does not supply an audio server. Phosh and

@@ -123,6 +123,11 @@ in
         touch "$out"
       '';
   waydroid-surfaceflinger-vsync = import ../pkgs/waydroid-surfaceflinger/check.nix { inherit pkgs; };
+  # Exercise the daemon's own UMockdev and D-Bus tests on the host.
+  upower-charge-state =
+    assert builtins.elem ../pkgs/upower-instantnoodle/charge-state.patch c.services.upower.package.patches;
+    assert c.services.upower.package.drvPath != base.pkgs.upower.drvPath;
+    pkgs.callPackage ../pkgs/upower-instantnoodle { };
   phosh-battery =
     let
       phosh = c.services.xserver.desktopManager.phosh.package;

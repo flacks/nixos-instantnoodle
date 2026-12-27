@@ -42,6 +42,8 @@ main (void)
   g_assert_cmpuint (labels, ==, 2);
   check (manager, device, UP_DEVICE_STATE_FULLY_CHARGED, 80, "battery-level-80-symbolic");
   check (manager, device, UP_DEVICE_STATE_PENDING_CHARGE, 80, "battery-level-80-symbolic");
+  check (manager, device, UP_DEVICE_STATE_CHARGING, 93, "battery-level-90-charging-symbolic");
+  check (manager, device, UP_DEVICE_STATE_PENDING_CHARGE, 93, "battery-level-90-symbolic");
   check (manager, device, UP_DEVICE_STATE_CHARGING, 75, "battery-level-70-charging-symbolic");
   return 0;
 }

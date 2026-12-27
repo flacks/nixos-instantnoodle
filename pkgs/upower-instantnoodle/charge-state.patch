@@ -1,0 +1,75 @@
+--- a/src/up-device-battery.c
++++ b/src/up-device-battery.c
+@@ -391,8 +391,12 @@
+ 			values->state = UP_DEVICE_STATE_EMPTY;
+ 	}
+ 
+-	/* QUIRK: Some devices keep reporting PENDING_CHARGE even when full */
+-	if (values->state == UP_DEVICE_STATE_PENDING_CHARGE && values->percentage >= UP_FULLY_CHARGED_THRESHOLD)
++	/* A BQ27411 on the OnePlus 8 reports pending charge during a hold
++	 * or after early termination. Only infer full at the gauge endpoint. */
++	if (values->state == UP_DEVICE_STATE_PENDING_CHARGE &&
++	    values->percentage >= UP_FULLY_CHARGED_THRESHOLD &&
++	    (values->percentage >= 100.0 ||
++	     g_strcmp0 (up_exported_device_get_native_path (UP_EXPORTED_DEVICE (self)), "bq27411-0") != 0))
+ 		values->state = UP_DEVICE_STATE_FULLY_CHARGED;
+ 
+ 	/* Set the main properties (setting "update-time" last) */
+--- a/src/linux/integration-test.py
++++ b/src/linux/integration-test.py
+@@ -1512,6 +1512,40 @@
+ 
+         self.stop_daemon()
+ 
++    def test_instantnoodle_charge_state(self):
++        """A paused OnePlus 8 battery below 100% is not full."""
++        pending = UP_DEVICE_STATE_PENDING_CHARGE
++        full = UP_DEVICE_STATE_FULLY_CHARGED
++        battery = self.testbed.add_device(
++            "power_supply", "bq27411-0", None,
++            ["type", "Battery", "present", "1", "status", "Not charging",
++             "charge_full", "3800000", "charge_full_design", "4270000",
++             "voltage_now", "4241000", "capacity", "93", "current_now", "0"],
++            [],
++        )
++        for level, status, current, expected in [
++            (93, "Not charging", 0, pending),
++            (89, "Not charging", 0, pending),
++            (90, "Not charging", 0, pending),
++            (99, "Not charging", 0, pending),
++            (100, "Not charging", 0, full),
++            (93, "Full", 0, full),
++            (93, "Charging", 300000, UP_DEVICE_STATE_CHARGING),
++            (93, "Not charging", -300000, UP_DEVICE_STATE_DISCHARGING),
++        ]:
++            with self.subTest(level=level, status=status, current=current):
++                self.testbed.set_attribute(battery, "capacity", str(level))
++                self.testbed.set_attribute(battery, "status", status)
++                self.testbed.set_attribute(battery, "current_now", str(current))
++                self.start_daemon()
++                try:
++                    device, = self.proxy.EnumerateDevices()
++                    for path in (device, UP_DISPLAY_OBJECT_PATH):
++                        self.assertEqual(self.get_dbus_dev_property(path, "Percentage"), level)
++                        self.assertEqual(self.get_dbus_dev_property(path, "State"), expected)
++                finally:
++                    self.stop_daemon()
++
+     def test_map_pending_charge_to_fully_charged(self):
+         """Map pending-charge to fully-charged"""
+ 
+@@ -1542,6 +1576,14 @@
+         devs = self.proxy.EnumerateDevices()
+         self.assertEqual(len(devs), 1)
+         bat0_up = devs[0]
++        self.assertEqual(
++            self.get_dbus_dev_property(bat0_up, "State"), UP_DEVICE_STATE_FULLY_CHARGED
++        )
++        self.stop_daemon()
++
++        # The generic 90% heuristic must still apply to other batteries.
++        self.testbed.set_attribute(bat0, "capacity", "93")
++        self.start_daemon()
+         self.assertEqual(
+             self.get_dbus_dev_property(bat0_up, "State"), UP_DEVICE_STATE_FULLY_CHARGED
+         )
