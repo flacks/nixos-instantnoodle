@@ -138,7 +138,8 @@ def check_tree(tree):
     expect(BUS, "reg", struct.pack(">QQ", 0x984000, 0x4000))
     expect(BUS, "#address-cells", struct.pack(">I", 1))
     expect(BUS, "#size-cells", bytes(4))
-    require((BUS, "clock-frequency") not in tree, "Changed I2C clock policy")
+    for key in ("clock-frequency", "qcom,clk-freq-out"):
+        require((BUS, key) not in tree, f"Changed I2C clock policy via {key}")
     expect(BUS, "pinctrl-names", b"default\0")
     expect(BUS, "pinctrl-0", tree[I2C_STATE, "phandle"])
     expect(I2C_STATE, "pins", b"gpio4\0gpio5\0")

@@ -91,6 +91,7 @@ class Preflight(unittest.TestCase):
             (("/aliases", "i2c1"), b"/other\0"),
             ((BUS, "reg"), u32(0, 0x984001, 0, 0x4000)),
             ((BUS, "clock-frequency"), u32(400000)),
+            ((BUS, "qcom,clk-freq-out"), u32(400000)),
             ((BUS, "#address-cells"), u32(2)),
             ((I2C_STATE, "pins"), b"gpio5\0gpio6\0"),
             ((BUS.rsplit("/", 1)[0], "status"), b"disabled\0"),

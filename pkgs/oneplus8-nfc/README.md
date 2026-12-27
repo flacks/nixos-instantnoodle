@@ -14,7 +14,8 @@ The validator checks the header and payload digest, then examines the final
 device tree. The baseline is the OnePlus 8 with the IST8801 slider enabled
 and NFC absent. I²C 1 at 0x984000 must still have only the slider client
 at 0x18 and its second address at 0x19. The Linux GENI driver defaults to
-100 kHz when `clock-frequency` is absent. Preserve the shared bus policy.
+100 kHz when `clock-frequency` is absent. The preflight rejects both
+`clock-frequency` and `qcom,clk-freq-out` to preserve this baseline.
 
 The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
 reserved ranges, direct interrupts with inherited interrupt parents, and
@@ -26,10 +27,31 @@ ownership, dynamically registered clients or actual electrical state.
 
 ## Wiring evidence and limits
 
-OxygenOS 13.1 IN2017 overlays 2 and 16 identify the board option as SN100T
-and describe `qcom,nq-nci` at 0x28. Compare the OnePlus SM8250 device tree
-source at `01fb3921` under `vendor/qcom/proprietary/devicetree-4.19/19821/`
-in `kona-mtp.dtsi` and `kona-pinctrl.dtsi`.
+Match the project and SoC revision before comparing an OxygenOS 13.1
+IN2017 base tree with its overlay. These zero-based indices apply to
+the archived images. Both boot slots have the same project order. Applying
+the matching overlay offline with `fdtoverlay` confirmed the bus rate
+property, both slider addresses and the enable pin in all 12 combinations.
+
+| Project | Base trees for Kona v2.1, v2, v1 | DTBO entry | NFC fragment | IST8801 fragment |
+| --- | --- | ---: | ---: | ---: |
+| 19821 | 6, 7, 8 | 2 | 57 | 72 |
+| 19855 | 9, 10, 11 | 16 | 64 | 80 |
+
+Both overlays identify the board option as SN100T and describe
+`qcom,nq-nci` at 0x28. The project trees use GPIO 83 for enable.
+The generic Kona trees at indices 18–20 use GPIO 6 instead. Compare
+`kona-mtp.dtsi` and `kona-pinctrl.dtsi` in each project directory under
+`vendor/qcom/proprietary/devicetree-4.19/` at OnePlus SM8250 modules
+revision `01fb3921`.
+
+The base trees leave `qupv3_se1_i2c` at `/soc/i2c@984000` disabled
+with no bus rate. The NFC fragment enables it. The IST8801 fragment
+sets `qcom,clk-freq-out` to 400000, as does fragment 73 for the alternate
+Hall sensor in entry 2. This is a vendor request for a 400 kHz shared
+bus. It does not measure the bus speed or set the NFC reference clock.
+Neither overlay supplies `clock-frequency` on this bus. Keep the Linux
+100 kHz baseline for initial comparisons.
 
 | TLMM GPIO | Signal | Stock behavior |
 | ---: | --- | --- |
@@ -38,8 +60,17 @@ in `kona-mtp.dtsi` and `kona-pinctrl.dtsi`.
 | 110 | Firmware select | Low for normal operation. |
 | 111 | Read interrupt | The overlay has zero flags. The driver explicitly requests level high. |
 
+Both projects describe 2 mA drive strength and pull-ups on all four
+pins in `nfc_active`. In `nfc_suspend` only the interrupt retains its
+pull-up. The other three pins have bias disabled. The stock driver does
+not explicitly select these named states. Check the applied state
+separately. A pull-up alone cannot establish the level of a driven pin.
+
 In OnePlus kernel `1d2678a3548f`, `drivers/nfc/nq-nci.c` requests the
-clock input and interrupt in probe. Its `OPLUS_BUG_STABILITY` path asserts
+clock input and interrupt in probe. The NFC nodes omit `qcom,clk-src`
+and `qcom,nq-vdd-1p8-supply`, which gate the normal clock and regulator
+votes in this driver. Suspend arms IRQ wake only if wakeup is permitted
+and the IRQ is enabled. Its `OPLUS_BUG_STABILITY` path asserts
 firmware select in `nfcc_hw_check` and assigns `NFCC_SN100_B` in probe
 even after a failed check. That assignment cannot verify a physical part.
 
@@ -54,6 +85,21 @@ NCI core as a module and leaves the NXP I²C transport disabled.
 A pass only establishes a static baseline. The checker neither loads a
 driver nor probes the bus. Controller identity, power sequencing, interrupt
 behavior, slider coexistence and resume all need separate verification.
+
+## Before a hardware trial
+
+1. On stock, read only the live project and SoC revision, the shared bus
+   rate properties, the NFC node, its bound driver and its wakeup setting.
+   Check pin ownership and applied bias if exposed. Record inaccessible
+   fields as unknown. Leave NFC in its existing state and the device node
+   closed. No bus scans, register reads or tag traffic are needed.
+2. On Linux, repeat the image check and confirm live slider ownership
+   at both addresses, no client at 0x28 and no competing pin owners.
+   Resolve shared enable ownership and clock requirements before taking
+   control of any line. An unclaimed Linux pin alone cannot prove this.
+3. Review normal startup, timeout, close and suspend with the IRQ polarity
+   and configuration preservation checks below. Require a plan to confirm
+   the slider still works through resume before enabling NFC.
 
 ## Offline startup model
 
