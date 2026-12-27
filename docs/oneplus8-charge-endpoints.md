@@ -399,9 +399,9 @@ stable readings alone, or all readings allowing ±1 mAh on each counter.
 There were 88 disagreements between cached and fresh percentages.
 
 An earlier, interrupted recording on the same boot gives a stronger
-counterexample. Two windows of five matching snapshots each, spaced
-half a second apart within each window, showed 82% and 3810 mAh full.
-The cached
+counterexample. Each window contained five identical snapshots taken
+half a second apart. Both windows showed 82% and 3810 mAh full.
+The cached percentage also agreed throughout both windows.
 
 | Remaining | Battery current at center | Required offset allowing ±1 mAh on both counters |
 | ---: | ---: | --- |
