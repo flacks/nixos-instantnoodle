@@ -79,6 +79,32 @@ and its effective PMIC setting was unavailable. This comparison suggests
 checking both voltage channels during taper. It cannot establish why
 the PMIC terminated.
 
+## Same external voltage at two current settings
+
+The optional finish trial lowered the battery current setting from
+1000 to 500 mA when the external gauge reached 4.340 V. USB input remained
+limited to 1.5 A during both active steps. Both trials stopped at the
+requested 80%. The two earlier hardware terminations occurred at very
+different percentages, but the gap between the voltage readings was
+similar at the same current.
+
+At a net battery current of 970 ±30 mA the PMIC read a median 45.2–45.5 mV
+above the external gauge across the four runs. At 470 ±30 mA the two
+trials gave 23.1 and 23.2 mV. Within each trial, compare only external
+millivolt values observed at both settings. Give each voltage level equal
+weight after taking the median gap at each setting. The median reduction
+was 22.52 mV across 18 levels in the first trial and 22.16 mV across 32
+levels in the repeat. Using ±10 or ±50 mA kept the reductions within
+22.0–22.6 mV.
+
+The lower setting left more room below the PMIC float setting in these
+runs. The matched readings were all at or below 4.318 V on the external
+gauge. Neither run observed the lower setting at the 4.357–4.358 V of
+the earlier stops. Starting voltages, temperatures and timing differed.
+The 73% repeat had already passed 73% before the lower step took effect.
+These observations support a further comparison under Maximum Charge.
+They do not justify adjusting the reported percentage or raising float.
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80

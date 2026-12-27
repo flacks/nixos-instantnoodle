@@ -32,7 +32,7 @@ identify the kit for automatic admission.
 
 | Phase | Observed on stock | Evidence still needed |
 | --- | --- | --- |
-| Entry | The first host current reply began 2.484 s after the initial route command. The controller can start the power path earlier. | A connector current bound from before routing through the entire transition. A lower first reply cannot limit the preceding interval. |
+| Entry | The first host current reply began 2.484 s after the initial route command. The controller waits for a low switch signal before entering the current loop. | A connector current bound from before routing through the entire transition. A lower first reply cannot limit the preceding interval. |
 | Stop | The final clock level preceded a route change by about 2.07 s in one run. | Time to electrical cutoff with the adapter still attached, including an interrupted exchange. |
 | Gauge return | Two captures showed 60 and 25 successful host reads before the absence message. | An independent indication that the controller released the shared bus. A successful transfer or a quiet sampling window alone cannot establish ownership. |
 
@@ -40,6 +40,70 @@ Keep the direct path disabled until all three questions are resolved. A
 faster poll of the same battery or PMIC properties cannot fill those gaps.
 Preserve the stock reference for comparisons. No firmware, private traces,
 board drawings or handset identities are needed in this repository.
+
+## What the version 5 controller actually gates
+
+The archived stock comparison covered `0x8800–0x9fff`. Its SHA-256 was
+`cb08d379af14dfdd02948d2ab793960fcf2003d61d41426c0e0784c1066c5fd2`.
+An offline replay followed the decoded branches from the same application.
+It supplied synthetic adapter events, host replies, gauge values and ADC
+readings. It tracks writes to the PA3 output latch. A latch value alone
+cannot establish switch conduction, hardware timing or cable current.
+
+### Entry
+
+With the startup countdown exhausted and no extension active, a readiness
+poll advances the adapter phase only after the host has acknowledged
+the model and the controller has read the gauge. The arm flag at
+`0x9322` is set earlier.
+Treat the arm flag and advertised readiness as separate conditions.
+
+In the simulated ordinary sequence, repeated readiness polls stayed pending
+until the gauge step. Before the presence reply, a premature request reached
+the reset helper. After the presence exchange but before model delivery,
+a premature request hit the phase error at `0x8d61`. The handler at
+`0x8f7a` recorded an error and returned. With an accepted local voltage
+comparison, the interrupt handler could then command the switch on at
+`0x8f36`. The model acknowledgement was still outstanding. The measured
+stock host trace cannot tell us whether the adapter issued such a request.
+
+The local comparison depends on two ADC readings and a cached gauge
+voltage. Its cache starts at zero. This check gives no independent cable
+rating. In the ordered case the foreground waits for PA3 to read low
+at `0x93f6` before it enters the loop containing the first host current
+request. The first reply cannot limit current before that point.
+
+### Stop
+
+The active stop reply commands PA3 high and records a stop flag. That
+branch leaves the arm flag and a pending voltage result intact. The
+completion path at `0x8f26` checks the saved result and the arm flag.
+It can write PA3 low without checking the stop flag.
+
+* In a synthetic armed session with an accepted voltage result, injecting
+  a stop in each of nine gaps in a ten-part response drove PA3 high.
+  If the remaining adapter events arrived, all nine completions wrote
+  it low again. A later identical stop reply skipped the output write
+  because the stop flag was already set.
+* Without those remaining events the output stayed high over the modeled
+  interval. A stop after completion also left it high. A clear arm flag
+  or an out-of-range initial voltage comparison prevented the low write.
+* A separate timeout path released the adapter data line and reached the
+  terminal host exchange before reset. Completing a pending response there
+  still depended on further adapter events after release.
+
+These are conditional software paths. The simulation stepped between
+interrupts, omitted elapsed time and assumed continued events for the
+completion cases. The active-session fixture used a default dispatch
+transition to revisit the ready phase. The adapter's actual state sequence
+remains unknown. The recorded stock shutdown used a completed current
+reply followed by a host route change, a different case.
+
+Keep Linux on the ordinary path. Before any direct charging trial, establish
+a bound from the first route transition and an independent way to interrupt
+the power path that remains effective across a delayed response, timeout
+and reset. Check gauge bus release separately. Seeing the model, the stop
+flag or a successful host gauge read cannot substitute for those checks.
 
 ## OxygenOS 13 charger labels
 
@@ -177,9 +241,11 @@ the following generic OS payloads. No controller memory was read or written.
 | 19811, 19821 and 19823 | 6,464 bytes each | `0b112a52b870148a43a87c4a8980a9fe1ab2e989c3e915eb72deac08ae97f06a` |
 | 19065 | 6,566 bytes | `2f6ee17c15d8f5807385654fcb7a2ba0c2efcc20bb11caa23866d1e36f13605b` |
 
-The files start with an OEM `FwUp` container header. They have not been
-classified as raw flash images or matched against installed MCU memory.
-Their equality across project directories is inventory evidence only.
+The files start with an OEM `FwUp` container header. Treat them as update
+containers. The later stock capture matched the 184 application rows of
+the 19821-family package and found zeros in the eight unlisted rows.
+This comparison covers neither the resident boot code nor the container
+header. The 19065 fallback matched none of its 187 rows on that handset.
 
 Two misleading stock interfaces must stay out of a firmware-preserving port:
 
