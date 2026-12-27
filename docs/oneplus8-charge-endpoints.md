@@ -232,6 +232,13 @@ stopped twice during the later idle hold. The two fragments have an
 A larger USB input budget during hold needs separate qualification
 with charging disabled.
 
+The same wall charger advertised 5 V and 3 A after the phone returned
+to the installed kernel. All 24 settled samples showed Type-C 3.0 A
+with no PD contract. During the earlier app test the port reported
+PD_PPS. In both modes the driver's inactive charging path limits USB
+input to 900 mA. Record the negotiated mode on every boot and keep
+input current separate from the 500 mA battery finish setting.
+
 ## December 27 · Maximum Charge on a second battery
 
 This phone kept the 0/100 policy on the same ordinary wall supply and
@@ -265,6 +272,14 @@ charge rose from 84% to 100%. No adjacent increase exceeded one point.
 Both nominal and remaining charge rose from 3219 to 3806 mAh while
 estimated full charge stayed at 3810 mAh. Integrating the battery
 current over those same readings gave only +39.12 mAh.
+
+The preceding 394.76 seconds had shown a 53 mAh increase against
+53.44 mAh of integrated current. One second after the first fresh 100%
+reading, both counters rose another 19 mAh to 3825 mAh. For the next
+1060 seconds they stayed between 3824 and 3827 mAh while another
+143.96 mAh entered the battery according to the current readings.
+Using the remaining counter in place of nominal capacity would preserve
+both the rapid rise and the plateau on this phone.
 
 The charger input readings provide a separate cross-check. USB supplied
 about 0.32 Wh during the rise. Adding 587 mAh at the observed battery
@@ -341,6 +356,34 @@ battery health estimate or justify applying a shared calibration.
 Verify gauge identity independently on each handset before interpreting
 the configuration block. An initialization retry can change RAM
 settings after a successful read.
+
+### Gauge identity and register layout
+
+The first phone previously returned type `0x0421` and firmware `0x0110`.
+The second phone's stock Android shell could not read the vendor gauge
+report or boot log. A temporary Linux kernel using the
+[one-time identity diagnostic](https://git.4ray.co/jean/mobile-nixos/commit/914c7b1d7c3bf235504677325c8cacee614fc4d0)
+reported `unavailable`. It skipped the gauge settings pass. The installed
+kernel reported the same startup error (−22) before and after the test.
+These are separate observations. The second phone's model and firmware
+remain unknown.
+
+The second phone's earlier USB, wall, hold and unplug recordings give
+6,820 paired voltage observations. Over the 1,800 hold readings the
+median absolute difference between the gauge voltage at 0x04 and the
+PMIC voltage was 5.2 mV. Interpreting 0x08 as voltage instead gave
+495.8 mV. Across all pairs the difference at 0x04 stayed below 112 mV
+and the difference at 0x08 exceeded 431 mV. The readings
+were sequential. This supports the BQ27411 voltage layout on this phone.
+
+The [OnePlus gauge driver][gauge-map] selects registers by device type.
+Its [BQ27411 table][gauge-defs] reads the full charge estimate at 0x2c
+for the vendor FCC query. Linux uses 0x0e for `charge_full`. We have
+no simultaneous reading of 0x2c. Do not assume the vendor field equals
+the 3810 mAh Linux reading or use either to rate battery health.
+
+[gauge-map]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.c#L3873-L3950
+[gauge-defs]: https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8250/blob/01fb3921e0f57c338c95f9bcbe1a9938821c7e6d/vendor/oplus/kernel/charger/gauge_ic/oplus_bq27541.h#L84-L106
 
 ## Compare equivalent measurements
 
