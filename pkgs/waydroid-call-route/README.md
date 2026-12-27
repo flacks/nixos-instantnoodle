@@ -56,6 +56,14 @@ metadata. Its format is `stream-serial:kind:target-serial`. The policy
 matches the stream, resolves the endpoint and acknowledges the same string
 under `waydroid.call.accepted`. The client checks the actual links too.
 
+If the target disappears before WirePlumber resolves it, the policy
+keeps that stream unlinked and reports the exact request under
+`waydroid.call.unresolved`. The picker clears its checkmark and lets you
+choose again. A replacement device needs a fresh tap because the original
+device identity was never established. An unlinked stream without a
+matching response keeps the controls disabled. A later request or removal
+of the route clears the old response.
+
 - `bluetooth` retains the BlueZ device identity across profile changes.
 - `headset` targets the matching BlueZ microphone loopback.
 - `phone` selects the built-in Mic1 input.
@@ -78,10 +86,11 @@ Run `python3 -B -m unittest` for routing fixtures. Run `bash test.sh` with
 WirePlumber 0.5.21, PipeWire 1.6.12, dbus-run-session, jq and coreutils.
 This creates a private session with only synthetic audio devices. The
 test watches link changes through profile replacement, competing targets,
-mic loss, release and stream reuse. The GTK test also exercises automatic
-updates on device loss, guest mode changes, hangup and a second call
-without writing another route. Run it in this directory with a test display and an
-absolute path to the built output in PKG.
+mic loss, release and stream reuse. The GTK test removes a device between
+the tap and policy lookup and verifies recovery through an explicit retry.
+It also exercises automatic updates on device loss, guest mode changes,
+hangup and a second call without writing another route. Run it in this
+directory with a test display and an absolute path to the built output in PKG.
 
 ```sh
 PAIR_PYTHON="$(command -v python3)" PICKER_TEST="$PKG/libexec/test/python" bash test.sh

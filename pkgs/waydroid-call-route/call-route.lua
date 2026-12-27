@@ -5,6 +5,7 @@ local common = require ("common-utils")
 local linking = require ("linking-utils")
 local key = "waydroid.call.route"
 local ack = "waydroid.call.accepted"
+local unresolved = "waydroid.call.unresolved"
 
 local function endpoint (item, kind)
   if item == nil then return nil end
@@ -48,8 +49,10 @@ SimpleEventHook {
     local request = md:find (props["node.id"], key)
     local route = flags.waydroid_route
     if not request or not route or route.request ~= request then
-      if md:find (props["node.id"], ack) then
-        md:set (props["node.id"], ack, nil, nil)
+      for _, reply in ipairs ({ ack, unresolved }) do
+        if md:find (props["node.id"], reply) then
+          md:set (props["node.id"], reply, nil, nil)
+        end
       end
       flags.waydroid_route = nil
       route = nil
@@ -70,10 +73,10 @@ SimpleEventHook {
       }
       route = { request = request, identity = endpoint (initial, kind) }
       flags.waydroid_route = route
-      -- The picker must see both acknowledgement and an actual link.
-      if route.identity then
-        md:set (props["node.id"], ack, "Spa:String", request)
-      end
+      -- A serial lost before lookup has no identity to follow. Keep this
+      -- stream unlinked until a fresh selection and let the picker retry.
+      local reply = route.identity and ack or unresolved
+      md:set (props["node.id"], reply, "Spa:String", request)
     end
     local target
     if route.identity then

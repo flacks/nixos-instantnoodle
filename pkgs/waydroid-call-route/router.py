@@ -5,6 +5,7 @@ import time
 
 KEY = "waydroid.call.route"
 ACK = "waydroid.call.accepted"
+UNRESOLVED = "waydroid.call.unresolved"
 TARGETS = ("target.object", "target.node", "node.target")
 SPEAKER = "alsa_output.platform-sound.HiFi__Speaker__sink"
 MIC = "alsa_input.platform-sound.HiFi__Mic1__source"
@@ -95,11 +96,24 @@ class Graph:
         idx = self.session[side][0]
         return {pair[1-side] for pair in self.links if pair[side] == idx}
 
+    def guarded(self, side):
+        stream, serial = self.session[side]
+        request = self.meta.get((stream, KEY))
+        if not isinstance(request, str):
+            return False
+        parts = request.split(":")
+        if (len(parts) != 3 or parts[0] != str(serial)
+                or not any(parts[1] == route[side] for route in CHOICES.values())
+                or not parts[2].isascii() or not parts[2].isdecimal() or parts[2].startswith("0")):
+            return False
+        # Neither a pending write nor contradictory replies prove isolation.
+        replies = [self.meta[stream, key] for key in (ACK, UNRESOLVED) if (stream, key) in self.meta]
+        return replies == [request]
+
     def can_switch(self):
-        for side, (stream, _) in enumerate(self.session):
+        for side in (0, 1):
             peers = self.peers(side)
-            request = self.meta.get((stream, KEY))
-            if not peers and request and request == self.meta.get((stream, ACK)):
+            if not peers and self.guarded(side):
                 continue  # A guarded stream can be redirected after device loss.
             if len(peers) != 1:
                 return False
@@ -146,10 +160,11 @@ def apply(choice, session, read, send, in_call, timeout=6):
         deadline = time.monotonic() + timeout
         while True:
             current = live()
-            if (current.meta.get((stream, ACK)) == request
-                    and current.meta.get((stream, KEY)) == request
-                    and current.peers(side) == {target}):
-                break
+            if current.meta.get((stream, KEY)) == request:
+                check(current.meta.get((stream, UNRESOLVED)) != request,
+                      "Device unavailable. Choose a route again.")
+                if current.meta.get((stream, ACK)) == request and current.peers(side) == {target}:
+                    break
             check(time.monotonic() < deadline, "Route unconfirmed. Check the current devices.")
             time.sleep(0.12)
     check(in_call(), "Call ended.")

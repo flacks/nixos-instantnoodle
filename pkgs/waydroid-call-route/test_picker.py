@@ -29,6 +29,12 @@ def exercise(app, audio):
         return (showing(None, ()) and app.session is None
                 and app.status.get_label() == "Waiting for an Android call.")
 
+    def add_sink(profile):
+        subprocess.run(["pw-cli", "create-node", "adapter",
+                        f"{{ factory.name=support.null-audio-sink node.name=bluez_output.mock.{profile} "
+                        "media.class=Audio/Sink object.linger=true audio.position=[ FL FR ] "
+                        "priority.session=150 api.bluez5.address=mock device.id=88 }"], check=True)
+
     yield lambda: showing("stereo")
     old = app.session
     for key in ("speaker", "stereo", "headset", "stereo"):
@@ -48,14 +54,37 @@ def exercise(app, audio):
         raise AssertionError("Unrequested route write")
 
     writes = []
+    # Remove the target after the tap and final serial check but before
+    # the policy sees the request. Until lookup succeeds, no identity is
+    # known, so even a matching device must wait for another explicit tap.
+    app.rows["speaker"][0].emit("activated")
+    yield lambda: showing("speaker")
+    write = audio.write
+    sink = audio.read_graph().device("bluetooth")
+
+    def lost(stream, request):
+        writes.append(stream)
+        subprocess.run(["pw-cli", "destroy", str(sink)], check=True)
+        write(stream, request)
+
+    audio.write = lost
+    app.rows["headset"][0].emit("activated")
+    yield lambda: showing(None, ("speaker",))
+    assert writes == [old[0][0]] and not audio.read_graph().peers(0)
+    add_sink("retry")
+    yield lambda: showing(None)
+    assert not audio.read_graph().peers(0)
+    audio.write = write
+    app.rows["stereo"][0].emit("activated")
+    yield lambda: showing("stereo")
+    print("verified guard before initial lookup and explicit retry", flush=True)
+
+    writes.clear()
     audio.write = unexpected_write
     sink = audio.read_graph().device("bluetooth")
     subprocess.run(["pw-cli", "destroy", str(sink)], check=True)
     yield lambda: showing(None, ("speaker",)) and app.status.get_label() == "Route unavailable"
-    subprocess.run(["pw-cli", "create-node", "adapter",
-                    "{ factory.name=support.null-audio-sink node.name=bluez_output.mock.2 "
-                    "media.class=Audio/Sink object.linger=true audio.position=[ FL FR ] "
-                    "priority.session=150 api.bluez5.address=mock device.id=88 }"], check=True)
+    add_sink("2")
     yield lambda: showing("stereo")
     print("verified guarded device loss and return", flush=True)
 

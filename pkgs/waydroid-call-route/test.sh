@@ -54,6 +54,18 @@ request(){
 clear_route(){
   pw-metadata -d "$(field "$1" id)" waydroid.call.route >/dev/null
 }
+missing_target(){
+  local id missing
+  id=$(field "$1" id)
+  missing="$(field "$1" serial):$2:4294967294"
+  pw-metadata "$id" waydroid.call.route "$missing" Spa:String >/dev/null
+  sleep 0.2
+  test -z "$(pw-link -l | grep -F "$1:" || :)"
+  pw-dump | jq -e --arg missing "$missing" --argjson stream "$id" '
+    [.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?
+     |select(.subject==$stream and (.key=="waydroid.call.unresolved" or .key=="waydroid.call.accepted"))
+     |[.key,.value]] == [["waydroid.call.unresolved",$missing]]' >/dev/null
+}
 
 speaker=alsa_output.platform-sound.HiFi__Speaker__sink
 mic=alsa_input.platform-sound.HiFi__Mic1__source
@@ -92,14 +104,16 @@ expect '|-> bluez_output.mock.1:'
 request guest-stream speaker "$speaker"
 expect "|-> $speaker:"
 # A missing replacement cannot retain the old speaker acknowledgement.
-pw-metadata "$(field guest-stream id)" waydroid.call.route "$(field guest-stream serial):bluetooth:4294967294" Spa:String >/dev/null
-sleep 0.2
-test -z "$(pw-link -l | grep -F 'guest-stream:' || :)"
-pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.accepted")]|length==0' >/dev/null
+missing_target guest-stream bluetooth
 request guest-stream bluetooth bluez_output.mock.1
 expect '|-> bluez_output.mock.1:'
 request guest-input headset bluez_input.mock
 expect '|<- bluez_input.mock:'
+# A missing capture target must keep the mic closed until a fresh selection.
+missing_target guest-input headset
+request guest-input headset bluez_input.mock
+expect '|<- bluez_input.mock:'
+pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.unresolved")]|length==0' >/dev/null
 # Watch every new link while the Bluetooth sink is gone. An unrelated
 # higher-priority sink must not attract the protected stream either.
 stdbuf -oL pw-link -lm >"$work/changes" & mon=$!
@@ -192,6 +206,6 @@ start_guest
 expect '|-> bluez_output.other.1:'
 test "$(field guest-stream serial)" != "$old"
 test -z "$(pw-link -l | grep -F "$speaker:" || :)"
-pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key=="waydroid.call.route" or .key=="waydroid.call.accepted")]|length==0' >/dev/null
+pw-dump | jq -e '[.[]|select(.type=="PipeWire:Interface:Metadata")|.metadata[]?|select(.key|startswith("waydroid.call."))]|length==0' >/dev/null
 if grep -Ei 'lua.*error|stack traceback' "$work/wp"; then exit 1; fi
 echo "Virtual speaker, stereo round trip, competing devices, mic loss, release and teardown passed"

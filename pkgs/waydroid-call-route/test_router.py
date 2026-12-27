@@ -1,5 +1,5 @@
 import unittest
-from router import Graph, RouteError, ACK, KEY, SPEAKER, MIC, apply
+from router import Graph, RouteError, ACK, KEY, UNRESOLVED, SPEAKER, MIC, apply
 
 
 def fixture():
@@ -149,4 +149,58 @@ class Routes(unittest.TestCase):
         self.assertIsNone(Graph(self.objects).active())
         with self.assertRaises(RouteError):
             self.choose("headset")
+        self.assertFalse(self.calls)
+
+    def test_lost_target_before_first_ack_can_be_replaced_explicitly(self):
+        # The headset disappeared after selection but before WirePlumber
+        # looked up its serial. A new profile has since replaced it.
+        self.objects[6]["info"]["state"] = "paused"
+        self.objects[2]["info"]["props"]["object.serial"] = 70
+        self.objects[-1]["metadata"] = [
+            dict(subject=5, key=KEY, value="50:bluetooth:30"),
+            dict(subject=5, key=UNRESOLVED, value="50:bluetooth:30"),
+        ]
+        graph = Graph(self.objects)
+        self.assertIsNone(graph.active())
+        self.assertTrue(graph.can_switch())
+        self.assertFalse(self.calls)
+
+        def relink(idx, value):
+            self.send(idx, value)
+            if idx == 5:
+                self.objects[6]["info"]["state"] = "active"
+
+        self.assertEqual(apply("stereo", self.pair, lambda: Graph(self.objects),
+                               relink, lambda: True), "stereo")
+        self.assertEqual(self.calls, [(5, "50:bluetooth:70"), (6, "60:phone:20")])
+
+    def test_unresolved_target_reports_loss_without_waiting_or_changing_other_side(self):
+        def lost(stream, request):
+            self.calls.append((stream, request))
+            self.objects[6]["info"]["state"] = "paused"
+            self.objects[-1]["metadata"] = [
+                dict(subject=stream, key=key, value=request) for key in (KEY, UNRESOLVED)
+            ]
+
+        with self.assertRaisesRegex(RouteError, "Device unavailable"):
+            apply("headset", self.pair, lambda: Graph(self.objects), lost, lambda: True, timeout=0)
+        self.assertEqual(self.calls, [(5, "50:bluetooth:30")])
+
+    def test_unlinked_stream_requires_a_valid_current_guard(self):
+        self.objects[6]["info"]["state"] = "paused"
+        for value in ("51:bluetooth:30", "50:headset:30", "50:speaker:0",
+                      "50:bluetooth:", "bad", 55):
+            with self.subTest(value=value):
+                self.objects[-1]["metadata"] = [
+                    dict(subject=5, key=KEY, value=value),
+                    dict(subject=5, key=UNRESOLVED, value=value),
+                ]
+                self.assertFalse(Graph(self.objects).can_switch())
+        for stale in ([(ACK, "50:bluetooth:30"), (UNRESOLVED, "50:bluetooth:30")],
+                      [(UNRESOLVED, "50:speaker:10")], []):
+            self.objects[-1]["metadata"] = [
+                dict(subject=5, key=k, value=v) for k, v in [(KEY, "50:bluetooth:30"), *stale]
+            ]
+            with self.assertRaises(RouteError):
+                self.choose("speaker")
         self.assertFalse(self.calls)
