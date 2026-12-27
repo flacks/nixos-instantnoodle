@@ -63,7 +63,7 @@ standard ceiling while the exact charger is still present and proven.
 ## Preserved behavior
 
 The module does not change charge thresholds, desktop power profiles, radios or
-suspend settings. The existing lower source budgets, 500 mA holding allowance,
+suspend settings. The existing lower source budgets, 500 mA battery selector during hold,
 1 A active fallback, real charging-skin sensor, thermal hysteresis, current-drain
 interval and safety cutoffs remain in the kernel.
 
@@ -105,6 +105,18 @@ happen after booting Linux at 100% with a saved 75/80 policy. A negotiated
 driver can reconsider powering the system from USB after its checks.
 Starting a fresh charge still requires reaching 75%. See the
 [stock and Linux measurements](oneplus8-charge-endpoints.md).
+
+There are two different current limits during a threshold hold. On the
+OnePlus 8, even a 5 V, 3 A PD contract leaves USB input capped at 900 mA
+while the driver powers the system with main charging off. A weaker
+source can reduce this further. The 500 mA battery selector visible at
+the same time does not mean current is flowing into the battery.
+
+At the 900 mA input limit the phone can draw at most about 4.5 W from
+a nominal 5 V supply. The battery can supply brief peaks or a sustained
+shortfall. Check the effective USB limit, measured input and signed net
+battery current together. A battery icon or a charger rating alone can
+hide that difference.
 
 The monitor checks signed net battery current over six samples spanning
 five minutes. It warns once when mean discharge reaches 50 mA and at least

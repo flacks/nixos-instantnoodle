@@ -200,6 +200,102 @@ of +473 mA, 4.380 V, 29.5 °C and 92%. Stock was cooler and its PMIC reading
 was unavailable. Both Linux Maximum Charge trials still terminated early.
 Keep the lower step experimental and preserve all hardware stops.
 
+## December 27 · A 75–80% stop and ordinary app use
+
+The same phone as the first Maximum Charge comparison rose from 75% to
+80% on an ordinary 5 V, 3 A PD connection. The highest observed external
+voltage during charging was 4.339 V. The phone stopped at the threshold,
+settled at 79% after 5.5 seconds and drew power from USB again after
+15.5 seconds. No hardware termination was observed. A 500 mA selector
+with the charger off did not establish that a lower charging step had
+occurred. The driver reads voltage independently of the recorder.
+
+During the hold, USB input was limited to 900 mA. Actual input approached
+that ceiling (at least 880 mA) in 142 of 361 samples during three minutes
+of Maps and music in Firefox. The PD contract remained unchanged and
+USB stayed online. The phone drew some power from the battery as well.
+
+| Interval during the hold | Mean USB input | Mean battery contribution | Net battery change |
+| --- | ---: | ---: | ---: |
+| First 30 seconds of the app sample | 3.62 W | 1.45 W | −2.99 mAh |
+| Following 150 seconds | 3.61 W | 0.32 W | −3.25 mAh |
+| Three minutes together | 3.61 W | 0.51 W | −6.24 mAh |
+| One minute after locking | 1.87 W | <0.01 W | −0.003 mAh |
+
+Power estimates use the voltage and current measured at each input.
+The readings include the phone's background work and recorder. The
+gauge's remaining capacity fell 7 mAh in the three minutes. The displayed
+percentage stayed at 79%. This load did not take the phone to 75%, so
+a restart on the same connection remains unverified. The recorder
+stopped twice during the later idle hold. The two fragments have an
+11.52-second gap. The app and idle windows above are uninterrupted.
+A larger USB input budget during hold needs separate qualification
+with charging disabled.
+
+## December 27 · Maximum Charge on a second battery
+
+This phone kept the 0/100 policy on the same ordinary wall supply and
+cable for both trials. Compare from the first loaded external gauge
+reading of 4.340 V with the 1 A setting. Both crossings occurred at 82%.
+The installed driver had no extra capacity snapshots. The experimental
+boot added read-only diagnostics and a lower late charging limit.
+
+| Observation | Installed 1 A finish | Experimental 500 mA finish |
+| --- | ---: | ---: |
+| Net current at the crossing | +984 mA | +991 mA |
+| Battery temperature at the crossing | 26.8 °C | 26.1 °C |
+| Elapsed time to first enabled hardware stop | 122.1 s | 2045.9 s |
+| Integrated battery current over observed intervals | +33.06 mAh | +274.07 mAh |
+| Reported percentage at hardware stop | 83% | 100% |
+| External gauge voltage at stop | 4.351 V | 4.375 V |
+| PMIC voltage at stop | 4.407 V | 4.405 V |
+
+The trial changed the battery setting with input and charging off.
+The pause lasted 10.0 seconds and the active USB limit stayed at 1.5 A.
+A recorder interruption at 83% left 7.07 seconds unmeasured. The sum
+excludes this gap. Both sides showed +492 mA. The remaining 2038.8
+seconds of observations include the pause. The measurements support
+additional charge on this run. They cannot predict the gain on another
+cycle or establish usable battery capacity.
+
+### The percentage rose faster than the charge
+
+Later, in 580 uninterrupted readings over 289.7 seconds, fresh state of
+charge rose from 84% to 100%. No adjacent increase exceeded one point.
+Both nominal and remaining charge rose from 3219 to 3806 mAh while
+estimated full charge stayed at 3810 mAh. Integrating the battery
+current over those same readings gave only +39.12 mAh.
+
+The charger input readings provide a separate cross-check. USB supplied
+about 0.32 Wh during the rise. Adding 587 mAh at the observed battery
+voltages would require about 2.5 Wh at the battery alone. Even the full
+15 W contract could supply only 1.21 Wh over that period. The gauge
+revised its estimate. The rapid change was already visible in its
+registers before the desktop showed 100%.
+
+Linux first reported Full at +492 mA and 4.332 V. The PMIC still
+reported state 3. It took another 1057.2 seconds and +143.55 mAh to
+reach hardware termination (0x45). Battery current reached zero 2.0
+seconds later. The enable bit stayed set through the initial 30 seconds
+of follow-up. At 100%, Maximum Charge lets hardware terminate normally.
+A hardware stop below target triggers a separate early termination hold.
+
+A separate 15-minute recording started 31.5 seconds after the stop,
+leaving a 1.45-second gap after the first recording. Every fresh
+percentage in those 1800 readings remained at 100%. USB stayed online,
+and measured net battery charge changed by −0.25 mAh. The final remaining
+estimate was 3826 mAh, above the 3810 mAh estimate of full charge.
+This trial did not reproduce the drops seen about ten minutes after
+some previous stops. The gauge still showed 100% just after unplugging
+and the installed system showed 99% after a normal restart.
+
+The diagnostic identified a checksum mismatch in the gauge configuration
+read at startup. Both transfers completed. The driver discarded the
+invalid block. This observation does not establish a cause for the
+correction. A similar rapid rise occurred on the installed system before
+the experiment. Keep the finish experimental, preserve the hardware
+stops and avoid rescaling percentages from these readings.
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80
@@ -221,7 +317,9 @@ Keep the lower step experimental and preserve all hardware stops.
 * Before promoting the lower step, verify an uninterrupted 80% hold,
   natural return to 75% and resumption on one attachment. Repeat on a
   second battery. Keep the same voltage, thermal and termination protections.
-  A test should end at the first hardware stop, even below the target.
+  End the charging comparison at the first hardware stop, even below the
+  target. Observe any subsequent gauge changes without forcing a restart
+  of charging.
 
 See [charging policy](charging-policy.md) for USB input above the target
 and [Warp porting](warp-porting.md) for the limits of stock charger labels.
