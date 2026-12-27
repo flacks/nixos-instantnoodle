@@ -296,6 +296,52 @@ correction. A similar rapid rise occurred on the installed system before
 the experiment. Keep the finish experimental, preserve the hardware
 stops and avoid rescaling percentages from these readings.
 
+### Reporting current at 100%
+
+The reporting change in mobile-nixos `3b54a6f4` uses positive current
+for Charging and negative current for Discharging on the BQ27411. At
+zero current, Full requires both 100% and the gauge's full flag.
+The percentage and capacity level still describe the gauge estimate.
+The charger continues to enforce its own limits.
+
+Replaying the recorded current and percentage through both kernel
+versions covered 3,988 samples with an exported percentage of 100%.
+The full flag was inferred from the exported capacity level. The
+battery and charger readings were sequential.
+
+| Observations at 100% | Samples | Previous status | Revised status |
+| --- | ---: | --- | --- |
+| Positive current before hardware termination | 2,113 | Full | Charging |
+| Residual positive readings at and just after termination | 4 | Full | Charging |
+| Zero current | 1,831 | Full | Full |
+| Negative current | 40 | Discharging | Discharging |
+
+All 40 discharge observations retained their direction, including
+brief draws while still plugged in. This was an offline replay. It
+does not show when a live desktop will refresh or predict termination.
+
+### Two batteries report capacity differently
+
+On the second battery, 6,808 valid snapshots from wall charging,
+follow-up and unplug showed equal nominal and remaining capacity.
+Full charge stayed at 3810 mAh. In 3,995 of 3,997 snapshots with a
+fresh 100% reading, remaining capacity exceeded full charge. The fresh
+gauge reading and the exported percentage can change at different times.
+
+Across the first battery's two Maximum Charge runs with snapshots and
+the subsequent 75/80 run, nominal capacity exceeded remaining capacity
+by 414–480 mAh in 16,359 valid snapshots. Full charge ranged from
+2965–3001 mAh. In every snapshot, remaining divided by full charge,
+rounded up to a whole percent, matched the fresh percentage.
+
+These counts use individual readings, including those in interrupted
+recordings. No elapsed time or current integral spans a gap. The
+differences do not identify the second gauge's firmware, establish a
+battery health estimate or justify applying a shared calibration.
+Verify gauge identity independently on each handset before interpreting
+the configuration block. An initialization retry can change RAM
+settings after a successful read.
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80
