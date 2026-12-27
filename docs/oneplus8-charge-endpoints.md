@@ -151,6 +151,55 @@ in 59 samples. Neither percentage jumped by more than one point. This
 checks consistency within the gauge. It cannot establish usable capacity
 or explain a low-battery drop.
 
+## Maximum Charge with a 500 mA finish
+
+On December 27 the same phone used the same charger, cable, 0/100 policy,
+voltage setting and BQ diagnostics. The diagnostic reduced the battery
+current limit at 4.340 V. The USB input limit stayed at 1.5 A during the
+active steps. On attachment the phone showed 74%, 3.993 V and 30.4 °C.
+
+* At 12 min 56 s the external gauge reached 4.340 V at 81%. It reported
+  2421 mAh remaining and +968 mA. The PMIC read 4.385 V. The selector
+  changed two seconds later with charging off. Charging resumed ten
+  seconds after that at the 500 mA limit.
+* Both sensors were available for 1,343 settled pairs at 970 ±30 mA
+  and 4,496 pairs at 470 ±30 mA. The median gaps were 45.07 and 23.62 mV.
+  Comparing the 73 shared levels from 4.268 to 4.340 V gave a median
+  reduction of 21.73 mV. One PMIC shadow mismatch at the higher setting
+  was omitted from voltage statistics. All current samples were retained.
+* From the first settled reading at or above 4.359 V until termination,
+  net current integrated to +60.64 mAh over 461 s and remaining capacity
+  rose 61 mAh. Voltage dipped back below 4.359 V briefly. The 1000 mA
+  run had added only 0.52 mAh over the corresponding two seconds.
+* At 51 min 04 s hardware reported 0x45 at 92%, 29.5 °C and +474 mA.
+  The PMIC read 4.404 V and the battery gauge read 4.380 V. The final
+  taper state had lasted 5.5 s. Charging was disabled 1.50 s later and
+  stayed off through the recording. The phone resumed drawing USB power.
+
+The 6,185 wall readings show a 502 mAh increase in remaining capacity
+through the first stop. The integral over the same interval gave
+501.09 mAh. Across the full window, changes in remaining capacity stayed
+within 1.36 mAh of integrated current. Nominal capacity rose 36 mAh in
+half a second after termination while remaining capacity held steady.
+Rounding 100 × remaining / full up matched every fresh gauge percentage.
+The gauge read 2720 / 2987 mAh at termination. The displayed percentage
+changed by at most one point per sample.
+
+The slower run ended 202 mAh higher than the 1000 mA run. It started
+63 mAh higher on attachment, took 26 min 32 s longer to terminate and
+peaked at 31.0 °C versus 33.4 °C. At the first enabled 4.340 V reading
+it had 47 mAh less remaining. From that point the slower run gained
+299 mAh in 38 min 08 s, versus 50 mAh in 3 min 08 s. Differences in
+initial state, load and temperature limit attribution. The traces measure
+charge entering one battery. They do not measure usable runtime.
+
+At +470 ±10 mA the 96 corresponding OxygenOS readings had a median
+battery voltage of 4.413 V, temperature of 25.4 °C and displayed level
+of 90%. The final ten steady Linux readings before termination had medians
+of +473 mA, 4.380 V, 29.5 °C and 92%. Stock was cooler and its PMIC reading
+was unavailable. Both Linux Maximum Charge trials still terminated early.
+Keep the lower step experimental and preserve all hardware stops.
+
 ## Compare equivalent measurements
 
 * Use Linux Maximum Charge (0/100) for a full-cycle comparison. Use 75/80
@@ -169,11 +218,10 @@ or explain a low-battery drop.
   stock counter on USB before reboot was 2963 mAh. These were separate
   observations. Neither this ratio nor the static 4320 mAh Android power
   profile measures usable pack capacity.
-* For the next Maximum Charge comparison, vary only the optional 500 mA
-  step at 4.340 V. Match initial voltage, temperature, source and load as
-  closely as possible. Check for continued net charge near 4.359 V and
-  record the first hardware stop, even if the percentage differs. Preserve
-  the existing voltage, thermal and termination protections.
+* Before promoting the lower step, verify an uninterrupted 80% hold,
+  natural return to 75% and resumption on one attachment. Repeat on a
+  second battery. Keep the same voltage, thermal and termination protections.
+  A test should end at the first hardware stop, even below the target.
 
 See [charging policy](charging-policy.md) for USB input above the target
 and [Warp porting](warp-porting.md) for the limits of stock charger labels.
