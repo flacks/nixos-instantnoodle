@@ -2,7 +2,7 @@
 
 Author: Jean Lucas <jean@4ray.co>
 
-Updated 2026-12-25
+Updated 2026-12-26
 
 This is a source map for the already approved
 [adaptive-current/PD/Warp design](superpowers/specs/2026-11-14-oneplus8-adaptive-current-pd-warp-design.md).
@@ -40,6 +40,26 @@ Keep the direct path disabled until all three questions are resolved. A
 faster poll of the same battery or PMIC properties cannot fill those gaps.
 Preserve the stock reference for comparisons. No firmware, private traces,
 board drawings or handset identities are needed in this repository.
+
+## OxygenOS 13 charger labels
+
+On the checked project 19821 kernel, the MCU adapter-model branch in
+`oplus_vooc_fastchg_func` passes the original kit's archived model code
+`0x19` to `oplus_vooc_convert_fast_chg_type`. Its dispatch table returns
+type 1. The driver saves that type before reporting it. The model and
+the reported type convey different information.
+
+In the matching Android framework, `OplusBatteryService` maps type 1 to
+adapter class 1 and an initial wattage of zero. The non-PPS path caps this
+value using the supported technology. The PPS path takes a separate power
+field. A zero wattage label can therefore coexist with fast charging. The
+exact HAL output and Android label during the earlier Warp run are unknown.
+
+The vendor `ADDITIONAL_BATTERY_CHANGED` broadcast includes charger voltage,
+battery current, charging flags, type and wattage. Check access and freshness
+before using these fields in an ordinary Android recorder. They cannot
+supply connector current or prove cutoff. Keep the
+[ordinary charge measurements](oneplus8-charge-endpoints.md) separate.
 
 ## Exact reference sources
 

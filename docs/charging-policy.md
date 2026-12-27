@@ -98,6 +98,14 @@ sink can keep its USB data link even after the PMIC suspends power input.
 Conversely, the phone can supply power to a keyboard. Neither the data role
 nor the PMIC online flag alone establishes that a source is attached.
 
+Above the configured end threshold the SMBX driver deliberately suspends
+USB input so the battery can discharge toward the target. This can also
+happen after booting Linux at 100% with a saved 75/80 policy. A negotiated
+5 V, 3 A source can then show zero measured input. At or below 80% the
+driver can reconsider powering the system from USB after its checks.
+Starting a fresh charge still requires reaching 75%. See the
+[stock and Linux measurements](oneplus8-charge-endpoints.md).
+
 The monitor checks signed net battery current over six samples spanning
 five minutes. It warns once when mean discharge reaches 50 mA and at least
 five samples show more than 25 mA of discharge, including the first and last
