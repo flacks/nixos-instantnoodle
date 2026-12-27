@@ -148,8 +148,8 @@ nixosConfigurations.phone = instantnoodle.lib.mkPhone {
     # Optional: instantnoodle.nixosModules.android
     (import ./owner.nix { inherit instantnoodle; })
   ];
-  autofocus = import ./private/autofocus.nix;
-  shading = ./private/lens-shading.json;
+  autofocus = import ./private/camera-calibration.nix;
+  shading = ./private/camera-lsc.json;
   fingerprintUsers.mobile = {
     group = import ./private/fingerprint-group.nix;
     handle = "/var/lib/oneplus8-fingerprint-development/gatekeeper/handle.bin";
@@ -157,6 +157,10 @@ nixosConfigurations.phone = instantnoodle.lib.mkPhone {
   };
 };
 ```
+
+For the rear camera, follow the [offline camera restore guide](pkgs/oneplus8-camera-tuning/restore_calibration.md)
+to verify the saved focus and lens shading measurements against a trusted
+record for that camera module and regenerate the two private inputs.
 
 Supply the group ID used when provisioning the Gatekeeper credential. The handle
 and secret paths refer to files on the handset.
