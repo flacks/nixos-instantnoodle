@@ -101,6 +101,39 @@ in
     assert !(hasInfix "stage1_notice" (stage silent));
     assert hasInfix before (stage withoutLogger) && !(hasInfix after (stage withoutLogger));
     pkgs.writeText "oneplus8-early-boot-console" "pass\n";
+  haptic-alerts =
+    let
+      phone =
+        strongerAlerts:
+        (base.eval.extendModules {
+          modules = [
+            {
+              mobile.oneplus8.haptics = {
+                enable = true;
+                inherit strongerAlerts;
+              };
+            }
+          ];
+        }).config;
+      normal = phone false;
+      stronger = phone true;
+      hasRule = cfg: pkgs.lib.hasInfix ''ENV{ONEPLUS8_ALERT_GAIN}="1"'' cfg.services.udev.extraRules;
+      service = cfg: cfg.programs.feedbackd.package;
+    in
+    assert !c.mobile.oneplus8.haptics.strongerAlerts;
+    assert !hasRule normal && hasRule stronger;
+    assert service normal != service stronger;
+    assert builtins.elem (service stronger) stronger.services.dbus.packages;
+    assert normal.system.build.oneplus8HapticsModule == stronger.system.build.oneplus8HapticsModule;
+    pkgs.runCommand "oneplus8-haptic-alerts" { nativeBuildInputs = [ pkgs.stdenv.cc ]; } ''
+      cc -std=c11 -Wall -Wextra -Werror -I${../pkgs/feedbackd-instantnoodle} \
+        ${../pkgs/feedbackd-instantnoodle/test-alert.c} -o check-alert
+      ./check-alert
+      cc -std=c11 -Wall -Wextra -Werror -I${../pkgs/aw8697-haptics} \
+        ${../pkgs/aw8697-haptics/test_core.c} -o check-drive
+      ./check-drive
+      touch "$out"
+    '';
   module-contract =
     assert contract.user == "mobile";
     assert contract.system == "aarch64-linux";

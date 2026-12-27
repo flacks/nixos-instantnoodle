@@ -1,0 +1,198 @@
+--- a/src/fbd-dev-vibra.c
++++ b/src/fbd-dev-vibra.c
+@@ -11,4 +11,5 @@
+ 
+ #include "fbd-dev-vibra.h"
++#include "oneplus8-rumble.h"
+ 
+ #include <gio/gio.h>
+@@ -49,4 +50,7 @@
+   gint fd;
+   gint id; /* currently used id */
++  gboolean alert_gain;
++  gboolean elevated;
++  gboolean retry_erase;
+ 
+   FbdDevVibraFeatureFlags features;
+@@ -157,5 +161,7 @@
+                  "Unable to set gain of '%s': %s",
+                  filename, g_strerror (errno));
++      return FALSE;
+     }
++    self->alert_gain = g_strcmp0 (g_udev_device_get_property (self->device, "ONEPLUS8_ALERT_GAIN"), "1") == 0;
+   } else {
+     g_debug ("Gain unsupported");
+@@ -182,4 +188,27 @@
+ }
+ 
++/* The gain is shared by all effects on this input device. Change it
++ * only while playing one eligible pulse and always restore it on erase. */
++static gboolean
++set_alert_gain (FbdDevVibra *self, gboolean enabled)
++{
++  struct input_event gain = { .type = EV_FF, .code = FF_GAIN,
++                              .value = enabled ? 0xffff : 0xc000 };
++  ssize_t ret;
++
++  if (self->elevated == enabled)
++    return TRUE;
++
++  do {
++    ret = write (self->fd, &gain, sizeof (gain));
++  } while (ret < 0 && errno == EINTR);
++  if (ret != sizeof (gain))
++    return FALSE;
++
++  self->elevated = enabled;
++  return TRUE;
++}
++
++
+ static void
+ fbd_dev_vibra_finalize (GObject *object)
+@@ -188,4 +217,5 @@
+ 
+   if (self->fd >= 0) {
++    set_alert_gain (self, FALSE);
+     close (self->fd);
+     self->fd = -1;
+@@ -234,10 +264,17 @@
+ 
+ gboolean
+-fbd_dev_vibra_rumble (FbdDevVibra *self, double magnitude, guint duration, gboolean upload)
+-{
++fbd_dev_vibra_rumble (FbdDevVibra *self, double magnitude, guint duration, gboolean upload,
++                       const char *event_name)
++{
++  gboolean alert;
+   struct input_event event = { 0 };
+   struct ff_effect effect = { 0 };
+ 
+   g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
++
++  if (!upload && (self->elevated || self->retry_erase || self->id == -1))
++    return FALSE;
++  if (upload && (self->id != -1 || !set_alert_gain (self, FALSE)))
++    return FALSE;
+ 
+   memset(&effect, 0, sizeof(effect));
+@@ -245,4 +282,8 @@
+   effect.id = -1;
+   effect.u.rumble.strong_magnitude = 0xFFFF * magnitude;
++  alert = self->alert_gain && upload &&
++          oneplus8_alert (effect.u.rumble.strong_magnitude, duration, event_name);
++  if (alert)
++    effect.u.rumble.strong_magnitude = oneplus8_alert_level (effect.u.rumble.strong_magnitude);
+   effect.u.rumble.weak_magnitude = 0;
+   effect.replay.length = duration;
+@@ -258,4 +299,7 @@
+   }
+ 
++  /* If raising gain fails, play the same bounded effect at normal gain. */
++  if (alert && !set_alert_gain (self, TRUE))
++    g_debug ("Using normal gain for this alert");
+   g_debug("Playing rumbling vibra effect id %d", effect.id);
+   event.type = EV_FF;
+@@ -263,5 +307,6 @@
+   event.code = self->id;
+ 
+-  if (write (self->fd, (const void*) &event, sizeof (event)) < 0) {
++  if (write (self->fd, (const void*) &event, sizeof (event)) != sizeof (event)) {
++    fbd_dev_vibra_remove_effect (self);
+     g_warning ("Failed to play rumbling vibra effect.");
+     return FALSE;
+@@ -283,4 +328,7 @@
+ 
+   g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
++
++  if (self->id != -1 || !set_alert_gain (self, FALSE))
++    return FALSE;
+ 
+   effect.type = FF_PERIODIC;
+@@ -326,15 +374,22 @@
+   g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
+ 
+-  if (self->id == -1)
+-    return TRUE;
+-
+-  g_debug("Erasing vibra effect (%d)", self->fd);
+-  if (ioctl(self->fd, EVIOCRMFF, self->id) == -1) {
+-    g_warning  ("Failed to erase vibra effect with id %d: %s", self->id, strerror(errno));
++  if (self->id != -1) {
++    int ret;
++
++    do {
++      ret = ioctl (self->fd, EVIOCRMFF, self->id);
++    } while (ret < 0 && errno == EINTR);
++    /* A stale id can be gone or owned by another file. Never replay it. */
++    if (ret < 0 && errno != EINVAL && errno != EACCES) {
++      self->retry_erase = TRUE;
++      set_alert_gain (self, FALSE);
++      g_warning ("Failed to erase effect %d", self->id);
++      return FALSE;
++    }
+     self->id = -1;
+-    return FALSE;
+-  }
+-  self->id = -1;
+-  return TRUE;
++    self->retry_erase = FALSE;
++  }
++
++  return set_alert_gain (self, FALSE);
+ }
+ 
+@@ -347,4 +402,7 @@
+   g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), FALSE);
+ 
++  /* EVIOCRMFF stops playback and the cleanup also resets device gain. */
++  if (self->elevated || self->retry_erase)
++    return fbd_dev_vibra_remove_effect (self);
+   if (self->id == -1)
+     return TRUE;
+@@ -386,4 +444,9 @@
+   g_return_val_if_fail (FBD_IS_DEV_VIBRA (self), TRUE);
+ 
++  /* A final pulse has no following timer to retry a failed erase.
++   * Make one cleanup attempt before turning down the next request. */
++  if (self->retry_erase)
++    fbd_dev_vibra_remove_effect (self);
++
+   return self->id != -1;
+ }
+--- a/src/fbd-dev-vibra.h
++++ b/src/fbd-dev-vibra.h
+@@ -19,5 +19,6 @@
+                                    double       magnitude,
+                                    guint        duration,
+-                                   gboolean     upload);
++                                   gboolean     upload,
++                                   const char  *event_name);
+ gboolean     fbd_dev_vibra_periodic (FbdDevVibra *self,
+                                      guint        duration,
+--- a/src/fbd-feedback-vibra-pattern.c
++++ b/src/fbd-feedback-vibra-pattern.c
+@@ -204,5 +204,6 @@
+ 
+     magnitude = MIN (magnitude, max_strength);
+-    fbd_dev_vibra_rumble (dev, magnitude, duration, TRUE);
++    fbd_dev_vibra_rumble (dev, magnitude, duration, TRUE,
++                          fbd_feedback_get_event_name (FBD_FEEDBACK_BASE (self)));
+   }
+ 
+--- a/src/fbd-feedback-vibra-rumble.c
++++ b/src/fbd-feedback-vibra-rumble.c
+@@ -108,5 +108,5 @@
+ 
+     magnitude = MIN (self->magnitude, max_strength);
+-    fbd_dev_vibra_rumble (dev, magnitude, self->rumble, FALSE);
++    fbd_dev_vibra_rumble (dev, magnitude, self->rumble, FALSE, NULL);
+     self->periods--;
+     return G_SOURCE_CONTINUE;
+@@ -149,5 +149,5 @@
+   g_debug ("Rumble Vibra event: magnitude: %f, duration %d, rumble: %d, pause: %d, period: %d",
+            magnitude, duration, self->rumble, self->pause, period);
+-  fbd_dev_vibra_rumble (dev, magnitude, self->rumble, TRUE);
++  fbd_dev_vibra_rumble (dev, magnitude, self->rumble, TRUE, NULL);
+   self->periods--;
+   if (self->periods) {

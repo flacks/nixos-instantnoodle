@@ -40,7 +40,13 @@ let
       '';
 in
 {
-  options.mobile.oneplus8.haptics.enable = lib.mkEnableOption "OnePlus 8 AW8697 haptic feedback";
+  options.mobile.oneplus8.haptics = {
+    enable = lib.mkEnableOption "OnePlus 8 AW8697 haptic feedback";
+    strongerAlerts = lib.mkEnableOption ''
+      experimental stronger incoming call and message vibrations above
+      60% in Mobile Settings on the built-in AW8697
+    '';
+  };
 
   config = lib.mkIf cfg.enable {
     assertions = [
@@ -56,8 +62,15 @@ in
     boot.extraModulePackages = [ haptics ];
     boot.kernelModules = [ "aw8697_haptics" ];
     services.udev.packages = [ haptics ];
-    # Keep the accepted notification strength while exposing the stock ceiling.
-    # This is a default, not a lock: Mobile Settings may change the percentage.
+    # Tag only the onboard device. Keep the system libfeedback and existing
+    # Phosh clients unchanged while testing the replacement daemon.
+    services.udev.extraRules = lib.mkIf cfg.strongerAlerts ''
+      SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="input", ATTRS{name}=="Awinic AW8697 haptics", ENV{ONEPLUS8_ALERT_GAIN}="1"
+    '';
+    programs.feedbackd.package = lib.mkIf cfg.strongerAlerts (
+      pkgs.callPackage ../../../pkgs/feedbackd-instantnoodle { }
+    );
+    # The shared default remains adjustable in Mobile Settings.
     programs.dconf.profiles.user.databases = [
       { settings."org/sigxcpu/feedbackd".max-haptic-strength = 0.6; }
     ];
