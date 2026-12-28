@@ -183,7 +183,7 @@ static void op8_finish(struct op8_lifetime *s)
 }
 
 /*
- * Compile-only. No trigger, module parameter or initcall. A retained session
+ * Only the manual diagnostic worker may enter. A retained session
  * is terminal. Stop the experiment and reboot normally. Do not unbind,
  * remove devices or overlay this static tree. References alone cannot
  * prevent a driver from being forcibly detached after unlocking.
@@ -191,7 +191,6 @@ static void op8_finish(struct op8_lifetime *s)
 static int __used op8_run_once(void)
 {
 	struct op8_board board = {};
-	unsigned int flags;
 	int ret = -EBUSY;
 
 	if (!mutex_trylock(&op8_run_lock))
@@ -199,9 +198,15 @@ static int __used op8_run_once(void)
 	if (op8_attempted)
 		goto out;
 	op8_attempted = true;
-	flags = lock_system_sleep();
+	/* Run only on a nonfreezable worker. Never wait out a suspend/reboot. */
+	if (!(current->flags & PF_NOFREEZE) || !mutex_trylock(&system_transition_mutex))
+		goto out;
 	if (system_state != SYSTEM_RUNNING)
 		goto unlock;
+	if (op8_expired()) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
 	ret = op8_board_get(&board);
 	if (ret)
 		goto put;
@@ -215,7 +220,7 @@ static int __used op8_run_once(void)
 put:
 	op8_board_put(&board);
 unlock:
-	unlock_system_sleep(flags);
+	mutex_unlock(&system_transition_mutex);
 out:
 	mutex_unlock(&op8_run_lock);
 	return ret;

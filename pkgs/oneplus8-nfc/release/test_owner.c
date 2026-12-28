@@ -71,6 +71,7 @@ static struct clk_hw *__clk_get_hw(struct clk *c) { return c->hw; }
 static struct clk *clk_get_parent(struct clk *c) { return c->parent; }
 static const char *__clk_get_name(struct clk *c) { return c->name; }
 static unsigned long clk_get_rate(struct clk *c) { return c->rate; }
+static ktime_t ktime_get_boottime(void) { return now; }
 static ktime_t ktime_get(void) { return now; }
 static ktime_t ktime_add_ms(ktime_t t, unsigned int ms) { return t + ms * 1000; }
 static bool ktime_before(ktime_t a, ktime_t b) { return a < b; }
@@ -247,6 +248,8 @@ static void msleep(unsigned int ms)
 static void bind_clocks(void)
 {
 	struct clk_rpmh unrelated = {};
+
+	op8_start_deadline = 250000;
 
 	ao = (struct clk_rpmh){
 		.res_name = "lnbclka3", .div = 2, .res_addr = 0x42904, .res_on_val = 1,

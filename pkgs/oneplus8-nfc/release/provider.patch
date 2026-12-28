@@ -1,11 +1,12 @@
 --- a/drivers/clk/qcom/clk-rpmh.c
 +++ b/drivers/clk/qcom/clk-rpmh.c
-@@ -211,13 +211,19 @@
+@@ -211,13 +211,20 @@
  	return ret;
  }
  
 +#include "owner.h"
 +#include "lifetime.h"
++#include "trigger.h"
 +
  static int clk_rpmh_prepare(struct clk_hw *hw)
  {
@@ -21,7 +22,7 @@
  	mutex_unlock(&rpmh_clk_lock);
  
  	return ret;
-@@ -228,7 +234,8 @@
+@@ -228,7 +235,8 @@
  	struct clk_rpmh *c = to_clk_rpmh(hw);
  
  	mutex_lock(&rpmh_clk_lock);
@@ -31,7 +32,7 @@
  	mutex_unlock(&rpmh_clk_lock);
  };
  
-@@ -1076,6 +1083,16 @@
+@@ -1076,6 +1084,16 @@
  
  		rpmh_clk->res_addr += res_addr;
  		rpmh_clk->dev = &pdev->dev;

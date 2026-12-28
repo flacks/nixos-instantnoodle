@@ -47,6 +47,7 @@ enum problem {
 	NO_RSC_DATA, MODULE_GOING, USB_IDLE, USB_DISABLED, STALE_CLOCK,
 	ACTIVE_ERR, XO_ERR, XO_MISMATCH, CONSUMER_ERR, LDO_ERR, PM_REMOVE, LOST_RAIL,
 	NO_DOMAIN, RSC_DISABLED, RSC_ERROR,
+	FREEZABLE, TRANSITION, LATE_QUEUE, LATE_XO, LATE_RAIL, LATE_HOLD,
 };
 static enum problem problem;
 static int target, system_state, locked;
@@ -59,21 +60,14 @@ static struct device_driver drivers[] = {
 };
 static struct notifier_block *guard;
 static struct clk xo_handle;
-static bool sleep_lock, tree, runtime, cluster, got_ao, got_xo, got_supply;
+static bool tree, runtime, cluster, got_ao, got_xo, got_supply;
 static unsigned int steps;
 
-static unsigned int lock_system_sleep(void)
-{
-	assert(!sleep_lock && !locked && !tree);
-	sleep_lock = true;
-	return 73;
-}
-
-static void unlock_system_sleep(unsigned int flags)
-{
-	assert(sleep_lock && !locked && !tree && flags == 73);
-	sleep_lock = false;
-}
+static struct mutex system_transition_mutex;
+#define sleep_lock system_transition_mutex.locked
+#define PF_NOFREEZE 4
+static struct { unsigned int flags; } worker;
+#define current (&worker)
 
 static int op8_board_get(struct op8_board *b)
 {
@@ -315,6 +309,10 @@ static void check_window(char event_id)
 	for (int i = OP8_RSC; i <= OP8_PHY; i++)
 		assert(!device_trylock(&devices[i].dev));
 	assert(op8_run_once() == -EBUSY);
+	if ((problem == LATE_XO && event_id == 'C') ||
+	    (problem == LATE_RAIL && event_id == 'L') ||
+	    (problem == LATE_HOLD && event_id == '*'))
+		now = 250000;
 	if (problem == LOST_RAIL && event_id == 'X')
 		lost_power = true;
 	steps++;
@@ -329,14 +327,27 @@ static void exercise(enum problem p, int index, enum fault f, int expected, bool
 	bind_clocks();
 	if (p == STALE_CLOCK)
 		ao.dev = regular.dev = &devices[OP8_BANK].dev;
+	current->flags = p == FREEZABLE ? 0 : PF_NOFREEZE;
+	sleep_lock = p == TRANSITION;
+	if (p == LATE_QUEUE)
+		now = 250000;
 	owned = &op8_hold.retained;
 	on_event = check_window;
 	assert(op8_run_once() == expected);
+	assert(sleep_lock == (p == TRANSITION));
+	sleep_lock = false;
+	if (p == LATE_XO)
+		assert(!strcmp(trace, "PCXQ"));
+	if (p == LATE_RAIL)
+		assert(!strcmp(trace, "PCLQ"));
+	if (p == LATE_HOLD)
+		assert(!strcmp(trace, "PCL+WA*-RIDXQ"));
 	assert(!locked && !sleep_lock && !tree && !op8_run_lock.locked && !op8_session.locked);
 	assert(cluster == hold && runtime == hold && phy.held == hold && *owned == hold);
 	assert(got_ao == hold && got_xo == hold && consumer.held == hold && got_supply == hold);
 	assert(!!guard == (hold || p == PM_REMOVE));
-	assert(!!steps == (p == CLEAN || p == PM_REMOVE || p == LOST_RAIL));
+	assert(!!steps == (p == CLEAN || p == PM_REMOVE || p == LOST_RAIL ||
+			   p == LATE_XO || p == LATE_RAIL || p == LATE_HOLD));
 	for (int i = 0; i < OP8_NODES; i++) {
 		struct device *d = &devices[i].dev;
 
@@ -378,6 +389,12 @@ static void one(enum problem p, int index, enum fault f, int expected, bool hold
 int main(void)
 {
 	one(CLEAN, 0, NONE, 0, false);
+	one(FREEZABLE, 0, NONE, -EBUSY, false);
+	one(TRANSITION, 0, NONE, -EBUSY, false);
+	one(LATE_QUEUE, 0, NONE, -ETIMEDOUT, false);
+	one(LATE_XO, 0, NONE, -ETIMEDOUT, false);
+	one(LATE_RAIL, 0, NONE, -ETIMEDOUT, true);
+	one(LATE_HOLD, 0, NONE, 0, false);
 	one(SHUTTING_DOWN, 0, NONE, -EBUSY, false);
 	one(BOARD_FAIL, 0, NONE, -ENOENT, false);
 	one(PM_REGISTER, 0, NONE, -ENOMEM, false);

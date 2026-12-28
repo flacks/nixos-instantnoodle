@@ -986,13 +986,49 @@ future completions or evidence of electrical ordering. Before testing
 a last-user release, require confirmed clock shutdown, handle concurrent
 clock users and retain the supply on an ambiguous result.
 
-### Confirming BB3 shutdown offline
+### Confirming BB3 shutdown with USB active
 
 The [release experiment](release/) targets the 7.3.7 kernel above.
-It builds a relocatable ARM64 object for inspection. Neither phone
-uses these patches. The test entry has no caller and no module
-export. Applying these patches to a phone kernel would block both
-BB3 clocks on this board, including for the existing clock diagnostic.
+Keep the patches confined to a separately verified temporary kernel.
+They reserve both BB3 clocks for the entire boot, even if the test
+never runs. This blocks the earlier clock diagnostics. The built-in
+test requests one 100 ms pulse while USB holds L12A. It leaves the
+NFC controller and pins alone.
+
+#### Manual trigger and status
+
+On `oneplus,instantnoodle`, the [trigger](release/trigger.h) registers
+`op8-bb3-v1` at the debugfs root with mode `0600` only for a trial
+boot. The saved command line must contain exactly one `op8.bb3=1`
+and one `androidboot.slot_suffix=_a`. Use simple unquoted arguments
+separated by spaces or tabs. A `mobile-nixos.generation=` argument
+or a standalone `--` disables the interface. Verify the image and
+slot independently before use. Boot and status reads never queue work.
+
+The only command is `OP8_PULSE` (`_IO('N', 0xe3)`) with argument zero.
+The ioctl requires a writable descriptor, `CAP_SYS_ADMIN`, the trial
+command line and a running system. The first valid caller consumes
+the only attempt for this boot, even if queueing or setup fails.
+Further valid submissions return `-EBUSY`. A zero return means the
+worker was queued. Read its result separately.
+
+For each observation, reopen the file and read the complete line in
+one call with a 64-byte buffer. Each read takes a fresh snapshot.
+The fields are `op8-bb3-v1 <state> <result> <retained>`. The result
+is zero until completion and gives a negative errno on failure.
+
+| State | Retained | Meaning |
+| --- | --- | --- |
+| `idle` | 0 | The attempt is available. |
+| `running` | 0 | Work is queued or in progress. Resource ownership is still provisional. |
+| `success` | 0 | Both replies, PMIC checks and release passed. Check the independent evidence below. |
+| `failed` | 0 | The attempt ended without retained dependencies. Queue refusal reports `-EIO`. |
+| `retained` | 1 | The owner kept dependencies after an uncertain outcome. Keep USB connected and reboot normally. |
+
+The last three states are terminal. Closing the file or ending an
+observer's wait cannot cancel the worker or make another attempt safe.
+
+#### Clock ownership and release
 
 The experiment reserves the regular and active-only BB3 names before
 each clock is registered on this board. This prevents a second
@@ -1009,9 +1045,10 @@ path accepts only the clock provider's single active on or off command.
 This exclusion covers the patched Linux paths on this controller.
 It cannot exclude another processor or firmware.
 
-The outer owner allows one attempt per boot, including failed setup.
-It checks the exact device tree and command database, takes the
-system sleep lock and tries to lock the bound RSC, clock provider,
+The nonfreezable worker runs outside the trigger lock. It tries to
+acquire `system_transition_mutex` without waiting, then rechecks that
+the system is running. It checks the exact device tree and command
+database and tries to lock the bound RSC, clock provider,
 regulator bank, USB controller and USB PHY. It pins the PHY module
 and requires the other drivers to be built in. It refuses a removable
 XO provider. Keep the USB controller active without waking an idle
@@ -1035,16 +1072,23 @@ With those checks complete, the owner runs the following sequence.
    and settled flags with the expected value. Request a 100–200 µs
    sleep between samples. Hold the confirmed on state for 100 ms.
    Only a confirmed off transition permits the regulator release.
-5. On ambiguity after acquisition, retain the supply handle and XO
-   reference for diagnosis until reboot. Never retry a failed
-   disable. Its error can occur before or after the core decrements
-   the count, so a retained handle cannot prove continued power.
+5. Drop the regulator vote, release the XO parent and check that
+   L12A is still enabled at 1.8 V for USB. A failed check leaves the
+   supply handle and dependencies in place until reboot. Never retry
+   a failed disable. Its error can occur before or after the core
+   decrements the count, so a retained handle cannot prove continued
+   power.
 
-The submission and reply share a 20 ms acceptance window. The
-PMIC transition gets its own 20 ms window. These reject late
+The 250 ms start window begins at submission. The worker checks it
+before setup, before taking the regulator vote and just before the
+BB3 on request. If the last check fails, the owner retains the vote
+and its dependencies until reboot. Once the on request starts, the
+start deadline no longer applies to the off path.
+
+Each clock request and reply share a 20 ms acceptance window. Each
+PMIC transition gets its own 20 ms window. These checks reject late
 results. Scheduling, low-level register polling and lock acquisition
-can take longer. Neither a completion nor two samples prove that
-the physical output at H6 has stopped.
+can take longer. The physical output at H6 needs independent verification.
 
 Release the handles in reverse order on a clean result or a safe
 setup failure. If the result is uncertain, keep the dependencies,
@@ -1057,11 +1101,16 @@ unbind after the locks are dropped. The suspend veto does not block
 shutdown. Keep the platform static, exclude concurrent driver changes
 and reboot normally after any ambiguous result.
 
+#### Offline checks
+
 Run the host checks with the matching kernel source tree. The
 replay patches temporary copies and exercises the actual command
 encoder, cache, submission, completion and clock callbacks with
 simulated hardware. The normal NFC preflight also runs the PMIC,
-owner, board topology and resource lifetime fault cases.
+owner, board topology and resource lifetime fault cases. It checks
+deadline expiry at each stage and exercises the trigger with eight
+concurrent callers, invalid inputs, repeated reads, queue refusal and
+all three terminal outcomes.
 
 ```sh
 python3 -B pkgs/oneplus8-nfc/release/test_transport.py "$kernel_source"
@@ -1071,19 +1120,21 @@ nix build --no-link .#checks.x86_64-linux.nfc-preflight
 For the native ARM object check use the same exact kernel package
 as the [independent supply test](#independent-l12a-request-around-bb3)
 and call `pkgs.callPackage ./pkgs/oneplus8-nfc/release { inherit kernel; }`.
-The derivation verifies the kernel configuration and links the three
-modified objects together. It produces no boot image.
+The derivation verifies the kernel configuration, links the three
+modified objects and checks the trigger, worker and transport symbols.
+It produces a relocatable ARM64 object for inspection. A boot image
+requires a separate build and review.
 
-Before any live trial, separately review a temporary boot image and
-a bounded one-shot trigger gated on the running system. Verify the
-driver bindings, cluster domain, RSC runtime PM, active USB path and
-independent USB supply user again in that boot. Keep USB active
+#### Align the independent samples with both clock replies
+
+Before submitting the command, recheck the driver bindings, cluster
+domain, RSC runtime PM, active USB path and independent USB supply
+user in the verified temporary boot. Keep USB active
 throughout. The regulator API can report cached state. Independently
 sample L12A enable and ready, the USB consumer and a 1 → 2 → 1 user
 count. Check both BB3 flags and the filtered trace timing. Allow
 queued idle work to settle before comparing runtime usage counts.
 Defer removal of the last supply user.
-#### Align the independent samples with both clock replies
 
 The release experiment requests BB3 directly. Both common clock
 enable counts must stay at zero. The older `observe-supply` reader

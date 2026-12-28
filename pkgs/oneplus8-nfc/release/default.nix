@@ -29,8 +29,8 @@ kernel.overrideAttrs (old: {
     srcRoot="$(realpath "$buildRoot/..")"
     test -s "$srcRoot/drivers/clk/qcom/clk-rpmh.c"
     python3 -B ${./.}/test_transport.py "$srcRoot"
-    for check in test_pmic test_board test_lifetime; do
-      cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
+    for check in test_pmic test_board test_lifetime test_trigger; do
+      cc -pthread -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
         ${./.}/"$check.c" -o "$check"
       ./"$check"
     done
@@ -39,6 +39,7 @@ kernel.overrideAttrs (old: {
     done
     cp ${./board.h} "$srcRoot/drivers/clk/qcom/board.h"
     cp ${./lifetime.h} "$srcRoot/drivers/clk/qcom/lifetime.h"
+    cp ${./trigger.h} "$srcRoot/drivers/clk/qcom/trigger.h"
     cp ${./owner.h} "$srcRoot/drivers/clk/qcom/owner.h"
     cp ${./pmic.h} "$srcRoot/drivers/clk/qcom/pmic.h"
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" KCFLAGS=-Werror \
@@ -47,11 +48,13 @@ kernel.overrideAttrs (old: {
     cd "$buildRoot"
     ld -r -o release.o drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/{rpmh,rpmh-rsc}.o
     nm release.o > symbols
-    grep -E ' t op8_run_once$' symbols
+    for localfn in op8_run_once op8_submit op8_status op8_pulse_worker op8_control_init; do
+      grep -E " t $localfn$" symbols
+    done
     grep -E ' T rpmh_try_write_active$' symbols
     for ref in wait_for_completion_timeout regulator_disable regmap_read try_module_get \
-        pm_runtime_get_if_active __pm_runtime_resume register_pm_notifier unregister_pm_notifier lock_system_sleep \
-        unlock_system_sleep clk_is_match of_regulator_get_optional; do
+        pm_runtime_get_if_active __pm_runtime_resume register_pm_notifier unregister_pm_notifier system_transition_mutex \
+        system_dfl_long_wq queue_work_on clk_is_match of_regulator_get_optional; do
       grep -E " U $ref$" symbols
     done
     if grep -E ' U (rpmh_(cache_active|try_write_active|rsc_send_data)|i2c_|gpiod_)|__ksymtab_rpmh_try_write_active' symbols; then

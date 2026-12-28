@@ -10,13 +10,19 @@
 #endif
 
 /*
- * Compile-only experiment in clk-rpmh.c. Reserve both aliases for the whole
+ * Temporary diagnostic in clk-rpmh.c. Reserve both aliases for the whole
  * boot. A CCF consumer could otherwise join an existing prepare count without
  * reaching the provider, and .unprepare cannot report a failed OFF request.
  */
 static struct clk_rpmh *op8_regular, *op8_ao;
 static DEFINE_MUTEX(op8_session);
 static bool op8_spent;
+static ktime_t op8_start_deadline;
+
+static bool op8_expired(void)
+{
+	return !ktime_before(ktime_get_boottime(), op8_start_deadline);
+}
 static DECLARE_COMPLETION(op8_on);
 static DECLARE_COMPLETION(op8_off);
 
@@ -106,6 +112,10 @@ static int op8_bb3_check(struct clk *active, struct regulator *supply,
 	ret = clk_prepare_enable(parent);
 	if (ret)
 		goto close;
+	if (op8_expired()) {
+		ret = -ETIMEDOUT;
+		goto drop_parent;
+	}
 	ret = regulator_enable(supply);
 	if (ret)
 		goto drop_parent;
@@ -113,6 +123,11 @@ static int op8_bb3_check(struct clk *active, struct regulator *supply,
 	ret = -EIO;
 	if (regulator_is_enabled(supply) != 1 || regulator_get_voltage(supply) != 1800000)
 		goto close;
+	/* Once admitted, never use this deadline to skip the off path. */
+	if (op8_expired()) {
+		ret = -ETIMEDOUT;
+		goto close;
+	}
 	ret = op8_vote(&pmic, true);
 	if (ret)
 		goto close;
