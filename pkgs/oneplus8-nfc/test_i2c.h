@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Exercise the actual Linux binding with a fake I²C bus. */
 #include <stdlib.h>
+#include <stdint.h>
 
+#define IS_ERR_OR_NULL(p) (!(p) || (uintptr_t)(p) >= (uintptr_t)-4095)
 #define GFP_KERNEL 0
 #define I2C_FUNC_I2C 1
 #define __used
@@ -66,14 +68,127 @@ static int i2c_master_recv(const struct i2c_client *c,
 
 #include "i2c-start.c"
 
+/* A second entry must return before allocating, waiting or touching the bus. */
+static void stopped(struct op8_session *s, enum op8_state expected)
+{
+	enum slot step = wire.step;
+	unsigned int waits = wire.waits, pauses = settles;
+
+	assert(!allocation && s->state == expected);
+	nomem = true;
+	assert(op8_start_session(s) == -EALREADY);
+	if (s->closed || expected != OP8_INITIALIZED)
+		assert(op8_finish_session(s) == -EALREADY);
+	nomem = false;
+	assert(!allocation && s->state == expected);
+	assert(wire.step == step && wire.waits == waits && settles == pauses);
+}
+
+static void cancel(struct op8_session *s)
+{
+	enum op8_state last = s->state;
+
+	op8_close_session(s);
+	op8_close_session(s);
+	assert(s->closed && !s->client && !s->ctx && !s->qualified && !s->level);
+	stopped(s, last);
+}
+
+static void check_finish(struct op8_session *s)
+{
+	/* Each fixture represents an independent, successfully started device.
+	 * Reuse the first six scripted transfers. There must never be an INIT.
+	 */
+	struct op8_session run;
+	for (enum slot i = KEEP_WAKE; i < INIT_WAKE; ++i) {
+		for (enum fault f = SHORT; f <= NOT_READY; ++f) {
+			run = *s;
+			wire = good;
+			wire.finishing = true;
+			wire.at = i;
+			wire.fault = f;
+			assert(op8_finish_session(&run) < 0);
+			assert(wire.step == i + (f != NOT_READY));
+			stopped(&run, !wire.step ? OP8_FINISH_BLOCKED :
+				wire.step == KEEP_TX ? OP8_WAKE_ATTEMPTED :
+				OP8_COMMAND_ATTEMPTED);
+		}
+	}
+	static const struct {
+		enum slot at;
+		enum fault fault;
+		int value, elapsed, expected;
+		enum op8_state state;
+	} cases[] = {
+		{KEEP_WAKE, IRQ_ERROR, 1, 0, -EBUSY, OP8_FINISH_BLOCKED},
+		{KEEP_TX, IRQ_ERROR, 1, 0, -EBUSY, OP8_WAKE_ATTEMPTED},
+		{KEEP_WAKE, ERROR, -EAGAIN, 0, -EAGAIN, OP8_WAKE_ATTEMPTED},
+		{INIT_WAKE, IRQ_ERROR, 1, 0, -EBUSY, OP8_COMMAND_ATTEMPTED},
+		{INIT_WAKE, NOT_READY, 0, 0, -EBUSY, OP8_COMMAND_ATTEMPTED},
+		{INIT_WAKE, NONE, 0, 4999, -ETIMEDOUT, OP8_COMMAND_ATTEMPTED},
+		{INIT_WAKE, NONE, 0, 4998, 0, OP8_RESET_CONFIRMED},
+	};
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		run = *s;
+		wire = good;
+		wire.finishing = true;
+		wire.at = cases[i].at;
+		wire.fault = cases[i].fault;
+		wire.value = cases[i].value;
+		wire.final_irq_ms = cases[i].elapsed;
+		assert(op8_finish_session(&run) == cases[i].expected);
+		assert(wire.step == cases[i].at + (cases[i].fault == ERROR));
+		stopped(&run, cases[i].state);
+	}
+	run = *s;
+	wire = good;
+	wire.finishing = true;
+	run.client = (struct i2c_client *)(intptr_t)-EBUSY;
+	assert(op8_finish_session(&run) == -EINVAL && !wire.step);
+	run.client = s->client;
+	stopped(&run, OP8_FINISH_BLOCKED);
+	run = *s;
+	run.level = NULL;
+	assert(op8_finish_session(&run) == -EINVAL && !wire.step);
+	run.level = s->level;
+	stopped(&run, OP8_FINISH_BLOCKED);
+	run = *s;
+	nomem = true;
+	assert(op8_finish_session(&run) == -ENOMEM && !wire.step);
+	stopped(&run, OP8_FINISH_BLOCKED);
+	run = *s;
+	wire.frame[KEPT_B].bytes[1] = 1;
+	assert(op8_finish_session(&run) == -EPROTO && wire.step == INIT_WAKE);
+	stopped(&run, OP8_COMMAND_ATTEMPTED);
+
+	wire = good;
+	wire.finishing = true;
+	wire.low[RESET_H] = 3;
+	wire.low[KEPT_H] = 2;
+	assert(!op8_finish_session(s) && wire.step == INIT_WAKE && wire.waits == 5);
+	stopped(s, OP8_RESET_CONFIRMED);
+	cancel(s);
+	puts("Single KEEP_CONFIG finish, expiry, pending IRQ and no retry passed");
+}
+
 static void check_adapter(void)
 {
 	struct i2c_adapter a = { .nr = 1, .raw = true };
 	struct i2c_client c = { .adapter = &a, .addr = 0x28 };
-	struct op8_session s = { &c, &wire, confirm, level };
+	const struct op8_session fresh = {
+		.client = &c, .ctx = &wire, .qualified = confirm, .level = level,
+	};
+	struct op8_session s = fresh;
 
 	wire = good;
 	assert(op8_start_session(NULL) == -EINVAL);
+	assert(op8_finish_session(NULL) == -EINVAL);
+	assert(op8_finish_session(&s) == -EALREADY);
+	s.client = (struct i2c_client *)(intptr_t)-ENODEV;
+	assert(op8_start_session(&s) == -EINVAL && !wire.step);
+	s.client = &c;
+	cancel(&s);
+	s = fresh;
 	nomem = true;
 	assert(op8_start_session(&s) == -ENOMEM);
 	nomem = false;
@@ -93,10 +208,40 @@ static void check_adapter(void)
 	assert(op8_start_session(&s) == -ENODEV);
 	a.raw = true;
 	assert(!wire.step && !allocation);
+	wire.fault = NOT_READY;
+	wire.at = KEEP_TX;
+	assert(op8_start_session(&s) == -EBUSY && wire.step == KEEP_TX);
+	stopped(&s, OP8_WAKE_ATTEMPTED);
+	cancel(&s);
+	for (int i = 0; i < 3; ++i) {
+		s = fresh;
+		wire = good;
+		if (!i) {
+			wire.fault = ERROR;
+			wire.value = -EAGAIN;
+		} else if (i == 1) {
+			wire.delay[KEEP_WAKE] = 5000;
+		} else {
+			wire.at = KEEP_TX;
+			wire.fault = IRQ_ERROR;
+			wire.value = 1;
+		}
+		assert(op8_start_session(&s) == (!i ? -EAGAIN : i == 1 ? -ETIMEDOUT : -EBUSY));
+		assert(wire.step == KEEP_TX);
+		stopped(&s, OP8_WAKE_ATTEMPTED);
+	}
+	s = fresh;
+	wire = good;
 	wire.low[RESET_H] = 3;
 	wire.low[KEPT_B] = 2;
 	assert(!op8_start_session(&s) && !allocation);
 	assert(wire.step == END && wire.waits == 5 && settles == 2);
+	stopped(&s, OP8_INITIALIZED);
+	cancel(&s);
+	s = fresh;
+	wire = good;
+	assert(!op8_start_session(&s));
+	check_finish(&s);
 	/* Final qualification uses the INIT budget, including its 1 ms settle.
 	 * No more transfers or waits are allowed, even with another IRQ.
 	 */
@@ -114,19 +259,29 @@ static void check_adapter(void)
 	};
 	for (unsigned int i = 0; i < sizeof(completion) / sizeof(*completion); ++i) {
 		wire = good;
+		s = fresh;
 		wire.at = END;
 		wire.fault = completion[i].fault;
 		wire.value = completion[i].value;
 		wire.final_irq_ms = completion[i].elapsed;
 		assert(op8_start_session(&s) == completion[i].expected);
 		assert(wire.step == END && !wire.waits && !allocation);
+		stopped(&s, completion[i].expected ? OP8_COMMAND_ATTEMPTED : OP8_INITIALIZED);
+		cancel(&s);
 	}
 	for (enum slot i = KEEP_WAKE; i < END; ++i) {
 		for (enum fault f = SHORT; f <= NOT_READY; ++f) {
 			wire = good;
 			wire.at = i;
 			wire.fault = f;
+			s = fresh;
 			assert(op8_start_session(&s) < 0 && !allocation);
+			if (wire.step == KEEP_WAKE)
+				assert(s.state == OP8_UNTOUCHED);
+			else if (wire.step == KEEP_TX || wire.step == INIT_TX)
+				stopped(&s, OP8_WAKE_ATTEMPTED);
+			else
+				stopped(&s, OP8_COMMAND_ATTEMPTED);
 			assert(wire.step == i + (f != NOT_READY));
 		}
 	}

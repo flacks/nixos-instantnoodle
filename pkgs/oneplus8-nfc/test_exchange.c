@@ -25,7 +25,7 @@ struct trace {
 	enum slot step, at;
 	enum fault fault;
 	int value;
-	bool ready, sampled;
+	bool ready, sampled, finishing;
 };
 
 /* Same three replies as test_startup.py. IRQ may stay high from RESET_B
@@ -64,11 +64,12 @@ static int level(void *ctx)
 	struct trace *t = ctx;
 	enum slot i = t->step;
 	assert(i <= END && t->ready);
-	if (i == END)
+	bool last = i == (t->finishing ? INIT_WAKE : END);
+	if (last)
 		t->now += t->final_irq_ms;
 	if (i == t->at && t->fault == IRQ_ERROR)
 		return t->value;
-	if (i == END)
+	if (last)
 		return 0;
 	t->sampled = tx(i) || !t->low[i];
 	return !tx(i) && t->sampled;
@@ -97,7 +98,7 @@ static int transfer(struct trace *t, unsigned int len)
 	if (i == t->at && t->fault == SHORT)
 		return (int)len - 1;
 	if (i == t->at && t->fault == ERROR)
-		return -EIO;
+		return t->value ? t->value : -EIO;
 	return (int)len;
 }
 

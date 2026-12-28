@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Host-only model of one NCI 2.x startup using simulated IRQ timestamps.
+"""Host-only NCI 2.x startup and optional reset with simulated IRQ timestamps.
 
 No device access. A returned command is a proposed transcript entry. No
 command is produced by close, failure, or expiry. Time is in milliseconds.
@@ -45,20 +45,39 @@ def require_idle(sample):
 
 class Startup:
     def __init__(self):
-        self.close()
+        self.state = "new"
+        self.deadline = None
+        self.last = None
 
     def close(self):
+        # Discard the handoff. Software teardown never permits a new attempt.
         self.state = "closed"
         self.deadline = None
         self.last = None
 
     def start(self, now, **sample):
-        if self.state != "closed":
-            raise ValueError("Startup already in progress")
+        if self.state != "new":
+            raise ValueError("Startup attempt already used")
         require_idle(sample)
         if type(now) is not int or now < 0:
             raise ValueError("Invalid startup time")
         self.state = "response"
+        self.last = now
+        self.deadline = now + MAX_WAIT_MS
+        return KEEP
+
+    def finish(self, now, **sample):
+        """Propose one KEEP reset only after successful INIT on this handoff."""
+        if self.state != "complete":
+            raise ValueError("No initialized session")
+        try:
+            require_idle(sample)
+            if type(now) is not int or now < self.last:
+                raise ValueError("Invalid finish time")
+        except ValueError:
+            self.close()
+            raise
+        self.state = "finish_response"
         self.last = now
         self.deadline = now + MAX_WAIT_MS
         return KEEP
@@ -80,10 +99,18 @@ class Startup:
             raise TimeoutError("NCI deadline expired")
         try:
             header, data = decode(frame)
-            if self.state == "response" and header == b"\x40\x00" and data == b"\x00":
-                self.state = "notification"
+            finishing = self.state in ("finish_response", "finish_notification")
+            if (
+                self.state in ("response", "finish_response")
+                and header == b"\x40\x00"
+                and data == b"\x00"
+            ):
+                self.state = "finish_notification" if finishing else "notification"
                 return None
-            if self.state == "notification" and header == b"\x60\x00":
+            if (
+                self.state in ("notification", "finish_notification")
+                and header == b"\x60\x00"
+            ):
                 # Only a reply to our reset with configuration retained.
                 if (
                     len(data) < 5
@@ -93,6 +120,10 @@ class Startup:
                 ):
                     raise ValueError("Unconfirmed configuration or version")
                 require_idle(after)
+                if finishing:
+                    self.state = "reset_confirmed"
+                    self.deadline = None
+                    return None
                 self.state = "init"
                 self.deadline = now + MAX_WAIT_MS
                 return INIT

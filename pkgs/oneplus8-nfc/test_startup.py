@@ -28,6 +28,107 @@ READY = {
 
 
 class StartupTest(unittest.TestCase):
+    def assert_spent(self, model):
+        self.assertEqual(model.state, "closed")
+        self.assertIsNone(model.deadline)
+        model.close()
+        model.close()
+        self.assertEqual(model.state, "closed")
+        self.assertIsNone(model.deadline)
+        with self.assertRaises(ValueError):
+            model.start(50000, **READY)
+        with self.assertRaises(ValueError):
+            model.finish(50000, **READY)
+
+    def initialized(self):
+        model = Startup()
+        self.assertEqual(model.start(0, **READY), KEEP)
+        model.receive(1, RESET_OK)
+        self.assertEqual(model.receive(2, KEPT, **READY), INIT)
+        self.assertIsNone(model.receive(3, INITIALIZED, **READY))
+        return model
+
+    def test_explicit_finish(self):
+        model = self.initialized()
+        self.assertEqual(model.finish(4, **READY), KEEP)
+        self.assertIsNone(model.receive(5, RESET_OK))
+        self.assertIsNone(model.receive(6, KEPT, **READY))
+        self.assertEqual(model.state, "reset_confirmed")
+        self.assertIsNone(model.deadline)
+        with self.assertRaises(ValueError):
+            model.finish(7, **READY)
+        self.assertIsNone(model.close())
+        self.assert_spent(model)
+
+    def test_failures_are_terminal(self):
+        for stage in ("before", "after"):
+            for key, value in READY.items():
+                with self.subTest(stage=stage, key=key):
+                    sample = READY | {key: not value}
+                    model = self.initialized()
+                    with self.assertRaises(ValueError):
+                        if stage == "before":
+                            model.finish(4, **sample)
+                        else:
+                            model.finish(4, **READY)
+                            model.receive(5, RESET_OK)
+                            model.receive(6, KEPT, **sample)
+                    self.assertEqual(model.state, "closed")
+                    self.assert_spent(model)
+        model = self.initialized()
+        with self.assertRaises(ValueError):
+            model.finish(2, **READY)
+        self.assert_spent(model)
+        for prefix in ([], [RESET_OK]):
+            model = self.initialized()
+            model.finish(4, **READY)
+            for frame in prefix:
+                model.receive(4 + MAX_WAIT_MS - 1, frame)
+            self.assertTrue(model.expire(4 + MAX_WAIT_MS))
+            self.assert_spent(model)
+            model = self.initialized()
+            model.finish(4, **READY)
+            for frame in prefix:
+                model.receive(5, frame)
+            with self.assertRaises(ValueError):
+                model.receive(6, INITIALIZED, **READY)
+            self.assert_spent(model)
+
+    def test_finish_requires_init(self):
+        model = Startup()
+        with self.assertRaises(ValueError):
+            model.finish(0, **READY)
+        model.start(1, **READY)
+        for now, reply in enumerate((RESET_OK, KEPT, INITIALIZED), 2):
+            with self.assertRaises(ValueError):
+                model.finish(now, **READY)
+            model.receive(now, reply, **({} if reply == RESET_OK else READY))
+        self.assertEqual(model.state, "complete")
+        with self.assertRaises(ValueError):
+            model.finish(5)
+        self.assert_spent(model)
+
+    def test_close_during_finish(self):
+        for acknowledged in (False, True):
+            model = self.initialized()
+            model.finish(4, **READY)
+            if acknowledged:
+                model.receive(5, RESET_OK)
+            self.assertIsNone(model.close())
+            self.assert_spent(model)
+            with self.assertRaises(ValueError):
+                model.receive(6, KEPT if acknowledged else RESET_OK, **READY)
+
+    def test_finish_needs_retained_config_and_fresh_sample(self):
+        changed = KEPT[:4] + b"\x01" + KEPT[5:]
+        for reply, sample in ((changed, READY), (KEPT, {})):
+            model = self.initialized()
+            model.finish(4, **READY)
+            model.receive(5, RESET_OK)
+            with self.assertRaises(ValueError):
+                model.receive(6, reply, **sample)
+            self.assert_spent(model)
+
     def test_keep_only(self):
         model = Startup()
         self.assertEqual(model.start(5, **READY), bytes.fromhex("20 00 01 00"))
@@ -39,8 +140,7 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(model.state, "complete")
         self.assertIsNone(model.deadline)
         self.assertIsNone(model.close())
-        self.assertIsNone(model.close())
-        self.assertEqual(model.state, "closed")
+        self.assert_spent(model)
 
     def test_recheck_after_each_command(self):
         for reply in (KEPT, INITIALIZED):
@@ -71,7 +171,7 @@ class StartupTest(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     model.start(0, **(READY | {key: value}))
-                self.assertEqual(model.state, "closed")
+                self.assertEqual(model.state, "new")
                 self.assertIsNone(model.deadline)
 
     def test_unknown_handoff(self):
@@ -88,7 +188,7 @@ class StartupTest(unittest.TestCase):
             model.start(2)
         self.assertEqual(model.state, "closed")
 
-    def test_shared_reset_deadline_and_recovery(self):
+    def test_shared_reset_deadline_and_fresh_attempt(self):
         model = Startup()
         model.start(0, **READY)
         model.receive(MAX_WAIT_MS - 1, RESET_OK)
@@ -96,6 +196,9 @@ class StartupTest(unittest.TestCase):
             model.receive(MAX_WAIT_MS, KEPT)
         self.assertEqual(model.state, "closed")
         self.assertIsNone(model.deadline)
+        with self.assertRaises(ValueError):
+            model.start(MAX_WAIT_MS + 1, **READY)
+        model = Startup()
         self.assertEqual(model.start(MAX_WAIT_MS + 1, **READY), KEEP)
         model.receive(MAX_WAIT_MS + 2, RESET_OK)
         self.assertEqual(model.receive(MAX_WAIT_MS + 3, KEPT, **READY), INIT)
@@ -119,7 +222,7 @@ class StartupTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             m.receive(9 if cause == "clock" else 20, b"")
                     self.assertEqual(m.state, "closed")
-                    self.assertIsNone(m.deadline)
+                    self.assert_spent(m)
                     with self.assertRaises(ValueError):
                         m.receive(10000, RESET_OK)
 
@@ -166,7 +269,7 @@ class StartupTest(unittest.TestCase):
                         m.receive(n, good, **(READY if good == KEPT else {}))
                     with self.assertRaises(ValueError):
                         m.receive(20, frame, **READY)
-                    self.assertEqual(m.state, "closed")
+                    self.assert_spent(m)
 
     def test_bad_framing(self):
         for frame in (RESET_OK, KEPT, INITIALIZED):

@@ -166,9 +166,35 @@ static inline int op8_interfaces(const unsigned char *data, int len)
 	return pos == len ? 0 : -EPROTO;
 }
 
-static inline int op8_nci_start(const struct op8_nci_io *io)
+/* The same KEEP_CONFIG exchange is used for startup and for a separately
+ * requested protocol reset after initialization. No retries on failure.
+ */
+static inline int op8_reset_keep(struct op8_nci_window *w)
 {
 	static const unsigned char keep[] = { 0x20, 0, 1, 0 };
+	unsigned char data[255];
+	int ret;
+
+	ret = op8_command(w, keep, sizeof(keep));
+	if (ret)
+		return ret;
+	ret = op8_reply(w, 0x40, 0, data);
+	if (ret < 0)
+		return ret;
+	if (ret != 1 || data[0])
+		return -EPROTO;
+	ret = op8_reply(w, 0x60, 0, data);
+	if (ret < 0)
+		return ret;
+	if (ret < 5 || data[0] != 2 || data[1] || (data[2] >> 4) != 2 ||
+	    data[4] != ret - 5)
+		return -EPROTO;
+
+	return 0;
+}
+
+static inline int op8_nci_start(const struct op8_nci_io *io)
+{
 	static const unsigned char init[] = { 0x20, 1, 2, 0, 0 };
 	struct op8_nci_window w = { .io = io };
 	unsigned char data[255];
@@ -178,21 +204,9 @@ static inline int op8_nci_start(const struct op8_nci_io *io)
 	    !io->wait_ms || !io->wake || !io->send || !io->recv)
 		return -EINVAL;
 	w.start = w.last = io->now_ms(io->ctx);
-	ret = op8_command(&w, keep, sizeof(keep));
+	ret = op8_reset_keep(&w);
 	if (ret)
 		return ret;
-	ret = op8_reply(&w, 0x40, 0, data);
-	if (ret < 0)
-		return ret;
-	if (ret != 1 || data[0])
-		return -EPROTO;
-	ret = op8_reply(&w, 0x60, 0, data);
-	if (ret < 0)
-		return ret;
-	if (ret < 5 || data[0] != 2 || data[1] || (data[2] >> 4) != 2 ||
-	    data[4] != ret - 5)
-		return -EPROTO;
-
 	w.start = w.last;
 	ret = op8_command(&w, init, sizeof(init));
 	if (ret)

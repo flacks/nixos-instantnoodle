@@ -215,9 +215,10 @@ The OnePlus driver changes the same line at several points.
   secure element power GPIO is unavailable, an active SPI vote leaves
   VEN unchanged. This is a possible dependency in the driver. The
   comparison did not establish that a vote was active.
-- The reboot notifier `nfcc_reboot` sets VEN high. The bootloader runs
-  before Linux, so the later high input cannot be attributed to that
-  callback alone.
+- The reboot notifier `nfcc_reboot` drives VEN high. Driver removal
+  drives it low and unregisters the notifier. The I²C driver provides
+  no shutdown callback. The bootloader runs before Linux, so the later
+  high input cannot be attributed to the notifier alone.
 
 In all 12 reconstructed OxygenOS trees, the 20 GENI SPI masters were
 disabled. The only TLMM reference to pin 83 in the GPIO lists was
@@ -234,23 +235,34 @@ In the stability path it reads VEN and copies the result into
 `spi_ven_enabled`. The archived kernel contains that update as well.
 Exclude this query from passive comparisons.
 
-The matching OxygenOS ODM library `/lib64/nfc_nci.nqx.default.hw.so`
-adds a step before file release. On the normal close path, cleanup can
-issue a power-off request depending on the runtime type, successful
-configuration lookup and `ENABLE_VEN_TOGGLE`. We have no trace showing
-which branch ran. Kernel file release alone cannot stand in for the
-whole shutdown sequence.
+The archived OxygenOS ODM library `/lib64/nfc_nci.nqx.default.hw.so`
+labels runtime type 11 as `sn100T`. Its transport cleanup skips the
+`ENABLE_VEN_TOGGLE` lookup and the conditional power-off call for
+this type, then reaches file release. Both project profiles set the
+toggle to 1. Reading that setting alone would predict the wrong
+behavior for this branch.
 
-The HAL also requests controller settings independently of the kernel
-GPIO. Both project profiles set vendor parameters `A007` and `A08E` to
-1 in `NXP_CORE_CONF_EXTN`. The archived HAL's initialization path
-labels its `A007` value 1 as VEN enable. Its `configDiscShutdown` path
-can request value 3 for the same parameter and labels it VEN pull-down
-enable. The `close(false)` path can request value 0 for `A08E` and
-labels that VEN disable. The GPIO save/restore helper has direct
-callers around firmware download. None of these labels identifies the
-electrical mode of G5. Keep these settings intact. The image check is
-offline and the startup model never sends these requests.
+The library has several other paths to distinguish:
+
+- Both profiles set vendor parameters `A007` and `A08E` to 1 in
+  `NXP_CORE_CONF_EXTN`. The initialization path labels `A007` value 1
+  as VEN enable. The GPIO save/restore helper has direct callers around
+  firmware download. The autonomous mode setting controls `A015`.
+- In `configDiscShutdown`, type 11 skips the `A007` pull-down request
+  and the local reset. It can reach an SRAM-to-flash operation and
+  discovery configuration before `close(true)`. A zero return from
+  the wrapper does not establish that the individual steps succeeded.
+  See the [AOSP shutdown implementation](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#2493)
+  for a related sequence.
+- For an open session, only `close(false)` can request `A08E` value 0,
+  labeled VEN disable. Either argument can take type 11 through the
+  common reset path, which requests retained configuration and can
+  attempt up to three sends before transport shutdown.
+
+These are static paths. We have no runtime trace showing which ran,
+whether flash changed or which device drove G5. Keep the vendor
+settings intact. The offline model omits vendor configuration,
+flash operations, discovery and retries.
 
 **Binding can already change the hardware.** In Linux 7.3.7,
 `nxp_nci_i2c_probe` requests enable and optional firmware select with
@@ -380,15 +392,17 @@ prepare and enable counts were zero.
 ## Offline startup model
 
 Run `python3 -B pkgs/oneplus8-nfc/test_startup.py` from the repository root.
-The state machine accepts synthetic NCI 2.x replies only. It produces one
-proposed reset requesting that configuration be kept. It proposes INIT
-only after a successful response and an explicit confirmation that the
-controller kept its configuration. No RF discovery or routing follows.
-Close drops model state without proposing another reset. A real transport
-would need its own reviewed power and close sequence.
+The state machine accepts synthetic NCI 2.x replies only. It proposes a
+reset requesting retained configuration, then INIT only after a successful
+response and explicit confirmation that the controller kept its settings.
+Only a completed INIT permits an explicit `finish`. This proposes one
+more reset with retained configuration, without another INIT. No RF
+discovery or routing follows. A confirmed reset says nothing about
+power or ownership. Calling `close` at any stage ends the session without
+a command. Closing or timing out never rearms a used session.
 
-Supply a fresh sample of the five boolean inputs to `start` and to
-`receive` immediately after the reset notification and final INIT reply.
+Supply a fresh sample of the five boolean inputs to `start`, to `finish`
+and to `receive` with each reset notification and final INIT reply.
 The intermediate reset response may share an asserted IRQ with the
 notification. No idle check is needed between those two frames. Set
 `irq_asserted`, `firmware_mode` and `shared_owner` to false, and
@@ -397,7 +411,7 @@ Missing or ambiguous values reject the attempt before any proposed
 command. The GPIO readings above are insufficient to construct such a
 fixture from a live system.
 
-The reset response and notification share a five-second deadline.
+Each reset response and notification share a five-second deadline.
 INIT gets a separate five seconds. Call `expire` on a simulated timer even
 if no interrupt arrives. Invalid input ends the attempt. These deadlines
 mirror Linux `include/net/nfc/nci_core.h`. Packet layouts follow
@@ -610,12 +624,24 @@ or RF discovery.
 
 `i2c-start.c` adapts that exchange to synchronous Linux I²C transfers.
 Kbuild compiles it separately as an object without a module entry point.
-It is never linked into any diagnostic module. Its caller would have to
-own the validated client and exclude other users, changes to adapter retries,
-power transitions and suspend throughout. The deadlines bound polling
-and reject late results. They cannot cancel a blocked kernel call.
-An owner must also account for underlying controller timeouts and define
-how to leave the device on every failure path.
+It is never linked into any diagnostic module. A future owner must pin
+the validated client and serialize operations on one session from
+acquisition through close. Do not copy or reinitialize it. Exclude other
+users, changes to adapter retries, power transitions and suspend throughout.
+
+The session records an attempted wake or command **before** calling the
+bus. Even a failed wake can leave the controller state unknown. Releasing
+the transfer buffer cannot authorize a second start. Only confirmed
+initialization permits `op8_finish_session`, once, with a fresh readiness
+check. The finish uses the same wake and reset exchange and requires a
+quiet IRQ after confirmation. Never run it from error cleanup.
+`op8_close_session` invalidates the references without traffic and retains
+the last state. Call it after synchronous calls return and before releasing
+resources, including on cancellation.
+
+The deadlines bound polling and reject late results. They cannot cancel a
+blocked kernel call. An owner must still account for controller timeouts
+and establish how to recover the hardware after an ambiguous transfer.
 
 The wake and command writes use separate transfers. Both OnePlus
 `1d2678a3548f` and Linux 7.3.7 release the segment lock after each
