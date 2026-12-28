@@ -24,6 +24,7 @@ READY = {
     "shared_owner": False,
     "power_ready": True,
     "clock_ready": True,
+    "l12a_held": True,
 }
 
 
@@ -43,10 +44,54 @@ class StartupTest(unittest.TestCase):
     def initialized(self):
         model = Startup()
         self.assertEqual(model.start(0, **READY), KEEP)
-        model.receive(1, RESET_OK)
+        model.receive(1, RESET_OK, **READY)
         self.assertEqual(model.receive(2, KEPT, **READY), INIT)
         self.assertIsNone(model.receive(3, INITIALIZED, **READY))
         return model
+
+    def test_clock_supply_reference(self):
+        # The PMIC may be ready solely because USB is awake. Neither its
+        # ready flag nor a former USB vote can cover this session.
+        for stage in range(7):
+            for invalid in (False, None, 1, "usb", "missing"):
+                with self.subTest(stage=stage, value=invalid):
+                    model = Startup()
+                    sequence = (
+                        (model.start, ()),
+                        (model.receive, (RESET_OK,)),
+                        (model.receive, (KEPT,)),
+                        (model.receive, (INITIALIZED,)),
+                        (model.finish, ()),
+                        (model.receive, (RESET_OK,)),
+                        (model.receive, (KEPT,)),
+                    )
+                    for index, (operation, args) in enumerate(sequence):
+                        sample = READY.copy()
+                        if index != stage:
+                            operation(index, *args, **sample)
+                            continue
+                        if invalid == "missing":
+                            del sample["l12a_held"]
+                        else:
+                            sample["l12a_held"] = invalid
+                        with self.assertRaises(ValueError):
+                            operation(index, *args, **sample)
+                        self.assert_spent(model)
+                        break
+
+    def test_reset_response_allows_only_boolean_irq(self):
+        for value in (True, False, 1, 0, None, "high"):
+            with self.subTest(level=value):
+                model = Startup()
+                model.start(0, **READY)
+                sample = READY | {"irq_asserted": value}
+                if type(value) is bool:
+                    self.assertIsNone(model.receive(1, RESET_OK, **sample))
+                    self.assertEqual(model.receive(2, KEPT, **READY), INIT)
+                else:
+                    with self.assertRaises(ValueError):
+                        model.receive(1, RESET_OK, **sample)
+                    self.assert_spent(model)
 
     def test_sn100_identity(self):
         for chip in (0xA3, 0xA4):
@@ -55,11 +100,11 @@ class StartupTest(unittest.TestCase):
                 reply = packet("60 00", KEPT[3:7] + bytes([len(info)]) + info)
                 model = Startup()
                 model.start(0, **READY)
-                model.receive(1, RESET_OK)
+                model.receive(1, RESET_OK, **READY)
                 self.assertEqual(model.receive(2, reply, **READY), INIT)
                 model.receive(3, INITIALIZED, **READY)
                 model.finish(4, **READY)
-                model.receive(5, RESET_OK)
+                model.receive(5, RESET_OK, **READY)
                 model.receive(6, reply, **READY)
                 self.assertEqual(model.state, "reset_confirmed")
 
@@ -69,7 +114,7 @@ class StartupTest(unittest.TestCase):
             reply = packet("60 00", KEPT[3:7] + bytes([len(data)]) + data)
             model = Startup()
             model.start(0, **READY)
-            model.receive(1, RESET_OK)
+            model.receive(1, RESET_OK, **READY)
             with self.subTest(info=info), self.assertRaises(ValueError):
                 model.receive(2, reply, **READY)
             self.assert_spent(model)
@@ -82,7 +127,7 @@ class StartupTest(unittest.TestCase):
         ):
             model = self.initialized()
             model.finish(4, **READY)
-            model.receive(5, RESET_OK)
+            model.receive(5, RESET_OK, **READY)
             with self.assertRaises(ValueError):
                 model.receive(6, reply, **READY)
             self.assert_spent(model)
@@ -90,7 +135,7 @@ class StartupTest(unittest.TestCase):
     def test_explicit_finish(self):
         model = self.initialized()
         self.assertEqual(model.finish(4, **READY), KEEP)
-        self.assertIsNone(model.receive(5, RESET_OK))
+        self.assertIsNone(model.receive(5, RESET_OK, **READY))
         self.assertIsNone(model.receive(6, KEPT, **READY))
         self.assertEqual(model.state, "reset_confirmed")
         self.assertIsNone(model.deadline)
@@ -110,7 +155,7 @@ class StartupTest(unittest.TestCase):
                             model.finish(4, **sample)
                         else:
                             model.finish(4, **READY)
-                            model.receive(5, RESET_OK)
+                            model.receive(5, RESET_OK, **READY)
                             model.receive(6, KEPT, **sample)
                     self.assertEqual(model.state, "closed")
                     self.assert_spent(model)
@@ -122,13 +167,13 @@ class StartupTest(unittest.TestCase):
             model = self.initialized()
             model.finish(4, **READY)
             for frame in prefix:
-                model.receive(4 + MAX_WAIT_MS - 1, frame)
+                model.receive(4 + MAX_WAIT_MS - 1, frame, **READY)
             self.assertTrue(model.expire(4 + MAX_WAIT_MS))
             self.assert_spent(model)
             model = self.initialized()
             model.finish(4, **READY)
             for frame in prefix:
-                model.receive(5, frame)
+                model.receive(5, frame, **READY)
             with self.assertRaises(ValueError):
                 model.receive(6, INITIALIZED, **READY)
             self.assert_spent(model)
@@ -141,7 +186,7 @@ class StartupTest(unittest.TestCase):
         for now, reply in enumerate((RESET_OK, KEPT, INITIALIZED), 2):
             with self.assertRaises(ValueError):
                 model.finish(now, **READY)
-            model.receive(now, reply, **({} if reply == RESET_OK else READY))
+            model.receive(now, reply, **READY)
         self.assertEqual(model.state, "complete")
         with self.assertRaises(ValueError):
             model.finish(5)
@@ -152,7 +197,7 @@ class StartupTest(unittest.TestCase):
             model = self.initialized()
             model.finish(4, **READY)
             if acknowledged:
-                model.receive(5, RESET_OK)
+                model.receive(5, RESET_OK, **READY)
             self.assertIsNone(model.close())
             self.assert_spent(model)
             with self.assertRaises(ValueError):
@@ -163,7 +208,7 @@ class StartupTest(unittest.TestCase):
         for reply, sample in ((changed, READY), (KEPT, {})):
             model = self.initialized()
             model.finish(4, **READY)
-            model.receive(5, RESET_OK)
+            model.receive(5, RESET_OK, **READY)
             with self.assertRaises(ValueError):
                 model.receive(6, reply, **sample)
             self.assert_spent(model)
@@ -171,7 +216,7 @@ class StartupTest(unittest.TestCase):
     def test_keep_only(self):
         model = Startup()
         self.assertEqual(model.start(5, **READY), bytes.fromhex("20 00 01 00"))
-        self.assertIsNone(model.receive(25, RESET_OK))
+        self.assertIsNone(model.receive(25, RESET_OK, **READY))
         self.assertEqual(
             model.receive(31, KEPT, **READY), bytes.fromhex("20 01 02 00 00")
         )
@@ -188,7 +233,7 @@ class StartupTest(unittest.TestCase):
                     with self.subTest(reply=reply, field=key, value=invalid):
                         m = Startup()
                         m.start(0, **READY)
-                        m.receive(1, RESET_OK)
+                        m.receive(1, RESET_OK, **READY)
                         if reply == INITIALIZED:
                             m.receive(2, KEPT, **READY)
                         sample = READY.copy()
@@ -241,7 +286,7 @@ class StartupTest(unittest.TestCase):
     def test_shared_reset_deadline_and_fresh_attempt(self):
         model = Startup()
         model.start(0, **READY)
-        model.receive(MAX_WAIT_MS - 1, RESET_OK)
+        model.receive(MAX_WAIT_MS - 1, RESET_OK, **READY)
         with self.assertRaises(TimeoutError):
             model.receive(MAX_WAIT_MS, KEPT)
         self.assertEqual(model.state, "closed")
@@ -250,7 +295,7 @@ class StartupTest(unittest.TestCase):
             model.start(MAX_WAIT_MS + 1, **READY)
         model = Startup()
         self.assertEqual(model.start(MAX_WAIT_MS + 1, **READY), KEEP)
-        model.receive(MAX_WAIT_MS + 2, RESET_OK)
+        model.receive(MAX_WAIT_MS + 2, RESET_OK, **READY)
         self.assertEqual(model.receive(MAX_WAIT_MS + 3, KEPT, **READY), INIT)
         self.assertFalse(model.expire(2 * MAX_WAIT_MS + 2))
         self.assertTrue(model.expire(2 * MAX_WAIT_MS + 3))
@@ -263,7 +308,7 @@ class StartupTest(unittest.TestCase):
                     m = Startup()
                     m.start(10, **READY)
                     for t, frame in enumerate(prefix, 11):
-                        m.receive(t, frame, **(READY if frame == KEPT else {}))
+                        m.receive(t, frame, **READY)
                     if cause == "timeout":
                         self.assertTrue(m.expire(m.deadline))
                     elif cause == "close":
@@ -274,7 +319,7 @@ class StartupTest(unittest.TestCase):
                     self.assertEqual(m.state, "closed")
                     self.assert_spent(m)
                     with self.assertRaises(ValueError):
-                        m.receive(10000, RESET_OK)
+                        m.receive(10000, RESET_OK, **READY)
 
     def test_reject_ambiguous_sequences(self):
         def change(frame, pos, value):
@@ -317,7 +362,7 @@ class StartupTest(unittest.TestCase):
                     m = Startup()
                     m.start(0, **READY)
                     for n, good in enumerate(prefix):
-                        m.receive(n, good, **(READY if good == KEPT else {}))
+                        m.receive(n, good, **READY)
                     with self.assertRaises(ValueError):
                         m.receive(20, frame, **READY)
                     self.assert_spent(m)

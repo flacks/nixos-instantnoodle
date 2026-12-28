@@ -31,10 +31,15 @@ def check_interfaces(data):
 
 # Treat a missing reading, an extra field or an integer as unknown.
 # An unclaimed high enable input cannot establish power or ownership.
-def require_idle(sample):
+def require_ready(sample, *, pending_allowed=False):
+    # A pending notification can hold IRQ high immediately after the
+    # reset response. That does not relax any other requirement.
+    irq = sample.get("irq_asserted")
     if (
-        len(sample) != 5
-        or sample.get("irq_asserted") is not False
+        len(sample) != 6
+        or type(irq) is not bool
+        or (irq and not pending_allowed)
+        or sample.get("l12a_held") is not True
         or sample.get("firmware_mode") is not False
         or sample.get("shared_owner") is not False
         or sample.get("power_ready") is not True
@@ -61,7 +66,7 @@ class Startup:
         if self.state != "new":
             raise ValueError("Startup attempt already used")
         try:
-            require_idle(sample)
+            require_ready(sample)
             if type(now) is not int or now < 0:
                 raise ValueError("Invalid startup time")
         except ValueError:
@@ -77,7 +82,7 @@ class Startup:
         if self.state != "complete":
             raise ValueError("No initialized session")
         try:
-            require_idle(sample)
+            require_ready(sample)
             if type(now) is not int or now < self.last:
                 raise ValueError("Invalid finish time")
         except ValueError:
@@ -111,6 +116,7 @@ class Startup:
                 and header == b"\x40\x00"
                 and data == b"\x00"
             ):
+                require_ready(after, pending_allowed=True)
                 self.state = "finish_notification" if finishing else "notification"
                 return None
             if (
@@ -128,7 +134,7 @@ class Startup:
                     or data[-3] != 0x01
                 ):
                     raise ValueError("Unconfirmed configuration or SN100 identity")
-                require_idle(after)
+                require_ready(after)
                 if finishing:
                     if data != self.identity:
                         raise ValueError("Controller identity changed")
@@ -141,7 +147,7 @@ class Startup:
                 return INIT
             if self.state == "init" and header == b"\x40\x01":
                 check_interfaces(data)
-                require_idle(after)
+                require_ready(after)
                 self.state = "complete"
                 self.deadline = None
                 return None

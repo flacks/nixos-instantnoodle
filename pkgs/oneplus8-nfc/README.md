@@ -515,12 +515,16 @@ discovery or routing follows. A confirmed reset says nothing about
 power or ownership. Calling `close` at any stage ends the session without
 a command. Closing or timing out never rearms a used session.
 
-Supply a fresh sample of the five boolean inputs to `start`, to `finish`
-and to `receive` with each reset notification and final INIT reply.
-The intermediate reset response may share an asserted IRQ with the
-notification. No idle check is needed between those two frames. Set
-`irq_asserted`, `firmware_mode` and `shared_owner` to false, and
-`power_ready` and `clock_ready` to true only in a known-ready fixture.
+Supply a fresh sample of all six boolean inputs to `start`, to `finish`
+and with **every** reply to `receive`. In a known-ready fixture set
+`firmware_mode` and `shared_owner` to false. Set `power_ready`,
+`clock_ready` and `l12a_held` to true. The last field means this
+session holds its own continuous reference to the
+[clock driver supply](#supply-for-the-bb3-output-driver). A ready
+status sampled while another driver powers L12A is insufficient.
+Set `irq_asserted` to false except immediately after a reset response,
+when either boolean is allowed because the next notification may
+already be pending. All other requirements still apply at that point.
 Missing or ambiguous values reject the attempt before any proposed
 command. A refused `start` consumes this handoff, even if a later sample
 looks idle. Use a separate instance for each independent simulation.
