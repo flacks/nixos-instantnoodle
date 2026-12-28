@@ -12,6 +12,7 @@ from time import monotonic_ns, sleep
 
 SPMI = Path("/sys/bus/spmi/devices/0-00")
 REGMAP = Path("/sys/kernel/debug/regmap/0-00")
+SUPPLY_MAP = Path("/sys/kernel/debug/regmap/0-01")
 CLOCKS = Path("/sys/kernel/debug/clk")
 BB3_FLAGS = (0x5346, 0x5308)  # Software enable, settled
 BB3_REVISION2 = 0x5301
@@ -74,6 +75,10 @@ def read_register(fd, addr):
         or addr in GPIO3,
         "Unknown register",
     )
+    return _record(fd, addr)
+
+
+def _record(fd, addr):
     # One complete "aaaa: vv\n" line. Never retry with a wider read.
     raw = os.pread(fd, 9, 9 * addr)
     check(
@@ -166,6 +171,51 @@ def observe(fd, ready):
     return samples
 
 
+def check_supply_layout():
+    device = Path("/sys/bus/spmi/devices/0-01")
+    node = device / "of_node"
+    check(
+        str(device.resolve(strict=True))
+        == "/sys/devices/platform/soc@0/c440000.spmi/spmi-0/0-01"
+        and str((device / "driver").resolve(strict=True))
+        == "/sys/bus/spmi/drivers/pmic-spmi"
+        and str(node.resolve(strict=True))
+        == "/sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@1"
+        and (node / "compatible").read_bytes() == b"qcom,pm8150\0qcom,spmi-pmic\0"
+        and (node / "reg").read_bytes() == bytes.fromhex("0000000100000000")
+        and (SUPPLY_MAP / "name").read_bytes() == b"pmic-spmi\n"
+        and (SUPPLY_MAP / "range").read_bytes() == b"0-ffff\n",
+        "Unexpected L12A regulator map",
+    )
+
+
+def l12a(clock_fd):
+    # SID 1 is the regulator bank. No clock addresses on this descriptor.
+    check_supply_layout()
+    start = monotonic_ns()
+    sample(clock_fd, "before", False)
+    fd = os.open(SUPPLY_MAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        check(_record(fd, 0x4B04) == 4, "Expected LDO")
+        check(_record(fd, 0x4B05) == 0x72, "Expected LV_P300_510")
+
+        def flags():
+            return {
+                "software_enable": _record(fd, 0x4B46) >> 7,
+                "follow_hwen": _record(fd, 0x4B47),
+                "ready": _record(fd, 0x4B08) >> 7,
+            }
+
+        result = flags()
+        check(flags() == result, "L12A flags changed")
+    finally:
+        os.close(fd)
+    sample(clock_fd, "after", False)
+    check(monotonic_ns() - start < 20_000_000, "Slow L12A sample")
+    check_supply_layout()
+    return result
+
+
 def run(mode):
     check_layout()
     fd = os.open(REGMAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
@@ -173,6 +223,8 @@ def run(mode):
         identify(fd)
         if mode == "gpio3":
             result = gpio3_mode(fd)
+        elif mode == "l12a":
+            result = l12a(fd)
         elif mode == "bb3-control":
             result = bb3_control(fd)
         elif mode == "observe-bb3":
@@ -188,8 +240,14 @@ def run(mode):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["idle"], ["gpio3"], ["bb3-control"], ["observe-bb3"]):
-        sys.exit("Expected idle, gpio3, bb3-control or observe-bb3")
+    if sys.argv[1:] not in (
+        ["idle"],
+        ["l12a"],
+        ["gpio3"],
+        ["bb3-control"],
+        ["observe-bb3"],
+    ):
+        sys.exit("Expected idle, l12a, gpio3, bb3-control or observe-bb3")
     try:
         print(json.dumps(run(sys.argv[1])))
     except (OSError, ValueError) as error:

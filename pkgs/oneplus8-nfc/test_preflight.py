@@ -14,6 +14,7 @@ GPIO = PMIC + "/gpio@c000"
 S4A = "/regulator-vreg-s4a-1p8"
 L12A = "/soc@0/rsc@18200000/regulators-0/ldo12"
 UFS = "/soc@0/ufshc@1d84000"
+S5A = "/soc@0/rsc@18200000/regulators-0/smps5"
 USB_PHY = "/soc@0/phy@88e3000"
 QUP = "/soc@0/geniqup@9c0000"
 
@@ -100,6 +101,12 @@ DTS = b"""/dts-v1/;
             };
             regulators-0 {
                 compatible = "qcom,pm8150-rpmh-regulators"; qcom,pmic-id = "a";
+                vdd-l7-l12-l14-l15-supply = <&s5a>;
+                s5a: smps5 {
+                    regulator-name = "vreg_s5a_1p9";
+                    regulator-always-on;
+                    regulator-min-microvolt = <1824000>; regulator-max-microvolt = <2040000>;
+                };
                 l12a: ldo12 {
                     regulator-name = "vreg_l12a_1p8";
                     regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
@@ -254,6 +261,26 @@ class Preflight(unittest.TestCase):
             del tree[key]
             with self.assertRaises(ValueError):
                 check_tree(tree)
+
+    def test_clock_driver_supply(self):
+        bank = L12A.rsplit("/", 1)[0]
+        handle = self.tree[L12A, "phandle"]
+        self.reject({(bank, "vdd-l7-l12-l14-l15-supply"): self.tree[S4A, "phandle"]})
+        self.reject({(S5A, "status"): b"disabled\0"})
+        self.reject({(S5A, "regulator-name"): b"wrong\0"})
+        self.reject({(S5A, "regulator-min-microvolt"): u32(1800000)})
+        self.reject({(S5A, "regulator-max-microvolt"): u32(2000000)})
+        for key in ("phandle", "regulator-always-on"):
+            tree = self.tree.copy()
+            del tree[S5A, key]
+            with self.assertRaises(ValueError):
+                check_tree(tree)
+        for key in ("regulator-always-on", "regulator-boot-on"):
+            self.reject({(L12A, key): b""})
+        self.reject({(L12A + "/regulator-state-mem", "regulator-on-in-suspend"): b""})
+        for raw in (handle, handle + u32(0), u32(0) + handle, handle[:3]):
+            self.reject({("/other", "vdd-supply"): raw})
+        check_tree(self.tree | {("/soc@0/pcie/child", "vdd-supply"): handle})
 
     def test_reserved_spi_lines(self):
         self.reject({(TLMM, "gpios"): u32(1, 1, 28)})

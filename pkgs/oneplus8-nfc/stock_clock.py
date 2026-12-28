@@ -1,4 +1,4 @@
-"""Check BB3's shared parent in a saved IN2017 host AOP ELF and command database."""
+"""Check BB3's shared parent and output supply in a saved IN2017 host AOP ELF and command database."""
 
 import argparse
 import re
@@ -18,7 +18,14 @@ REGIONS = (
     (0x80810000, 0x2BF38, 0x1384),
     (0x80818000, 0x2D2BC, 0x47B0),
 )
-CHILDREN = {1: "lnbclka1", 2: "lnbclka2", 3: "lnbclka3", 4: "rfclka1", 6: "rfclka3"}
+LDO_CHILDREN = {7: "ldoa7", 12: "ldoa12", 14: "ldoa14", 15: "ldoa15"}
+CLOCK_CHILDREN = {
+    1: "lnbclka1",
+    2: "lnbclka2",
+    3: "lnbclka3",
+    4: "rfclka1",
+    6: "rfclka3",
+}
 
 
 def check_tables(image):
@@ -35,21 +42,27 @@ def check_tables(image):
         require(address % 4 == 0, "Unaligned word")
         return struct.unpack("<I", read(address, 4))[0]
 
-    def tables(chip):
-        # Selector 0x148f4, properties 0x11, 0x12 and 0x13 respectively.
-        return tuple(
-            word(word(literal) + 4 * chip) for literal in (0x14984, 0x14980, 0x1497C)
-        )
+    def tables(literals, chip=0):
+        return tuple(word(word(literal) + 4 * chip) for literal in literals)
 
     def label(ptr, expected):
         value = expected.encode("ascii") + b"\0"
-        require(read(ptr, len(value)) == value, "Wrong clock name")
+        require(read(ptr, len(value)) == value, "Wrong resource name")
 
-    def clock(tables, slot, expected, active=True):
+    def resource(tables, slot, expected, *, active=True, voltage=None, minimum=0):
         config, names, deps = tables
-        # Zero-based 12-byte configuration, one-based names and dependencies.
-        flags = word(config + 12 * (slot - 1))
-        require(flags & 0x3F == int(active), "Unexpected clock configuration")
+        # Zero-based configurations, one-based names and dependencies.
+        if voltage is None:
+            flags = word(config + 12 * (slot - 1))
+            require(flags & 0x3F == int(active), "Unexpected clock configuration")
+        else:
+            row = config + 32 * (slot - 1)
+            flags = word(row)
+            require((flags & 0x21) == (1 | (minimum << 5)), "Unexpected enable floor")
+            require(
+                struct.unpack("<HH", read(row + 4, 4)) == voltage,
+                "Wrong voltage limits",
+            )
         name = names + slot * 8
         label(word(name), expected)
         alias = word(name + 4)
@@ -59,16 +72,35 @@ def check_tables(image):
             require(alias == 0, "Unexpected alias")
         return name, struct.unpack("<4I", read(deps + slot * 16, 16))
 
-    a, d = tables(0), tables(3)
-    parent, (up, children, count, extra) = clock(d, 7, "rfclkd4")
-    require(up == extra == 0 and count == len(CHILDREN), "Invalid parent record")
-    for i, (slot, expected) in enumerate(CHILDREN.items()):
-        name, dep = clock(a, slot, expected)
-        require(dep == (parent, 0, 0, 0), "Wrong child dependency")
-        require(word(children + 4 * i) == name, "Wrong reverse dependency")
+    def group(parent_row, members):
+        parent, (up, children, count, extra) = parent_row
+        require(up == extra == 0 and count == len(members), "Invalid parent record")
+        for i, (name, dep) in enumerate(members):
+            require(dep == (parent, 0, 0, 0), "Wrong child dependency")
+            require(word(children + 4 * i) == name, "Wrong reverse dependency")
+
+    # Config, names and dependencies from the selector at 0x148f4.
+    clocks = (0x14984, 0x14980, 0x1497C)
+    a, d = tables(clocks), tables(clocks, 3)
+    group(
+        resource(d, 7, "rfclkd4"),
+        [resource(a, slot, name) for slot, name in CLOCK_CHILDREN.items()],
+    )
     # The disabled A5 row must not shift the last child. D6 is not the parent.
-    for row in (clock(a, 5, "rfclka2", False), clock(d, 6, "rfclkd3")):
+    for row in (resource(a, 5, "rfclka2", active=False), resource(d, 6, "rfclkd3")):
         require(not any(row[1]), "Unexpected adjacent dependency")
+
+    smps = tables((0x14960, 0x149A4, 0x149A0))
+    ldo = tables((0x1499C, 0x14998, 0x14994))
+    resource(smps, 4, "smpa4", voltage=(1800, 1800), minimum=1)
+    bounds = {7: (1704, 1800), 12: (1800, 1800), 14: (1650, 1880), 15: (1800, 1800)}
+    group(
+        resource(smps, 5, "smpa5", voltage=(1824, 2040)),
+        [
+            resource(ldo, slot, name, voltage=bounds[slot])
+            for slot, name in LDO_CHILDREN.items()
+        ],
+    )
 
 
 def check_vrm(data):
@@ -84,8 +116,12 @@ def check_vrm(data):
     start = lines.index(header) + 1
     require(lines[start : start + 1] == ["-" * 25], "Invalid VRM header")
     expected = Counter(
-        (0x42700 + 0x100 * i, name) for i, name in enumerate(CHILDREN.values())
+        (0x42700 + 0x100 * i, name) for i, name in enumerate(CLOCK_CHILDREN.values())
     )
+    expected.update(
+        (0x42200 + 0x100 * i, name) for i, name in enumerate(LDO_CHILDREN.values())
+    )
+    expected.update({(0x40000, "smpa4"): 2, (0x40100, "smpa5"): 2})
     expected.update(
         [
             (0x42700, "vrm.xob"),
@@ -107,7 +143,7 @@ def check_vrm(data):
         if address in addresses or name in names:
             require(match[3] == "01", "Wrong resource type")
             found[address, name] += 1
-    require(found == expected, "Unexpected VRM clock mapping")
+    require(found == expected, "Unexpected VRM resource mapping")
 
 
 def check(image, db):
@@ -133,4 +169,7 @@ if __name__ == "__main__":
         check(saved(args.elf, ELF_SIZE), saved(args.cmd_db, MAX_DB))
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print("lnbclka3=0x42900 parent=rfclkd4@0x40600 children=5. Static tables only.")
+    print(
+        "lnbclka3=0x42900 parent=rfclkd4@0x40600 children=5. "
+        "ldoa12=0x42300 parent=smpa5@0x40100. Static tables only."
+    )

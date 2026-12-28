@@ -202,6 +202,87 @@ class ClockTest(unittest.TestCase):
             closed.assert_called_once_with(42)
 
 
+class SupplyTest(unittest.TestCase):
+    def setUp(self):
+        self.reads = []
+        self.regs = {0x4B04: 4, 0x4B05: 0x72, 0x4B46: 0x80, 0x4B47: 0x80, 0x4B08: 0x87}
+        self.enterContext(patch.object(m, "check_supply_layout"))
+        self.enterContext(patch.object(m.os, "open", return_value=43))
+        self.closed = self.enterContext(patch.object(m.os, "close"))
+        self.enterContext(patch.object(m.os, "pread", self.pread))
+        self.enterContext(patch.object(m, "active", return_value=False))
+        self.clock = self.enterContext(patch.object(m, "monotonic_ns", return_value=0))
+
+    def pread(self, fd, size, offset):
+        self.assertEqual((size, offset % 9), (9, 0))
+        addr = offset // 9
+        self.reads.append((fd, addr))
+        if fd == 42:
+            self.assertIn(addr, (0x5346, 0x5308))
+            val = 0
+        else:
+            self.assertEqual(fd, 43)
+            val = self.regs[addr]
+        return f"{addr:04x}: {val:02x}\n".encode()
+
+    def test_supply_and_clock_use_distinct_maps(self):
+        self.assertEqual(
+            m.l12a(42), {"software_enable": 1, "ready": 1, "follow_hwen": 128}
+        )
+        idle = [(42, 0x5346), (42, 0x5308)]
+        flags = [(43, 0x4B46), (43, 0x4B47), (43, 0x4B08)]
+        self.assertEqual(
+            self.reads, idle + [(43, 0x4B04), (43, 0x4B05)] + flags * 2 + idle
+        )
+        self.closed.assert_called_once_with(43)
+        self.regs.update({0x4B46: 0, 0x4B08: 0x87})
+        self.assertEqual(
+            m.l12a(42), {"software_enable": 0, "ready": 1, "follow_hwen": 128}
+        )
+        self.regs[0x4B08] = 7
+        self.assertEqual(m.l12a(42)["ready"], 0)
+
+    def test_supply_identity_and_failed_reads(self):
+        for addr in self.regs:
+            with self.subTest(addr=addr):
+                self.reads.clear()
+                self.closed.reset_mock()
+                with (
+                    patch.dict(
+                        self.regs, {addr: 0 if addr in (0x4B04, 0x4B05) else 256}
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    m.l12a(42)
+                self.assertEqual(self.reads[-1], (43, addr))
+                self.closed.assert_called_once_with(43)
+        with self.assertRaises(ValueError):
+            m.read_register(42, 0x4B08)
+
+    def test_supply_changes_and_timeouts(self):
+        def change(fd, size, offset):
+            data = self.pread(fd, size, offset)
+            if offset == 9 * 0x4B47:
+                self.regs[0x4B47] = 1
+            return data
+
+        with (
+            patch.object(m.os, "pread", change),
+            self.assertRaisesRegex(ValueError, "changed"),
+        ):
+            m.l12a(42)
+        self.clock.side_effect = [0, 0, 0, 0, 0, 20_000_000]
+        with self.assertRaisesRegex(ValueError, "Slow"):
+            m.l12a(42)
+        self.clock.side_effect = None
+        with (
+            patch.object(m, "active", return_value=True),
+            self.assertRaises(ValueError),
+        ):
+            m.l12a(42)
+        self.assertEqual(self.closed.call_count, 2)
+
+
 class CountTest(unittest.TestCase):
     def test_counts(self):
         with patch.object(Path, "read_bytes") as read:

@@ -45,7 +45,31 @@ def merged():
         }; };
         rsc@18200000 { rpmh: qcom,rpmhclk {
             compatible = "qcom,kona-rpmh-clk"; #clock-cells = <1>;
+        };
+            rpmh-regulator-ldoa12 {
+                compatible = "qcom,rpmh-vrm-regulator";
+                qcom,resource-name = "ldoa12"; qcom,regulator-type = "pmic5-ldo";
+                l12: regulator-pm8150-l12 {
+                    regulator-name = "pm8150_l12"; qcom,set = <3>;
+                    regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
+                };
+                l12ao: regulator-pm8150-l12-ao {
+                    regulator-name = "pm8150_l12_ao"; qcom,set = <1>;
+                    regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
+                };
+                regulator-pm8150-l12-so {
+                    regulator-name = "pm8150_l12_so"; qcom,set = <2>; qcom,init-enable = <0>;
+                    regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
+                };
+            };
+        };
+        qcom,cpufreq-hw { qcom,limits-dcvs {
+            compatible = "qcom,msm-hw-limits";
+            isens_vref_1p8-supply = <&l12ao>;
+            isens-vref-1p8-settings = <1800000 1800000 20000>;
         }; };
+        hsphy@88e3000 { vdda18-supply = <&l12>; };
+        hsphy@88e4000 { vdda18-supply = <&l12>; };
         qcom,dsi-display-primary { clocks = <&xo>, <&rpmh 4>; };
         tlmm: pinctrl@f000000 {
             compatible = "qcom,kona-pinctrl"; #gpio-cells = <2>; #interrupt-cells = <2>;
@@ -118,6 +142,27 @@ class StockTree(unittest.TestCase):
             "clocks",
         ):
             self.reject({(NQ, prop): self.tree[XO, "phandle"]})
+
+    def test_stock_clock_supply(self):
+        rail = "/soc/rsc@18200000/rpmh-regulator-ldoa12/regulator-pm8150-l12"
+        sensor = "/soc/qcom,cpufreq-hw/qcom,limits-dcvs"
+        self.reject({(sensor, "isens_vref_1p8-supply"): self.tree[rail, "phandle"]})
+        self.reject({(sensor, "isens-vref-1p8-settings"): u32(1800000, 1800000, 0)})
+        self.reject({("/soc/qcom,cpufreq-hw", "status"): b"disabled\0"})
+        self.reject({(rail + "-so", "qcom,init-enable"): u32(1)})
+        self.reject({(rail + "-ao", "qcom,set"): u32(2)})
+        self.reject({(rail, "regulator-max-microvolt"): u32(1900000)})
+        self.reject(
+            {
+                ("/soc/hsphy@88e4000", "vdda18-supply"): self.tree[
+                    rail + "-ao", "phandle"
+                ]
+            }
+        )
+        self.reject({("/extra", "foo-supply"): self.tree[rail, "phandle"]})
+        self.reject({("/extra", "foo-supply"): self.tree[rail, "phandle"] + u32(0)})
+        self.reject({(rail + "-ao", "qcom,init-enable"): u32(1)})
+        self.reject({(rail + "-ao", "regulator-always-on"): b""})
 
     def test_clock_providers(self):
         self.reject({(RPMH, "compatible"): b"qcom,sm8250-rpmh-clk\0"})

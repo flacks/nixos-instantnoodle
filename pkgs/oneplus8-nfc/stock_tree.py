@@ -71,6 +71,56 @@ def check_states(tree, owners):
             )
 
 
+def check_ldoa12(tree):
+    bank = "/soc/rsc@18200000/rpmh-regulator-ldoa12"
+    rail = bank + "/regulator-pm8150-l12"
+    sensor = "/soc/qcom,cpufreq-hw/qcom,limits-dcvs"
+    expected = {
+        (bank, "compatible"): b"qcom,rpmh-vrm-regulator\0",
+        (bank, "qcom,resource-name"): b"ldoa12\0",
+        (bank, "qcom,regulator-type"): b"pmic5-ldo\0",
+        (sensor, "compatible"): b"qcom,msm-hw-limits\0",
+        (sensor, "isens-vref-1p8-settings"): struct.pack(
+            ">III", 1800000, 1800000, 20000
+        ),
+        (rail + "-so", "qcom,init-enable"): struct.pack(">I", 0),
+    }
+    users = {
+        (sensor, "isens_vref_1p8-supply"): rail + "-ao",
+        ("/soc/hsphy@88e3000", "vdda18-supply"): rail,
+        ("/soc/hsphy@88e4000", "vdda18-supply"): rail,
+    }
+    handles = {}
+    for suffix, mask in (("", 3), ("-ao", 1), ("-so", 2)):
+        node = rail + suffix
+        handle = tree.get((node, "phandle"))
+        if handle is not None:
+            handles[handle] = node
+        name = "pm8150_l12" + suffix.replace("-", "_")
+        expected[node, "regulator-name"] = name.encode("ascii") + b"\0"
+        expected[node, "qcom,set"] = struct.pack(">I", mask)
+        for limit in ("min", "max"):
+            expected[node, f"regulator-{limit}-microvolt"] = struct.pack(">I", 1800000)
+        if suffix != "-so":
+            require(
+                (node, "qcom,init-enable") not in tree, "Unexpected L12A initial enable"
+            )
+        for flag in ("regulator-always-on", "regulator-boot-on"):
+            require((node, flag) not in tree, "Unexpected L12A enable constraint")
+    for (node, key), value in expected.items():
+        require(
+            enabled(tree, node) and tree.get((node, key)) == value,
+            f"Unexpected {key} on {node}",
+        )
+    actual = {}
+    for (node, key), value in tree.items():
+        if key.endswith("-supply") and value and enabled(tree, node):
+            require(len(value) == 4, "Malformed stock regulator reference")
+            if value in handles:
+                actual[node, key] = handles[value]
+    require(actual == users, "Unexpected L12A supply references")
+
+
 def check_tree(tree, project):
     def expect(node, key, value):
         require(tree.get((node, key)) == value, f"Unexpected {key} on {node}")
@@ -90,6 +140,7 @@ def check_tree(tree, project):
         f"Qualcomm Technologies, Inc. kona {revision} SoC {project}\0".encode(),
     )
     owners = phandles(tree)
+    check_ldoa12(tree)
     for node in (TLMM, XO, RPMH):
         require(
             (node, "phandle") in tree and enabled(tree, node),

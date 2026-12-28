@@ -21,7 +21,9 @@ mode of engine 1 must stay disabled. Additional direct children with
 register ranges overlapping either engine fail the check, even if the
 overlap occurs in the second range. TLMM pins 28–31 must stay reserved.
 The checker also follows the UFS and USB PHY supply references back
-to the expected 1.8 V regulators S4A and L12A.
+to the expected 1.8 V regulators S4A and L12A. It checks the always-on
+S5A parent and the single enabled L12A consumer in this Linux baseline.
+See [the BB3 supply](#supply-for-the-bb3-output-driver) for the stock comparison.
 
 The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
 reserved ranges, direct interrupts with inherited interrupt parents, and
@@ -680,6 +682,7 @@ and idle owners separately before relying on the layout.
 - `idle` requires both enable counts and status flags to be zero.
 - `bb3-control` reads the revision and pin-control setting twice while
   idle. It rejects changes, active status and slow samples.
+- `l12a` checks the [BB3 output supply](#supply-for-the-bb3-output-driver) while the clock is idle.
 - `gpio3` reports PM8150 GPIO 3's enable, direction and output source.
 - `observe-bb3` prints `ready` after the idle check, then waits up to
   1.5 seconds per transition for an independently controlled vote.
@@ -688,7 +691,7 @@ and idle owners separately before relying on the layout.
   identify the voter. Check the matching RPMh trace and release even if
   the observer fails. The reader never inserts or removes a module.
 
-The three idle modes were checked on the same phone. The timed mode
+The four idle modes were checked on the same phone. The timed mode
 adds stricter checks to the original observer and has been tested with a
 simulated vote. Run `python3 -B pkgs/oneplus8-nfc/test_pm8150.py` on the
 host without any hardware.
@@ -836,6 +839,75 @@ It cannot show which path ran on a phone, measure timing, explain the
 sequencer's separate +0x49 operations or confirm delivery at H6. Keep
 `clock_ready` false. A Linux trace of the application processor alone
 cannot see a command issued by the AOP.
+
+### Supply for the BB3 output driver
+
+The board drawing labels L12A as the supply for the baseband clock
+driver. Requesting BB3 alone leaves a gap in the power sequence.
+A future NFC owner should take a normal shared regulator reference to
+L12A before preparing BB3, then release the clock before dropping its
+own regulator reference. Preserve USB's reference on every error path.
+Do not change the voltage, force either rail on or cycle a shared rail.
+
+**Regulator dependencies.** The host AOP selector at 0x148f4 supplies
+separate SMPS and LDO tables. The 32-byte regulator configurations use
+zero-based indices. Names and dependencies use one-based indices.
+The checker above follows both directions of the relationship.
+
+| Resource | Command DB base | Parent | Range in mV | Minimum enable bit |
+| --- | --- | --- | --- | --- |
+| `smpa4` | 0x40000 | Separate from S5A | 1800 | 1 |
+| `smpa5` | 0x40100 | Root of this regulator group | 1824–2040 | 0 |
+| `ldoa12` | 0x42300 | `smpa5` | 1800 | 0 |
+
+A12 is the second of four children, between A7 and A14, followed by A15.
+The registration path extracts bit 5 at 0x80818e6a. At 0x8081902a it
+records the initial software enable separately. A zero minimum permits
+an enable request to be released. Other voters can still hold it.
+The fixed 1800 mV setting alone says nothing about enable state.
+
+The offline replay repeated the dependency check with both groups
+registered and the other parents represented by reserved IDs. With
+synthetic enable requests and zero external minimums, 2,048 transitions
+of BB3 and L12A across all peer combinations and 4,608 single flips
+produced independent parent requests. Another 930 cases checked both
+orders of simulated parent completion. Completing the clock parent
+never acknowledged a regulator request. This tests the dependency
+handler in isolation. Linux also constrains S5A to stay on.
+
+**Differences between the systems.** All six distinct archived
+OxygenOS trees give the two USB PHYs the regular L12A supply and
+`qcom,limits-dcvs` its active-only supply. Both stock kernels contain
+the [current-sensing reference setup](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/thermal/qcom/msm_lmh_dcvs.c#L481-L531).
+Its successful path requests 1.8 V and a 20 mA load, then enables
+the regulator. The actual current may differ from that load.
+The [set mask](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/include/dt-bindings/regulator/qcom%2Crpmh-regulator-levels.h#L28-L34)
+is 1 for the active-only handle and 3 for the USB handle. These
+references do not prove that the stock drivers were bound at any
+particular instant.
+
+In the six Linux images only the USB PHY at 0x88e3000 references
+L12A. In 45 earlier suspend traces the Linux L12A disable and enable
+completed inside the USB driver suspend and resume callbacks. Thirteen
+RPMh reports showed a cached wake value of zero for 0x42304 and no
+sleep value. Those entries were **skipped** by the flush. Neither
+observation establishes the voltage or status during sleep.
+
+**Read-only awake check.** On the verified Linux 7.3.7 system, use
+`pm8150.py l12a` with BB3 idle. The reader checks the primary PMIC
+and checks the [secondary SPMI address](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/8250/Settings/PMIC/pm_spmi_config.c#L244-L250)
+independently. SID 1 block 0x4b must report type 4 and subtype 0x72.
+The reader samples the software enable at 0x4b46, the raw pin settings
+at 0x4b47 and the [ready flag](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/drivers/pwr/src/pm_pwr_alg.c#L502-L549)
+at 0x4b08 twice, bracketed by idle BB3 samples. It rejects changes
+in the reported fields and windows of 20 ms or longer.
+
+On project 19821 with USB active, software enable and ready both read
+1. The raw pin settings read 0x80, also present in the archived PMIC
+initialization tables. The [pin control routines](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/drivers/pwr/src/pm_pwr_alg.c#L191-L234)
+use the low nibble for enable selection and the high nibble for mode.
+Do not count bit 7 of 0x4b47 as an enable vote. This check cannot
+confirm physical clock delivery at H6 or resolve the shared VEN pin.
 
 ### Separate sleep clock candidate
 

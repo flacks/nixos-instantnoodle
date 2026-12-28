@@ -30,6 +30,7 @@ SPMI = "/soc@0/spmi@c440000"
 PM8150 = SPMI + "/pmic@0"
 PM_GPIO = PM8150 + "/gpio@c000"
 S4A = "/regulator-vreg-s4a-1p8"
+S5A = RSC + "/regulators-0/smps5"
 L12A = RSC + "/regulators-0/ldo12"
 UFS = "/soc@0/ufshc@1d84000"
 USB_PHY = "/soc@0/phy@88e3000"
@@ -247,12 +248,13 @@ def check_tree(tree):
         RPMH,
         XO,
         S4A,
+        S5A,
         L12A,
         UFS,
         USB_PHY,
     ):
         require(enabled(tree, node), f"Disabled {node} or parent")
-    for node in (I2C_STATE, SUPPLY, TLMM, PM_GPIO, RPMH, XO, S4A, L12A):
+    for node in (I2C_STATE, SUPPLY, TLMM, PM_GPIO, RPMH, XO, S4A, S5A, L12A):
         require((node, "phandle") in tree, f"Missing handle on {node}")
     qup = BUS.rsplit("/", 1)[0]
     expect(qup, "compatible", b"qcom,geni-se-qup\0")
@@ -343,6 +345,25 @@ def check_tree(tree):
         expect(node, "regulator-name", name)
         for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
             expect(node, key, struct.pack(">I", 1800000))
+    # S5A is always on in Linux. Its child L12A can lose its only
+    # Linux vote independently of S5A and BB3 as the USB PHY sleeps.
+    expect(bank, "vdd-l7-l12-l14-l15-supply", tree[S5A, "phandle"])
+    expect(S5A, "regulator-name", b"vreg_s5a_1p9\0")
+    expect(S5A, "regulator-min-microvolt", struct.pack(">I", 1824000))
+    expect(S5A, "regulator-max-microvolt", struct.pack(">I", 2040000))
+    expect(S5A, "regulator-always-on", b"")
+    for key in ("regulator-always-on", "regulator-boot-on"):
+        require((L12A, key) not in tree, "Unexpected L12A enable constraint")
+    for (node, key), value in tree.items():
+        require(
+            not node.startswith(L12A + "/regulator-state-"), "L12A suspend override"
+        )
+        if key.endswith("-supply") and enabled(tree, node):
+            require(len(value) == 4, "Malformed regulator supply reference")
+            if value == tree[L12A, "phandle"]:
+                require(
+                    (node, key) == (USB_PHY, "vdda18-supply"), "Extra L12A consumer"
+                )
     expect(UFS, "compatible", b"qcom,sm8250-ufshc\0qcom,ufshc\0jedec,ufs-2.0\0")
     expect(UFS, "vccq2-supply", tree[S4A, "phandle"])
     expect(USB_PHY, "compatible", b"qcom,sm8250-usb-hs-phy\0qcom,usb-snps-hs-7nm-phy\0")
