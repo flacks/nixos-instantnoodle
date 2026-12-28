@@ -32,13 +32,35 @@ class StartupTest(unittest.TestCase):
         model = Startup()
         self.assertEqual(model.start(5, **READY), bytes.fromhex("20 00 01 00"))
         self.assertIsNone(model.receive(25, RESET_OK))
-        self.assertEqual(model.receive(31, KEPT), bytes.fromhex("20 01 02 00 00"))
-        self.assertIsNone(model.receive(36, INITIALIZED))
+        self.assertEqual(
+            model.receive(31, KEPT, **READY), bytes.fromhex("20 01 02 00 00")
+        )
+        self.assertIsNone(model.receive(36, INITIALIZED, **READY))
         self.assertEqual(model.state, "complete")
         self.assertIsNone(model.deadline)
         self.assertIsNone(model.close())
         self.assertIsNone(model.close())
         self.assertEqual(model.state, "closed")
+
+    def test_recheck_after_each_command(self):
+        for reply in (KEPT, INITIALIZED):
+            for key, expected in READY.items():
+                for invalid in (not expected, None, int(expected)):
+                    with self.subTest(reply=reply, field=key, value=invalid):
+                        m = Startup()
+                        m.start(0, **READY)
+                        m.receive(1, RESET_OK)
+                        if reply == INITIALIZED:
+                            m.receive(2, KEPT, **READY)
+                        sample = READY.copy()
+                        if invalid is None:
+                            del sample[key]
+                        else:
+                            sample[key] = invalid
+                        with self.assertRaises(ValueError):
+                            m.receive(3, reply, **sample)
+                        self.assertEqual(m.state, "closed")
+                        self.assertIsNone(m.deadline)
 
     def test_no_takeover(self):
         for key, expected in READY.items():
@@ -76,7 +98,7 @@ class StartupTest(unittest.TestCase):
         self.assertIsNone(model.deadline)
         self.assertEqual(model.start(MAX_WAIT_MS + 1, **READY), KEEP)
         model.receive(MAX_WAIT_MS + 2, RESET_OK)
-        self.assertEqual(model.receive(MAX_WAIT_MS + 3, KEPT), INIT)
+        self.assertEqual(model.receive(MAX_WAIT_MS + 3, KEPT, **READY), INIT)
         self.assertFalse(model.expire(2 * MAX_WAIT_MS + 2))
         self.assertTrue(model.expire(2 * MAX_WAIT_MS + 3))
         self.assertEqual(model.state, "closed")
@@ -88,7 +110,7 @@ class StartupTest(unittest.TestCase):
                     m = Startup()
                     m.start(10, **READY)
                     for t, frame in enumerate(prefix, 11):
-                        m.receive(t, frame)
+                        m.receive(t, frame, **(READY if frame == KEPT else {}))
                     if cause == "timeout":
                         self.assertTrue(m.expire(m.deadline))
                     elif cause == "close":
@@ -141,9 +163,9 @@ class StartupTest(unittest.TestCase):
                     m = Startup()
                     m.start(0, **READY)
                     for n, good in enumerate(prefix):
-                        m.receive(n, good)
+                        m.receive(n, good, **(READY if good == KEPT else {}))
                     with self.assertRaises(ValueError):
-                        m.receive(20, frame)
+                        m.receive(20, frame, **READY)
                     self.assertEqual(m.state, "closed")
 
     def test_bad_framing(self):

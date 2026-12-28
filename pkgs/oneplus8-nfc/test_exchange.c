@@ -21,7 +21,7 @@ struct trace {
 	} frame[END];
 	unsigned long long now;
 	int delay[END];
-	unsigned int low[END], waits;
+	unsigned int low[END], waits, final_irq_ms;
 	enum slot step, at;
 	enum fault fault;
 	int value;
@@ -63,9 +63,13 @@ static int level(void *ctx)
 {
 	struct trace *t = ctx;
 	enum slot i = t->step;
-	assert(i < END);
+	assert(i <= END && t->ready);
+	if (i == END)
+		t->now += t->final_irq_ms;
 	if (i == t->at && t->fault == IRQ_ERROR)
 		return t->value;
+	if (i == END)
+		return 0;
 	t->sampled = tx(i) || !t->low[i];
 	return !tx(i) && t->sampled;
 }
@@ -73,7 +77,7 @@ static int level(void *ctx)
 static int tick(void *ctx)
 {
 	struct trace *t = ctx;
-	assert(!tx(t->step) && t->low[t->step] && !t->sampled);
+	assert(t->step < END && !tx(t->step) && t->low[t->step] && !t->sampled);
 	assert(++t->waits <= 10000);
 	if (t->step == t->at && t->fault == WAIT_ERROR)
 		return t->value;

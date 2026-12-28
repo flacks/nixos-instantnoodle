@@ -29,6 +29,20 @@ def check_interfaces(data):
         raise ValueError("Inconsistent RF interface list")
 
 
+# Treat a missing reading, an extra field or an integer as unknown.
+# An unclaimed high enable input cannot establish power or ownership.
+def require_idle(sample):
+    if (
+        len(sample) != 5
+        or sample.get("irq_asserted") is not False
+        or sample.get("firmware_mode") is not False
+        or sample.get("shared_owner") is not False
+        or sample.get("power_ready") is not True
+        or sample.get("clock_ready") is not True
+    ):
+        raise ValueError("Controller readiness and exclusive use must be confirmed")
+
+
 class Startup:
     def __init__(self):
         self.close()
@@ -38,27 +52,10 @@ class Startup:
         self.deadline = None
         self.last = None
 
-    def start(
-        self,
-        now,
-        *,
-        irq_asserted=None,
-        firmware_mode=None,
-        shared_owner=None,
-        power_ready=None,
-        clock_ready=None,
-    ):
-        # An unclaimed input with a pull-up does not prove who controls VEN
-        # or whether power and clock requirements have been satisfied.
-        if (
-            self.state != "closed"
-            or irq_asserted is not False
-            or firmware_mode is not False
-            or shared_owner is not False
-            or power_ready is not True
-            or clock_ready is not True
-        ):
-            raise ValueError("Controller readiness and exclusive use must be confirmed")
+    def start(self, now, **sample):
+        if self.state != "closed":
+            raise ValueError("Startup already in progress")
+        require_idle(sample)
         if type(now) is not int or now < 0:
             raise ValueError("Invalid startup time")
         self.state = "response"
@@ -78,7 +75,7 @@ class Startup:
         self.last = now
         return False
 
-    def receive(self, now, frame):
+    def receive(self, now, frame, **after):
         if self.expire(now):
             raise TimeoutError("NCI deadline expired")
         try:
@@ -95,11 +92,13 @@ class Startup:
                     or data[4] != len(data) - 5
                 ):
                     raise ValueError("Unconfirmed configuration or version")
+                require_idle(after)
                 self.state = "init"
                 self.deadline = now + MAX_WAIT_MS
                 return INIT
             if self.state == "init" and header == b"\x40\x01":
                 check_interfaces(data)
+                require_idle(after)
                 self.state = "complete"
                 self.deadline = None
                 return None

@@ -97,6 +97,30 @@ static void check_adapter(void)
 	wire.low[KEPT_B] = 2;
 	assert(!op8_start_session(&s) && !allocation);
 	assert(wire.step == END && wire.waits == 5 && settles == 2);
+	/* Final qualification uses the INIT budget, including its 1 ms settle.
+	 * No more transfers or waits are allowed, even with another IRQ.
+	 */
+	static const struct {
+		enum fault fault;
+		int value, elapsed, expected;
+	} completion[] = {
+		{NOT_READY, 0, 0, -EBUSY},
+		{NOT_READY, -ENODEV, 0, -ENODEV},
+		{IRQ_ERROR, 1, 0, -EBUSY},
+		{IRQ_ERROR, 2, 0, -EIO},
+		{IRQ_ERROR, -ENODEV, 0, -ENODEV},
+		{NONE, 0, 4998, 0},
+		{NONE, 0, 4999, -ETIMEDOUT},
+	};
+	for (unsigned int i = 0; i < sizeof(completion) / sizeof(*completion); ++i) {
+		wire = good;
+		wire.at = END;
+		wire.fault = completion[i].fault;
+		wire.value = completion[i].value;
+		wire.final_irq_ms = completion[i].elapsed;
+		assert(op8_start_session(&s) == completion[i].expected);
+		assert(wire.step == END && !wire.waits && !allocation);
+	}
 	for (enum slot i = KEEP_WAKE; i < END; ++i) {
 		for (enum fault f = SHORT; f <= NOT_READY; ++f) {
 			wire = good;

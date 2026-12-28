@@ -200,6 +200,12 @@ static inline int op8_nci_start(const struct op8_nci_io *io)
 	ret = op8_reply(&w, 0x40, 1, data);
 	if (ret < 0)
 		return ret;
-	return op8_interfaces(data, ret);
+	ret = op8_interfaces(data, ret);
+	if (ret)
+		return ret;
+	/* Recheck readiness and require idle IRQ within the INIT window.
+	 * Leave any unexpected pending frame untouched.
+	 */
+	return op8_level(&w, 0);
 }
 #endif
