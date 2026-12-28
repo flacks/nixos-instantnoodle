@@ -28,9 +28,13 @@ PREAMBLE = r"""
 
 typedef uint32_t u32;
 struct completion { int calls; };
-struct device { struct device *parent; void *data; };
-struct list_head { struct cache_req *entry; };
-struct rpmh_ctrlr { struct list_head cache; int cache_lock; bool dirty; };
+struct device_node { const char *compatible; struct device_node *parent; };
+struct driver { const char *name; };
+struct device { struct device *parent; void *data; struct device_node *of_node; struct driver *driver; };
+struct list_head { struct list_head *entry; };
+typedef int spinlock_t;
+#define FIELD_GET(mask,value) (((value)&(mask)) >> __builtin_ctz(mask))
+#define GENMASK(hi,lo) (((1U<<((hi)+1))-1U) & ~((1U<<(lo))-1U))
 #define dev_get_drvdata(dev) ((dev)->data)
 #define complete(done) assert(++(done)->calls == 1)
 #define container_of(p,t,f) ((t *)((char *)(p) - offsetof(t,f)))
@@ -38,9 +42,10 @@ struct rpmh_ctrlr { struct list_head cache; int cache_lock; bool dirty; };
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 static int PTR_ERR_OR_ZERO(void *p) { return IS_ERR(p) ? PTR_ERR(p) : 0; }
-#define list_for_each_entry(p,h,f) for ((p)=(h)->entry; (p); (p)=NULL)
+#define cache_entry(h) container_of((h)->entry, struct cache_req, list)
+#define list_for_each_entry(p,h,f) for ((p)=(h)->entry ? cache_entry(h) : NULL; (p); (p)=NULL)
 #define list_add_tail(l,h) do { assert(!(h)->entry); \
-    (h)->entry = container_of(l, struct cache_req, list); } while (0)
+    (h)->entry = (l); } while (0)
 #define spin_lock_irq(l) assert(!(*(l))++)
 #define spin_unlock_irq(l) assert((*(l))-- == 1)
 #define spin_lock_irqsave(l,f) do { (f)=1; spin_lock_irq(l); } while (0)
@@ -54,31 +59,70 @@ static void *alloc(size_t size)
     ++live;
     return calloc(1, size);
 }
+#define kzalloc(n,gfp) alloc(n)
+#define init_completion(done) ((done)->calls=0)
+#define RPMH_TIMEOUT_MS 1000
+#define wait_for_completion_timeout(c,t) ((c)->calls ? (t) : 0)
+#define WARN_ON(x) assert(!(x))
+#define pr_err(...) abort()
+#define DECLARE_COMPLETION_ONSTACK(name) struct completion name = {}
 #define kzalloc_obj(obj,gfp) alloc(sizeof(obj))
 static void kfree(void *p) { assert(live-- > 0); free(p); }
 """
 
 FAKE_RSC = r"""
 struct tcs_group {
-    int type, offset;
+    int type, offset, num_tcs;
     const struct tcs_request *req[1];
 };
 struct rsc_drv {
     int lock;
     struct rpmh_ctrlr client;
-    struct tcs_group tcs;
+    struct tcs_group tcs[ACTIVE_TCS + 1];
+    int id;
+    const char *name;
+    struct device *dev;
     bool busy;
     int regs[4];
 };
-enum { ACTIVE_TCS, OFFSET = 2 };
+enum { OFFSET = 0 };
 static int claims, waits, triggers, blocked, group_error;
-static bool immediate;
+static bool immediate, legacy, machine = true;
+static int refs;
+static int slave = CMD_DB_HW_VRM;
+static u32 base = 0x42900;
+static struct driver clk_driver = { "clk-rpmh" }, rpmh_driver = { "rpmh" };
+static struct device_node apps = { "qcom,rpmh-rsc" };
+static struct device_node clock_node = { "qcom,sm8250-rpmh-clk", &apps };
+static bool of_machine_is_compatible(const char *s)
+{
+    assert(!strcmp(s, "oneplus,instantnoodle"));
+    return machine;
+}
+static bool of_device_is_compatible(struct device_node *d, const char *s)
+{
+    return !strcmp(d->compatible, s);
+}
+static struct device_node *of_find_node_by_path(const char *s)
+{
+    ++refs;
+    if (!strcmp(s, "/soc@0/rsc@18200000"))
+        return &apps;
+    assert(!strcmp(s, "/soc@0/rsc@18200000/clock-controller"));
+    return &clock_node;
+}
+static void of_node_put(struct device_node *n) { assert(n && --refs == 0); }
+static u32 cmd_db_read_addr(const char *s) { assert(!strcmp(s,"lnbclka3")); return base; }
+static int cmd_db_read_slave_id(const char *s) { assert(!strcmp(s,"lnbclka3")); return slave; }
+#define ctrlr_to_drv(ctrlr) container_of(ctrlr, struct rsc_drv, client)
+#define find_slots(t,m,id,index) (abort(), -1)
 static struct completion done;
-static struct rsc_drv drv = { .tcs.offset = OFFSET };
-static struct device parent = { .data = &drv }, dev = { .parent = &parent };
+static struct rsc_drv drv = { .tcs[ACTIVE_TCS].num_tcs = 2, .name = "apps_rsc", .id = 2 };
+static struct device parent = { .data = &drv, .of_node = &apps, .driver = &rpmh_driver };
+static struct device dev = { .parent = &parent, .of_node = &clock_node, .driver = &clk_driver };
 
 #define might_sleep() ((void)0)
-#define get_tcs_for_msg(d,m) (group_error ? ERR_PTR(-EINVAL) : &(d)->tcs)
+#define get_tcs_for_msg(d,m) (group_error ? ERR_PTR(-EINVAL) : &(d)->tcs[ACTIVE_TCS])
 #define set_bit(id,unused) do { assert((id)==OFFSET && !drv->busy); drv->busy=true; } while (0)
 #define wait_event_lock_irq(queue,cond,lock) do { ++waits; assert(cond); } while (0)
 #define write_tcs_reg_sync(...) abort()
@@ -87,15 +131,15 @@ static int claim_tcs_for_req(struct rsc_drv *d, struct tcs_group *t,
                              const struct tcs_request *msg)
 {
     ++claims;
-    assert(d->lock && !d->client.cache_lock && t == &d->tcs);
+    assert(d->lock && !d->client.cache_lock && t == &d->tcs[ACTIVE_TCS]);
     return blocked || d->busy ? -EBUSY : OFFSET;
 }
 static void irq(void)
 {
     assert(!drv.lock && drv.busy);
     drv.busy = false;
-    rpmh_tx_done(drv.tcs.req[0]);
-    drv.tcs.req[0] = NULL;
+    rpmh_tx_done(drv.tcs[ACTIVE_TCS].req[0]);
+    drv.tcs[ACTIVE_TCS].req[0] = NULL;
 }
 #define BIT(x) (1U << (x))
 enum { RSC_DRV_CMD_MSGID, RSC_DRV_CMD_ADDR, RSC_DRV_CMD_DATA, RSC_DRV_CMD_ENABLE };
@@ -121,11 +165,13 @@ static void write_tcs_reg(struct rsc_drv *d, int reg, int id, u32 bits)
 static void trace_rpmh_send_msg(struct rsc_drv *d, int id, int state, int j,
                                 u32 msgid, const struct tcs_cmd *cmd)
 {
-    const struct tcs_request *m = d->tcs.req[0];
+    const struct tcs_request *m = d->tcs[ACTIVE_TCS].req[0];
     assert(!d->lock && d->busy && id == OFFSET && !j && writes == 3);
     assert(state == RPMH_ACTIVE_ONLY_STATE && m->num_cmds == 1 && !m->is_read);
+    if (legacy)
+        return;
     assert(m->wait_for_compl && m->cmds == cmd && !cmd->wait);
-    assert(d->client.cache.entry->wake_val == cmd->data);
+    assert(cache_entry(&d->client.cache)->wake_val == cmd->data);
     assert(msgid == 0x10108 && words[0] == msgid && words[1] == 0x42904);
     assert(words[2] == (triggers == 0 ? 1 : 0));
 }
@@ -141,12 +187,84 @@ static void __tcs_set_trigger(struct rsc_drv *d, int id, bool send)
 """
 
 CASES = r"""
+static void check_routing(void)
+{
+    struct device_node other = { .compatible = "qcom,rpmh-rsc" };
+    struct tcs_cmd cmd = { .addr = 0x42904, .data = 1 };
+    struct rpmh_ctrlr *client = &drv.client;
+
+    drv.dev = &parent;
+    assert(!rpmh_reserve_bb3(&drv, &other));
+    assert(rpmh_reserve_bb3(&drv, &apps));
+#define REJECT(change, restore) do { change; \
+    assert(!rpmh_reserve_bb3(&drv, &apps)); restore; } while (0)
+    REJECT(machine = false, machine = true);
+    REJECT(drv.name = "other", drv.name = "apps_rsc");
+    REJECT(drv.id = 1, drv.id = 2);
+    REJECT(drv.tcs[ACTIVE_TCS].num_tcs = 0, drv.tcs[ACTIVE_TCS].num_tcs = 2);
+    REJECT(drv.tcs[ACTIVE_TCS].offset = 1, drv.tcs[ACTIVE_TCS].offset = 0);
+    REJECT(base = 0x42800, base = 0x42900);
+    REJECT(slave = 0, slave = CMD_DB_HW_VRM);
+#undef REJECT
+    assert(rpmh_try_write_active(&dev, &cmd, &done) == -ENODEV);
+    assert(!rpmh_bb3_conflict(client, &(struct tcs_request){.num_cmds = 1, .cmds = &cmd}));
+    client->reserve_bb3 = rpmh_reserve_bb3(&drv, &apps);
+    assert(client->reserve_bb3 && !refs);
+#define REJECT(change, restore, error) do { change; \
+    assert(rpmh_try_write_active(&dev, &cmd, &done) == error); restore; } while (0)
+    REJECT(dev.of_node = &other, dev.of_node = &clock_node, -ENODEV);
+    REJECT(dev.driver = NULL, dev.driver = &clk_driver, -ENODEV);
+    REJECT(parent.driver = &clk_driver, parent.driver = &rpmh_driver, -ENODEV);
+    REJECT(parent.of_node = &other, parent.of_node = &apps, -ENODEV);
+    REJECT(drv.dev = &dev, drv.dev = &parent, -ENODEV);
+    REJECT(cmd.addr = 0x42900, cmd.addr = 0x42904, -EINVAL);
+    REJECT(cmd.addr = 0x42304, cmd.addr = 0x42904, -EINVAL);
+    REJECT(cmd.data = 2, cmd.data = 1, -EINVAL);
+    REJECT(cmd.wait = 1, cmd.wait = 0, -EINVAL);
+#undef REJECT
+    assert(!refs && !live && !claims && !triggers && !waits);
+}
+static void check_legacy(void)
+{
+    struct tcs_cmd cmd[] = { { .addr = 0x42304 }, { .addr = 0x42904 } };
+    u32 batches[] = {1, 1, 0}, pair[] = {2, 0};
+    struct rpmh_ctrlr *client = &drv.client;
+    struct tcs_request msg = { .state = RPMH_ACTIVE_ONLY_STATE, .cmds = cmd, .num_cmds = 2 };
+    for (int state = RPMH_SLEEP_STATE; state <= RPMH_ACTIVE_ONLY_STATE; state++) {
+        for (int i = 0; i < 16; i++) {
+            cmd[1].addr = 0x42900 + i;
+            assert(rpmh_write(&dev, state, cmd, 2) == -EBUSY);
+            assert(rpmh_write_async(&dev, state, cmd, 2) == -EBUSY);
+            assert(rpmh_write_batch(&dev, state, cmd, batches) == -EBUSY);
+            assert(rpmh_write_batch(&dev, state, cmd, pair) == -EBUSY);
+            assert(rpmh_rsc_send_data(&drv, &msg, false) == -EBUSY);
+            assert(rpmh_rsc_write_ctrl_data(&drv, &msg) == -EBUSY);
+            assert(!client->cache.entry && !client->dirty && !client->batch_cache.entry);
+            assert(!live && !claims && !triggers && !waits);
+        }
+    }
+    u32 too_many[] = {1, MAX_RPMH_PAYLOAD + 1, 0};
+    assert(rpmh_write_batch(&dev, RPMH_SLEEP_STATE, cmd, too_many) == -EINVAL);
+    assert(!live && !client->dirty && !client->batch_cache.entry);
+    for (u32 addr = 0x428ff; addr <= 0x42910; addr += 17) {
+        cmd[1].addr = addr;
+        assert(!rpmh_bb3_conflict(client, &msg));
+    }
+    cmd[1].addr = 0x42904;
+    group_error = 1;
+    /* Reads reach the transport and skip the cache even on the reserved clock. */
+    assert(rpmh_read(&dev, cmd + 1) == -EINVAL);
+    assert(!client->cache.entry);
+    group_error = 0;
+}
 int main(void)
 {
     struct tcs_cmd cmd = { .addr = 0x42904, .data = 1 };
     struct cache_req *cached;
     for (int reg = 0; reg < 4; reg++)
         drv.regs[reg] = reg;
+    check_routing();
+    check_legacy();
     assert(rpmh_try_write_active(NULL, &cmd, &done) == -EINVAL);
     assert(rpmh_try_write_active(&parent, &cmd, &done) == -EINVAL);
     assert(rpmh_try_write_active(&dev, NULL, &done) == -EINVAL);
@@ -159,9 +277,9 @@ int main(void)
     group_error = 1;
     assert(rpmh_try_write_active(&dev, &cmd, &done) == -EINVAL);
     group_error = 0;
-    drv.tcs.type = ACTIVE_TCS + 1;
+    drv.tcs[ACTIVE_TCS].type = ACTIVE_TCS + 1;
     assert(rpmh_try_write_active(&dev, &cmd, &done) == -EOPNOTSUPP);
-    drv.tcs.type = ACTIVE_TCS;
+    drv.tcs[ACTIVE_TCS].type = ACTIVE_TCS;
     assert(!claims && !live && !drv.lock && !drv.client.cache.entry);
 
     blocked = 1;
@@ -171,16 +289,19 @@ int main(void)
     fail_alloc = 2;
     assert(rpmh_try_write_active(&dev, &cmd, &done) == -ENOMEM);
     assert(claims == 2 && !live && !drv.client.cache.entry);
-    assert(!drv.lock && !drv.client.cache_lock && !drv.busy && !drv.tcs.req[0]);
+    assert(!drv.lock && !drv.client.cache_lock && !drv.busy && !drv.tcs[ACTIVE_TCS].req[0]);
     assert(!triggers && !done.calls && !waits);
 
     /* A late completion after the caller has stopped waiting. */
     assert(!rpmh_try_write_active(&dev, &cmd, &done));
     cmd.data = 0;
-    assert(drv.tcs.req[0]->cmds->data == 1);
-    cached = drv.client.cache.entry;
+    assert(drv.tcs[ACTIVE_TCS].req[0]->cmds->data == 1);
+    cached = cache_entry(&drv.client.cache);
     assert(live == 2 && cached->wake_val == 1 && cached->sleep_val == UINT_MAX);
     assert(!drv.client.dirty && !done.calls && triggers == 1 && claims == 3);
+    /* A competing wake write cannot change an outstanding active vote. */
+    assert(rpmh_write_async(&dev, RPMH_WAKE_ONLY_STATE, &cmd, 1) == -EBUSY);
+    assert(cached->wake_val == 1 && !done.calls && claims == 3 && live == 2);
     irq();
     assert(done.calls == 1 && live == 1);
 
@@ -195,13 +316,25 @@ int main(void)
     assert(done.calls == 1 && live == 1 && triggers == 2 && !waits && claims == 5);
     assert(cached->wake_val == 0 && cached->sleep_val == 0 && drv.client.dirty);
 
-    /* Existing callers still go through the wait queue. */
-    struct rpmh_request old = { .msg.wait_for_compl = true };
-    assert(!__fill_rpmh_msg(&old, RPMH_ACTIVE_ONLY_STATE, &cmd, 1, false));
-    assert(!rpmh_rsc_send_data(&drv, &old.msg, false));
-    assert(waits == 1 && triggers == 3 && !drv.lock && !drv.client.cache_lock);
+    /* Legacy paths on an unrelated resource and on an unreserved RSC. */
     kfree(cached);
-    assert(!live);
+    drv.client.cache.entry = NULL;
+    legacy = true;
+    u32 one[] = {1, 0};
+    for (int target = 1; target >= 0; target--) {
+        drv.client.reserve_bb3 = target;
+        cmd.addr = target ? 0x42304 : 0x42904;
+        assert(!rpmh_write(&dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1));
+        assert(!rpmh_write_async(&dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1));
+        assert(!rpmh_write_batch(&dev, RPMH_ACTIVE_ONLY_STATE, &cmd, one));
+        assert(!rpmh_write_batch(&dev, RPMH_SLEEP_STATE, &cmd, one));
+        assert(drv.client.batch_cache.entry && cache_entry(&drv.client.cache)->addr == cmd.addr);
+        kfree(drv.client.batch_cache.entry);
+        kfree(cache_entry(&drv.client.cache));
+        drv.client.batch_cache.entry = NULL;
+        drv.client.cache.entry = NULL;
+    }
+    assert(waits == 6 && triggers == 8 && !live && !refs && !drv.lock && !drv.client.cache_lock);
     return 0;
 }
 """
@@ -334,8 +467,30 @@ def replay(kernel, tmp):
     tcs = (kernel / "include/soc/qcom/tcs.h").read_text()
     assert "EXPORT_SYMBOL_GPL(rpmh_try_write_active)" not in rpmh
     assert "EXPORT_SYMBOL(rpmh_try_write_active)" not in rpmh
+    db = (kernel / "drivers/soc/qcom/cmd-db.c").read_text()
+    header = (kernel / "include/soc/qcom/cmd-db.h").read_text()
+    groups = (kernel / "include/dt-bindings/soc/qcom,rpmh-rsc.h").read_text()
+    probe = definition(rsc, "static int rpmh_rsc_probe(")
+    assert (
+        probe.index("drv->client.reserve_bb3 = rpmh_reserve_bb3(drv, dn);")
+        < probe.index("dev_set_drvdata(")
+        < probe.index("devm_of_platform_populate(")
+    )
     pieces = [
         PREAMBLE,
+        definition(header, "enum cmd_db_hw_type {"),
+        *(
+            line
+            for line in db.splitlines()
+            if line.startswith(("#define SLAVE_ID(", "#define VRM_ADDR("))
+        ),
+        definition(db, "bool cmd_db_match_resource_addr("),
+        rpmh[
+            rpmh.index("#define DEFINE_RPMH_MSG_ONSTACK") : rpmh.index(
+                "#define ctrlr_to_drv"
+            )
+        ],
+        definition(internal, "struct rpmh_ctrlr {"),
         next(
             line
             for line in tcs.splitlines()
@@ -351,11 +506,27 @@ def replay(kernel, tmp):
         definition(rpmh, "static struct cache_req *cache_rpm_request("),
         definition(rpmh, "static int __fill_rpmh_msg("),
         definition(rpmh, "int rpmh_cache_active("),
+        next(
+            line
+            for line in groups.splitlines()
+            if line.startswith("#define ACTIVE_TCS")
+        ),
         FAKE_RSC,
+        definition(rpmh, "static struct rpmh_ctrlr *get_rpmh_ctrlr("),
+        definition(rpmh, "bool rpmh_bb3_conflict("),
+        definition(rsc, "static bool rpmh_reserve_bb3("),
         *(line for line in rsc.splitlines() if line.startswith("#define CMD_MSGID_")),
         definition(rsc, "static void __tcs_buffer_write("),
         definition(rsc, "int rpmh_rsc_send_data("),
         definition(rpmh, "int rpmh_try_write_active("),
+        definition(rsc, "int rpmh_rsc_write_ctrl_data("),
+        definition(rpmh, "static int __rpmh_write("),
+        definition(rpmh, "int rpmh_write_async("),
+        definition(rpmh, "int rpmh_write("),
+        definition(rpmh, "int rpmh_read("),
+        definition(rpmh, "struct batch_cache_req {"),
+        definition(rpmh, "static void cache_batch("),
+        definition(rpmh, "int rpmh_write_batch("),
         CASES,
     ]
     source = tmp / "replay.c"

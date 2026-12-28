@@ -1,11 +1,27 @@
 diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
 --- a/drivers/soc/qcom/rpmh-internal.h
 +++ b/drivers/soc/qcom/rpmh-internal.h
-@@ -136,7 +136,9 @@
+@@ -75,12 +75,14 @@
+  * @cache: the list of cached requests
+  * @cache_lock: synchronize access to the cache data
+  * @dirty: was the cache updated since flush
++ * @reserve_bb3: Immutable Apps RSC clock reservation set before publishing children
+  * @batch_cache: Cache sleep and wake requests sent as batch
+  */
+ struct rpmh_ctrlr {
+ 	struct list_head cache;
+ 	spinlock_t cache_lock;
+ 	bool dirty;
++	bool reserve_bb3;
+ 	struct list_head batch_cache;
+ };
+ 
+@@ -136,7 +138,10 @@
  	u32 *regs;
  };
  
 -int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
++bool rpmh_bb3_conflict(const struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg);
 +int rpmh_cache_active(struct rpmh_ctrlr *ctrlr, struct tcs_cmd *cmd);
 +int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg,
 +		       bool try_active);
@@ -31,7 +47,7 @@ diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
   * - This function will not wait for the commands to be finished, only for
   *   data to be programmed into the RPMh. See rpmh_tx_done() which will
   *   be called when the transfer is fully complete.
-@@ -646,9 +647,10 @@
+@@ -646,25 +647,54 @@
   *   the interrupt handler to run. If the interrupts is set to run on the
   *   active CPU this can never happen if interrupts are disabled.
   *
@@ -45,7 +61,20 @@ diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
  {
  	struct tcs_group *tcs;
  	int tcs_id;
-@@ -661,10 +663,30 @@
+ 
+ 	might_sleep();
+ 
++	if (try_active) {
++		if (!drv->client.reserve_bb3 || msg->is_read || !msg->wait_for_compl ||
++		    msg->state != RPMH_ACTIVE_ONLY_STATE || msg->num_cmds != 1 ||
++		    msg->cmds->addr != 0x42904 || msg->cmds->data > 1 || msg->cmds->wait)
++			return -EINVAL;
++	} else if (rpmh_bb3_conflict(&drv->client, msg)) {
++		return -EBUSY;
++	}
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+ 		return PTR_ERR(tcs);
  
  	spin_lock_irq(&drv->lock);
  
@@ -80,10 +109,97 @@ diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
  
  	tcs->req[tcs_id - tcs->offset] = msg;
  	set_bit(tcs_id, drv->tcs_in_use);
+@@ -751,6 +781,8 @@
+ 	int tcs_id = 0, cmd_id = 0;
+ 	int ret;
+ 
++	if (rpmh_bb3_conflict(&drv->client, msg))
++		return -EBUSY;
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+ 		return PTR_ERR(tcs);
+@@ -1050,6 +1082,24 @@
+ 	return 0;
+ }
+ 
++/* Fix the reservation before any client can populate the wake/sleep caches. */
++static bool rpmh_reserve_bb3(struct rsc_drv *drv, struct device_node *dn)
++{
++	struct device_node *apps;
++	bool match;
++
++	if (!of_machine_is_compatible("oneplus,instantnoodle") || drv->id != 2 ||
++	    strcmp(drv->name, "apps_rsc") || !of_device_is_compatible(dn, "qcom,rpmh-rsc"))
++		return false;
++	apps = of_find_node_by_path("/soc@0/rsc@18200000");
++	match = apps && apps == dn &&
++		drv->tcs[ACTIVE_TCS].num_tcs == 2 && !drv->tcs[ACTIVE_TCS].offset &&
++		cmd_db_read_addr("lnbclka3") == 0x42900 &&
++		cmd_db_read_slave_id("lnbclka3") == CMD_DB_HW_VRM;
++	of_node_put(apps);
++	return match;
++}
++
+ static int rpmh_rsc_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *dn = pdev->dev.of_node;
+@@ -1149,8 +1199,9 @@
+ 	INIT_LIST_HEAD(&drv->client.cache);
+ 	INIT_LIST_HEAD(&drv->client.batch_cache);
+ 
++	drv->client.reserve_bb3 = rpmh_reserve_bb3(drv, dn);
++	drv->dev = &pdev->dev;
+ 	dev_set_drvdata(&pdev->dev, drv);
+-	drv->dev = &pdev->dev;
+ 
+ 	return devm_of_platform_populate(&pdev->dev);
+ }
 diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 --- a/drivers/soc/qcom/rpmh.c
 +++ b/drivers/soc/qcom/rpmh.c
-@@ -187,7 +187,7 @@
+@@ -18,6 +18,7 @@
+ #include <linux/types.h>
+ #include <linux/wait.h>
+ 
++#include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/rpmh.h>
+ 
+ #include "rpmh-internal.h"
+@@ -156,6 +157,19 @@
+ 	return req;
+ }
+ 
++/* An exclusive VRM resource includes all of its register offsets. */
++bool rpmh_bb3_conflict(const struct rpmh_ctrlr *ctrlr, const struct tcs_request *msg)
++{
++	u32 i;
++
++	if (!ctrlr->reserve_bb3 || msg->is_read)
++		return false;
++	for (i = 0; i < msg->num_cmds; i++)
++		if (cmd_db_match_resource_addr(0x42904, msg->cmds[i].addr))
++			return true;
++	return false;
++}
++
+ /**
+  * __rpmh_write: Cache and send the RPMH request
+  *
+@@ -177,6 +191,13 @@
+ 
+ 	if (rpm_msg->msg.is_read)
+ 		goto send_data;
++
++	/* Reject the entire copied request before changing any cache entry. */
++	if (rpmh_bb3_conflict(ctrlr, &rpm_msg->msg)) {
++		if (rpm_msg->needs_free)
++			kfree(rpm_msg);
++		return -EBUSY;
++	}
+ 
+ 	/* Cache the request in our store and link the payload */
+ 	for (i = 0; i < rpm_msg->msg.num_cmds; i++) {
+@@ -187,7 +208,7 @@
  
  send_data:
  	if (state == RPMH_ACTIVE_ONLY_STATE) {
@@ -92,7 +208,7 @@ diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
  	} else {
  		/* Clean up our call by spoofing tx_done */
  		ret = 0;
-@@ -278,6 +278,54 @@
+@@ -278,6 +299,65 @@
  	return __rpmh_write(dev, state, rpm_msg);
  }
  EXPORT_SYMBOL_GPL(rpmh_write_async);
@@ -104,7 +220,7 @@ diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 +
 +#if IS_BUILTIN(CONFIG_QCOM_RPMH) && !defined(MODULE)
 +/**
-+ * rpmh_try_write_active() - Try to submit one active vote with a response
++ * rpmh_try_write_active() - Try to submit a reserved BB3 vote with a response
 + * @dev: Device whose parent is the RPMh controller
 + * @cmd: Command copied into request storage
 + * @done: Initialized completion owned by a permanent built-in caller
@@ -120,13 +236,24 @@ diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 +			  struct completion *done)
 +{
 +	struct rpmh_request *req;
++	struct device_node *node;
 +	struct rsc_drv *drv;
++	bool match;
 +	int ret;
 +
 +	if (!dev || !dev->parent || !cmd || !done)
 +		return -EINVAL;
++	/* The caller holds the provider and its RSC bound for this operation. */
++	node = of_find_node_by_path("/soc@0/rsc@18200000/clock-controller");
++	match = node && node == dev->of_node && node->parent == dev->parent->of_node &&
++		of_device_is_compatible(node, "qcom,sm8250-rpmh-clk") &&
++		dev->driver && !strcmp(dev->driver->name, "clk-rpmh") &&
++		dev->parent->driver && !strcmp(dev->parent->driver->name, "rpmh");
++	of_node_put(node);
++	if (!match)
++		return -ENODEV;
 +	drv = dev_get_drvdata(dev->parent);
-+	if (!drv)
++	if (!drv || drv->dev != dev->parent || !drv->client.reserve_bb3)
 +		return -ENODEV;
 +	req = kzalloc_obj(*req, GFP_ATOMIC);
 +	if (!req)
@@ -147,7 +274,23 @@ diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
  
  /**
   * rpmh_write: Write a set of RPMH commands and block until response
-@@ -405,7 +453,7 @@
+@@ -391,7 +471,14 @@
+ 	rpm_msgs = req->rpm_msgs;
+ 
+ 	for (i = 0; i < count; i++) {
+-		__fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
++		ret = __fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
++		if (ret)
++			goto exit;
++		/* Validate every batch before the first submission or cache update. */
++		if (rpmh_bb3_conflict(ctrlr, &rpm_msgs[i].msg)) {
++			ret = -EBUSY;
++			goto exit;
++		}
+ 		cmd += n[i];
+ 	}
+ 
+@@ -405,7 +492,7 @@
  
  		init_completion(compl);
  		rpm_msgs[i].completion = compl;
@@ -159,7 +302,7 @@ diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
 diff --git a/include/soc/qcom/rpmh.h b/include/soc/qcom/rpmh.h
 --- a/include/soc/qcom/rpmh.h
 +++ b/include/soc/qcom/rpmh.h
-@@ -9,6 +9,12 @@
+@@ -9,6 +9,11 @@
  #include <soc/qcom/tcs.h>
  #include <linux/platform_device.h>
  
@@ -168,7 +311,6 @@ diff --git a/include/soc/qcom/rpmh.h b/include/soc/qcom/rpmh.h
 +int rpmh_try_write_active(const struct device *dev, const struct tcs_cmd *cmd,
 +			  struct completion *done);
 +#endif
-+
  
  #if IS_ENABLED(CONFIG_QCOM_RPMH)
  int rpmh_read(const struct device *dev, struct tcs_cmd *cmd);

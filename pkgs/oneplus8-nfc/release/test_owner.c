@@ -18,7 +18,9 @@
 
 typedef int64_t ktime_t;
 typedef uint32_t u32;
+#ifndef OP8_TEST_PLATFORM
 struct device { int id; };
+#endif
 struct op8_pmic { bool open; };
 struct regulator { bool voted; };
 struct clk_hw { bool prepared; };
@@ -41,7 +43,9 @@ struct mutex { bool locked; };
 enum { RPMH_SLEEP_STATE, RPMH_WAKE_ONLY_STATE, RPMH_ACTIVE_ONLY_STATE };
 struct tcs_cmd { u32 addr, data, wait; };
 
+#ifndef OP8_TEST_PLATFORM
 static struct device provider;
+#endif
 static struct clk_rpmh regular, ao;
 static struct clk_hw xo_hw;
 static struct clk xo = { "xo_board", 38400000, NULL, &xo_hw };
@@ -104,6 +108,9 @@ static enum fault fault;
 static char trace[64];
 static unsigned int pos;
 static bool opened, retained;
+static bool *owned = &retained;
+static void (*on_event)(char);
+static bool lost_power;
 static struct completion *outstanding;
 
 static void event(char c)
@@ -111,6 +118,8 @@ static void event(char c)
 	assert(op8_session.locked && !rpmh_clk_lock.locked);
 	assert(pos + 1 < sizeof(trace));
 	trace[pos++] = c;
+	if (on_event)
+		on_event(c);
 }
 
 static int op8_pmic_open(struct op8_pmic *p)
@@ -150,7 +159,7 @@ static void clk_disable_unprepare(struct clk *c)
 static int regulator_is_enabled(struct regulator *r)
 {
 	assert(r == &rail);
-	return fault == LOW ? -EIO : 1;
+	return fault == LOW || lost_power ? -EIO : 1;
 }
 
 static int regulator_get_voltage(struct regulator *r)
@@ -173,7 +182,7 @@ static int regulator_disable(struct regulator *r)
 {
 	event('D');
 	assert(!strcmp(trace, "PCL+WA*-RID"));
-	assert(r == &rail && r->voted && retained && xo_hw.prepared && !outstanding);
+	assert(r == &rail && r->voted && *owned && xo_hw.prepared && !outstanding);
 	if (fault == DISABLE)
 		return -EIO;
 	r->voted = false;
@@ -187,7 +196,7 @@ static int rpmh_try_write_active(const struct device *dev,
 	bool on = cmd->data;
 
 	event(on ? '+' : '-');
-	assert(rail.voted && retained && xo_hw.prepared && opened);
+	assert(rail.voted && *owned && xo_hw.prepared && opened);
 	assert(dev == &provider && cmd->addr == 0x42904 && cmd->data <= 1);
 	assert(done == (on ? &op8_on : &op8_off) && !done->done && !outstanding);
 	if (fault == (on ? ON_BUSY : OFF_BUSY))
@@ -223,23 +232,22 @@ static unsigned long wait_for_completion_timeout(struct completion *done,
 static int op8_pmic_confirm(struct op8_pmic *p, bool active)
 {
 	event(active ? 'A' : 'I');
-	assert(p->open && !outstanding && rail.voted && retained && xo_hw.prepared);
+	assert(p->open && !outstanding && rail.voted && *owned && xo_hw.prepared);
 	return fault == (active ? ON_BAD : OFF_BAD) ? -EIO : 0;
 }
 
 static void msleep(unsigned int ms)
 {
 	event('*');
-	assert(ms == 100 && rail.voted && retained && xo_hw.prepared);
-	assert(op8_bb3_check(&child, &rail, &retained) == -EBUSY && retained);
+	assert(ms == 100 && rail.voted && *owned && xo_hw.prepared);
+	assert(op8_bb3_check(&child, &rail, owned) == -EBUSY && *owned);
 	now += ms * 1000;
 }
 
-static void run(enum fault f, int expected, bool hold, const char *events)
+static void bind_clocks(void)
 {
 	struct clk_rpmh unrelated = {};
 
-	fault = f;
 	ao = (struct clk_rpmh){
 		.res_name = "lnbclka3", .div = 2, .res_addr = 0x42904, .res_on_val = 1,
 		.valid_state_mask = BIT(RPMH_ACTIVE_ONLY_STATE) | BIT(RPMH_WAKE_ONLY_STATE),
@@ -251,6 +259,12 @@ static void run(enum fault f, int expected, bool hold, const char *events)
 	op8_ao = &ao;
 	op8_regular = &regular;
 	assert(op8_reserved(&ao) && op8_reserved(&regular) && !op8_reserved(&unrelated));
+}
+
+static void run(enum fault f, int expected, bool hold, const char *events)
+{
+	fault = f;
+	bind_clocks();
 	switch (fault) {
 	case NO_PARENT: child.parent = NULL; break;
 	case BAD_RATE: xo.rate--; break;

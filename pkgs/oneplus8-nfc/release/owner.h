@@ -63,13 +63,13 @@ static int op8_vote(struct op8_pmic *pmic, bool active)
 }
 
 /*
- * No caller, export or init path. Before integration the caller must pin
+ * The caller in lifetime.h must pin
  * the provider and its parent, exclude suspend and retain a live USB user.
  * It owns a dedicated, topology-checked L12A handle with no votes of its
  * own. If retained is true it must keep that handle and all dependencies
  * alive until reboot, including on a late response. Never retry a vote.
  */
-static int __used op8_bb3_check(struct clk *active, struct regulator *supply,
+static int op8_bb3_check(struct clk *active, struct regulator *supply,
 				bool *retained)
 {
 	struct op8_pmic pmic = {};

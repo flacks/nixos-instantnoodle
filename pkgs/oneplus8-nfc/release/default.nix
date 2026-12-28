@@ -14,8 +14,13 @@ kernel.overrideAttrs (old: {
   postConfigure = ''
     cmp "$buildRoot/.config" ${kernel}/build.config
     for option in COMMON_CLK QCOM_COMMAND_DB QCOM_RPMH QCOM_CLK_RPMH OF PM_SLEEP \
-        REGULATOR REGULATOR_QCOM_RPMH SPMI SPMI_MSM_PMIC_ARB REGMAP_SPMI MFD_SPMI_PMIC; do
+        REGULATOR REGULATOR_QCOM_RPMH SPMI SPMI_MSM_PMIC_ARB REGMAP_SPMI MFD_SPMI_PMIC \
+        PM SUSPEND PM_GENERIC_DOMAINS ARM_PSCI_CPUIDLE_DOMAIN USB_DWC3_QCOM MODULES MODULE_UNLOAD; do
       grep -Fxq "CONFIG_$option=y" "$buildRoot/.config"
+    done
+    grep -Fxq 'CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=m' "$buildRoot/.config"
+    for option in OF_OVERLAY MODULE_FORCE_UNLOAD; do
+      grep -Fxq "# CONFIG_$option is not set" "$buildRoot/.config"
     done
   '';
   preBuild = "";
@@ -24,12 +29,16 @@ kernel.overrideAttrs (old: {
     srcRoot="$(realpath "$buildRoot/..")"
     test -s "$srcRoot/drivers/clk/qcom/clk-rpmh.c"
     python3 -B ${./.}/test_transport.py "$srcRoot"
-    cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
-      ${./.}/test_pmic.c -o test_pmic
-    ./test_pmic
+    for check in test_pmic test_board test_lifetime; do
+      cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
+        ${./.}/"$check.c" -o "$check"
+      ./"$check"
+    done
     for change in ${./transport.patch} ${./provider.patch}; do
       patch --batch --forward --fuzz=0 -d "$srcRoot" -p1 < "$change"
     done
+    cp ${./board.h} "$srcRoot/drivers/clk/qcom/board.h"
+    cp ${./lifetime.h} "$srcRoot/drivers/clk/qcom/lifetime.h"
     cp ${./owner.h} "$srcRoot/drivers/clk/qcom/owner.h"
     cp ${./pmic.h} "$srcRoot/drivers/clk/qcom/pmic.h"
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" KCFLAGS=-Werror \
@@ -38,9 +47,11 @@ kernel.overrideAttrs (old: {
     cd "$buildRoot"
     ld -r -o release.o drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/{rpmh,rpmh-rsc}.o
     nm release.o > symbols
-    grep -E ' t op8_bb3_check$' symbols
+    grep -E ' t op8_run_once$' symbols
     grep -E ' T rpmh_try_write_active$' symbols
-    for ref in wait_for_completion_timeout regulator_disable regmap_read; do
+    for ref in wait_for_completion_timeout regulator_disable regmap_read try_module_get \
+        pm_runtime_get_if_active __pm_runtime_resume register_pm_notifier unregister_pm_notifier lock_system_sleep \
+        unlock_system_sleep clk_is_match of_regulator_get_optional; do
       grep -E " U $ref$" symbols
     done
     if grep -E ' U (rpmh_(cache_active|try_write_active|rsc_send_data)|i2c_|gpiod_)|__ksymtab_rpmh_try_write_active' symbols; then

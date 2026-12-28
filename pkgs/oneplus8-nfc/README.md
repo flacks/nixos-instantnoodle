@@ -1000,7 +1000,26 @@ consumer from silently sharing a prepare count. The owner takes a
 separate reference to the fixed XO parent. The leaf prepare count
 cannot indicate the state of this private vote.
 
-The one-shot sequence is as follows.
+The reservation also covers writes through the Apps RSC. The
+command database compares the resource address, including all 16
+offsets in the BB3 VRM block. Reject ordinary synchronous, asynchronous,
+batch and control writes before they can change the cache or submit a
+command. Keep reads and unrelated resources available. The private
+path accepts only the clock provider's single active on or off command.
+This exclusion covers the patched Linux paths on this controller.
+It cannot exclude another processor or firmware.
+
+The outer owner allows one attempt per boot, including failed setup.
+It checks the exact device tree and command database, takes the
+system sleep lock and tries to lock the bound RSC, clock provider,
+regulator bank, USB controller and USB PHY. It pins the PHY module
+and requires the other drivers to be built in. It refuses a removable
+XO provider. Keep the USB controller active without waking an idle
+one. Take a runtime PM reference on the RSC to prevent normal cluster
+power-off between commands. Refuse a missing power domain or disabled
+RSC runtime PM. Use a separate consumer for the PHY's vdda18 supply.
+
+With those checks complete, the owner runs the following sequence.
 
 1. Require the expected idle clock pair, a powered 1.8 V supply and
    an idle PM8150 BB3 block. Check the SPMI driver binding, PMIC
@@ -1027,11 +1046,22 @@ results. Scheduling, low-level register polling and lock acquisition
 can take longer. Neither a completion nor two samples prove that
 the physical output at H6 has stopped.
 
+Release the handles in reverse order on a clean result or a safe
+setup failure. If the result is uncertain, keep the dependencies,
+runtime PM references and a suspend veto until reboot. Return all
+task-owned locks in either case. A late interrupt only signals its
+permanent completion. It cannot restart cleanup or reuse the owner.
+
+Driver locks cover the transaction. References do not prevent forced
+unbind after the locks are dropped. The suspend veto does not block
+shutdown. Keep the platform static, exclude concurrent driver changes
+and reboot normally after any ambiguous result.
+
 Run the host checks with the matching kernel source tree. The
 replay patches temporary copies and exercises the actual command
 encoder, cache, submission, completion and clock callbacks with
-simulated hardware. The normal NFC preflight also runs the PMIC
-and owner fault cases.
+simulated hardware. The normal NFC preflight also runs the PMIC,
+owner, board topology and resource lifetime fault cases.
 
 ```sh
 python3 -B pkgs/oneplus8-nfc/release/test_transport.py "$kernel_source"
@@ -1044,11 +1074,15 @@ and call `pkgs.callPackage ./pkgs/oneplus8-nfc/release { inherit kernel; }`.
 The derivation verifies the kernel configuration and links the three
 modified objects together. It produces no boot image.
 
-Before any live trial, add a lifetime owner for the dedicated L12A
-handle and its dependencies, pin the clock provider and controller,
-exclude suspend and other direct writers, and account for provider
-removal and failed cleanup. Keep USB active throughout the first
-trial. Check independent PMIC readings and filtered trace timing.
+Before any live trial, separately review a temporary boot image and
+a bounded one-shot trigger gated on the running system. Verify the
+driver bindings, cluster domain, RSC runtime PM, active USB path and
+independent USB supply user again in that boot. Keep USB active
+throughout. The regulator API can report cached state. Independently
+sample L12A enable and ready, the USB consumer and a 1 → 2 → 1 user
+count. Check both BB3 flags and the filtered trace timing. Allow
+queued idle work to settle before comparing runtime usage counts.
+Defer removal of the last supply user.
 Use `check_window.py --confirmed-off` on a stopped capture with both
 enable addresses filtered as in the supply check. Expect only BB3
 traffic on active channels 0 or 1, both replies under 20 ms and
