@@ -1180,6 +1180,36 @@ validates traffic alone. The earlier `--supply` mode still requires
 an asynchronous off write and a longer pulse. Leave the NFC pins and
 controller untouched.
 
+The release reader finds the unique USB regulator before the first
+interval and checks the same path again at the end. Inside every
+interval it reopens the files for the selected regulator and checks
+its name, user count and consumer links twice. If a timed measurement
+fails, the error reports the phase and completed rows on stderr.
+A missed outer deadline also reports the elapsed nanoseconds.
+Keep partial rows for diagnosis only. Never splice samples from
+different runs or count a partial result as a pass.
+
+#### USB-powered clock measurement
+
+A temporary kernel on project 19821 completed the on and off writes
+with replies in 639 and 171 µs. The worker reported success and
+released its references. The first independent post-release sample
+exceeded the 20 ms window. Subsequent idle checks found BB3 off and
+USB still using L12A. That capture qualifies for the traffic check alone.
+
+A fresh boot of the same image with regulator discovery outside
+the timed intervals passed the complete check. The two requests
+were 108.062 ms apart. The on and off replies took 625 and 18 µs.
+All 24 loss counters were zero. The five readings took 3.050 to
+18.735 ms each. BB3 enable and settled were both low, high twice,
+then low twice. L12A stayed enabled and ready with 1, 2, 2, 1 and
+1 users. The Apps RSC, USB and PHY runtime usage counts returned
+to their initial values. The worker retained no dependencies.
+
+This verifies one complete clock cycle at the PMIC with an existing
+USB supply user. Clock delivery at H6, release of the final L12A user
+and NFC controller startup remain unverified.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux

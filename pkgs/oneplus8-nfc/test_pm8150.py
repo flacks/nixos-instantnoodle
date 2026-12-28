@@ -1,5 +1,6 @@
 """Check the bounded PM8150 reader with a simulated 100 ms BB3 vote."""
 
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -523,6 +524,58 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(
                 5_000_000 <= row["start_ns"] <= row["end_ns"] < 105_000_000, bool(v)
             )
+
+    def test_board_discovery_brackets_observation(self):
+        with patch.object(m, "find_l12a", return_value=self.ldo) as discover:
+            self.observe()
+            self.assertEqual(discover.call_count, 2)
+
+    def test_supply_changed_at_finish(self):
+        with (
+            patch.object(m, "find_l12a", side_effect=[self.ldo, self.usb]),
+            self.assertRaisesRegex(ValueError, "L12A link changed"),
+        ):
+            self.observe()
+
+    def test_slow_release_preserves_only_completed_rows(self):
+        from check_window import analyze
+        from test_window import measured
+
+        check_users = m.check_users
+
+        def delay(*args, **kwargs):
+            check_users(*args, **kwargs)
+            if self.now > 150_000_000:
+                self.now += 10_000_000
+
+        with (
+            patch.object(m, "check_users", delay),
+            self.assertRaisesRegex(ValueError, "Slow release sample") as problem,
+        ):
+            self.observe()
+        self.ready.assert_called_once_with()
+        reason, payload = str(problem.exception).split(" partial=", 1)
+        self.assertRegex(reason, r"released .*elapsed_ns=20\d{6}")
+        partial = json.loads(payload)
+        self.assertEqual(
+            [row["phase"] for row in partial], ["idle", "requested", "held"]
+        )
+        with self.assertRaisesRegex(ValueError, "five PMIC samples"):
+            analyze(measured(), confirmed_off=True, samples=partial)
+
+    def test_lost_usb_link_mid_sample(self):
+        check_users = m.check_users
+
+        def disconnect(*args, **kwargs):
+            check_users(*args, **kwargs)
+            if self.on():
+                (self.ldo / "88e3000.phy-vdda18").unlink()
+
+        with (
+            patch.object(m, "check_users", disconnect),
+            self.assertRaisesRegex(ValueError, "requested .*partial="),
+        ):
+            self.observe()
 
     def test_residue(self):
         self.stuck = True

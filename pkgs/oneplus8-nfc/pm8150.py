@@ -229,9 +229,10 @@ def find_l12a():
     return links[0].parent
 
 
-def check_users(expected, *, private=False):
+def check_users(expected, *, private=False, ldo=None):
     consumer, other = (RELEASE, CONSUMER) if private else (CONSUMER, RELEASE)
-    ldo = find_l12a()
+    if ldo is None:
+        ldo = find_l12a()
     check((ldo / "name").read_bytes() == b"vreg_l12a_1p8\n", "Unexpected USB supply")
     check(
         (ldo / "num_users").read_bytes() == (b"2\n" if expected else b"1\n"),
@@ -283,18 +284,18 @@ def wait_release_flags(fd, expected):
         sleep(0.001)
 
 
-def release_sample(fd, phase, expected):
+def release_sample(fd, phase, expected, *, ldo=None):
     start = monotonic_ns()
-    check_users(expected, private=True)
+    check_users(expected, private=True, ldo=ldo)
     flags = l12a(fd, expected, private=True)
     check(
         flags == {"software_enable": 1, "ready": 1, "follow_hwen": 128},
         "L12A not ready or pin settings changed",
     )
-    check_users(expected, private=True)
+    check_users(expected, private=True, ldo=ldo)
     result = sample(fd, phase, expected, private=True)
     end = monotonic_ns()
-    check(0 < end - start < 20_000_000, "Slow release sample")
+    check(0 < end - start < 20_000_000, f"Slow release sample elapsed_ns={end - start}")
     return {
         "phase": phase,
         "enable": result["enable"],
@@ -310,18 +311,31 @@ def observe_release(fd, ready):
     check(
         bb3_control(fd) == {"revision2": 5, "pin_control": 0}, "Unexpected BB3 control"
     )
-    rows = [release_sample(fd, "idle", False)]
+    # Discover the unique regulator at the boundaries. Each timed sample
+    # still reopens the selected files and checks both live links twice.
+    ldo = find_l12a()
+    rows = []
+
+    def measure(phase, expected):
+        try:
+            rows.append(release_sample(fd, phase, expected, ldo=ldo))
+        except (ValueError, OSError) as error:
+            # Keep failure evidence off stdout and out of the five-row result.
+            raise ValueError(f"{phase} {error} partial={json.dumps(rows)}") from error
+
+    measure("idle", False)
     ready()
     wait_release_flags(fd, True)
     sleep(0.010)
-    rows.append(release_sample(fd, "requested", True))
+    measure("requested", True)
     sleep(0.030)
-    rows.append(release_sample(fd, "held", True))
+    measure("held", True)
     wait_release_flags(fd, False)
     sleep(0.050)
-    rows.append(release_sample(fd, "released", False))
+    measure("released", False)
     sleep(0.150)
-    rows.append(release_sample(fd, "idle-again", False))
+    measure("idle-again", False)
+    check(find_l12a() == ldo, "L12A link changed")
     return rows
 
 
