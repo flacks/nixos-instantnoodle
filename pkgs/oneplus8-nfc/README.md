@@ -74,6 +74,29 @@ and the IRQ is enabled. Its `OPLUS_BUG_STABILITY` path asserts
 firmware select in `nfcc_hw_check` and assigns `NFCC_SN100_B` in probe
 even after a failed check. That assignment cannot verify a physical part.
 
+## Controller clock profiles
+
+The archived OxygenOS ODM image contains separate SN100 profiles at
+`/etc/nfc/libnfc-mtp-SN100.conf_<project>`. Read only active assignments
+in each file. The local definitions map clock source 2 to PLL and
+frequency 2 to a 19.2 MHz reference. This reference is independent of
+the host I²C transfer rate above.
+
+| Setting | 19821 | 19855 |
+| --- | --- | --- |
+| `NXP_SYS_CLK_SRC_SEL` | 0x02 | 0x02 |
+| `NXP_SYS_CLK_FREQ_SEL` | 0x02 | 0x02 |
+| `NXP_SYS_CLOCK_TO_CFG` | 0x06 | Unset |
+| `NXP_CLOCK_REQ_DELAY` | 0x1f | Unset |
+| `ENABLE_VEN_TOGGLE` | 0x01 | 0x01 |
+
+The timeout and delay lines in the 19855 file are comments. Their
+effective defaults are unknown. The profiles establish intended settings
+only. They cannot confirm which file the running HAL loaded, whether the
+reference clock is available, or whether Linux owns the enable pin.
+Keep the controller clock and the bus clock separate in any driver trial.
+Do not set `clock_ready` from the profile.
+
 ## What happens to the enable pin
 
 One OxygenOS boot on project 19821 confirmed an active binding for
