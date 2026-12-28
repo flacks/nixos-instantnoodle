@@ -142,6 +142,11 @@ in
         cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG \
           ${../pkgs/oneplus8-nfc}/test_exchange.c -o test-exchange
         ./test-exchange
+        for check in test_pmic test_owner; do
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
+            ${../pkgs/oneplus8-nfc}/release/"$check.c" -o "$check"
+          ./"$check"
+        done
         touch "$out"
       '';
   camera-flat-field =

@@ -67,13 +67,15 @@ def pair_timing(pairs):
     }
 
 
-def analyze(lines, *, supply=False):
+def analyze(lines, *, supply=False, confirmed_off=False):
+    check(not (confirmed_off and supply), "Conflicting trace modes")
+    clock_only = supply or confirmed_off
     clocks = []
     pairs = []
     pending = down = None
     last = -1
     first_result = first_read = True
-    for line in events(lines, supply=supply):
+    for line in events(lines, supply=clock_only):
         m = EVENT.search(line)
         check(m, "Unexpected event in filtered trace")
         seconds, micros, event, body = m.groups()
@@ -89,16 +91,19 @@ def analyze(lines, *, supply=False):
                 "Clock request or status",
             )
             if not i % 2:
-                # One write. Only the active on request asks for a response.
+                # Only the release experiment requests both responses.
+                if confirmed_off:
+                    check(msg["channel"] in {"0", "1"}, "Expected an active TCS")
                 check(
-                    msg["msgid"] == ("0x10108" if i == 0 else "0x10008"),
+                    msg["msgid"]
+                    == ("0x10108" if i == 0 or confirmed_off else "0x10008"),
                     "Clock message ID",
                 )
             else:
                 check(msg["channel"] == clocks[-1][1], "Clock channel changed")
             clocks.append((now, msg["channel"]))
             continue
-        check(not supply, "Expected only the BB3 transfers in the supply trace")
+        check(not clock_only, "Expected only the BB3 transfers in the supply trace")
         if event == "i2c_read":
             read = READ.fullmatch(body)
             check(read and pending is None, "Unexpected read or missing result")
@@ -131,13 +136,20 @@ def analyze(lines, *, supply=False):
 
     check(len(clocks) == 4, "Incomplete clock vote")
     on, ready, off, done = [t for t, _ in clocks]
-    check(490_000 <= off - on < 1_000_000, "Unexpected vote duration")
+    if confirmed_off:
+        # These measure traffic only. They cannot verify the PMIC samples
+        # or measure the time spent submitting the request before tracing.
+        check(0 < ready - on < 20_000, "Missing or late BB3 on completion")
+        check(0 < done - off < 20_000, "Missing or late BB3 off completion")
+        check(100_000 <= off - ready < 1_000_000, "Unexpected hold after BB3 on")
+    else:
+        check(490_000 <= off - on < 1_000_000, "Unexpected vote duration")
     timing = {
         "request_gap_us": off - on,
         "on_completion_us": ready - on,
         "off_completion_us": done - off,
     }
-    if supply:
+    if clock_only:
         check(on < ready < off < done, "Ambiguous clock completion timing")
         return timing
     before = sum(end < on for _, end in pairs)
@@ -161,12 +173,18 @@ def analyze(lines, *, supply=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--supply",
         action="store_true",
         help="expect only BB3 traffic with BB3 and L12A enable addresses traced",
     )
+    mode.add_argument(
+        "--confirmed-off",
+        action="store_true",
+        help="expect the 100 ms experiment with response requests in both directions",
+    )
     try:
-        print(json.dumps(analyze(sys.stdin, supply=parser.parse_args().supply)))
+        print(json.dumps(analyze(sys.stdin, **vars(parser.parse_args()))))
     except ValueError as error:
         sys.exit(str(error))

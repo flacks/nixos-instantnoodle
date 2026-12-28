@@ -202,6 +202,64 @@ class WindowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze(trace)
 
+    def test_confirmed_off(self):
+        def capture(ready=100, hold=100_000, done=100, on=0, off=1):
+            def request(t, value, channel, latency):
+                send, ack = vote(t, value)
+                send = send.replace("0x10008", "0x10108").replace(
+                    "tcs(m): 3", f"tcs(m): {channel}"
+                )
+                ack = ack.replace("tcs-m: 3", f"tcs-m: {channel}")
+                return [send, ack.replace(stamp(t + 100), stamp(t + latency))]
+
+            return [
+                HEADER,
+                *request(0, "0x1", on, ready),
+                *request(ready + hold, "0", off, done),
+            ]
+
+        valid = capture()
+        self.assertEqual(
+            analyze(valid, confirmed_off=True),
+            {
+                "request_gap_us": 100100,
+                "on_completion_us": 100,
+                "off_completion_us": 100,
+            },
+        )
+        analyze(capture(19_999, 120_000, 19_999, 1, 1), confirmed_off=True)
+        with self.assertRaises(ValueError):
+            analyze(valid, supply=True)
+        for bad in (
+            [HEADER, *ON, *OFF],
+            capture(ready=0),
+            capture(done=0),
+            capture(ready=20_000),
+            capture(done=20_000),
+            capture(hold=99_999),
+            capture(hold=1_000_000),
+            capture(on=2),
+            capture(off=3),
+            valid[:-1],
+            [*valid, *pair(400_000)],
+            [*valid, *valid[1:]],
+            *[
+                [line.replace(a, b) for line in valid]
+                for a, b in (
+                    ("24 total", "23 total"),
+                    ("total 0", "total 1"),
+                    ("tcs-m: 1", "tcs-m: 0"),
+                    ("0x42904", "0x42304"),
+                    ("0x10108", "0x10008"),
+                )
+            ],
+            [*valid[:3], valid[3].replace("0x10108", "0x10008"), valid[4]],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad, confirmed_off=True)
+        with self.assertRaises(ValueError):
+            analyze(valid, supply=True, confirmed_off=True)
+
     def test_request_headers(self):
         for old, new in (
             ("0x10108", "0x10008"),

@@ -1,0 +1,66 @@
+{
+  kernel,
+  lib,
+  python3,
+}:
+
+# Isolated object build. Never substitute for the phone kernel.
+assert kernel.system == "aarch64-linux";
+assert kernel.modDirVersion == "7.3.7";
+assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
+kernel.overrideAttrs (old: {
+  pname = "oneplus8-nfc-release-objects";
+  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ python3 ];
+  postConfigure = ''
+    cmp "$buildRoot/.config" ${kernel}/build.config
+    for option in COMMON_CLK QCOM_COMMAND_DB QCOM_RPMH QCOM_CLK_RPMH OF PM_SLEEP \
+        REGULATOR REGULATOR_QCOM_RPMH SPMI SPMI_MSM_PMIC_ARB REGMAP_SPMI MFD_SPMI_PMIC; do
+      grep -Fxq "CONFIG_$option=y" "$buildRoot/.config"
+    done
+  '';
+  preBuild = "";
+  buildFlags = [ "modules_prepare" ];
+  postBuild = ''
+    srcRoot="$(realpath "$buildRoot/..")"
+    test -s "$srcRoot/drivers/clk/qcom/clk-rpmh.c"
+    python3 -B ${./.}/test_transport.py "$srcRoot"
+    cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
+      ${./.}/test_pmic.c -o test_pmic
+    ./test_pmic
+    for change in ${./transport.patch} ${./provider.patch}; do
+      patch --batch --forward --fuzz=0 -d "$srcRoot" -p1 < "$change"
+    done
+    cp ${./owner.h} "$srcRoot/drivers/clk/qcom/owner.h"
+    cp ${./pmic.h} "$srcRoot/drivers/clk/qcom/pmic.h"
+    make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" KCFLAGS=-Werror \
+      drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/rpmh.o drivers/soc/qcom/rpmh-rsc.o
+    cmp "$buildRoot/.config" ${kernel}/build.config
+    cd "$buildRoot"
+    ld -r -o release.o drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/{rpmh,rpmh-rsc}.o
+    nm release.o > symbols
+    grep -E ' t op8_bb3_check$' symbols
+    grep -E ' T rpmh_try_write_active$' symbols
+    for ref in wait_for_completion_timeout regulator_disable regmap_read; do
+      grep -E " U $ref$" symbols
+    done
+    if grep -E ' U (rpmh_(cache_active|try_write_active|rsc_send_data)|i2c_|gpiod_)|__ksymtab_rpmh_try_write_active' symbols; then
+      exit 1
+    fi
+  '';
+  preInstall = "";
+  postInstall = "";
+  installPhase = ''
+    cd "$buildRoot"
+    mkdir -p "$out"
+    cp release.o symbols "$out/"
+    cp .config "$out/build.config"
+    printf '%s\n' '${kernel}' > "$out/baseline-kernel"
+    (cd "$out"; sha256sum baseline-kernel build.config release.o symbols > SHA256SUMS)
+  '';
+  dontPatchELF = true;
+  dontStrip = true;
+  meta = (old.meta or { }) // {
+    description = "Offline OnePlus 8 NFC clock release experiment for an exact kernel";
+    license = lib.licenses.gpl2Only;
+  };
+})

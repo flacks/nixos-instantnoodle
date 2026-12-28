@@ -986,6 +986,78 @@ future completions or evidence of electrical ordering. Before testing
 a last-user release, require confirmed clock shutdown, handle concurrent
 clock users and retain the supply on an ambiguous result.
 
+### Confirming BB3 shutdown offline
+
+The [release experiment](release/) targets the 7.3.7 kernel above.
+It builds a relocatable ARM64 object for inspection. Neither phone
+uses these patches. The test entry has no caller and no module
+export. Applying these patches to a phone kernel would block both
+BB3 clocks on this board, including for the existing clock diagnostic.
+
+The experiment reserves the regular and active-only BB3 names before
+each clock is registered on this board. This prevents a second
+consumer from silently sharing a prepare count. The owner takes a
+separate reference to the fixed XO parent. The leaf prepare count
+cannot indicate the state of this private vote.
+
+The one-shot sequence is as follows.
+
+1. Require the expected idle clock pair, a powered 1.8 V supply and
+   an idle PM8150 BB3 block. Check the SPMI driver binding, PMIC
+   identity, block revision and pin control before using the flags.
+2. Hold the XO parent and a dedicated regulator reference. Try once
+   for an active command slot. Leave wake slots alone. Update the
+   cached wake value only after admission. No sleep vote is added.
+3. Require a response on both writes to 0x42904. The expected
+   message ID is **0x10108** in both directions. Wait outside the
+   clock locks. Each request has its own permanent completion so an
+   interrupt after timeout can never satisfy the other wait.
+4. After each completion require two consecutive pairs of enable
+   and settled flags with the expected value. Request a 100–200 µs
+   sleep between samples. Hold the confirmed on state for 100 ms.
+   Only a confirmed off transition permits the regulator release.
+5. On ambiguity after acquisition, retain the supply handle and XO
+   reference for diagnosis until reboot. Never retry a failed
+   disable. Its error can occur before or after the core decrements
+   the count, so a retained handle cannot prove continued power.
+
+The submission and reply share a 20 ms acceptance window. The
+PMIC transition gets its own 20 ms window. These reject late
+results. Scheduling, low-level register polling and lock acquisition
+can take longer. Neither a completion nor two samples prove that
+the physical output at H6 has stopped.
+
+Run the host checks with the matching kernel source tree. The
+replay patches temporary copies and exercises the actual command
+encoder, cache, submission, completion and clock callbacks with
+simulated hardware. The normal NFC preflight also runs the PMIC
+and owner fault cases.
+
+```sh
+python3 -B pkgs/oneplus8-nfc/release/test_transport.py "$kernel_source"
+nix build --no-link .#checks.x86_64-linux.nfc-preflight
+```
+
+For the native ARM object check use the same exact kernel package
+as the [independent supply test](#independent-l12a-request-around-bb3)
+and call `pkgs.callPackage ./pkgs/oneplus8-nfc/release { inherit kernel; }`.
+The derivation verifies the kernel configuration and links the three
+modified objects together. It produces no boot image.
+
+Before any live trial, add a lifetime owner for the dedicated L12A
+handle and its dependencies, pin the clock provider and controller,
+exclude suspend and other direct writers, and account for provider
+removal and failed cleanup. Keep USB active throughout the first
+trial. Check independent PMIC readings and filtered trace timing.
+Use `check_window.py --confirmed-off` on a stopped capture with both
+enable addresses filtered as in the supply check. Expect only BB3
+traffic on active channels 0 or 1, both replies under 20 ms and
+100 ms to under one second between the on completion and off request.
+These are traffic checks only. Check the PMIC samples and the
+regulator release result separately. The earlier `--supply` mode
+still requires an asynchronous off write and a longer pulse.
+Leave the NFC pins and controller untouched.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux

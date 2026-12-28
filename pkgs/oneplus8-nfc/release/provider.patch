@@ -1,0 +1,49 @@
+--- a/drivers/clk/qcom/clk-rpmh.c
++++ b/drivers/clk/qcom/clk-rpmh.c
+@@ -211,13 +211,18 @@
+ 	return ret;
+ }
+ 
++#include "owner.h"
++
+ static int clk_rpmh_prepare(struct clk_hw *hw)
+ {
+ 	struct clk_rpmh *c = to_clk_rpmh(hw);
+ 	int ret = 0;
+ 
+ 	mutex_lock(&rpmh_clk_lock);
+-	ret = clk_rpmh_aggregate_state_send_command(c, true);
++	if (op8_reserved(c))
++		ret = -EBUSY;
++	else
++		ret = clk_rpmh_aggregate_state_send_command(c, true);
+ 	mutex_unlock(&rpmh_clk_lock);
+ 
+ 	return ret;
+@@ -228,7 +233,8 @@
+ 	struct clk_rpmh *c = to_clk_rpmh(hw);
+ 
+ 	mutex_lock(&rpmh_clk_lock);
+-	clk_rpmh_aggregate_state_send_command(c, false);
++	if (!op8_reserved(c))
++		clk_rpmh_aggregate_state_send_command(c, false);
+ 	mutex_unlock(&rpmh_clk_lock);
+ };
+ 
+@@ -1076,6 +1082,16 @@
+ 
+ 		rpmh_clk->res_addr += res_addr;
+ 		rpmh_clk->dev = &pdev->dev;
++
++		if (desc == &clk_rpmh_sm8250 &&
++		    of_machine_is_compatible("oneplus,instantnoodle")) {
++			mutex_lock(&rpmh_clk_lock);
++			if (i == RPMH_LN_BB_CLK3)
++				op8_regular = rpmh_clk;
++			if (i == RPMH_LN_BB_CLK3_A)
++				op8_ao = rpmh_clk;
++			mutex_unlock(&rpmh_clk_lock);
++		}
+ 
+ 		ret = devm_clk_hw_register(&pdev->dev, hw_clks[i]);
+ 		if (ret) {
