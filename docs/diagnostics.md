@@ -9,6 +9,7 @@ they are not installed or enabled by the base phone configuration.
 | `pkgs/mobile-boot-trust-test` | AVB, selected-generation and stage-1 execution fixtures | Finished boot image for phone-envelope tests |
 | `pkgs/mobile-nixos-root-fixture` | Disposable verity, switch-root, update and rollback tests | Pinned Nixpkgs/Mobile NixOS source; physical-test recovery identity |
 | `pkgs/mobile-{initrd-ssh,luks-input,standalone-recovery,verity-ram}-test` | Isolated recovery and encrypted-input checks | Pinned Mobile NixOS source as required by each package |
+| [`pkgs/oneplus8-nfc/stock-reader`](../pkgs/oneplus8-nfc/stock-reader/README.md) | Temporary OxygenOS NFC-A discovery and removal comparison | Android SDK, authorized stock phone and empty test tag |
 | [`pkgs/oneplus8-nfc`](../pkgs/oneplus8-nfc/README.md) | NFC image preflight, simulated startup and separate address and clock checks without NFC traffic | Trusted Linux image hash for offline verification and exact kernel for each module |
 | `pkgs/qcom-secure-state-probe`, `pkgs/qseecom-{utc-probe,keymaster-lookup}` | Explicit hardware/security diagnostics | Exact target kernel and required diagnostic symbol baseline |
 | `pkgs/qseecom-firmware-inspect` | Offline split-QSEECom ELF inspection | Owner-supplied firmware files |

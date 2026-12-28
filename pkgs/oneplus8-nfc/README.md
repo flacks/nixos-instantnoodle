@@ -168,8 +168,8 @@ One OxygenOS boot on project 19821 confirmed an active binding for
 `nq-nci` at address 0x28 below the 0x984000 controller. Both 0x18 and 0x19
 were present on that adapter. Android declared the NFC feature and its
 service was registered. The shell did not expose the live device tree or
-IRQ wake setting. The bus rate, silicon revision and ability to read tags
-remain unconfirmed.
+IRQ wake setting. The bus rate and silicon revision remain unknown. A later
+[blank tag check](#stock-blank-tag-check) confirmed NFC-A discovery.
 
 The SM8250 TLMM readings after the return to Linux matched an earlier
 Linux capture. They also matched the readings before shutdown and after
@@ -328,6 +328,36 @@ the supply voltage or show whether another device depends on VEN.
 R2411 in the [board drawing](#board-drawing-and-shared-supplies) is
 one possible source of this level in addition to the TLMM pull-up.
 
+## Stock blank tag check
+
+On project 19821, OxygenOS 13.1 detected a fresh blank NTAG 213 emulated
+by a Flipper Zero. The [temporary reader](stock-reader/README.md) started
+at zero and recorded exactly two detections and two link losses. The
+operator confirmed that each loss followed moving the tag away.
+
+| Presentation | Detected / removed totals | Time from discovery to observed loss |
+| --- | --- | ---: |
+| Unlocked | 1 / 1 | 2.697 s |
+| After locking and unlocking | 2 / 2 | 3.331 s |
+
+These intervals include time holding the tag. The reader paused for
+13.237 s between trials. This checks recovery after a screen lock.
+It does not measure RF latency or prove suspend, wake by tag, NDEF
+reading, or Linux controller support.
+
+An earlier reader using `NfcAdapter.ignore` saw duplicate discovery
+after 273 ms and recorded no removal. Exclude this run. In
+[Android 13 NFC service](https://android.googlesource.com/platform/packages/apps/Nfc/+/refs/heads/android13-release/src/com/android/nfc/NfcService.java#2670),
+the reader path with `FLAG_READER_SKIP_NDEF_CHECK` returns before the
+debounce check. This could explain the duplicate. The vendor service
+was not traced. The successful version tracked the NFC-A link instead.
+Both builds were removed. The published source adds further cleanup
+on failed checks and was verified offline after this run.
+
+After booting Linux again, the four TLMM readings matched the earlier
+samples, both slider addresses were present, 0x28 was free and the BB3
+prepare and enable counts were zero.
+
 ## Before a hardware trial
 
 1. On stock, check only the live project and SoC revision, the shared bus
@@ -357,7 +387,10 @@ controller kept its configuration. No RF discovery or routing follows.
 Close drops model state without proposing another reset. A real transport
 would need its own reviewed power and close sequence.
 
-Every simulated start requires explicit boolean inputs. Set
+Supply a fresh sample of the five boolean inputs to `start` and to
+`receive` immediately after the reset notification and final INIT reply.
+The intermediate reset response may share an asserted IRQ with the
+notification. No idle check is needed between those two frames. Set
 `irq_asserted`, `firmware_mode` and `shared_owner` to false, and
 `power_ready` and `clock_ready` to true only in a known-ready fixture.
 Missing or ambiguous values reject the attempt before any proposed
@@ -532,7 +565,10 @@ samples it again before each header and payload, and rejects impossible
 lengths before the second read. The HAL issues two reads and the
 stock kernel checks the line on each read. A continuously asserted level
 can cover the response and notification. No second edge is required.
-Any failed wake, short transfer or readiness loss stops the attempt.
+After parsing the last INIT reply, the exchange checks readiness and
+requires an idle interrupt within the same deadline. A pending frame
+ends the attempt without another read. Any failed wake, short transfer
+or readiness loss stops the attempt.
 There is no implicit retry, extra command on error, configuration write
 or RF discovery.
 
