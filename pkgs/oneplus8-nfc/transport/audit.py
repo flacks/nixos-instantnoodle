@@ -58,6 +58,22 @@ modules = {
 modules["oneplus8_nfc_combined.ko"] = (
     modules["oneplus8_nfc_observe.ko"] | modules["oneplus8_nfc_clock.ko"]
 )
+modules["oneplus8_nfc_supply.ko"] = modules["oneplus8_nfc_clock.ko"] | {
+    "__module_get",
+    "__of_parse_phandle_with_args",
+    "__pm_runtime_idle",
+    "__root_device_register",
+    "of_find_property",
+    "of_property_read_string",
+    "of_regulator_get_optional",
+    "pm_runtime_get_if_active",
+    "regulator_disable",
+    "regulator_enable",
+    "regulator_get_voltage",
+    "regulator_is_enabled",
+    "regulator_put",
+    "root_device_unregister",
+}
 if module.name not in modules:
     raise SystemExit("Unknown NFC diagnostic module")
 required = common | modules[module.name]

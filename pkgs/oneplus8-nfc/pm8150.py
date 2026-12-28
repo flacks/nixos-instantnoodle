@@ -155,19 +155,19 @@ def sample(fd, phase, expected):
     return {"phase": phase, "enable": enable, "settled": settled, "us": elapsed // 1000}
 
 
-def observe(fd, ready):
-    samples = [sample(fd, "idle", False)]
+def observe(fd, ready, measure=sample):
+    samples = [measure(fd, "idle", False)]
     ready()
     wait_for(True)
     sleep(0.010)
-    samples.append(sample(fd, "requested", True))
+    samples.append(measure(fd, "requested", True))
     sleep(0.030)
-    samples.append(sample(fd, "held", True))
+    samples.append(measure(fd, "held", True))
     wait_for(False)
     sleep(0.050)
-    samples.append(sample(fd, "released", False))
+    samples.append(measure(fd, "released", False))
     sleep(0.150)
-    samples.append(sample(fd, "idle-again", False))
+    samples.append(measure(fd, "idle-again", False))
     return samples
 
 
@@ -189,11 +189,11 @@ def check_supply_layout():
     )
 
 
-def l12a(clock_fd):
+def l12a(clock_fd, expected=False):
     # SID 1 is the regulator bank. No clock addresses on this descriptor.
     check_supply_layout()
     start = monotonic_ns()
-    sample(clock_fd, "before", False)
+    sample(clock_fd, "before", expected)
     fd = os.open(SUPPLY_MAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
     try:
         check(_record(fd, 0x4B04) == 4, "Expected LDO")
@@ -210,10 +210,56 @@ def l12a(clock_fd):
         check(flags() == result, "L12A flags changed")
     finally:
         os.close(fd)
-    sample(clock_fd, "after", False)
+    sample(clock_fd, "after", expected)
     check(monotonic_ns() - start < 20_000_000, "Slow L12A sample")
     check_supply_layout()
     return result
+
+
+USB_PHY = Path("/sys/devices/platform/soc@0/88e3000.phy")
+CONSUMER = Path("/sys/devices/op8-nfc-supply")
+
+
+def find_l12a():
+    links = list(Path("/sys/class/regulator").glob("regulator.*/88e3000.phy-vdda18"))
+    check(len(links) == 1, "Expected one USB supply link")
+    return links[0].parent
+
+
+def check_users(expected):
+    ldo = find_l12a()
+    check((ldo / "name").read_bytes() == b"vreg_l12a_1p8\n", "Unexpected USB supply")
+    check(
+        (ldo / "num_users").read_bytes() == (b"2\n" if expected else b"1\n"),
+        "Unexpected L12A user count",
+    )
+    check(
+        (ldo / "88e3000.phy-vdda18").resolve(strict=True) == USB_PHY,
+        "Lost USB supply link",
+    )
+    own = ldo / "op8-nfc-supply-vdda18"
+    if expected:
+        check(
+            own.is_symlink() and own.resolve(strict=True) == CONSUMER,
+            "Missing diagnostic link",
+        )
+    else:
+        check(
+            not os.path.lexists(own) and not os.path.lexists(CONSUMER),
+            "Diagnostic consumer still present",
+        )
+
+
+def supply_sample(fd, phase, expected):
+    check_users(expected)
+    result = sample(fd, phase, expected)
+    flags = l12a(fd, expected)
+    check(
+        flags == {"software_enable": 1, "ready": 1, "follow_hwen": 128},
+        "L12A not ready or pin settings changed",
+    )
+    check_users(expected)
+    return result | {"l12a": flags, "users": 2 if expected else 1}
 
 
 def run(mode):
@@ -227,6 +273,8 @@ def run(mode):
             result = l12a(fd)
         elif mode == "bb3-control":
             result = bb3_control(fd)
+        elif mode == "observe-supply":
+            result = observe(fd, lambda: print("ready", flush=True), supply_sample)
         elif mode == "observe-bb3":
             result = observe(fd, lambda: print("ready", flush=True))
         elif mode == "idle":
@@ -246,8 +294,11 @@ if __name__ == "__main__":
         ["gpio3"],
         ["bb3-control"],
         ["observe-bb3"],
+        ["observe-supply"],
     ):
-        sys.exit("Expected idle, l12a, gpio3, bb3-control or observe-bb3")
+        sys.exit(
+            "Expected idle, l12a, gpio3, bb3-control, observe-bb3 or observe-supply"
+        )
     try:
         print(json.dumps(run(sys.argv[1])))
     except (OSError, ValueError) as error:

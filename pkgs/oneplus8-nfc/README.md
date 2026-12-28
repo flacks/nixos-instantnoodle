@@ -623,8 +623,10 @@ The independent development package
 `pkgs.callPackage ./clock { inherit kernel; }` targets the same exact
 kernel as the address check. The package tests the real module source
 against a simulated clock provider and checks the final ARM imports.
-It has no I²C, GPIO, IRQ, regulator, clock rate change or raw register
-operations. The package is outside the phone configuration.
+The clock-only module `oneplus8_nfc_clock.ko` has no I²C, GPIO, IRQ,
+regulator, clock rate change or raw register operations. The separate
+[supply check](#independent-l12a-request-around-bb3) has its own import
+list. Neither module is included in the phone configuration.
 
 On an idle system with both BB3 consumers unused, an explicitly armed
 insertion briefly requests `RPMH_LN_BB_CLK3_A` through the common clock
@@ -912,6 +914,48 @@ initialization tables. The [pin control routines](https://github.com/fwonly123/B
 use the low nibble for enable selection and the high nibble for mode.
 Do not count bit 7 of 0x4b47 as an enable vote. This check cannot
 confirm physical clock delivery at H6 or resolve the shared VEN pin.
+
+### Independent L12A request around BB3
+
+The development package also builds `oneplus8_nfc_supply.ko` for the
+verified 7.3.7 kernel. This is an explicitly armed, single-use check
+with USB **already active**. It takes no voltage, load or mode settings
+and performs no I²C, GPIO, RF or NFC controller operations. It cannot
+test a cold rail start, suspend or the shared enable line.
+
+The module checks the board, command database, USB PHY lookup by name,
+supply phandles, constraints and bound drivers. It excludes system
+sleep and holds the active USB controller with runtime PM. A separate
+root device looks up the PHY's L12A phandle so its regulator handle and
+sysfs link are distinct from USB's. It checks for an enabled 1.8 V
+supply, adds one consumer request, runs the existing 500 ms BB3 test,
+then drops the clock request before releasing the regulator. The clock
+driver sends the off command asynchronously. Software ordering alone
+cannot establish when the PMIC acted.
+
+Start the read-only `pm8150.py observe-supply` before the separate
+insertion. The reader reports ready after its idle sample. It expects
+a transition within 1.5 seconds, samples twice during the request and
+twice after it. Require the following evidence together.
+
+- The L12A user count goes from one to two and back to one. The USB
+  link stays intact and the second link exists only during the request.
+- Each pair of L12A readings agrees, bracketed by matching BB3 state.
+  L12A remains enabled and ready with the original pin settings.
+- An isolated RPMh trace shows matching BB3 on and off transfers and
+  completions at 0x42904 with no dropped events. With the USB user
+  active, expect no enable traffic for L12A at 0x42304.
+- Check the exact module identity, `completed=Y`, `release_failed=N`
+  and zero module references before removal. Recheck USB, both clocks,
+  the existing slider and pin state afterward.
+
+Insertion status alone is insufficient. In this kernel a regulator
+disable error can occur on either side of the consumer count change.
+If release fails, the module keeps the handle and consumer, pins
+itself and reports `completed=N` and `release_failed=Y`. Stop the
+experiment and arrange a normal reboot. Never retry the decrement,
+force the supply off or force module removal. The host tests cover
+both failure paths without injecting faults into a phone.
 
 ### Separate sleep clock candidate
 

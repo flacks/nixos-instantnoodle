@@ -72,6 +72,70 @@ class ClockTest(unittest.TestCase):
                     m.identify(42)
                 self.assertEqual(self.log, list(IDS)[: list(IDS).index(addr) + 1])
 
+    def test_joint_samples(self):
+        flags = {"software_enable": 1, "follow_hwen": 128, "ready": 1}
+        with (
+            patch.object(m, "l12a", return_value=flags) as supply,
+            patch.object(m, "check_users") as users,
+        ):
+            rows = m.observe(42, self.ready, m.supply_sample)
+            self.assertEqual([r["users"] for r in rows], [1, 2, 2, 1, 1])
+            self.assertEqual([r["l12a"] for r in rows], [flags] * 5)
+            self.assertEqual(
+                [call.args[0] for call in users.call_args_list],
+                [False] * 2 + [True] * 4 + [False] * 4,
+            )
+            self.assertEqual(
+                [call.args for call in supply.call_args_list],
+                [(42, s) for s in (False, True, True, False, False)],
+            )
+            for key in flags:
+                supply.return_value = flags | {key: 0}
+                with self.assertRaisesRegex(ValueError, "L12A"):
+                    m.supply_sample(42, "idle", False)
+
+    def test_consumer_links(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            phy, consumer, ldo = base / "phy", base / "consumer", base / "ldo"
+            phy.mkdir()
+            ldo.mkdir()
+            (ldo / "name").write_text("vreg_l12a_1p8\n")
+            (ldo / "num_users").write_text("1\n")
+            usb = ldo / "88e3000.phy-vdda18"
+            usb.symlink_to(phy)
+            own = ldo / "op8-nfc-supply-vdda18"
+            with (
+                patch.object(m, "find_l12a", return_value=ldo),
+                patch.object(m, "USB_PHY", phy),
+                patch.object(m, "CONSUMER", consumer),
+            ):
+                m.check_users(False)
+                with self.assertRaises(ValueError):
+                    m.check_users(True)
+                (ldo / "num_users").write_text("2\n")
+                consumer.mkdir()
+                own.symlink_to(consumer)
+                m.check_users(True)
+                with self.assertRaises(ValueError):
+                    m.check_users(False)
+                usb.unlink()
+                usb.symlink_to(consumer)
+                with self.assertRaises(ValueError):
+                    m.check_users(True)
+                usb.unlink()
+                usb.symlink_to(phy)
+                own.unlink()
+                with self.assertRaises(ValueError):
+                    m.check_users(True)
+                consumer.rmdir()
+                own.symlink_to(consumer)
+                (ldo / "num_users").write_text("1\n")
+                with self.assertRaises(ValueError):
+                    m.check_users(False)
+
     def test_only_permitted_registers(self):
         with patch.object(m.os, "pread") as read:
             for addr in (0x5004, 0x5208, 0x5347, 0x5348, 0x534C, 0x5408, 0xC208):
@@ -241,6 +305,30 @@ class SupplyTest(unittest.TestCase):
         )
         self.regs[0x4B08] = 7
         self.assertEqual(m.l12a(42)["ready"], 0)
+
+    def test_active_clock_brackets_supply(self):
+        with (
+            patch.object(m, "active", return_value=True),
+            patch.object(m, "sample", wraps=m.sample) as sample,
+        ):
+            with self.assertRaisesRegex(ValueError, "Unexpected BB3"):
+                m.l12a(42, True)
+            sample.assert_called_once_with(42, "before", True)
+        with (
+            patch.object(m, "active", side_effect=[True, True, True, False]),
+            patch.object(
+                m.os,
+                "pread",
+                lambda fd, size, off: (
+                    b"%04x: 80\n" % (off // 9)
+                    if fd == 42
+                    else self.pread(fd, size, off)
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "Vote changed"):
+                m.l12a(42, True)
+            self.closed.assert_called_once_with(43)
 
     def test_supply_identity_and_failed_reads(self):
         for addr in self.regs:
