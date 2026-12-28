@@ -107,14 +107,17 @@ in
         nativeBuildInputs = [
           pkgs.python3
           pkgs.dtc
+          pkgs.gawk
           pkgs.stdenv.cc
         ];
         PYTHONPATH = ../pkgs/oneplus8-input-discovery;
       }
       ''
         python3 -B ${../pkgs/oneplus8-nfc}/test_pm8150.py
+        python3 -B ${../pkgs/oneplus8-nfc}/test_pins.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_preflight.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
+        python3 -B ${../pkgs/oneplus8-nfc}/test_stock_overlay.py
         python3 -B ${../pkgs/oneplus8-nfc}/transport/test.py
         python3 -B ${../pkgs/oneplus8-nfc}/clock/test.py
         cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG \

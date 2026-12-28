@@ -36,15 +36,37 @@ ownership, dynamically registered clients or actual electrical state.
 ## Wiring evidence and limits
 
 Match the project and SoC revision before comparing an OxygenOS 13.1
-IN2017 base tree with its overlay. These zero-based indices apply to
-the archived images. Both boot slots have the same project order. Applying
-the matching overlay offline with `fdtoverlay` confirmed the bus rate
-property, both slider addresses and the enable pin in all 12 combinations.
+IN2017 base tree with its overlay. The base trees kept their order across
+the archived slots. The same two overlay payloads moved to different
+positions in the second DTBO table. Use the project number to find the
+entry in each file. These indices are zero-based.
 
-| Project | Base trees for Kona v2.1, v2, v1 | DTBO entry | NFC fragment | IST8801 fragment |
-| --- | --- | ---: | ---: | ---: |
-| 19821 | 6, 7, 8 | 2 | 57 | 72 |
-| 19855 | 9, 10, 11 | 16 | 64 | 80 |
+| Project | Base trees for Kona v2.1, v2, v1 | DTBO A | DTBO B | NFC fragment | IST8801 fragment |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 19821 | 6, 7, 8 | 2 | 15 | 57 | 72 |
+| 19855 | 9, 10, 11 | 16 | 0 | 64 | 80 |
+
+Run the offline lookup on a saved image with a trusted full-file digest.
+The table can end before the partition data does. The digest covers both.
+
+```sh
+export PYTHONPATH=pkgs/oneplus8-input-discovery
+python3 -B pkgs/oneplus8-nfc/test_stock_overlay.py
+python3 -B pkgs/oneplus8-nfc/stock_overlay.py "$dtbo" \
+  --sha256 "$dtbo_sha256" --project 19821
+```
+
+The checker accepts the archived uncompressed v0 format. It requires a
+unique match for the model and `oplus,dtsi_no`, checks the address, GPIOs
+and slider bus rate, then compares the entire overlay including fixups
+with its reviewed digest. A new payload needs independent review. The
+reported index identifies a candidate for offline application with
+`fdtoverlay`. It cannot identify the tree selected by a live bootloader.
+
+Applying the slot A overlays to six matching base trees from each boot
+slot confirmed the shared bus rate property, slider addresses and
+enable pin. Applying the slot B overlays to the six slot B trees gave
+byte-identical results. The 18 applications produced six distinct trees.
 
 Both overlays identify the board option as SN100T and describe
 `qcom,nq-nci` at 0x28. The project trees use GPIO 83 for enable.
@@ -56,7 +78,7 @@ revision `01fb3921`.
 The base trees leave `qupv3_se1_i2c` at `/soc/i2c@984000` disabled
 with no bus rate. The NFC fragment enables it. The IST8801 fragment
 sets `qcom,clk-freq-out` to 400000, as does fragment 73 for the alternate
-Hall sensor in entry 2. This is a vendor request for a 400 kHz shared
+Hall sensor on project 19821. This is a vendor request for a 400 kHz shared
 bus. It does not measure the bus speed or set the NFC reference clock.
 Neither overlay supplies `clock-frequency` on this bus. Keep the Linux
 100 kHz baseline for initial comparisons.
@@ -117,8 +139,12 @@ service was registered. The shell did not expose the live device tree or
 IRQ wake setting. The bus rate, silicon revision and ability to read tags
 remain unconfirmed.
 
-After returning to Linux, two observations of the SM8250 TLMM controller
-matched an earlier Linux capture during unrelated modem diagnostics.
+The SM8250 TLMM readings after the return to Linux matched an earlier
+Linux capture. They also matched the readings before shutdown and after
+a normal power-off and power-button start with USB disconnected. The
+battery stayed connected. On the new Linux 7.3.7 boot, the first sample
+spanned 39.44–39.46 seconds of uptime. I²C 1 was already present. Two
+later samples at 58.30 and 71.96 seconds gave the same result.
 
 | Pin | Direction | Sampled level | Bias |
 | ---: | --- | --- | --- |
@@ -127,12 +153,26 @@ matched an earlier Linux capture during unrelated modem diagnostics.
 | 110 | Input | Low | Pull-down |
 | 111 | Input | Low | Pull-down |
 
-All four reported function 0 and 2 mA drive configuration. In a saved
-Linux GPIO debug listing, filter by parent `platform/f100000.pinctrl`
-before matching pin numbers. Linux 7.3.7 `msm_gpio_dbg_show_one` reads
-the input bit for an input and the output latch for an output. The high
-reading on GPIO 83 cannot establish the source of the level, supply
-voltage, or exclusive control of the chip.
+Linux displayed `func0` and 2 mA on all four lines. In Linux 7.3.7,
+`msm_gpio_dbg_show_one` reports only the low three mux bits. It reads
+the input bit for an input and the output latch for an output. These
+samples establish that an immediate restart from OxygenOS is unnecessary
+for the high reading on GPIO 83. They leave the earlier boot stages,
+source of the level, rail voltage and shared power ownership unresolved.
+
+To filter existing debugfs listings with GNU awk, use the two pinmux
+snapshots in capture order around the GPIO sample.
+
+```sh
+LC_ALL=C gawk -f pkgs/oneplus8-nfc/pins.awk "$mux_before" "$gpio" "$mux_after"
+```
+
+Use `pinmux-pins` from `pinctrl/f100000.pinctrl` for both snapshots.
+The filter requires four unclaimed pins in each and exactly one matching
+TLMM controller in the GPIO listing. It emits only the four lines.
+Generating a live `/sys/kernel/debug/gpio` listing can also read other
+GPIO controllers including the PMIC. The filter limits output only.
+Ownership can change between snapshots.
 
 The OnePlus driver changes the same line at several points.
 
