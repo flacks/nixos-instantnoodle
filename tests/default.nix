@@ -115,6 +115,7 @@ in
       ''
         python3 -B ${../pkgs/oneplus8-nfc}/test_pm8150.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_pins.py
+        python3 -B ${../pkgs/oneplus8-nfc}/test_window.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_preflight.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_stock_overlay.py

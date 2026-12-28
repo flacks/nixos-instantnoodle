@@ -412,9 +412,9 @@ From this directory, `pkgs.callPackage ./transport { inherit kernel; }`
 takes the exact phone kernel as its build input.
 It is separate from the phone configuration. It rebuilds the module kit
 using that kernel's flags and checks the configuration, exported symbols,
-module version and undefined ELF symbols. It installs only the observer
-and build evidence in its Nix output. It does not install or start a
-service on the phone.
+module version and undefined ELF symbols. Its Nix output contains the
+address observer, the combined diagnostic and their build evidence.
+Neither is part of the installed phone configuration.
 
 The observer refuses insertion unless explicitly armed. On the expected
 GENI adapter it checks that the slider owns 0x18 and has its companion
@@ -539,6 +539,42 @@ that same pin. Their MP2650 consumer is commented out in the matching
 OnePlus source. These unused definitions establish neither a charger
 connection nor a clock assignment. Leave GPIO 3 untouched.
 
+## Address reservation with a clock request
+
+The transport package builds a separate, explicitly armed diagnostic,
+`oneplus8_nfc_combined.ko`. It reserves 0x28, checks both slider clients
+and requires zero adapter retries before requesting active-only BB3
+for 500 ms. It drops the clock reference before releasing the address
+and rechecks the slider clients. It excludes system sleep, leaves the
+bus lock free for slider polling and has no NFC transfer, GPIO, IRQ or
+regulator operation. Ownership and retry checks are snapshots. Exclude
+other users of the adapter and clock during this check.
+
+Use an isolated ftrace instance with global timestamps. Limit RPMh
+`rpmh_send_msg` and `rpmh_tx_done` to the apps RSC and address 0x42904,
+and limit sends to active state. Enable only `i2c_read` and `i2c_result`
+on adapter 1 for the slider. These events omit transfer payloads.
+Capture at least two nominal 200 ms poll periods on each side of the
+request. Stop tracing and check every CPU for overruns and dropped
+events before interpreting the trace.
+
+`python3 -B check_window.py` reads that trace on standard input. It
+requires a matching completion on each request channel and a pair of
+successful three-byte transfers at 0x18 then 0x19 before, during and
+after the request. Pairs crossing a boundary do not count. The driver
+can skip the second read if the first sample is unavailable. Missing
+pairs need investigation even if a transfer succeeded. Only the
+transfer results are visible here. Validate the slider input separately.
+
+On project 19821 with Linux 7.3.7, the two requests were 508.448 ms
+apart. The on and off completions took 617 µs and 142 µs. Both PM8150
+flags rose during the reservation and cleared after release. The trace
+showed two complete slider pairs before the request, two during it and
+three after release, with no dropped events. Poll starts were 207–209 ms
+apart. The slider axis, four pin readings, driver bindings and kernel
+taint matched their original values after unload. The check sent no
+traffic to 0x28. Clock delivery at H6 and the role of G5 remain open.
+
 ## Startup transport under test
 
 The archived IN2017 OxygenOS 13.1 kernel and the matching normal-mode
@@ -574,12 +610,22 @@ or RF discovery.
 
 `i2c-start.c` adapts that exchange to synchronous Linux I²C transfers.
 Kbuild compiles it separately as an object without a module entry point.
-It is never linked into the observer. Its caller would have to own the
-validated client and exclude other users, changes to adapter retries,
+It is never linked into any diagnostic module. Its caller would have to
+own the validated client and exclude other users, changes to adapter retries,
 power transitions and suspend throughout. The deadlines bound polling
 and reject late results. They cannot cancel a blocked kernel call.
 An owner must also account for underlying controller timeouts and define
 how to leave the device on every failure path.
+
+The wake and command writes use separate transfers. Both OnePlus
+`1d2678a3548f` and Linux 7.3.7 release the segment lock after each
+`i2c_transfer()` in `drivers/i2c/i2c-core-base.c`. A slider transfer
+can run between the writes. On this Linux system a pair of slider
+reads occupied 1.72–3.40 ms from first request to last result in the
+seven observed polls. This small sample cannot bound the delay.
+The stock driver gives no maximum gap between a successful wake and
+its command. Keep the two STOPs and allow slider polling while waiting
+for replies. Do not hold the bus lock over the entire startup deadline.
 
 A board-specific owner remains missing. None of the 12 merged stock
 trees assigns a direct clock or supply to the NFC node. The kernel's
@@ -591,6 +637,6 @@ address.
 
 Run the host checks from the repository root with
 `nix build --no-link .#checks.x86_64-linux.nfc-preflight`. This includes
-both diagnostic modules against kernel doubles, the packet exchange and the
-Linux adapter against a simulated bus. Each ARM development package
-also runs its diagnostic tests natively.
+the diagnostic modules against kernel doubles, the trace reader, the
+packet exchange and the Linux adapter against a simulated bus. Each ARM
+development package also runs its diagnostic tests natively.

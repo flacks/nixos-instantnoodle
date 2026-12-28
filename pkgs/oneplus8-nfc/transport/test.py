@@ -1,4 +1,4 @@
-"""Compile the observer against deterministic kernel API doubles."""
+"""Exercise both entry points. The clock double checks timing and ownership."""
 
 import os
 import shlex
@@ -24,20 +24,29 @@ with tempfile.TemporaryDirectory(prefix="nfc-observer-") as directory:
     for header in headers:
         (tmp / f"linux/{header}.h").touch()
     cc = shlex.split(os.environ.get("CC", "cc"))
-    subprocess.run(
-        [
-            *cc,
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-unused-parameter",
-            "-UNDEBUG",
-            "-I" + directory,
-            str(src / "test.c"),
-            "-o",
-            str(tmp / "test"),
-        ],
-        check=True,
-    )
-    subprocess.run([str(tmp / "test")], check=True)
+    # Mirror Kbuild's two source directories with a fake BB3 provider.
+    observe = tmp / "observe"
+    observe.mkdir()
+    for file in ("test.c", "reservation.h", "combined.c", "observe.c"):
+        (observe / file).write_bytes((src / file).read_bytes())
+    (tmp / "clock").mkdir()
+    (tmp / "clock/bb3.h").touch()
+    for flags in ([], ["-DTEST_COMBINED"]):
+        subprocess.run(
+            [
+                *cc,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-parameter",
+                "-UNDEBUG",
+                *flags,
+                "-I" + directory,
+                str(observe / "test.c"),
+                "-o",
+                str(tmp / "test"),
+            ],
+            check=True,
+        )
+        subprocess.run([str(tmp / "test")], check=True)

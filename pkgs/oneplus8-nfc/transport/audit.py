@@ -55,6 +55,9 @@ modules = {
         "of_clk_get_from_provider",
     },
 }
+modules["oneplus8_nfc_combined.ko"] = (
+    modules["oneplus8_nfc_observe.ko"] | modules["oneplus8_nfc_clock.ko"]
+)
 if module.name not in modules:
     raise SystemExit("Unknown NFC diagnostic module")
 required = common | modules[module.name]

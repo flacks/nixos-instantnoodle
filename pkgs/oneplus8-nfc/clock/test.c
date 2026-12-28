@@ -106,7 +106,7 @@ static struct platform_device *of_find_device_by_node(struct device_node *n)
 }
 static void put_device(struct device *d)
 {
-	assert(d == &provider.dev && devices == 1 && !d->locked && !sleep_lock);
+	assert(d == &provider.dev && devices == 1 && !d->locked && sleep_lock);
 	--devices;
 }
 static unsigned int lock_system_sleep(void)
@@ -117,7 +117,7 @@ static unsigned int lock_system_sleep(void)
 }
 static void unlock_system_sleep(unsigned int flags)
 {
-	assert(sleep_lock == 1 && flags == 42 && !provider.dev.locked);
+	assert(sleep_lock == 1 && flags == 42 && !provider.dev.locked && !devices && !nodes);
 	--sleep_lock;
 }
 static bool device_trylock(struct device *d)
@@ -143,7 +143,7 @@ struct clk {
 };
 static struct clk regular, active, xo, *target;
 static unsigned int lookups, attempts, sleeps, releases;
-static bool voted;
+static bool voted, combined;
 
 static void device_unlock(struct device *d)
 {
@@ -205,7 +205,7 @@ static int clk_prepare_enable(struct clk *c)
 }
 static void msleep(unsigned int ms)
 {
-	assert(ms == 100 && voted && provider.dev.locked && !sleeps);
+	assert(ms == (combined ? 500 : 100) && voted && provider.dev.locked && !sleeps);
 	++sleeps;
 	if (fail == OVERLAP) target->hw.other = true;
 }
@@ -243,9 +243,16 @@ static void exercise(enum fault fault, struct clk *which)
 		target->parent = &other_parent;
 	}
 	if (fail == PREPARED) target->hw.other = true;
-	rc = clock_init();
+	if (combined) {
+		unsigned int flags = lock_system_sleep();
+
+		rc = check_bb3(500);
+		unlock_system_sleep(flags);
+	} else {
+		rc = clock_init();
+	}
 	assert(fail == GOOD ? rc == 0 : rc < 0);
-	assert(completed == (fail == GOOD));
+	assert(completed == (!combined && fail == GOOD));
 	if (fail == LOOKUP) assert(rc == -EAGAIN);
 	if (fail == PREPARE_ERROR) assert(rc == -ETIMEDOUT);
 	/* All resources must already be released before module exit. */
@@ -267,10 +274,13 @@ int main(void)
 {
 	assert(result_ops.set("1", NULL) == -EPERM && !completed);
 	assert(!arm && clock_init() == -EPERM && !lookups && !attempts);
-	for (int i = GOOD; i < END; ++i) {
-		exercise(i, &regular);
-		if (i >= LOOKUP) exercise(i, &active);
+	for (int mode = 0; mode < 2; ++mode) {
+		combined = mode;
+		for (int i = GOOD; i < END; ++i) {
+			exercise(i, &regular);
+			if (i >= LOOKUP) exercise(i, &active);
+		}
 	}
-	printf("Unarmed refusal and %d simulated clock cases passed\n", END + END - LOOKUP);
+	printf("Unarmed refusal and %d simulated clock cases passed in both windows\n", END + END - LOOKUP);
 	return 0;
 }

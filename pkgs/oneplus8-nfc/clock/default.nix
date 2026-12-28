@@ -29,6 +29,7 @@ kernel.overrideAttrs (old: {
   postBuild = ''
     cp ${kernel}/Module.symvers Module.symvers
     mkdir clock
+    cp ${./bb3.h} clock/bb3.h
     cp ${./clock.c} clock/clock.c
     cp ${./Makefile} clock/Makefile
     python3 -B ${./.}/test.py
@@ -54,7 +55,7 @@ kernel.overrideAttrs (old: {
     cp clock/oneplus8_nfc_clock.ko "$modules/"
     cp .config "$directory/build.config"
     cp ${kernel}/Module.symvers "$directory/kernel.symvers"
-    cp clock/clock.c clock/Makefile "$directory/source/"
+    cp clock/clock.c clock/bb3.h clock/Makefile "$directory/source/"
     printf '%s\n' '${kernel}' > "$directory/baseline-kernel"
     modinfo "$modules/oneplus8_nfc_clock.ko" > "$directory/modinfo.txt"
     (cd "$out"; sha256sum lib/modules/${kernel.modDirVersion}/extra/*.ko \

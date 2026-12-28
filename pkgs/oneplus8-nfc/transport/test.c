@@ -19,6 +19,7 @@
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((intptr_t)(p))
 #define I2C_FUNC_I2C 1
+#define READ_ONCE(x) (x)
 typedef uint32_t u32;
 
 struct kernel_param { int unused; };
@@ -36,7 +37,7 @@ struct device {
 	bool locked;
 };
 struct platform_device { struct device dev; };
-struct i2c_adapter { struct device dev; };
+struct i2c_adapter { struct device dev; int retries; };
 struct i2c_client {
 	struct device dev;
 	struct i2c_adapter *adapter;
@@ -48,7 +49,8 @@ enum failure {
 	UNBOUND, ADAPTER, PARENT, WRONG_BUS, FUNCTION, MISSING, DUPLICATE,
 	OTHER, HAS_NFC, WRONG_DRIVER, FLAG, MISSING_DT, MISSING_UP, BAD_UP,
 	UNBOUND_UP, BUSY_UP, IN_USE, NOT_BOUND, LOST_SLIDER, WRONG_CLIENT,
-	AFTER, END
+	AFTER, END, RETRIES, CLOCK_BUSY, CLOCK_TIMEOUT, RETRIES_CHANGED,
+	CLIENT_CHANGED, LOST_UP, AFTER_CLOCK, COMBINED_END
 };
 static enum failure fail;
 static struct device_node node, slider;
@@ -98,7 +100,7 @@ static void put_device(struct device *d)
 	assert(!sleep_lock && d == &controller.dev);
 	--platforms;
 }
-static unsigned int lock_system_sleep(void) { ++sleep_lock; return 42; }
+static unsigned int lock_system_sleep(void) { assert(!sleep_lock); ++sleep_lock; return 42; }
 static void unlock_system_sleep(unsigned int flags)
 {
 	assert(flags == 42 && !controller.dev.locked && !adapters);
@@ -141,7 +143,9 @@ static int device_for_each_child(struct device *d, void *arg, int (*fn)(struct d
 	++walks;
 	rc = fn(&adapter.dev, arg); /* Non-client child. */
 	if (!rc && !(registered && fail == LOST_SLIDER)) rc = fn(&base.dev, arg);
-	if (!rc && fail != MISSING && !(walks == 3 && fail == AFTER)) rc = fn(&up.dev, arg);
+	if (!rc && fail != MISSING && !(walks == 3 && (fail == AFTER || fail == LOST_UP)) &&
+	    !(walks == 4 && fail == AFTER_CLOCK))
+		rc = fn(&up.dev, arg);
 	if (!rc && fail == DUPLICATE) rc = fn(&base.dev, arg);
 	if (!rc && (fail == OTHER || fail == HAS_NFC)) rc = fn(&extra.dev, arg);
 	if (!rc && registered)
@@ -158,16 +162,22 @@ static struct i2c_client *i2c_new_dummy_device(struct i2c_adapter *a, unsigned i
 }
 static void i2c_unregister_device(struct i2c_client *c)
 {
-	assert(c == &reservation && registered && !c->dev.locked && walks == 2);
+	assert(c == &reservation && registered && !c->dev.locked && (walks == 2 || walks == 3));
 	--registered;
 	++releases;
 }
 
+#ifdef TEST_COMBINED
+static int check_bb3(unsigned int ms);
+#include "combined.c"
+#else
 #include "observe.c"
+#endif
 
-static void exercise(enum failure fault)
+static void setup(enum failure fault)
 {
 	fail = fault;
+	adapter.retries = fault == RETRIES;
 	arm = true;
 	completed = false;
 	walks = attempts = releases = 0;
@@ -186,22 +196,76 @@ static void exercise(enum failure fault)
 		.dev={.driver=&dummy}};
 	reservation = extra;
 	if (fail == NOT_BOUND) reservation.dev.driver = NULL;
+}
+
+static void released(void)
+{
+	assert(!nodes && !platforms && !sleep_lock && !adapters && !registered);
+	assert(!controller.dev.locked && !base.dev.locked && !up.dev.locked);
+	assert(!extra.dev.locked && !reservation.dev.locked);
+}
+
+#ifndef TEST_COMBINED
+static void exercise(enum failure fault)
+{
+	setup(fault);
 	assert((observe_init() == 0) == (fail == NONE));
 	assert(completed == (fail == NONE));
 	assert(attempts == (fail == NONE || fail >= IN_USE));
 	assert(releases == (fail == NONE || fail > IN_USE));
 	if (releases) assert(walks == 3);
-	assert(!nodes && !platforms && !sleep_lock && !adapters && !registered);
-	assert(!controller.dev.locked && !base.dev.locked && !up.dev.locked);
-	assert(!extra.dev.locked && !reservation.dev.locked);
+	released();
 	if (completed) observe_exit();
 }
+
+#else
+/* Model the clock provider while the real reservation code owns 0x28. */
+static int votes;
+static int check_bb3(unsigned int ms)
+{
+	assert(ms == 500);
+	assert(!votes++ && registered && walks == 2 && controller.dev.locked);
+	assert(sleep_lock == 1 && !adapter.retries && !base.dev.locked &&
+	       !up.dev.locked && !reservation.dev.locked);
+	if (fail == CLOCK_BUSY) return -EBUSY;
+	if (fail == CLOCK_TIMEOUT) return -ETIMEDOUT;
+	if (fail == RETRIES_CHANGED) adapter.retries = 1;
+	if (fail == CLIENT_CHANGED) reservation.dev.driver = NULL;
+	return 0;
+}
+
+static void combined(enum failure fault)
+{
+	int ret;
+
+	setup(fault);
+	votes = 0;
+	ret = combined_init();
+	assert(completed == (fault == NONE));
+	assert((ret == 0) == (fault == NONE));
+	if (fault == CLOCK_TIMEOUT) assert(ret == -ETIMEDOUT);
+	if (fault == CLOCK_BUSY) assert(ret == -EBUSY);
+	assert(votes == (fault == NONE || fault == AFTER || fault > RETRIES));
+	assert(attempts == (fault == NONE || fault >= IN_USE));
+	assert(releases == (fault == NONE || fault > IN_USE));
+	if (releases) assert(walks == (fault >= NOT_BOUND && fault <= WRONG_CLIENT ? 3 : 4));
+	released();
+	if (completed) combined_exit();
+}
+#endif
 
 int main(void)
 {
 	assert(result_ops.set("1", NULL) == -EPERM);
+#ifdef TEST_COMBINED
+	assert(!arm && combined_init() == -EPERM && !attempts && !votes);
+	for (int i = NONE; i < COMBINED_END; ++i)
+		if (i != END) combined(i);
+	printf("%d combined reservation cases passed\n", COMBINED_END - 1);
+#else
 	assert(!arm && observe_init() == -EPERM && !attempts);
 	for (int i = NONE; i < END; ++i) exercise(i);
 	printf("Unarmed refusal and %d observer cases passed\n", END);
+#endif
 	return 0;
 }
