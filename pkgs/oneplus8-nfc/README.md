@@ -261,6 +261,23 @@ records. Compare timestamps against kernel events in the same log.
 A temporary USB boot takes a different firmware path from the unplugged
 power-button start.
 
+On one USB boot of project 19821, the first probe captured both samples.
+The kernel logged `mapped` at 0.383177 s and `ready` at 0.384311 s,
+before `/init` at 11.014530 s and the shared GENI I²C bus message at
+15.115658 s. Both samples had identical register values.
+
+| TLMM pin | CTL / IO (hex) | Full mux | Direction | Input | Output latch | Bias |
+| --- | --- | --- | --- | --- | --- | --- |
+| 83 (VEN) | `00000003 / 00000001` | 0 | Input | High | Low | Pull-up |
+| 7, 110, 111 | `00000001 / 00000000` | 0 | Input | Low | Low | Pull-down |
+
+VEN was already high before this driver registered the pin controller.
+The low latch was inactive because output was disabled. The levels and
+biases agree with the later readings after the unplugged start. These
+samples cannot distinguish a pull-up from an external driver, establish
+the supply voltage or show whether another device depends on VEN.
+Keep the pin as found until the board's power connections are known.
+
 ## Before a hardware trial
 
 1. On stock, check only the live project and SoC revision, the shared bus
