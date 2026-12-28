@@ -115,6 +115,7 @@ in
         python3 -B ${../pkgs/oneplus8-nfc}/test_preflight.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
         python3 -B ${../pkgs/oneplus8-nfc}/transport/test.py
+        python3 -B ${../pkgs/oneplus8-nfc}/clock/test.py
         cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG \
           ${../pkgs/oneplus8-nfc}/test_exchange.c -o test-exchange
         ./test-exchange

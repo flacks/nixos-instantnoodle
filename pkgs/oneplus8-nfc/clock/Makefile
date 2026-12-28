@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m += oneplus8_nfc_clock.o
+oneplus8_nfc_clock-y := clock.o

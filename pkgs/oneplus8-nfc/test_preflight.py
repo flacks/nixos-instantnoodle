@@ -11,6 +11,10 @@ DTS = b"""/dts-v1/;
 / {
     compatible = "oneplus,instantnoodle", "qcom,kona", "qcom,sm8250";
     aliases { i2c1 = &shared; };
+    clocks { xo: xo-board {
+        compatible = "fixed-clock"; #clock-cells = <0>;
+        clock-frequency = <38400000>; clock-output-names = "xo_board";
+    }; };
     soc@0 {
         tlmm: pinctrl@f100000 {
             compatible = "qcom,sm8250-pinctrl";
@@ -33,11 +37,19 @@ DTS = b"""/dts-v1/;
                 };
             };
         };
-        rsc@18200000 { regulators-1 { vdd: ldo10 {
-            regulator-name = "vreg_l10c_3p0";
-            regulator-min-microvolt = <3000000>; regulator-max-microvolt = <3312000>;
-        }; }; };
+        rsc@18200000 {
+            compatible = "qcom,rpmh-rsc";
+            rpmh: clock-controller {
+                compatible = "qcom,sm8250-rpmh-clk"; #clock-cells = <1>;
+                clocks = <&xo>; clock-names = "xo";
+            };
+            regulators-1 { vdd: ldo10 {
+                regulator-name = "vreg_l10c_3p0";
+                regulator-min-microvolt = <3000000>; regulator-max-microvolt = <3312000>;
+            }; };
+        };
         pcie { status = "disabled"; child { pinctrl-0 = <&pci>; }; };
+        display { clocks = <&xo>, <&rpmh 1>; };
         audio: audio-gpio { gpio-controller; #gpio-cells = <2>; };
         microphone { reset-gpios = <&audio 7 0>; };
     };
@@ -106,6 +118,57 @@ class Preflight(unittest.TestCase):
             self.reject(
                 {(client, "reg"): u32(address), (client, "status"): b"disabled\0"}
             )
+
+    def test_clock_source(self):
+        provider = "/soc@0/rsc@18200000/clock-controller"
+        xo = "/clocks/xo-board"
+        for key, value in [
+            ((xo, "clock-frequency"), u32(19200000)),
+            ((xo, "#clock-cells"), u32(1)),
+            ((xo, "status"), b"disabled\0"),
+            ((provider, "compatible"), b"qcom,other\0"),
+            ((provider, "clocks"), u32(1)),
+            ((provider, "#clock-cells"), u32(2)),
+            ((provider, "clock-names"), b"other\0"),
+            (("/soc@0/rsc@18200000", "status"), b"disabled\0"),
+        ]:
+            self.reject({key: value})
+
+    def test_clock_users(self):
+        provider = "/soc@0/rsc@18200000/clock-controller"
+        rpmh = self.tree[provider, "phandle"]
+        xo = self.tree["/clocks/xo-board", "phandle"]
+        other = {("/other", "phandle"): u32(99), ("/other", "#clock-cells"): u32(1)}
+        for index in (4, 5):
+            bb3 = rpmh + u32(index)
+            # Skip disabled subtrees. Clock IDs are local to their provider.
+            check_tree(
+                self.tree
+                | other
+                | {
+                    ("/soc@0/pcie/child", "clocks"): bb3,
+                    ("/x", "clocks"): xo + u32(99, index) + rpmh + u32(0),
+                    ("/x", "assigned-clock-parents"): u32(0) + xo,
+                }
+            )
+            for key in ("clocks", "assigned-clocks", "assigned-clock-parents"):
+                self.reject({("/x", key): xo + rpmh + u32(1) + bb3})
+            self.reject({("/x", "assigned-clock-parents"): u32(0) + bb3})
+            self.reject({(provider, "protected-clocks"): u32(1, index)})
+        for malformed in (rpmh, xo + rpmh, u32(999), u32(0), b"bad"):
+            self.reject({("/x", "clocks"): malformed})
+
+    def test_vendor_pin_consumers(self):
+        for suffix, pin in [
+            ("ven", 83),
+            ("esepwr", 83),
+            ("firm", 110),
+            ("irq", 111),
+            ("clkreq", 7),
+        ]:
+            prop = "qcom,nq-" + suffix
+            self.reject({("/elsewhere", prop): u32(1, pin, 0)})
+            check_tree(self.tree | {("/soc@0/pcie/child", prop): u32(1, pin, 0)})
 
     def test_pin_owners(self):
         # The disabled PCIe ancestor and audio-controller pin 7 are valid.

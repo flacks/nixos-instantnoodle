@@ -21,7 +21,12 @@ The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
 reserved ranges, direct interrupts with inherited interrupt parents, and
 extended interrupt lists. An unused SPI state and a disabled PCIe controller
 can reference candidate pins. GPIO 7 on the audio controller is independent
-of TLMM GPIO 7. This check covers standard properties in this board tree.
+of TLMM GPIO 7. The check includes the five
+`qcom,nq-*` GPIO properties used in OnePlus `nfc_parse_dt` and the
+standard properties in this board tree. It also verifies the SM8250
+RPMh provider and its 38.4 MHz parent. A reference to either BB3 clock
+in an enabled node's clock or clock assignment lists, or protection
+of that clock by firmware in the tree, fails the check.
 It cannot resolve arbitrary interrupt maps, private bindings, firmware
 ownership, dynamically registered clients or actual electrical state.
 
@@ -136,6 +141,15 @@ The OnePlus driver changes the same line at several points.
   before Linux, so the later high input cannot be attributed to that
   callback alone.
 
+In all 12 reconstructed OxygenOS trees, the 20 GENI SPI masters were
+disabled. The only TLMM reference to pin 83 in the GPIO lists was
+`qcom,nq-ven`. The matching stock kernel keeps the SPI vote in software.
+It initializes that vote after driving VEN low in probe. Its ordinary
+last close leaves VEN unchanged, as do transfer errors. CLKREQ is
+configured as an input. We found no read of it on the normal paths.
+These observations narrow the set of potential Linux users. They
+cannot establish electrical ownership at handoff.
+
 **Binding can already change the hardware.** In Linux 7.3.7,
 `nxp_nci_i2c_probe` requests enable and optional firmware select with
 `GPIOD_OUT_LOW`. With active-high VEN this drives GPIO 83 low. Even
@@ -143,8 +157,10 @@ changing the initial request to preserve direction would leave another
 transition in `nxp_nci_probe`. The core sets cold mode on probe, close and
 removal, and the I²C implementation drives enable low in cold mode.
 Review those transitions, error cleanup and suspend before binding.
-A first Linux transport trial should leave control pins untouched on
-probe, remove and error paths. Separate observation from power control.
+On SM8250, even a GPIO request with unchanged direction goes through
+`msm_pinmux_request_gpio`, which can program the mux. A first Linux
+transport trial should leave control pins untouched on probe, remove
+and error paths. Separate observation from power control.
 
 For Linux 7.3.7, `Documentation/devicetree/bindings/net/nfc/nxp,nci.yaml`
 does not name SN100T or describe its clock request. The generic driver in
@@ -229,6 +245,52 @@ four pin readings and kernel taint were unchanged after unload. All
 three slider positions still worked. The observer sent no NFC traffic.
 Reserving an address cannot establish that a chip acknowledges it.
 
+## Candidate NFC reference clock
+
+[Qualcomm’s PM8150 and PM8250 pin table](https://static6.arrow.com/aropdfconversion/1553f37b2d172b7f7dc67f2cd33df2ccc7b9508e/prb-5165.pdf#page=11)
+lists pad 60 as `LN_BB_CLK3` for NFC. It lists a separate NFC sleep clock on
+GPIO 03. These are PMIC assignments. The OnePlus board wiring, any gating
+by CLKREQ and the signal reaching the controller remain unverified.
+
+The Linux 7.3.7 SM8250 clock table in `drivers/clk/qcom/clk-rpmh.c`
+maps the two BB3 consumers to `lnbclka3` at half the XO rate. On the
+tested board XO is 38.4 MHz, and the command database reports a VRM
+base of 0x42900. Trace the **enable** address at 0x42904. Filtering on
+the base alone misses the active requests. The calculated rate and
+the clock summary's hardware enable column cannot establish electrical
+state. This provider has no hardware status callback.
+
+The independent development package
+`pkgs.callPackage ./clock { inherit kernel; }` targets the same exact
+kernel as the address check. The package tests the real module source
+against a simulated clock provider and checks the final ARM imports.
+It has no I²C, GPIO, IRQ, regulator, clock rate change or raw register
+operations. The package is outside the phone configuration.
+
+On an idle system with both BB3 consumers unused, an explicitly armed
+insertion briefly requests `RPMH_LN_BB_CLK3_A` through the common clock
+framework. The provider updates its wake cache and issues an active
+request. It makes no sleep request. The test checks preparation, sleeps
+about 100 ms and drops its own reference before insertion completes.
+The software checks are snapshots. Other clock users can still race
+them. A successful insertion cannot certify the asynchronous release.
+
+Check both `rpmh_send_msg` and `rpmh_tx_done` for the enable address,
+the matching channels and the on and off values. A transfer completion
+records progress at the resource controller. It contains no reading
+from the NFC chip. After unload check both clock counts, kernel warnings,
+the four pins and slider state. A failed request may leave cached state
+behind. Treat any missing completion, warning or residual vote as
+unresolved and stop before another attempt.
+
+On a project 19821 phone running Linux 7.3.7 the two active requests
+were 100.742 ms apart. The matching transmit completions followed the
+on and off requests by 486 µs and 22 µs respectively. Both preparation
+and enable counts returned to zero. The four pin readings, slider axis,
+driver bindings and kernel taint matched the pre-test snapshot after
+unload. This establishes the Linux vote path only. Leave `clock_ready`
+false until the board connection and power sequence are verified.
+
 ## Startup transport under test
 
 The archived IN2017 OxygenOS 13.1 kernel and the matching normal-mode
@@ -271,6 +333,6 @@ address.
 
 Run the host checks from the repository root with
 `nix build --no-link .#checks.x86_64-linux.nfc-preflight`. This includes
-the actual observer against kernel doubles, the packet exchange and the
-Linux adapter against a simulated bus. The ARM development package also
-runs the C tests natively before producing the observer.
+both diagnostic modules against kernel doubles, the packet exchange and the
+Linux adapter against a simulated bus. Each ARM development package
+also runs its diagnostic tests natively.
