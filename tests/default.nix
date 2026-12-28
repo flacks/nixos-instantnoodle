@@ -135,6 +135,7 @@ in
         python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_stock_overlay.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_stock_tree.py
+        python3 -B ${../pkgs/oneplus8-nfc}/test_stock_clock.py
         python3 -B ${../pkgs/oneplus8-nfc}/transport/test.py
         python3 -B ${../pkgs/oneplus8-nfc}/clock/test.py
         python3 -B ${../pkgs/oneplus8-nfc}/early/test.py

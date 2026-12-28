@@ -773,6 +773,60 @@ activity at 0x40604. The resource names and rates alone do not prove
 which pad a request controls. No evidence here justifies a second
 software vote or establishes delivery at H6.
 
+### Shared parent in the always-on processor
+
+For the reviewed host AOP build `AOP.HO.2.0-00194`, the normal power
+management path groups BB3 with four other clocks under RF_CLK4.
+Linux can request BB3 alone. Leave the shared parent to the firmware.
+
+| PMIC clock slot | Resource | Command DB base | Enable request |
+| --- | --- | --- | --- |
+| D7, parent | `rfclkd4` | 0x40600 | 0x40604 |
+| A1 | `lnbclka1` (also `vrm.xob`) | 0x42700 | 0x42704 |
+| A2 | `lnbclka2` | 0x42800 | 0x42804 |
+| A3, NFC | `lnbclka3` | 0x42900 | 0x42904 |
+| A4 | `rfclka1` | 0x42a00 | 0x42a04 |
+| A6 | `rfclka3` | 0x42b00 | 0x42b04 |
+
+At AOP address 0x8081926c the registration routine uses properties
+0x11–0x13. Configurations start at index zero. Names and dependencies
+start at one. A3 points to D7 and D7 lists A3 third. A5 is disabled.
+The [older Qualcomm table definitions](https://github.com/Rivko/android-firmware-qti-sdm670/blob/20bb8ae36c93fc16bbadda0e0a83f930c0c8a271/aop_proc/core/pmic/pm/vrm/inc/pm_vrm.h#L42-L55)
+help identify the pointers. This build uses 16-byte dependency rows.
+Check the recognized-PMIC path. The alternate path for an unknown
+PMIC at index zero can clear the dependency flag.
+
+The allocator at 0x3508 can publish the same parent during both passes.
+The two `rfclkd4` rows resolve to one resource ID, 6. BB3 has ID 41.
+These IDs are distinct from PMIC slots and Linux clock indices.
+
+To check the tables, supply the **203,372-byte host AOP ELF** from
+your own archive, excluding partition padding, and the saved Linux
+`cmd-db` text dump. The checker requires the reviewed ELF digest.
+Keep both inputs outside the repository.
+
+```sh
+export PYTHONPATH=pkgs/oneplus8-input-discovery
+python3 -B pkgs/oneplus8-nfc/test_stock_clock.py
+python3 -B pkgs/oneplus8-nfc/stock_clock.py "$host_elf" "$cmd_db"
+```
+
+The checker reads data only. A separate offline replay of the Thumb
+routines used the database's starting IDs, synthetic requests and
+simulated status. For all 1,024 transitions between the 32 binary
+request sets, the handler at 0x38e4 took the maximum child enable.
+With both parent minimums zero, it prepared an enable on the first
+request and a disable on the last release. Dropping BB3 while another
+child remained active never produced a disable. For each of the 31
+first requests with parent status initially low, the completion path
+at 0x4194 waited for the matching parent and a high status.
+
+The replay stopped at the command and acknowledgement interfaces.
+It cannot show which path ran on a phone, measure timing, explain the
+sequencer's separate +0x49 operations or confirm delivery at H6. Keep
+`clock_ready` false. A Linux trace of the application processor alone
+cannot see a command issued by the AOP.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux
