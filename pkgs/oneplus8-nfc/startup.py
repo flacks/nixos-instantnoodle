@@ -60,9 +60,13 @@ class Startup:
     def start(self, now, **sample):
         if self.state != "new":
             raise ValueError("Startup attempt already used")
-        require_idle(sample)
-        if type(now) is not int or now < 0:
-            raise ValueError("Invalid startup time")
+        try:
+            require_idle(sample)
+            if type(now) is not int or now < 0:
+                raise ValueError("Invalid startup time")
+        except ValueError:
+            self.close()
+            raise
         self.state = "response"
         self.last = now
         self.deadline = now + MAX_WAIT_MS

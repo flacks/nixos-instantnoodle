@@ -487,8 +487,10 @@ notification. No idle check is needed between those two frames. Set
 `irq_asserted`, `firmware_mode` and `shared_owner` to false, and
 `power_ready` and `clock_ready` to true only in a known-ready fixture.
 Missing or ambiguous values reject the attempt before any proposed
-command. The GPIO readings above are insufficient to construct such a
-fixture from a live system.
+command. A refused `start` consumes this handoff, even if a later sample
+looks idle. Use a separate instance for each independent simulation.
+The GPIO readings above are insufficient to construct such a fixture
+from a live system.
 
 Each reset response and notification share a five-second deadline.
 INIT gets a separate five seconds. Call `expire` on a simulated timer even
@@ -833,6 +835,13 @@ the validated client and serialize operations on one session from
 acquisition through close. Do not copy or reinitialize it. Exclude other
 users, changes to adapter retries, power transitions and suspend throughout.
 
+Both start and finish consume their one opportunity on entry. A refusal
+before the first wake leaves `OP8_START_BLOCKED` with zero submissions.
+A refusal before the finish wake leaves `OP8_FINISH_BLOCKED` with the
+startup transfers still counted. A later low interrupt cannot identify
+a previously pending frame. Reentry returns `-EALREADY` without another
+sample, allocation or transfer.
+
 The session records an attempted wake or command **before** calling the
 bus. Even a failed wake can leave the controller state unknown. Releasing
 the transfer buffer cannot authorize a second start. Only confirmed
@@ -854,9 +863,13 @@ in the Linux 7.3.7 GENI FIFO path (`drivers/i2c/busses/i2c-qcom-geni.c`).
 
 Each header and payload read takes the lock separately. The adapter
 releases the segment before command settling or waiting for a reply.
-A busy segment consumes the existing five-second phase budget. Only
-lock acquisition repeats. Before **each** transfer the adapter checks
-time, readiness, zero retries and IRQ under the lock. Owner callbacks
+A busy segment consumes the existing five-second phase budget. After
+each contention sleep the adapter checks time, readiness, zero retries
+and IRQ. The line must stay low before a write. For a read the adapter
+first waits for assertion. If it then observes the line low while trying
+to acquire the segment, it stops without waiting for another frame.
+A change between samples can still go unnoticed. Before **each** transfer
+the adapter repeats those checks under the lock. Owner callbacks
 must be local, nonblocking and unable to recurse into this bus. Exclude
 concurrent changes to `I2C_RETRIES` through i2c-dev, which can bypass the
 segment lock.
@@ -869,6 +882,26 @@ return from the last call. Exactly 1 denotes a completed message.
 `status` records the overall outcome, including failures before dispatch
 and late or invalid replies. Closing the session or refusing reentry
 preserves this evidence.
+
+`reason` records the first cause of failure separately from the error code.
+For example, a malformed header and a callback returning `-EPROTO` before
+the body can both stop after three submissions with a raw result of 1.
+Only the former reports `OP8_HEADER`. At the end of INIT either a pending
+frame or lost readiness can return `-EBUSY` after ten submissions.
+
+| Observation | What the caller can conclude |
+| --- | --- |
+| `OP8_IRQ_PENDING` or `OP8_IRQ_LOST` | The sampled level changed or was unexpected. Leave any pending data unread. |
+| `OP8_IRQ_INVALID` or `OP8_NOT_READY` | The IRQ sample or the readiness check failed. No assumption about the other condition is valid. |
+| `OP8_TRANSFER` | Inspect the raw result. A failed submission may have reached the chip. |
+| `OP8_HEADER` or `OP8_BODY` | Parsing rejected the frame. Never read a body after a rejected header. |
+| `OP8_TIME` | A wait, clock or deadline check failed. This does not identify the physical cause. |
+| `OP8_SETUP` | Local setup failed. Check the session state and submission count for earlier activity. |
+
+All these failures end the operation. After synchronous return, close the
+session locally. Never drain a reply, issue another wake or use the finish
+command to recover from an error. Neither releasing the segment nor a
+later successful slider poll establishes that the NFC controller is idle.
 
 The lock can still delay the slider during a blocked transfer. Deadlines
 reject late results but cannot cancel a kernel call. Runtime power

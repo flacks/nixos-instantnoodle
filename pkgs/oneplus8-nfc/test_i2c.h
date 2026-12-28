@@ -19,6 +19,8 @@ static struct {
 	struct i2c_adapter *held;
 	enum slot at;
 	unsigned int busy, waits, delay, messages;
+	enum fault while_busy;
+	int value;
 	bool waiting, lose_ready, flip_irq, retries, extra;
 } lock;
 
@@ -49,6 +51,11 @@ static void usleep_range(int lo, int hi)
 		lock.waiting = false;
 		++lock.waits;
 		++wire.now;
+		if (lock.while_busy != NONE) {
+			wire.at = wire.step;
+			wire.fault = lock.while_busy;
+			wire.value = lock.value;
+		}
 	} else if (!wire.ready) {
 		assert(wire.step == RESET_H || wire.step == INIT_H);
 		++settles;
@@ -139,8 +146,10 @@ static void stopped(struct op8_session *s, enum op8_state expected)
 	unsigned int waits = wire.waits, pauses = settles;
 	unsigned int count = s->submitted;
 	int result = s->last_result, status = s->status;
+	enum op8_stop_reason reason = s->reason;
 
-	assert(!allocation && s->state == expected);
+	assert(!lock.held && !lock.waiting && !allocation && s->state == expected);
+	assert((reason == OP8_NO_ERROR) == !status);
 	nomem = true;
 	assert(op8_start_session(s) == -EALREADY);
 	if (s->closed || expected != OP8_INITIALIZED)
@@ -149,6 +158,7 @@ static void stopped(struct op8_session *s, enum op8_state expected)
 	assert(!allocation && s->state == expected);
 	assert(wire.step == step && wire.waits == waits && settles == pauses);
 	assert(s->submitted == count && s->last_result == result && s->status == status);
+	assert(s->reason == reason);
 }
 
 static void cancel(struct op8_session *s)
@@ -156,12 +166,14 @@ static void cancel(struct op8_session *s)
 	enum op8_state last = s->state;
 	unsigned int count = s->submitted;
 	int result = s->last_result, status = s->status;
+	enum op8_stop_reason reason = s->reason;
 
 	op8_close_session(s);
 	op8_close_session(s);
 	assert(s->closed && !s->client && !s->ctx && !s->qualified && !s->level);
 	stopped(s, last);
 	assert(s->submitted == count && s->last_result == result && s->status == status);
+	assert(s->reason == reason);
 }
 
 static void check_finish(struct op8_session *s)
@@ -360,7 +372,7 @@ static void check_dispatch(const struct op8_session *fresh)
 				if (!ret)
 					stopped(&s, finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED);
 				else if (wire.step == KEEP_WAKE && !finish)
-					assert(s.state == OP8_UNTOUCHED);
+					stopped(&s, OP8_START_BLOCKED);
 				else if (wire.step == KEEP_WAKE)
 					stopped(&s, OP8_FINISH_BLOCKED);
 				else if (wire.step == KEEP_TX || wire.step == INIT_TX)
@@ -405,6 +417,7 @@ static void check_interrupted(const struct op8_session *fresh)
 				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
 				assert(ret == (result < 0 ? result : result ? -ETIMEDOUT : -EIO));
 				assert(s.status == ret && s.last_result == result);
+				assert(s.reason == (result == 1 ? OP8_TIME : OP8_TRANSFER));
 				assert(wire.step == i + 1 && s.submitted == i + 1 + (finish ? END : 0));
 				assert(!lock.held && !lock.waiting && !allocation);
 				stopped(&s, i == KEEP_WAKE || i == INIT_WAKE ?
@@ -414,6 +427,113 @@ static void check_interrupted(const struct op8_session *fresh)
 		}
 	}
 	puts("112 interrupted transfers retained position and core result without retry");
+}
+
+/* Revoke the handoff during the first sleep of every segment wait.
+ * There is no separate acquisition for a command following a wake.
+ */
+static void check_withdrawal(const struct op8_session *fresh)
+{
+	unsigned int tested = 0;
+
+	for (int finish = 0; finish <= 1; ++finish) {
+		for (enum slot i = KEEP_WAKE; i < (finish ? INIT_WAKE : END); ++i) {
+			if (i == KEEP_TX || i == INIT_TX)
+				continue;
+			for (int fault = 0; fault < 3; ++fault) {
+				struct op8_session s = *fresh;
+				enum op8_stop_reason reason;
+				int ret;
+
+				wire = good;
+				if (finish) {
+					assert(!op8_start_session(&s));
+					wire = good;
+					wire.finishing = true;
+				}
+				lock.at = i;
+				lock.busy = 5000;
+				if (!fault) {
+					lock.while_busy = NOT_READY;
+					lock.value = -ECANCELED;
+					reason = OP8_NOT_READY;
+				} else {
+					lock.while_busy = IRQ_ERROR;
+					lock.value = fault == 1 ? -ECANCELED : tx(i);
+					reason = fault == 1 ? OP8_IRQ_INVALID :
+						tx(i) ? OP8_IRQ_PENDING : OP8_IRQ_LOST;
+				}
+				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
+				assert(ret == (fault == 2 ? -EBUSY : -ECANCELED));
+				assert(s.reason == reason && s.status == ret);
+				assert(lock.waits == 1 && lock.busy == 4999);
+				assert(!lock.held && !lock.waiting && !allocation);
+				assert(wire.step == i && s.submitted == i + (finish ? END : 0));
+				assert(s.last_result == !!s.submitted);
+				memset(&lock, 0, sizeof(lock));
+				wire.fault = NONE;
+				stopped(&s, i != KEEP_WAKE ? OP8_COMMAND_ATTEMPTED :
+					finish ? OP8_FINISH_BLOCKED : OP8_START_BLOCKED);
+				cancel(&s);
+				++tested;
+			}
+		}
+	}
+	assert(tested == 39);
+	puts("39 withdrawn handoffs stopped on the first segment wait");
+}
+
+/* Each pair has the same errno, transfer count and raw result. */
+static void check_reasons(const struct op8_session *fresh)
+{
+	for (int i = 0; i < 2; ++i) {
+		struct op8_session s = *fresh;
+
+		/* Pending at entry or first seen after acquiring the segment.
+		 * Neither can be overwritten by starting again on a quiet line.
+		 */
+		wire = good;
+		if (i) {
+			lock.at = KEEP_WAKE;
+			lock.flip_irq = true;
+		} else {
+			wire.at = KEEP_WAKE;
+			wire.fault = IRQ_ERROR;
+			wire.value = 1;
+		}
+		assert(op8_start_session(&s) == -EBUSY);
+		assert(!wire.step && !s.submitted && !s.last_result);
+		assert(s.reason == OP8_IRQ_PENDING);
+		assert(!lock.held && !lock.waiting && !allocation);
+		memset(&lock, 0, sizeof(lock));
+		wire = good;
+		assert(op8_start_session(&s) == -EALREADY);
+		assert(!wire.step && !s.submitted && s.status == -EBUSY);
+		stopped(&s, OP8_START_BLOCKED);
+		cancel(&s);
+		s = *fresh;
+		wire = good;
+		if (i) {
+			wire.at = RESET_B;
+			wire.fault = NOT_READY;
+			wire.value = -EPROTO;
+		} else {
+			wire.frame[RESET_H].bytes[2] = 0;
+		}
+		assert(op8_start_session(&s) == -EPROTO);
+		assert(s.submitted == RESET_B && s.last_result == 1);
+		assert(s.reason == (i ? OP8_NOT_READY : OP8_HEADER));
+		cancel(&s);
+		s = *fresh;
+		wire = good;
+		wire.at = END;
+		wire.fault = i ? NOT_READY : IRQ_ERROR;
+		wire.value = !i;
+		assert(op8_start_session(&s) == -EBUSY);
+		assert(s.submitted == END && s.last_result == 1);
+		assert(s.reason == (i ? OP8_NOT_READY : OP8_IRQ_PENDING));
+		cancel(&s);
+	}
 }
 
 static void check_identity(const struct op8_session *fresh)
@@ -440,6 +560,7 @@ static void check_identity(const struct op8_session *fresh)
 				wire.finishing = true;
 				wire.frame[KEPT_B].bytes[j] ^= 1;
 				assert(op8_finish_session(&changed) == -EPROTO);
+				assert(changed.reason == OP8_BODY);
 				stopped(&changed, OP8_COMMAND_ATTEMPTED);
 			}
 			wire = sample;
@@ -466,28 +587,41 @@ static void check_adapter(void)
 	assert(op8_finish_session(&s) == -EALREADY);
 	s.client = (struct i2c_client *)(intptr_t)-ENODEV;
 	assert(op8_start_session(&s) == -EINVAL && !wire.step);
+	assert(s.reason == OP8_SETUP);
 	s.client = &c;
 	cancel(&s);
 	s = fresh;
 	nomem = true;
 	assert(op8_start_session(&s) == -ENOMEM);
 	nomem = false;
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	c.addr = 0x18;
 	assert(op8_start_session(&s) == -ENODEV);
 	c.addr = 0x28;
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	c.flags = 1;
 	assert(op8_start_session(&s) == -ENODEV);
 	c.flags = 0;
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	a.nr = 0;
 	assert(op8_start_session(&s) == -ENODEV);
 	a.nr = 1;
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	a.retries = 1;
 	assert(op8_start_session(&s) == -ENODEV);
 	a.retries = 0;
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	a.raw = false;
 	assert(op8_start_session(&s) == -ENODEV);
 	a.raw = true;
 	assert(!wire.step && !allocation);
+	stopped(&s, OP8_START_BLOCKED);
+	s = fresh;
 	wire.fault = NOT_READY;
 	wire.at = KEEP_TX;
 	assert(op8_start_session(&s) == -EBUSY && wire.step == KEEP_TX);
@@ -557,7 +691,7 @@ static void check_adapter(void)
 			s = fresh;
 			assert(op8_start_session(&s) < 0 && !allocation);
 			if (wire.step == KEEP_WAKE)
-				assert(s.state == OP8_UNTOUCHED);
+				stopped(&s, OP8_START_BLOCKED);
 			else if (wire.step == KEEP_TX || wire.step == INIT_TX)
 				stopped(&s, OP8_WAKE_ATTEMPTED);
 			else
@@ -569,5 +703,7 @@ static void check_adapter(void)
 	check_identity(&fresh);
 	check_dispatch(&fresh);
 	check_interrupted(&fresh);
+	check_withdrawal(&fresh);
+	check_reasons(&fresh);
 	puts("I2C wake, exact transfers, bus guards and cleanup passed");
 }

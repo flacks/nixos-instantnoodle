@@ -210,22 +210,33 @@ class StartupTest(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     model.start(0, **(READY | {key: value}))
-                self.assertEqual(model.state, "new")
-                self.assertIsNone(model.deadline)
+                self.assert_spent(model)
 
     def test_unknown_handoff(self):
         model = Startup()
         # Firmware select and IRQ look idle, but ownership and power remain unknown.
         with self.assertRaises(ValueError):
             model.start(0, irq_asserted=False, firmware_mode=False)
+        self.assert_spent(model)
         for missing in READY:
+            model = Startup()
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 model.start(0, **{k: v for k, v in READY.items() if k != missing})
-        self.assertEqual(model.start(1, **READY), KEEP)
-        model.close()
+            self.assert_spent(model)
+
+    def test_start_refusal_consumes_handoff(self):
+        for now in (-1, None, False, 1.5):
+            model = Startup()
+            with self.subTest(now=now), self.assertRaises(ValueError):
+                model.start(now, **READY)
+            self.assert_spent(model)
+        model = Startup()
         with self.assertRaises(ValueError):
-            model.start(2)
-        self.assertEqual(model.state, "closed")
+            model.start(0, **(READY | {"irq_asserted": True}))
+        # The line falling later cannot identify the earlier pending frame.
+        with self.assertRaises(ValueError):
+            model.start(1, **READY)
+        self.assert_spent(model)
 
     def test_shared_reset_deadline_and_fresh_attempt(self):
         model = Startup()

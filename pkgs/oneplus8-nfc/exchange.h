@@ -35,20 +35,45 @@ struct op8_nci_io {
 	int (*recv)(void *ctx, unsigned char *data, unsigned int len);
 };
 
+/* A callback can report the same errno as the parser. Record the first
+ * reason for stopping separately from the return code and wire position.
+ */
+enum op8_stop_reason {
+	OP8_NO_ERROR,
+	OP8_SETUP,
+	OP8_TIME,
+	OP8_NOT_READY,
+	OP8_IRQ_INVALID,
+	OP8_IRQ_PENDING,
+	OP8_IRQ_LOST,
+	OP8_TRANSFER,
+	OP8_HEADER,
+	OP8_BODY,
+};
+
 struct op8_nci_window {
 	const struct op8_nci_io *io;
 	unsigned long long start;
 	unsigned long long last;
+	enum op8_stop_reason reason;
 };
+
+static inline int op8_stop(struct op8_nci_window *w,
+			   enum op8_stop_reason reason, int ret)
+{
+	if (!w->reason)
+		w->reason = reason;
+	return ret;
+}
 
 static inline int op8_time_check(struct op8_nci_window *w)
 {
 	unsigned long long now = w->io->now_ms(w->io->ctx);
 
 	if (now < w->last)
-		return -EIO;
+		return op8_stop(w, OP8_TIME, -EIO);
 	w->last = now;
-	return now - w->start < 5000 ? 0 : -ETIMEDOUT;
+	return now - w->start < 5000 ? 0 : op8_stop(w, OP8_TIME, -ETIMEDOUT);
 }
 
 static inline int op8_ready(struct op8_nci_window *w)
@@ -59,7 +84,7 @@ static inline int op8_ready(struct op8_nci_window *w)
 		return ret;
 	ret = w->io->ready(w->io->ctx);
 	if (ret != 1)
-		return ret < 0 ? ret : -EBUSY;
+		return op8_stop(w, OP8_NOT_READY, ret < 0 ? ret : -EBUSY);
 	return op8_time_check(w);
 }
 
@@ -74,16 +99,28 @@ static inline int op8_sample(struct op8_nci_window *w, int *high)
 		return ret;
 	*high = w->io->irq_high(w->io->ctx);
 	if (*high < 0)
-		return *high;
+		return op8_stop(w, OP8_IRQ_INVALID, *high);
 	if (*high > 1)
-		return -EIO;
+		return op8_stop(w, OP8_IRQ_INVALID, -EIO);
 	return op8_time_check(w);
 }
 
-/* A pending frame before a command must not be attributed to our request.
- * Consecutive reply frames may share one continuously asserted level.
+/* Once the expected level has been seen, a mismatch during acquisition
+ * or dispatch is terminal. Never wait for a second assertion here.
  */
-static inline int op8_level(struct op8_nci_window *w, int receive)
+static inline int op8_expect(struct op8_nci_window *w, int receive)
+{
+	int high, ret = op8_sample(w, &high);
+
+	if (ret || high == receive)
+		return ret;
+	return op8_stop(w, receive ? OP8_IRQ_LOST : OP8_IRQ_PENDING, -EBUSY);
+}
+
+/* Consecutive reply frames may share one continuously asserted level.
+ * Only wait for a high level at the start of a read.
+ */
+static inline int op8_wait_irq(struct op8_nci_window *w)
 {
 	const struct op8_nci_io *io = w->io;
 	unsigned long long before;
@@ -91,49 +128,45 @@ static inline int op8_level(struct op8_nci_window *w, int receive)
 
 	for (;;) {
 		ret = op8_sample(w, &high);
-		if (ret || high == receive)
+		if (ret || high)
 			return ret;
-		if (!receive)
-			return -EBUSY;
 		before = w->last;
 		ret = io->wait_ms(io->ctx);
 		if (ret)
-			return ret < 0 ? ret : -EIO;
+			return op8_stop(w, OP8_TIME, ret < 0 ? ret : -EIO);
 		ret = op8_time_check(w);
 		if (ret)
 			return ret;
 		if (w->last == before)
-			return -EIO;
+			return op8_stop(w, OP8_TIME, -EIO);
 	}
 }
 
 static inline int op8_exact(struct op8_nci_window *w, int count, unsigned int len)
 {
-	if (count < 0)
-		return count;
-	if ((unsigned int)count != len)
-		return -EIO;
+	if (count < 0 || (unsigned int)count != len)
+		return op8_stop(w, OP8_TRANSFER, count < 0 ? count : -EIO);
 	return op8_time_check(w);
 }
 
 static inline int op8_command(struct op8_nci_window *w,
 			      const unsigned char *cmd, unsigned int len)
 {
-	int sent = 0, ret = op8_level(w, 0);
+	int sent = 0, ret = op8_expect(w, 0);
 
 	if (ret)
 		return ret;
 	if (w->io->begin_command) {
 		ret = w->io->begin_command(w->io->ctx);
 		if (ret)
-			return ret < 0 ? ret : -EIO;
+			return op8_stop(w, OP8_SETUP, ret < 0 ? ret : -EIO);
 	}
 	/* Keep the STOP after the wake. Recheck before sending, even
 	 * when the adapter excludes competing traffic for both writes.
 	 */
 	ret = op8_exact(w, w->io->wake(w->io->ctx), 1);
 	if (!ret)
-		ret = op8_level(w, 0);
+		ret = op8_expect(w, 0);
 	if (!ret) {
 		ret = w->io->send(w->io->ctx, cmd, len);
 		sent = ret == (int)len;
@@ -152,7 +185,7 @@ static inline int op8_reply(struct op8_nci_window *w, unsigned char type,
 {
 	const struct op8_nci_io *io = w->io;
 	unsigned char header[3];
-	int ret = op8_level(w, 1);
+	int ret = op8_wait_irq(w);
 
 	if (ret)
 		return ret;
@@ -160,12 +193,12 @@ static inline int op8_reply(struct op8_nci_window *w, unsigned char type,
 	if (ret)
 		return ret;
 	if (header[0] != type || header[1] != opcode)
-		return -EPROTO;
+		return op8_stop(w, OP8_HEADER, -EPROTO);
 	if ((type == 0x60 && header[2] != 9 && header[2] != 10) ||
 	    (type == 0x40 && opcode == 0 && header[2] != 1) ||
 	    (type == 0x40 && opcode == 1 && header[2] < 16))
-		return -EPROTO;
-	ret = op8_level(w, 1);
+		return op8_stop(w, OP8_HEADER, -EPROTO);
+	ret = op8_wait_irq(w);
 	if (ret)
 		return ret;
 	ret = op8_exact(w, io->recv(io->ctx, body, header[2]), header[2]);
@@ -216,17 +249,17 @@ static inline int op8_reset_keep(struct op8_nci_window *w,
 	if (ret < 0)
 		return ret;
 	if (ret != 1 || data[0])
-		return -EPROTO;
+		return op8_stop(w, OP8_BODY, -EPROTO);
 	ret = op8_reply(w, 0x60, 0, data);
 	if (ret < 0)
 		return ret;
 	if ((ret != 9 && ret != 10) || data[0] != 2 || data[1] ||
 	    (data[2] >> 4) != 2 || data[3] != 0x04 || data[4] != ret - 5 ||
 	    (data[ret - 4] != 0xa3 && data[ret - 4] != 0xa4) || data[ret - 3] != 1)
-		return -EPROTO;
+		return op8_stop(w, OP8_BODY, -EPROTO);
 	if (finish) {
 		if (id->len != ret || memcmp(id->body, data, ret))
-			return -EPROTO;
+			return op8_stop(w, OP8_BODY, -EPROTO);
 	} else {
 		id->len = ret;
 		memcpy(id->body, data, ret);
@@ -242,10 +275,13 @@ static inline int op8_nci_start(struct op8_nci_window *w, struct op8_identity *i
 	unsigned char data[255];
 	int ret;
 
+	if (!w)
+		return -EINVAL;
+	w->reason = OP8_NO_ERROR;
 	if (!id || !io || !io->now_ms || !io->ready || !io->irq_high ||
 	    !!io->begin_command != !!io->end_command ||
 	    !io->wait_ms || !io->wake || !io->send || !io->recv)
-		return -EINVAL;
+		return op8_stop(w, OP8_SETUP, -EINVAL);
 	w->start = w->last = io->now_ms(io->ctx);
 	ret = op8_reset_keep(w, id, 0);
 	if (ret)
@@ -259,10 +295,10 @@ static inline int op8_nci_start(struct op8_nci_window *w, struct op8_identity *i
 		return ret;
 	ret = op8_interfaces(data, ret);
 	if (ret)
-		return ret;
+		return op8_stop(w, OP8_BODY, ret);
 	/* Recheck readiness and require idle IRQ within the INIT window.
 	 * Leave any unexpected pending frame untouched.
 	 */
-	return op8_level(w, 0);
+	return op8_expect(w, 0);
 }
 #endif
