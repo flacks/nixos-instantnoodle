@@ -30,6 +30,13 @@ struct op8_session {
 	int (*level)(void *ctx);
 	enum op8_state state;
 	struct op8_identity identity;
+	/* Sequential submissions across startup (1..10) and finish (11..16).
+	 * last_result is the unmodified core return for the last submission.
+	 * status also includes validation, timeout and pre-dispatch failures.
+	 */
+	unsigned int submitted;
+	int last_result;
+	int status;
 	bool closed;
 };
 
@@ -73,21 +80,15 @@ static int op8_irq_level(void *ctx)
 	return s->level(s->ctx);
 }
 
-/* A slider poll can outlast the time or IRQ sample taken before the
- * transfer. Only contend for one message at a time. Recheck after taking
- * the lock. The owner's qualification and level callbacks must be local,
- * nonblocking observations that cannot access this adapter.
+/* The caller pins the client, its adapter and the session through
+ * teardown. These callbacks run synchronously on the same thread.
  */
-static int op8_transfer(struct op8_bus *bus, unsigned int len, bool read)
+static int op8_lock(void *ctx)
 {
-	struct op8_session *s = bus->session;
-	struct i2c_adapter *adapter = s->client->adapter;
+	struct op8_bus *bus = ctx;
+	struct i2c_adapter *adapter = bus->session->client->adapter;
 	struct op8_nci_window *w = &bus->window;
-	struct i2c_msg msg = {
-		.addr = s->client->addr, .flags = read ? I2C_M_RD : 0,
-		.len = len, .buf = bus->buf,
-	};
-	int high, ret;
+	int ret;
 
 	while (!i2c_trylock_bus(adapter, I2C_LOCK_SEGMENT)) {
 		unsigned long long before = w->last;
@@ -99,22 +100,48 @@ static int op8_transfer(struct op8_bus *bus, unsigned int len, bool read)
 		if (w->last == before)
 			return -EIO;
 	}
+	return 0;
+}
 
-	ret = op8_sample(w, &high);
+static void op8_unlock(struct op8_bus *bus)
+{
+	i2c_unlock_bus(bus->session->client->adapter, I2C_LOCK_SEGMENT);
+}
+
+static void op8_end_command(void *ctx, int sent)
+{
+	op8_unlock(ctx);
+	if (sent)
+		usleep_range(1000, 1100);
+}
+
+/* The segment covers a wake plus its write, or one read. Use two
+ * single-message transfers to preserve STOP between the writes.
+ * Qualification and IRQ callbacks cannot sleep or access the bus.
+ */
+static int op8_locked_transfer(struct op8_bus *bus, unsigned int len, bool read)
+{
+	struct op8_session *s = bus->session;
+	struct i2c_adapter *adapter = s->client->adapter;
+	struct i2c_msg msg = {
+		.addr = s->client->addr, .flags = read ? I2C_M_RD : 0,
+		.len = len, .buf = bus->buf,
+	};
+	int high, ret;
+
+	ret = op8_sample(&bus->window, &high);
 	if (ret)
-		goto out;
-	if (high != read) {
-		ret = -EBUSY;
-		goto out;
-	}
+		return ret;
+	if (high != read)
+		return -EBUSY;
 	if (!read)
 		s->state = len == 1 ? OP8_WAKE_ATTEMPTED : OP8_COMMAND_ATTEMPTED;
+	s->submitted++;
 	ret = __i2c_transfer(adapter, &msg, 1);
-	if (ret >= 0)
-		ret = ret == 1 ? (int)len : -EIO;
-out:
-	i2c_unlock_bus(adapter, I2C_LOCK_SEGMENT);
-	return ret;
+	s->last_result = ret;
+	if (ret < 0)
+		return ret;
+	return ret == 1 ? (int)len : -EIO;
 }
 
 static int op8_wake(void *ctx)
@@ -122,21 +149,17 @@ static int op8_wake(void *ctx)
 	struct op8_bus *bus = ctx;
 
 	bus->buf[0] = 0;
-	return op8_transfer(bus, 1, false);
+	return op8_locked_transfer(bus, 1, false);
 }
 
 static int op8_send(void *ctx, const unsigned char *data, unsigned int len)
 {
 	struct op8_bus *bus = ctx;
-	int ret;
 
-	if (!len || len > sizeof(bus->buf))
+	if (len < 2 || len > sizeof(bus->buf))
 		return -EINVAL;
 	memcpy(bus->buf, data, len);
-	ret = op8_transfer(bus, len, false);
-	if (ret == (int)len)
-		usleep_range(1000, 1100);
-	return ret;
+	return op8_locked_transfer(bus, len, false);
 }
 
 static int op8_recv(void *ctx, unsigned char *data, unsigned int len)
@@ -146,7 +169,11 @@ static int op8_recv(void *ctx, unsigned char *data, unsigned int len)
 
 	if (!len || len > sizeof(bus->buf))
 		return -EINVAL;
-	ret = op8_transfer(bus, len, true);
+	ret = op8_lock(bus);
+	if (ret)
+		return ret;
+	ret = op8_locked_transfer(bus, len, true);
+	op8_unlock(bus);
 	if (ret == (int)len)
 		memcpy(data, bus->buf, len);
 	return ret;
@@ -154,14 +181,15 @@ static int op8_recv(void *ctx, unsigned char *data, unsigned int len)
 
 /* The eventual owner must pin the verified client, prevent suspend and
  * competing control throughout, and validate power/clock and pin ownership.
- * It must serialize both operations on the same session with state initially
- * OP8_UNTOUCHED and closed false. Close before releasing any resources.
+ * Serialize both operations on one initially zeroed session with
+ * client and callbacks assigned. Close before releasing any resources.
  * No owner exists yet. This object must stay out of the observers.
  */
 static int op8_run_session(struct op8_session *s, bool finish)
 {
 	struct op8_nci_io io = {
 		.now_ms = op8_now, .ready = op8_check, .irq_high = op8_irq_level,
+		.begin_command = op8_lock, .end_command = op8_end_command,
 		.wait_ms = op8_wait, .wake = op8_wake,
 		.send = op8_send, .recv = op8_recv,
 	};
@@ -175,11 +203,15 @@ static int op8_run_session(struct op8_session *s, bool finish)
 	/* A failed finish must not be retried on a later idle IRQ. */
 	if (finish)
 		s->state = OP8_FINISH_BLOCKED;
-	if (IS_ERR_OR_NULL(s->client) || !s->qualified || !s->level)
-		return -EINVAL;
+	if (IS_ERR_OR_NULL(s->client) || !s->qualified || !s->level) {
+		ret = -EINVAL;
+		goto done;
+	}
 	bus = kmalloc(sizeof(*bus), GFP_KERNEL);
-	if (!bus)
-		return -ENOMEM;
+	if (!bus) {
+		ret = -ENOMEM;
+		goto done;
+	}
 	bus->session = s;
 	io.ctx = bus;
 	bus->window.io = &io;
@@ -196,6 +228,8 @@ static int op8_run_session(struct op8_session *s, bool finish)
 	if (!ret)
 		s->state = finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED;
 	kfree(bus);
+done:
+	s->status = ret;
 	return ret;
 }
 

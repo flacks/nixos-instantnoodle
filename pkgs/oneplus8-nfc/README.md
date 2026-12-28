@@ -286,6 +286,20 @@ The library has several other paths to distinguish:
   can take type 11 through the common reset path, which requests retained
   configuration and can attempt up to three sends before transport shutdown.
 
+Opening the transport has its own `ENABLE_VEN_TOGGLE` check. With the
+option set, it can request `NFC_SET_PWR` 0, wait 10 ms and request 1
+before chip identification. Type 11 can skip the power sequence in
+core recovery and proceed to KEEP_CONFIG and NCI 2.0 INIT. See the
+[related NXP recovery path](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#1223).
+
+Both commands still use a shared write helper. After a failed completion
+it can retry ten times with 10 ms pauses. On the eleventh failure, with
+transport context still present, it can request power selectors 1, 0, 1
+with two 100 ms waits. It ignores the return values. Actual VEN changes
+depend on the kernel's power votes. The one-second response timer and
+optional second timer for a notification follow a complete write. They
+give no recovery guarantee for a wake byte sent without its command.
+
 These are static paths. We have no runtime trace showing which ran,
 whether flash changed or which device drove G5. Keep the vendor
 settings intact. The offline model omits vendor configuration,
@@ -612,6 +626,35 @@ only the idle PMIC configuration. It cannot establish the state during
 a vote, a waveform at H6, or what the NFC controller does with CLKREQ.
 Do not change a GPIO or set `clock_ready` on this evidence alone.
 
+### Clock requests from the bootloader
+
+The [Kona configuration table](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/8250/Settings/PMIC/pm_pvc_config.c#L82-L140)
+names the NFC request `LNBBCLK3_PC`. The [SPMI configuration code](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/SPMILib/src/core/hal/hoya/SpmiBusCfg.c#L632-L710)
+describes how input edges select PMIC writes. The [QRB5165 design guide,
+Table 4-6](https://www.scribd.com/document/898456250/80-PV086-5P-REV-AA-QRB5165-Hardware-Design-Guide)
+associates MGPI1 with GPIO 7 for NFC on a related platform. That fits
+the OnePlus drawing's CLKREQ on TLMM 7. The pin assignment still needs
+confirmation on the phone.
+
+In four archived XBL images covering both slots of two phones, the
+`/pmic/target` properties 0x89–0x8c select the PVC and MGPI arrays and
+their counts. MGPI1 uses source mux 0. Both edges target PVC port 4,
+index 1, at SID 0 address 0x0967. The rising edge selects 1 and the
+falling edge selects 0. The successful setup path calls both enable
+routines. The conditional override we found selects MGPI4.
+
+All four PSI2 images contain an exact match for the 1,024 words of the
+[PM8150 boot sequencer reference](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/target/sdm8250_pm855_pm855b/psi/pm_config_target_pbs_ram.c#L540-L558).
+Using zero-based indices, word 481 contains the 0x0967 address pattern.
+Words 490 and 492 contain 0x5349. The low halves of words 930 and 483
+match the addresses of words 481 and 492 respectively.
+
+This suggests a request path through the sequencer, separate from
+direct pin control at 0x534a and the Linux software vote at 0x5346.
+The word matches alone cannot establish instruction semantics, execution,
+retention after handoff or a waveform at H6. Keep `clock_ready` false
+until delivery is independently established.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux
@@ -640,17 +683,25 @@ Use an isolated ftrace instance with global timestamps. Limit RPMh
 `rpmh_send_msg` and `rpmh_tx_done` to the apps RSC and address 0x42904,
 and limit sends to active state. Enable only `i2c_read` and `i2c_result`
 on adapter 1 for the slider. These events omit transfer payloads.
-Capture at least two nominal 200 ms poll periods on each side of the
-request. Stop tracing and check every CPU for overruns and dropped
-events before interpreting the trace.
+Allow several nominal 200 ms poll periods on each side of the request.
+After stopping the trace, sum every CPU's overrun, commit overrun and
+dropped event counters. Prefix the trace with a line of the form
+`# drop counters 24 total 0` using the actual counter count and sum.
 
 `python3 -B check_window.py` reads that trace on standard input. It
-requires a matching completion on each request channel and a pair of
-successful three-byte transfers at 0x18 then 0x19 before, during and
-after the request. Pairs crossing a boundary do not count. The driver
-can skip the second read if the first sample is unavailable. Missing
-pairs need investigation even if a transfer succeeded. Only the
-transfer results are visible here. Validate the slider input separately.
+requires zero losses and a matching completion on each request channel.
+A complete slider pair consists of successful three-byte reads at 0x18
+then 0x19. Require at least one pair before the request, one while the
+vote is active and two after release completes. Pairs crossing a boundary
+count only toward timing.
+
+Both trace readers report the shortest and longest pair and the range
+of times between poll starts. They reject a pair taking at least 100 ms
+or starts at least 400 ms apart. These review limits reflect the 10 Hz
+sensors and the 200 ms polling interval. A change needs two fresh samples
+in the [slider driver](../oneplus8-alert-slider/driver.c) and its
+[state machine](../oneplus8-alert-slider/core.h). A successful transfer
+cannot establish sample freshness. Verify the slider input separately.
 
 On project 19821 with Linux 7.3.7, the two requests were 508.448 ms
 apart. The on and off completions took 617 µs and 142 µs. Both PM8150
@@ -745,29 +796,40 @@ quiet IRQ after confirmation. Never run it from error cleanup.
 the last state. Call it after synchronous calls return and before releasing
 resources, including on cancellation.
 
-Each wake, command, header and payload takes the [I²C segment lock](https://www.kernel.org/doc/html/latest/driver-api/i2c.html)
-independently. A busy segment consumes the existing time budget. After
-acquisition the adapter rechecks time, readiness, zero retries and the
-IRQ level before dispatching a single message via `__i2c_transfer`.
-It requires exactly one completed message. The owner must supply local,
-nonblocking checks that cannot recurse into this bus. Release precedes
-IRQ polling or command settling. A trylock loop repeats only acquisition.
-Any failed transfer ends the attempt. Exclude concurrent changes to
-`I2C_RETRIES` through i2c-dev, which can bypass the segment lock.
+The Linux adapter takes the [I²C segment lock](https://www.kernel.org/doc/html/latest/driver-api/i2c.html)
+once for a wake and its command. The optional `op8_nci_io` callbacks
+`begin_command` and `end_command` must be supplied together. Every
+successful acquisition has one release, including on failure. This
+prevents a slider poll or a second lock timeout between writes. The
+adapter issues two single-message `__i2c_transfer` calls to preserve both
+STOPs. Combining both messages would set `STOP_STRETCH` on the first
+in the Linux 7.3.7 GENI FIFO path (`drivers/i2c/busses/i2c-qcom-geni.c`).
 
-The deadlines bound polling and reject late results. They cannot cancel a
-blocked kernel call. An owner must still account for controller timeouts
-and establish how to recover the hardware after an ambiguous transfer.
+Each header and payload read takes the lock separately. The adapter
+releases the segment before command settling or waiting for a reply.
+A busy segment consumes the existing five-second phase budget. Only
+lock acquisition repeats. Before **each** transfer the adapter checks
+time, readiness, zero retries and IRQ under the lock. Owner callbacks
+must be local, nonblocking and unable to recurse into this bus. Exclude
+concurrent changes to `I2C_RETRIES` through i2c-dev, which can bypass the
+segment lock.
 
-The wake and command writes use separate transfers. Both OnePlus
-`1d2678a3548f` and Linux 7.3.7 release the segment lock after each
-`i2c_transfer()` in `drivers/i2c/i2c-core-base.c`. A slider transfer
-can run between the writes. On this Linux system a pair of slider
-reads occupied 1.72–3.40 ms from first request to last result in the
-seven observed polls. This small sample cannot bound the delay.
-The stock driver gives no maximum gap between a successful wake and
-its command. Keep the two STOPs and allow slider polling while waiting
-for replies. Do not hold the bus lock over the entire startup deadline.
+`submitted` counts calls into the I²C core. The initial reset uses
+positions 1–6 for wake, command, response header and body, then
+notification header and body. INIT uses 7–10 and the optional finish
+uses 11–16. When `submitted` is nonzero, `last_result` holds the raw
+return from the last call. Exactly 1 denotes a completed message.
+`status` records the overall outcome, including failures before dispatch
+and late or invalid replies. Closing the session or refusing reentry
+preserves this evidence.
+
+The lock can still delay the slider during a blocked transfer. Deadlines
+reject late results but cannot cancel a kernel call. Runtime power
+management can fail before bus activity, and GENI can retain the first
+error through later cancellation or abort timeouts. Time expiry, a
+readiness change or a failed write can still leave an isolated wake.
+The stock driver gives no maximum wake-to-command gap. Never infer a
+safe retry or hardware recovery from a software return value.
 
 A board-specific owner remains missing. None of the 12 merged stock
 trees assigns a direct clock or supply to the NFC node. The kernel's

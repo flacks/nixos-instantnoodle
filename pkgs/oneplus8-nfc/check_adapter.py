@@ -5,7 +5,7 @@ import json
 import re
 import sys
 
-from check_window import READ, check
+from check_window import READ, check, events, pair_timing
 
 EVENT = re.compile(r"(\d+)\.(\d{6}): (i2c_read|geni_i2c_bus_setup|i2c_result): (.*)")
 SETUP = "984000.i2c: clk_freq=100000 clk_div=7 t_high=10 t_low=12 t_cycle=26"
@@ -14,15 +14,10 @@ SETUP = "984000.i2c: clk_freq=100000 clk_div=7 t_high=10 t_low=12 t_cycle=26"
 def analyze_adapter(lines):
     # A successful GPI transfer on this driver would produce an additional
     # setup event. Require complete, lossless triples and exclude retries.
-    lines = iter(lines)
-    check(
-        re.fullmatch(r"# drop counters [1-9]\d* total 0", next(lines, "").strip()),
-        "Missing or nonzero trace loss counters",
-    )
     last = first = n = 0
-    spans = []
-    for line in lines:
-        match = EVENT.fullmatch(line.strip())
+    pairs = []
+    for line in events(lines):
+        match = EVENT.fullmatch(line)
         check(match, "Unexpected event in adapter trace")
         seconds, micros, event, body = match.groups()
         now = int(seconds) * 1_000_000 + int(micros)
@@ -49,14 +44,10 @@ def analyze_adapter(lines):
                 "Missing or unsuccessful transfer",
             )
             if step == 5:
-                spans.append(now - first)
+                pairs.append((first, now))
         n += 1
-    check(n % 6 == 0 and len(spans) >= 2, "Need two or more complete slider pairs")
-    return {
-        "slider_pairs": len(spans),
-        "min_pair_us": min(spans),
-        "max_pair_us": max(spans),
-    }
+    check(n % 6 == 0, "Incomplete slider pair")
+    return {"slider_pairs": len(pairs), **pair_timing(pairs)}
 
 
 if __name__ == "__main__":

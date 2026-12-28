@@ -18,7 +18,7 @@ struct i2c_msg { unsigned int addr, flags, len; unsigned char *buf; };
 static struct {
 	struct i2c_adapter *held;
 	enum slot at;
-	unsigned int busy, waits, delay;
+	unsigned int busy, waits, delay, messages;
 	bool waiting, lose_ready, flip_irq, retries, extra;
 } lock;
 
@@ -63,6 +63,19 @@ static bool i2c_check_functionality(struct i2c_adapter *a, unsigned int func)
 	return func == I2C_FUNC_I2C && a->raw;
 }
 
+/* Change the environment on acquisition or just after a wake. */
+static void inject_change(struct i2c_adapter *a)
+{
+	wire.now += lock.delay;
+	if (lock.flip_irq || lock.lose_ready) {
+		wire.at = wire.step;
+		wire.fault = lock.flip_irq ? IRQ_ERROR : NOT_READY;
+		wire.value = lock.flip_irq && tx(wire.step);
+	}
+	if (lock.retries)
+		a->retries = 1;
+}
+
 static bool i2c_trylock_bus(struct i2c_adapter *a, unsigned int flags)
 {
 	assert(flags == I2C_LOCK_SEGMENT && !lock.held && !lock.waiting);
@@ -73,15 +86,9 @@ static bool i2c_trylock_bus(struct i2c_adapter *a, unsigned int flags)
 			lock.waiting = true;
 			return false;
 		}
-		wire.now += lock.delay;
-		if (lock.flip_irq || lock.lose_ready) {
-			wire.at = wire.step;
-			wire.fault = lock.flip_irq ? IRQ_ERROR : NOT_READY;
-			wire.value = lock.flip_irq && tx(wire.step);
-		}
-		if (lock.retries)
-			a->retries = 1;
+		inject_change(a);
 	}
+	lock.messages = 0;
 	lock.held = a;
 	/* A dispatch must use fresh samples taken after the lock. */
 	wire.ready = wire.sampled = false;
@@ -98,6 +105,11 @@ static int __i2c_transfer(struct i2c_adapter *a, struct i2c_msg *m, int num)
 {
 	int ret;
 
+	/* The write following the wake must use the same acquisition.
+	 * A read must be the sole transfer on its own acquisition.
+	 */
+	assert(lock.messages == (unsigned int)(wire.step == KEEP_TX || wire.step == INIT_TX));
+	++lock.messages;
 	assert(lock.held == a && a->nr == 1 && !a->retries && num == 1);
 	assert(m->addr == 0x28 && m->flags == (tx(wire.step) ? 0 : I2C_M_RD));
 	if (m->flags == I2C_M_RD)
@@ -105,6 +117,8 @@ static int __i2c_transfer(struct i2c_adapter *a, struct i2c_msg *m, int num)
 	else if (m->len == 1) {
 		assert(!m->buf[0]);
 		ret = wake(&wire);
+		if (ret == 1 && lock.at == wire.step)
+			inject_change(a);
 	} else {
 		ret = transmit(&wire, m->buf, m->len);
 	}
@@ -123,6 +137,8 @@ static void stopped(struct op8_session *s, enum op8_state expected)
 {
 	enum slot step = wire.step;
 	unsigned int waits = wire.waits, pauses = settles;
+	unsigned int count = s->submitted;
+	int result = s->last_result, status = s->status;
 
 	assert(!allocation && s->state == expected);
 	nomem = true;
@@ -132,16 +148,20 @@ static void stopped(struct op8_session *s, enum op8_state expected)
 	nomem = false;
 	assert(!allocation && s->state == expected);
 	assert(wire.step == step && wire.waits == waits && settles == pauses);
+	assert(s->submitted == count && s->last_result == result && s->status == status);
 }
 
 static void cancel(struct op8_session *s)
 {
 	enum op8_state last = s->state;
+	unsigned int count = s->submitted;
+	int result = s->last_result, status = s->status;
 
 	op8_close_session(s);
 	op8_close_session(s);
 	assert(s->closed && !s->client && !s->ctx && !s->qualified && !s->level);
 	stopped(s, last);
+	assert(s->submitted == count && s->last_result == result && s->status == status);
 }
 
 static void check_finish(struct op8_session *s)
@@ -298,7 +318,8 @@ static void check_dispatch(const struct op8_session *fresh)
 		for (enum slot i = KEEP_WAKE; i < (finish ? INIT_WAKE : END); ++i) {
 			for (unsigned int j = 0; j < sizeof(cases) / sizeof(*cases); ++j) {
 				struct op8_session s = *fresh;
-				int ret;
+				bool command = i == KEEP_TX || i == INIT_TX;
+				int ret, expected = cases[j].expected;
 
 				wire = good;
 				if (finish) {
@@ -316,9 +337,16 @@ static void check_dispatch(const struct op8_session *fresh)
 				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
 				assert(!lock.held && !lock.waiting && !allocation);
 				s.client->adapter->retries = 0;
-				assert(ret == cases[j].expected);
+				/* Even a full window of competing traffic scheduled
+				 * between the two writes must never get the segment.
+				 */
+				if (command && cases[j].busy == 5000)
+					expected = 0;
+				assert(ret == expected && s.status == ret);
 				/* One ms of the budget was spent settling before RX. */
-				if (cases[j].busy == 5000)
+				if (command)
+					assert(!lock.waits && lock.busy == cases[j].busy);
+				else if (cases[j].busy == 5000)
 					assert(lock.waits == 5000U - !tx(i));
 				else
 					assert(lock.waits == cases[j].busy);
@@ -326,6 +354,8 @@ static void check_dispatch(const struct op8_session *fresh)
 					assert(wire.step == (finish ? INIT_WAKE : END));
 				else
 					assert(wire.step == i + cases[j].extra);
+				assert(s.submitted == (unsigned int)wire.step + (finish ? END : 0));
+				assert(s.last_result == (cases[j].extra ? 2 : !!s.submitted));
 				memset(&lock, 0, sizeof(lock));
 				if (!ret)
 					stopped(&s, finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED);
@@ -342,6 +372,48 @@ static void check_dispatch(const struct op8_session *fresh)
 		}
 	}
 	puts("112 segment contention, qualification and message count cases passed");
+}
+
+/* The I2C return and the protocol outcome are independent. Even if the
+ * last message completed, a timeout must never authorize another write.
+ */
+static void check_interrupted(const struct op8_session *fresh)
+{
+	static const int results[] = { -ENXIO, -EAGAIN, -EIO, -EPROTO, -ETIMEDOUT, 0, 1 };
+
+	for (int finish = 0; finish <= 1; ++finish) {
+		for (enum slot i = KEEP_WAKE; i < (finish ? INIT_WAKE : END); ++i) {
+			for (unsigned int j = 0; j < sizeof(results) / sizeof(*results); ++j) {
+				struct op8_session s = *fresh;
+				int result = results[j], ret;
+
+				wire = good;
+				if (finish) {
+					assert(!op8_start_session(&s));
+					wire = good;
+					wire.finishing = true;
+				}
+				wire.at = i;
+				if (result < 0) {
+					wire.fault = ERROR;
+					wire.value = result;
+				} else if (!result) {
+					wire.fault = SHORT;
+				} else {
+					wire.delay[i] = 5000;
+				}
+				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
+				assert(ret == (result < 0 ? result : result ? -ETIMEDOUT : -EIO));
+				assert(s.status == ret && s.last_result == result);
+				assert(wire.step == i + 1 && s.submitted == i + 1 + (finish ? END : 0));
+				assert(!lock.held && !lock.waiting && !allocation);
+				stopped(&s, i == KEEP_WAKE || i == INIT_WAKE ?
+					OP8_WAKE_ATTEMPTED : OP8_COMMAND_ATTEMPTED);
+				cancel(&s);
+			}
+		}
+	}
+	puts("112 interrupted transfers retained position and core result without retry");
 }
 
 static void check_identity(const struct op8_session *fresh)
@@ -496,5 +568,6 @@ static void check_adapter(void)
 	check_payloads(&fresh);
 	check_identity(&fresh);
 	check_dispatch(&fresh);
+	check_interrupted(&fresh);
 	puts("I2C wake, exact transfers, bus guards and cleanup passed");
 }

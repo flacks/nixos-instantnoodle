@@ -15,9 +15,12 @@
  * Caller owns the controller exclusively throughout. ready must return 1
  * only with stable power and clock, normal firmware mode and no shared
  * owner. irq_high returns 0/1. wait_ms advances the clock by at least 1 ms.
- * All callbacks must be bounded and may report negative errors (except
- * now_ms). Transfers return byte counts. send accepts ONE NCI command,
- * excluding the separate wake byte. Use a bounce buffer for DMA.
+ * Transfers return byte counts or negative errors. send accepts ONE NCI
+ * command, excluding the separate wake byte. The optional begin/end pair
+ * surrounds only those two writes. begin returns zero on acquisition and
+ * releases any resources itself on error. end releases before settling.
+ * Each transfer must recheck readiness and time after acquiring the bus.
+ * Never wait for an IRQ under the lock. Use a DMA bounce buffer.
  */
 struct op8_nci_io {
 	void *ctx;
@@ -25,6 +28,8 @@ struct op8_nci_io {
 	int (*ready)(void *ctx);
 	int (*irq_high)(void *ctx);
 	int (*wait_ms)(void *ctx);
+	int (*begin_command)(void *ctx);
+	void (*end_command)(void *ctx, int sent);
 	int (*wake)(void *ctx); /* Send exactly one zero byte. */
 	int (*send)(void *ctx, const unsigned char *data, unsigned int len);
 	int (*recv)(void *ctx, unsigned char *data, unsigned int len);
@@ -114,20 +119,28 @@ static inline int op8_exact(struct op8_nci_window *w, int count, unsigned int le
 static inline int op8_command(struct op8_nci_window *w,
 			      const unsigned char *cmd, unsigned int len)
 {
-	int ret = op8_level(w, 0);
+	int sent = 0, ret = op8_level(w, 0);
 
 	if (ret)
 		return ret;
-	/* The board sends a separate byte before each NCI write. A failed
-	 * wake ends the attempt. Never retry an ambiguous write.
+	if (w->io->begin_command) {
+		ret = w->io->begin_command(w->io->ctx);
+		if (ret)
+			return ret < 0 ? ret : -EIO;
+	}
+	/* Keep the STOP after the wake. Recheck before sending, even
+	 * when the adapter excludes competing traffic for both writes.
 	 */
 	ret = op8_exact(w, w->io->wake(w->io->ctx), 1);
-	if (ret)
-		return ret;
-	ret = op8_level(w, 0);
-	if (ret)
-		return ret;
-	return op8_exact(w, w->io->send(w->io->ctx, cmd, len), len);
+	if (!ret)
+		ret = op8_level(w, 0);
+	if (!ret) {
+		ret = w->io->send(w->io->ctx, cmd, len);
+		sent = ret == (int)len;
+	}
+	if (w->io->end_command)
+		w->io->end_command(w->io->ctx, sent);
+	return op8_exact(w, ret, len);
 }
 
 /* Check the header before requesting precisely its nonempty payload.
@@ -230,6 +243,7 @@ static inline int op8_nci_start(struct op8_nci_window *w, struct op8_identity *i
 	int ret;
 
 	if (!id || !io || !io->now_ms || !io->ready || !io->irq_high ||
+	    !!io->begin_command != !!io->end_command ||
 	    !io->wait_ms || !io->wake || !io->send || !io->recv)
 		return -EINVAL;
 	w->start = w->last = io->now_ms(io->ctx);

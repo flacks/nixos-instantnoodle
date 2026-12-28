@@ -6,18 +6,41 @@ import unittest
 from check_adapter import analyze_adapter
 from check_window import analyze
 
+HEADER = "# drop counters 24 total 0"
+
+
+def stamp(t):
+    seconds, micros = divmod(t, 1_000_000)
+    return f"{seconds + 1}.{micros:06d}"
+
 
 def event(t, text):
-    return f" worker-123 [000] ..... 1.{t:06d}: {text}\n"
+    return f" worker-123 [000] ..... {stamp(t)}: {text}\n"
 
 
-def pair(t):
+def pair(t, span=3):
     return [
         event(t, "i2c_read: i2c-1 #1 a=018 f=0001 l=3"),
         event(t + 1, "i2c_result: i2c-1 n=2 ret=2"),
         event(t + 2, "i2c_read: i2c-1 #1 a=019 f=0001 l=3"),
-        event(t + 3, "i2c_result: i2c-1 n=2 ret=2"),
+        event(t + span, "i2c_result: i2c-1 n=2 ret=2"),
     ]
+
+
+def adapter_pair(t, span=1410):
+    events = []
+    for addr, start, end in (("018", t, t + 700), ("019", t + 710, t + span)):
+        events.extend(
+            [
+                f"{stamp(start)}: i2c_read: i2c-1 #1 a={addr} f=0001 l=3",
+                (
+                    f"{stamp(start + 20)}: geni_i2c_bus_setup: 984000.i2c: "
+                    "clk_freq=100000 clk_div=7 t_high=10 t_low=12 t_cycle=26"
+                ),
+                f"{stamp(end)}: i2c_result: i2c-1 n=2 ret=2",
+            ]
+        )
+    return events
 
 
 def vote(t, value):
@@ -37,31 +60,75 @@ def vote(t, value):
 
 ON = vote(100_000, "0x1")
 OFF = vote(600_000, "0")
-GOOD = pair(10) + ON + pair(300_000) + OFF + pair(610_000)
+GOOD = pair(10) + ON + pair(300_000) + OFF + pair(610_000) + pair(810_000)
+
+
+def window(events):
+    return analyze([HEADER, *events])
+
+
+class TraceTest(unittest.TestCase):
+    def test_loss_counters(self):
+        for reader, events in (
+            (analyze, GOOD),
+            (analyze_adapter, adapter_pair(10) + adapter_pair(200_000)),
+        ):
+            expected = reader([HEADER, *events])
+            self.assertEqual(
+                reader([HEADER, "# tracer: nop", "", "#", *events]), expected
+            )
+            for bad in (
+                [],
+                ["# drop counters 0 total 0"],
+                ["# drop counters 24 total 1"],
+                ["# drop counters 24 total 0 extra"],
+                ["# tracer: nop", HEADER],
+            ):
+                with (
+                    self.subTest(reader=reader, header=bad),
+                    self.assertRaises(ValueError),
+                ):
+                    reader([*bad, *events])
+            for extra in (HEADER, "# drop counters 24 total 1", "  # drop counters"):
+                with (
+                    self.subTest(reader=reader, extra=extra),
+                    self.assertRaises(ValueError),
+                ):
+                    reader([HEADER, *events, extra])
+
+    def test_review_limits(self):
+        for reader, prefix, make_pair in (
+            (window, GOOD[:-4], pair),
+            (analyze_adapter, [HEADER, *adapter_pair(610_000)], adapter_pair),
+        ):
+            for span, gap in ((99_999, 399_999), (100_000, 200_000), (2000, 400_000)):
+                with self.subTest(reader=reader, span=span, gap=gap):
+                    events = prefix + make_pair(610_000 + gap, span)
+                    if span == 99_999:
+                        result = reader(events)
+                        self.assertEqual(result["max_pair_us"], span)
+                        self.assertEqual(result["max_start_gap_us"], gap)
+                    else:
+                        with self.assertRaises(ValueError):
+                            reader(events)
 
 
 class AdapterTest(unittest.TestCase):
     def setUp(self):
-        self.trace = ["# drop counters 24 total 0"]
-        for n in range(4):
-            start = 100_000 * (n + 1)
-            for addr in ("018", "019"):
-                self.trace.extend(
-                    [
-                        f"1.{start}: i2c_read: i2c-1 #1 a={addr} f=0001 l=3",
-                        (
-                            f"1.{start + 20}: geni_i2c_bus_setup: 984000.i2c: "
-                            "clk_freq=100000 clk_div=7 t_high=10 t_low=12 t_cycle=26"
-                        ),
-                        f"1.{start + 700}: i2c_result: i2c-1 n=2 ret=2",
-                    ]
-                )
-                start += 710
+        self.trace = [HEADER]
+        for n in range(1, 5):
+            self.trace.extend(adapter_pair(100_000 * n))
 
     def test_adapter_trace(self):
         self.assertEqual(
             analyze_adapter(self.trace),
-            {"slider_pairs": 4, "min_pair_us": 1410, "max_pair_us": 1410},
+            {
+                "slider_pairs": 4,
+                "min_pair_us": 1410,
+                "max_pair_us": 1410,
+                "min_start_gap_us": 100_000,
+                "max_start_gap_us": 100_000,
+            },
         )
 
     def test_missing_or_extra_event(self):
@@ -91,33 +158,61 @@ class AdapterTest(unittest.TestCase):
 
 class WindowTest(unittest.TestCase):
     def test_success(self):
-        result = analyze(GOOD)
-        self.assertEqual(result["slider_pairs"], [1, 1, 1])
+        result = window(GOOD)
+        self.assertEqual(result["slider_pairs"], [1, 1, 2])
+        self.assertEqual(result["min_pair_us"], 3)
+        self.assertEqual(result["max_pair_us"], 3)
+        self.assertEqual(result["min_start_gap_us"], 200_000)
+        self.assertEqual(result["max_start_gap_us"], 310_000)
         self.assertEqual(result["request_gap_us"], 500_000)
-        self.assertEqual(analyze([line.split("..... ")[1] for line in GOOD]), result)
+        self.assertEqual(window([line.split("..... ")[1] for line in GOOD]), result)
         self.assertEqual(result["on_completion_us"], 100)
         self.assertEqual(result["off_completion_us"], 100)
-        self.assertEqual(analyze(pair(0)[2:] + GOOD + pair(700_000)[:1]), result)
+        self.assertEqual(window(pair(0)[2:] + GOOD + pair(1_010_000)[:1]), result)
 
     def test_need_all_phases(self):
-        for start in (0, 6, 12):
+        for start in (0, 6, 12, 16):
             with self.assertRaises(ValueError):
-                analyze(GOOD[:start] + GOOD[start + 4 :])
+                window(GOOD[:start] + GOOD[start + 4 :])
         for start in (100_050, 100_100, 599_998):
             with self.assertRaises(ValueError):
-                analyze(GOOD[:6] + pair(start) + GOOD[10:])
+                window(GOOD[:6] + pair(start) + GOOD[10:])
+        # A read spanning release cannot count as one of the two later pairs.
+        crossing = pair(600_050, 60)
+        with self.assertRaises(ValueError):
+            window(GOOD[:11] + crossing[:3] + OFF[1:] + crossing[3:] + GOOD[-4:])
+        with self.assertRaises(ValueError):
+            window(GOOD[:-1])
+
+    def test_partial_at_end(self):
+        for tail in (
+            pair(1_210_000)[:1],
+            pair(1_010_000)[:1] + pair(1_110_000)[1:2],
+            pair(1_010_000)[2:3],
+            pair(1_010_000)[:2] + pair(1_010_010)[:1],
+        ):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                window(GOOD + tail)
+
+    def test_untimely_pair_across_release(self):
+        # Exclude a straddling pair from the count, but still check its span.
+        crossing = pair(510_000, 100_000)
+        with self.assertRaises(ValueError):
+            window(GOOD[:10] + crossing[:3] + OFF + crossing[3:] + GOOD[12:])
 
     def test_partial_at_start_only(self):
         first = pair(0)
-        self.assertEqual(analyze(first[1:] + GOOD), analyze(GOOD))
+        self.assertEqual(window(first[1:] + GOOD), window(GOOD))
         for prefix in (first[1:2] * 2, first[2:] + pair(4)[2:], first + pair(4)[3:]):
             with self.assertRaises(ValueError):
-                analyze(prefix + GOOD)
+                window(prefix + GOOD)
+        with self.assertRaises(ValueError):
+            window(pair(-100_000, 100_003)[2:] + GOOD)
 
     def test_faults(self):
         for index in range(4, 12):
             with self.subTest(index=index), self.assertRaises(ValueError):
-                analyze(GOOD[:index] + GOOD[index + 1 :])
+                window(GOOD[:index] + GOOD[index + 1 :])
         for key, replacement in (
             ("ret=2", "ret=-11"),
             ("018", "028"),
@@ -130,9 +225,9 @@ class WindowTest(unittest.TestCase):
             ("1.600000", "1.700000"),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                analyze([line.replace(key, replacement) for line in GOOD])
+                window([line.replace(key, replacement) for line in GOOD])
         with self.assertRaises(ValueError):
-            analyze(GOOD + vote(800_000, "0"))
+            window(GOOD + vote(900_000, "0"))
 
 
 if __name__ == "__main__":

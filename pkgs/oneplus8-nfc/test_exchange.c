@@ -144,6 +144,41 @@ static void check(struct trace *t, bool success, enum slot stop)
 	assert(t->step == stop);
 }
 
+static int refuse(void *ctx)
+{
+	return ((struct trace *)ctx)->value;
+}
+
+static void unexpected_release(void *ctx, int sent)
+{
+	(void)ctx;
+	(void)sent;
+	assert(0);
+}
+
+static void check_command_hooks(void)
+{
+	struct trace t = good;
+	struct op8_identity id = {0};
+	struct op8_nci_io io = {
+		.ctx = &t, .now_ms = clock_ms, .ready = confirm, .irq_high = level,
+		.wait_ms = tick, .wake = wake, .send = transmit, .recv = receive,
+		.begin_command = refuse,
+	};
+	struct op8_nci_window w = { .io = &io };
+
+	assert(op8_nci_start(&w, &id) == -EINVAL);
+	io.end_command = unexpected_release;
+	io.begin_command = NULL;
+	assert(op8_nci_start(&w, &id) == -EINVAL);
+	io.begin_command = refuse;
+	t.value = -EBUSY;
+	assert(op8_nci_start(&w, &id) == -EBUSY);
+	t.value = 1;
+	assert(op8_nci_start(&w, &id) == -EIO);
+	assert(!t.step && !t.waits);
+}
+
 static void failures(enum slot i)
 {
 	struct trace t;
@@ -207,6 +242,7 @@ static void failures(enum slot i)
 
 int main(void)
 {
+	check_command_hooks();
 	check_adapter();
 	struct op8_identity id = {0};
 	assert(op8_nci_start(NULL, &id) < 0);
