@@ -17,10 +17,20 @@ INITIALIZED = packet(
 )
 
 
+# Synthetic setup only. A sampled high enable input cannot establish power.
+READY = {
+    "irq_asserted": False,
+    "firmware_mode": False,
+    "shared_owner": False,
+    "power_ready": True,
+    "clock_ready": True,
+}
+
+
 class StartupTest(unittest.TestCase):
     def test_keep_only(self):
         model = Startup()
-        self.assertEqual(model.start(5), bytes.fromhex("20 00 01 00"))
+        self.assertEqual(model.start(5, **READY), bytes.fromhex("20 00 01 00"))
         self.assertIsNone(model.receive(25, RESET_OK))
         self.assertEqual(model.receive(31, KEPT), bytes.fromhex("20 01 02 00 00"))
         self.assertIsNone(model.receive(36, INITIALIZED))
@@ -31,21 +41,40 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(model.state, "closed")
 
     def test_no_takeover(self):
-        for hazard in ("irq_asserted", "firmware_mode", "shared_owner"):
-            model = Startup()
-            with self.subTest(hazard=hazard), self.assertRaises(ValueError):
-                model.start(0, **{hazard: True})
-            self.assertEqual(model.state, "closed")
+        for key, expected in READY.items():
+            for value in (not expected, None, int(expected), ""):
+                model = Startup()
+                with (
+                    self.subTest(field=key, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    model.start(0, **(READY | {key: value}))
+                self.assertEqual(model.state, "closed")
+                self.assertIsNone(model.deadline)
+
+    def test_unknown_handoff(self):
+        model = Startup()
+        # Firmware select and IRQ look idle, but ownership and power remain unknown.
+        with self.assertRaises(ValueError):
+            model.start(0, irq_asserted=False, firmware_mode=False)
+        for missing in READY:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                model.start(0, **{k: v for k, v in READY.items() if k != missing})
+        self.assertEqual(model.start(1, **READY), KEEP)
+        model.close()
+        with self.assertRaises(ValueError):
+            model.start(2)
+        self.assertEqual(model.state, "closed")
 
     def test_shared_reset_deadline_and_recovery(self):
         model = Startup()
-        model.start(0)
+        model.start(0, **READY)
         model.receive(MAX_WAIT_MS - 1, RESET_OK)
         with self.assertRaises(TimeoutError):
             model.receive(MAX_WAIT_MS, KEPT)
         self.assertEqual(model.state, "closed")
         self.assertIsNone(model.deadline)
-        self.assertEqual(model.start(MAX_WAIT_MS + 1), KEEP)
+        self.assertEqual(model.start(MAX_WAIT_MS + 1, **READY), KEEP)
         model.receive(MAX_WAIT_MS + 2, RESET_OK)
         self.assertEqual(model.receive(MAX_WAIT_MS + 3, KEPT), INIT)
         self.assertFalse(model.expire(2 * MAX_WAIT_MS + 2))
@@ -57,7 +86,7 @@ class StartupTest(unittest.TestCase):
             for cause in ("timeout", "close", "clock", "mismatch"):
                 with self.subTest(stage=len(prefix), cause=cause):
                     m = Startup()
-                    m.start(10)
+                    m.start(10, **READY)
                     for t, frame in enumerate(prefix, 11):
                         m.receive(t, frame)
                     if cause == "timeout":
@@ -110,7 +139,7 @@ class StartupTest(unittest.TestCase):
             for frame in bad:
                 with self.subTest(stage=len(prefix), frame=frame):
                     m = Startup()
-                    m.start(0)
+                    m.start(0, **READY)
                     for n, good in enumerate(prefix):
                         m.receive(n, good)
                     with self.assertRaises(ValueError):

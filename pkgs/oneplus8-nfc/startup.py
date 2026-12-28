@@ -39,10 +39,26 @@ class Startup:
         self.last = None
 
     def start(
-        self, now, *, irq_asserted=False, firmware_mode=False, shared_owner=False
+        self,
+        now,
+        *,
+        irq_asserted=None,
+        firmware_mode=None,
+        shared_owner=None,
+        power_ready=None,
+        clock_ready=None,
     ):
-        if self.state != "closed" or irq_asserted or firmware_mode or shared_owner:
-            raise ValueError("Controller is not idle and available")
+        # An unclaimed input with a pull-up does not prove who controls VEN
+        # or whether power and clock requirements have been satisfied.
+        if (
+            self.state != "closed"
+            or irq_asserted is not False
+            or firmware_mode is not False
+            or shared_owner is not False
+            or power_ready is not True
+            or clock_ready is not True
+        ):
+            raise ValueError("Controller readiness and exclusive use must be confirmed")
         if type(now) is not int or now < 0:
             raise ValueError("Invalid startup time")
         self.state = "response"

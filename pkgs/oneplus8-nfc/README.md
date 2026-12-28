@@ -74,6 +74,55 @@ and the IRQ is enabled. Its `OPLUS_BUG_STABILITY` path asserts
 firmware select in `nfcc_hw_check` and assigns `NFCC_SN100_B` in probe
 even after a failed check. That assignment cannot verify a physical part.
 
+## What happens to the enable pin
+
+One OxygenOS boot on project 19821 confirmed an active binding for
+`nq-nci` at address 0x28 below the 0x984000 controller. Both 0x18 and 0x19
+were present on that adapter. Android declared the NFC feature and its
+service was registered. The shell did not expose the live device tree or
+IRQ wake setting. The bus rate, silicon revision and ability to read tags
+remain unconfirmed.
+
+After returning to Linux, two observations of the SM8250 TLMM controller
+matched an earlier Linux capture during unrelated modem diagnostics.
+
+| Pin | Direction | Sampled level | Bias |
+| ---: | --- | --- | --- |
+| 7 | Input | Low | Pull-down |
+| 83 | Input | High | Pull-up |
+| 110 | Input | Low | Pull-down |
+| 111 | Input | Low | Pull-down |
+
+All four reported function 0 and 2 mA drive configuration. In a saved
+Linux GPIO debug listing, filter by parent `platform/f100000.pinctrl`
+before matching pin numbers. Linux 7.3.7 `msm_gpio_dbg_show_one` reads
+the input bit for an input and the output latch for an output. The high
+reading on GPIO 83 cannot establish the source of the level, supply
+voltage, or exclusive control of the chip.
+
+The OnePlus driver changes the same line at several points.
+
+- `nfc_parse_dt` assigns VEN to `disable_ctrl`. At probe, `nqx_probe`
+  drives VEN low and then configures firmware select low.
+- All 12 archived combinations omit `qcom,nq-esepwr` on the NFC node.
+  In the `OPLUS_BUG_STABILITY` power-off path, when this separate
+  secure element power GPIO is unavailable, an active SPI vote leaves
+  VEN unchanged. This is a possible dependency in the driver. The
+  comparison did not establish that a vote was active.
+- The reboot notifier `nfcc_reboot` sets VEN high. The bootloader runs
+  before Linux, so the later high input cannot be attributed to that
+  callback alone.
+
+**Binding can already change the hardware.** In Linux 7.3.7,
+`nxp_nci_i2c_probe` requests enable and optional firmware select with
+`GPIOD_OUT_LOW`. With active-high VEN this drives GPIO 83 low. Even
+changing the initial request to preserve direction would leave another
+transition in `nxp_nci_probe`. The core sets cold mode on probe, close and
+removal, and the I²C implementation drives enable low in cold mode.
+Review those transitions, error cleanup and suspend before binding.
+A first Linux transport trial should leave control pins untouched on
+probe, remove and error paths. Separate observation from power control.
+
 For Linux 7.3.7, `Documentation/devicetree/bindings/net/nfc/nxp,nci.yaml`
 does not name SN100T or describe its clock request. The generic driver in
 `drivers/nfc/nxp-nci/i2c.c` falls back to a rising edge for unspecified DT
@@ -88,7 +137,7 @@ behavior, slider coexistence and resume all need separate verification.
 
 ## Before a hardware trial
 
-1. On stock, read only the live project and SoC revision, the shared bus
+1. On stock, check only the live project and SoC revision, the shared bus
    rate properties, the NFC node, its bound driver and its wakeup setting.
    Check pin ownership and applied bias if exposed. Record inaccessible
    fields as unknown. Leave NFC in its existing state and the device node
@@ -100,6 +149,10 @@ behavior, slider coexistence and resume all need separate verification.
 3. Review normal startup, timeout, close and suspend with the IRQ polarity
    and configuration preservation checks below. Require a plan to confirm
    the slider still works through resume before enabling NFC.
+4. After controller startup and shutdown are verified, use a blank
+   synthetic tag for a separate discovery test. Compare an empty field,
+   a single presentation and removal, then repeat after resume. Keep
+   only detection status and latency. No identifier or payload is needed.
 
 ## Offline startup model
 
@@ -111,7 +164,13 @@ controller kept its configuration. No RF discovery or routing follows.
 Close drops model state without proposing another reset. A real transport
 would need its own reviewed power and close sequence.
 
-A pending interrupt, a shared owner or firmware mode blocks startup.
+Every simulated start requires explicit boolean inputs. Set
+`irq_asserted`, `firmware_mode` and `shared_owner` to false, and
+`power_ready` and `clock_ready` to true only in a known-ready fixture.
+Missing or ambiguous values reject the attempt before any proposed
+command. The GPIO readings above are insufficient to construct such a
+fixture from a live system.
+
 The reset response and notification share a five-second deadline.
 INIT gets a separate five seconds. Call `expire` on a simulated timer even
 if no interrupt arrives. Invalid input ends the attempt. These deadlines
