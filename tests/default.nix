@@ -112,6 +112,7 @@ in
         PYTHONPATH = ../pkgs/oneplus8-input-discovery;
       }
       ''
+        python3 -B ${../pkgs/oneplus8-nfc}/test_pm8150.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_preflight.py
         python3 -B ${../pkgs/oneplus8-nfc}/test_startup.py
         python3 -B ${../pkgs/oneplus8-nfc}/transport/test.py

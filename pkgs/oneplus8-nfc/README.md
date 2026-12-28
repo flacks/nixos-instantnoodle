@@ -21,7 +21,10 @@ The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
 reserved ranges, direct interrupts with inherited interrupt parents, and
 extended interrupt lists. An unused SPI state and a disabled PCIe controller
 can reference candidate pins. GPIO 7 on the audio controller is independent
-of TLMM GPIO 7. The check includes the five
+of TLMM GPIO 7. For the PM8150 at SPMI SID 0 it checks the GPIO provider and watches
+physical GPIO 3. That pin uses offset 2 in reserved ranges, pin 3 in
+GPIO or interrupt references and peripheral 0xc2 in raw SPMI interrupts.
+The check includes the five
 `qcom,nq-*` GPIO properties used in OnePlus `nfc_parse_dt` and the
 standard properties in this board tree. It also verifies the SM8250
 RPMh provider and its 38.4 MHz parent. A reference to either BB3 clock
@@ -94,9 +97,12 @@ the host I²C transfer rate above.
 | `NXP_SYS_CLOCK_TO_CFG` | 0x06 | Unset |
 | `NXP_CLOCK_REQ_DELAY` | 0x1f | Unset |
 | `ENABLE_VEN_TOGGLE` | 0x01 | 0x01 |
+| `NXP_EXT_TVDD_CFG` | Unset | 2 |
 
 The timeout and delay lines in the 19855 file are comments. Their
-effective defaults are unknown. The profiles establish intended settings
+effective defaults are unknown. Neither profile supplies active numbered
+TVDD settings. The selector cannot identify a Linux regulator or establish
+the voltage on the board. The profiles establish intended settings
 only. They cannot confirm which file the running HAL loaded, whether the
 reference clock is available, or whether Linux owns the enable pin.
 Keep the controller clock and the bus clock separate in any driver trial.
@@ -149,6 +155,13 @@ last close leaves VEN unchanged, as do transfer errors. CLKREQ is
 configured as an input. We found no read of it on the normal paths.
 These observations narrow the set of potential Linux users. They
 cannot establish electrical ownership at handoff.
+
+The matching OxygenOS ODM library `/lib64/nfc_nci.nqx.default.hw.so`
+adds a step before file release. On the normal close path, cleanup can
+issue a power-off request depending on the runtime type, successful
+configuration lookup and `ENABLE_VEN_TOGGLE`. We have no trace showing
+which branch ran. Kernel file release alone cannot stand in for the
+whole shutdown sequence.
 
 **Binding can already change the hardware.** In Linux 7.3.7,
 `nxp_nci_i2c_probe` requests enable and optional firmware select with
@@ -291,6 +304,66 @@ driver bindings and kernel taint matched the pre-test snapshot after
 unload. This establishes the Linux vote path only. Leave `clock_ready`
 false until the board connection and power sequence are verified.
 
+## PM8150 readback
+
+The archived OnePlus XBL PMIC driver enumerates clocks in peripheral
+order. At SID 0, the PM8150 type and subtype at 0x0104 and 0x0105 are
+0x51 and 0x1e. Offsets +4 and +5 identify three consecutive LN clock
+blocks (0x06, 0x08) at 0x5100, 0x5200 and 0x5300. The next block at
+0x5400 is RF (0x06, 0x09). On the third LN block the firmware reads
+software enable at 0x5346 and settled status at 0x5308, both at bit 7.
+
+On project 19821 an independent observer bracketed each register pair
+with the active-only enable count. The two RPMh requests were 103.500 ms
+apart. The corresponding completions took 491 µs and 17 µs. There were
+no recorded trace drops. After unload both clock counts returned to zero
+and the pins, slider and kernel taint matched their original values.
+
+| Sample | Active-only count | Enable | Settled |
+| --- | ---: | ---: | ---: |
+| Before | 0 | 0 | 0 |
+| First and second samples during the request | 1 | 1 | 1 |
+| Both samples after release | 0 | 0 | 0 |
+
+This confirms control at the PMIC. It gives no frequency measurement
+or proof that the clock reaches the NFC chip. The samples do not measure
+time to settle.
+
+`pm8150.py` reproduces the checks separately from the module. It requires
+the verified Linux 7.3.7 board, SPMI driver and contiguous 16-bit address
+layout with one byte per register. Each positioned read requests one
+nine-byte debugfs record. An unavailable value, misaligned address or
+unexpected identity stops the check. See `drivers/base/regmap/regmap-debugfs.c`
+and `drivers/mfd/qcom-spmi-pmic.c` in that kernel. Verify the exact kernel
+and idle owners separately before relying on the layout.
+
+- `idle` requires both enable counts and status flags to be zero.
+- `gpio3` reports PM8150 GPIO 3's enable, direction and output source.
+- `observe-bb3` prints `ready` after the idle check, then waits up to
+  1.5 seconds per transition for an independently controlled vote.
+  It checks both consumers around each pair of reads, rejects a sample
+  lasting 20 ms or more and requires the five phases above. It cannot
+  identify the voter. Check the matching RPMh trace and release even if
+  the observer fails. The reader never inserts or removes a module.
+
+The two single readings were verified on the same phone. The timed
+mode adds stricter checks to the original observer and has been tested
+with a simulated vote. Run `python3 -B pkgs/oneplus8-nfc/test_pm8150.py`
+on the host without any hardware.
+
+### Separate sleep clock candidate
+
+PM8150 GPIO 3 was an enabled normal digital input in the idle Linux
+sample on project 19821. At 0xc200, offsets +4 and +5 both returned
+0x10. Bit 7 at +0x46 was set. Direction at +0x40 (bits 1–0) and output
+source at +0x44 (bits 3–0) were both zero. This agrees with an older
+GPIO listing. See Linux `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`.
+
+Both project trees contain normal GPIO settings for `mps_otg_en` on
+that same pin. Their MP2650 consumer is commented out in the matching
+OnePlus source. These unused definitions establish neither a charger
+connection nor a clock assignment. Leave GPIO 3 untouched.
+
 ## Startup transport under test
 
 The archived IN2017 OxygenOS 13.1 kernel and the matching normal-mode
@@ -302,7 +375,14 @@ the wake attempts. A successful payload write gets a 1–1.1 ms pause.
 Earlier source at `cad09e061ef6` lacks this preface. The archived Android
 HAL reads a three-byte NCI header and then the length specified in its
 third byte. The stock kernel checks a level-high read interrupt. These
-are software call sequences, not measured electrical timings.
+are software call sequences. Electrical timings remain unmeasured.
+
+Do not use a lone zero byte as a presence probe. The reviewed stock path
+always attempts a payload, and it supplies no recovery sequence for an
+isolated wake. Linux 7.3.7 `drivers/i2c/busses/i2c-qcom-geni.c` excludes
+SMBus Quick. It defines an address-only opcode but does not select it
+in the transfer path. A zero-length write cannot be assumed to send
+only an address.
 
 `exchange.h` implements the reset and initialization exchange with
 injected callbacks. It checks the interrupt before **both** writes,

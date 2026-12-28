@@ -7,6 +7,10 @@ import unittest
 from preflight import BUS, I2C_STATE, SLIDER, SUPPLY, check_image, check_tree
 from prepare import TLMM, boot_id, fdt_properties, sha
 
+SPMI = "/soc@0/spmi@c440000"
+PMIC = SPMI + "/pmic@0"
+GPIO = PMIC + "/gpio@c000"
+
 DTS = b"""/dts-v1/;
 / {
     compatible = "oneplus,instantnoodle", "qcom,kona", "qcom,sm8250";
@@ -16,6 +20,23 @@ DTS = b"""/dts-v1/;
         clock-frequency = <38400000>; clock-output-names = "xo_board";
     }; };
     soc@0 {
+        spmi@c440000 {
+            compatible = "qcom,spmi-pmic-arb";
+            #address-cells = <2>; #size-cells = <0>;
+            interrupt-controller; #interrupt-cells = <4>;
+            pmic@0 {
+                compatible = "qcom,pm8150", "qcom,spmi-pmic";
+                reg = <0 0>; #address-cells = <1>; #size-cells = <0>;
+                pmgpio: gpio@c000 {
+                    compatible = "qcom,pm8150-gpio", "qcom,spmi-gpio";
+                    reg = <0xc000>; gpio-ranges = <&pmgpio 0 0 10>;
+                    gpio-controller; #gpio-cells = <2>;
+                    interrupt-controller; #interrupt-cells = <2>;
+                    state: default-state { group { pins = "gpio6"; }; };
+                };
+            };
+        };
+        keys { pinctrl-0 = <&state>; gpios = <&pmgpio 7 0>; };
         tlmm: pinctrl@f100000 {
             compatible = "qcom,sm8250-pinctrl";
             gpio-controller; #gpio-cells = <2>;
@@ -169,6 +190,75 @@ class Preflight(unittest.TestCase):
             prop = "qcom,nq-" + suffix
             self.reject({("/elsewhere", prop): u32(1, pin, 0)})
             check_tree(self.tree | {("/soc@0/pcie/child", prop): u32(1, pin, 0)})
+
+    def test_pm8150_identity(self):
+        for path in (SPMI, PMIC, GPIO):
+            self.reject({(path, "status"): b"disabled\0"})
+            self.reject({(path, "compatible"): b"other\0"})
+        for key, value in [
+            ((PMIC, "reg"), u32(2, 0)),
+            ((GPIO, "reg"), u32(0xC100)),
+            ((GPIO, "gpio-ranges"), u32(1, 0, 0, 10)),
+            ((GPIO, "#gpio-cells"), u32(1)),
+            ((GPIO, "#interrupt-cells"), u32(3)),
+            ((GPIO, "interrupt-parent"), u32(1)),
+            ((SPMI, "#interrupt-cells"), u32(2)),
+        ]:
+            self.reject({key: value})
+
+    def test_pm8150_gpio3(self):
+        pm = self.tree[GPIO, "phandle"]
+        state = GPIO + "/default-state/group"
+        self.reject({(state, "pins"): b"gpio6\0gpio3\0"})
+        self.reject({(state, "groups"): b"gpio3\0"})
+        self.reject({(GPIO, "gpio-reserved-ranges"): u32(0, 1, 2, 1)})
+        hog = GPIO + "/hog"
+        self.reject({(hog, "gpio-hog"): b"", (hog, "gpios"): u32(1, 0, 3, 1)})
+        for key in ("gpios", "reset-gpio", "qcom,nq-ven", "interrupts-extended"):
+            self.reject({("/x", key): u32(1, 3, 0) + pm + u32(3, 0)})
+        self.reject({("/x", "interrupt-parent"): pm, ("/x/y", "interrupts"): u32(3, 4)})
+        self.reject({(GPIO + "/x", "interrupts"): u32(6, 4, 3, 4)})
+        other = SPMI + "/pmic@2/gpio@c000"
+        check_tree(
+            self.tree
+            | {
+                (other, "phandle"): u32(99),
+                (other, "#gpio-cells"): u32(2),
+                (other, "#interrupt-cells"): u32(2),
+                (other + "/state", "phandle"): u32(98),
+                (other + "/state", "pins"): b"gpio3\0",
+                ("/x", "pinctrl-1"): u32(98),
+                ("/x", "gpios"): u32(1, 3, 0, 99, 3, 0) + pm + u32(2, 0),
+                ("/x", "interrupts-extended"): u32(1, 3, 4, 99, 3, 4),
+                (GPIO, "gpio-reserved-ranges"): u32(1, 1, 3, 1),
+                ("/soc@0/pcie/child", "gpios"): pm + u32(3, 0),
+            }
+        )
+
+    def test_pm8150_spmi_irq(self):
+        irq = u32(0, 0xC2, 0, 4)
+        # Real images omit the SPMI phandle. The bus still supplies the
+        # interrupt domain for child nodes without an explicit parent.
+        self.reject(
+            {
+                ("/", "interrupt-parent"): u32(1),
+                (PMIC + "/x", "interrupts"): u32(0, 8, 0, 3) + irq,
+            }
+        )
+        self.reject({(PMIC + "/x", "interrupts"): irq[:-4]})
+        self.reject(
+            {
+                (SPMI, "phandle"): u32(99),
+                ("/x", "interrupt-parent"): u32(99),
+                ("/x/y", "interrupts"): irq,
+            }
+        )
+        self.reject(
+            {(SPMI, "phandle"): u32(99), ("/x", "interrupts-extended"): u32(99) + irq}
+        )
+        check_tree(
+            self.tree | {(PMIC + "/x", "interrupts"): u32(2, 0xC2, 0, 4, 0, 0xC3, 0, 4)}
+        )
 
     def test_pin_owners(self):
         # The disabled PCIe ancestor and audio-controller pin 7 are valid.

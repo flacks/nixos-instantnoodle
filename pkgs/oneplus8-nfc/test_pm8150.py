@@ -1,0 +1,158 @@
+"""Check the bounded PM8150 reader with a simulated 100 ms BB3 vote."""
+
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pm8150 as m
+
+# Independent fixture, including unrelated low bits in the status bytes.
+IDS = {
+    0x104: 81,
+    0x105: 30,
+    0x5104: 6,
+    0x5105: 8,
+    0x5204: 6,
+    0x5205: 8,
+    0x5304: 6,
+    0x5305: 8,
+    0x5404: 6,
+    0x5405: 9,
+}
+PAD = {0xC204: 16, 0xC205: 16, 0xC246: 0x81, 0xC240: 0x80, 0xC244: 0x80}
+FLAGS = [0x5346, 0x5308] * 5
+
+
+class ClockTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.log = []
+        self.ready = Mock()
+        self.regs = IDS | PAD
+        self.edit = lambda i, val: val
+        for obj, key, fake in (
+            (m, "monotonic_ns", lambda: self.now),
+            (m, "sleep", self.pause),
+            (m, "active", self.voted),
+            (m.os, "pread", self.pread),
+        ):
+            self.enterContext(patch.object(obj, key, fake))
+
+    def pause(self, seconds):
+        self.now += round(seconds * 1e9)
+
+    def voted(self):
+        return 5_000_000 <= self.now < 105_000_000
+
+    def pread(self, fd, size, offset):
+        self.assertEqual((fd, size, offset % 9), (42, 9, 0))
+        addr = offset // 9
+        if addr in FLAGS:
+            val = self.edit(len(self.log), 7 | (self.voted() << 7))
+        else:
+            val = self.regs[addr]
+        self.log.append(addr)
+        return f"{addr:04x}: {val:02x}\n".encode()
+
+    def test_idle_active_idle(self):
+        m.identify(42)
+        results = m.observe(42, self.ready)
+        self.assertEqual(self.log, [*IDS, *FLAGS])
+        self.ready.assert_called_once_with()
+        for field in ("enable", "settled"):
+            self.assertEqual([row[field] for row in results], [0, 1, 1, 0, 0])
+        self.assertEqual(self.now, 305_000_000)
+
+    def test_identity_mismatch_stops_before_status(self):
+        for addr in IDS:
+            with self.subTest(addr=addr):
+                self.log.clear()
+                self.regs = IDS | {addr: 255}
+                with self.assertRaises(ValueError):
+                    m.identify(42)
+                self.assertEqual(self.log, list(IDS)[: list(IDS).index(addr) + 1])
+
+    def test_only_permitted_registers(self):
+        with patch.object(m.os, "pread") as read:
+            for addr in (0x5004, 0x5208, 0x5347, 0x5408, 0xC208):
+                with self.assertRaises(ValueError):
+                    m.read_register(42, addr)
+            read.assert_not_called()
+            for line in (b"5308: XX\n", b"5346: ff\n", b"5308: 8\n", b"", b"5308: 80 "):
+                read.return_value = line
+                with self.assertRaises(ValueError):
+                    m.read_register(42, 0x5308)
+
+    def test_gpio3_layout(self):
+        self.assertEqual(m.gpio3_mode(42), {"enabled": 1, "direction": 0, "source": 0})
+        self.assertEqual(self.log, list(PAD))
+        for addr in (0xC204, 0xC205):
+            self.regs = PAD | {addr: 1}
+            self.log.clear()
+            with self.assertRaises(ValueError):
+                m.gpio3_mode(42)
+            self.assertEqual(self.log[-1], addr)
+
+    def test_mismatched_status_or_residue(self):
+        for bad in range(len(FLAGS)):
+            with self.subTest(bad=bad):
+                self.now = 0
+                self.log.clear()
+                self.ready.reset_mock()
+                self.edit = lambda i, val, bad=bad: val ^ (0x80 if i == bad else 0)
+                with self.assertRaisesRegex(ValueError, "flags"):
+                    m.observe(42, self.ready)
+                self.assertEqual(self.ready.called, bad >= 2)
+
+    def test_no_or_stuck_vote(self):
+        for stuck in (False, True):
+            self.now = 0
+            with (
+                patch.object(
+                    m, "active", lambda stuck=stuck: stuck and self.now >= 5_000_000
+                ),
+                self.assertRaisesRegex(ValueError, "transition"),
+            ):
+                m.observe(42, self.ready)
+            self.assertLess(self.now, 1_600_000_000)
+
+    def test_slow_or_crossed_sample(self):
+        def delayed(i, val):
+            self.pause(0.020)
+            return val
+
+        self.edit = delayed
+        with self.assertRaisesRegex(ValueError, "changed"):
+            m.sample(42, "idle", False)
+        with self.assertRaisesRegex(ValueError, "Slow"):
+            m.sample(42, "held", True)
+
+    def test_descriptor_closed_on_error(self):
+        self.regs[0x104] = 0
+        with (
+            patch.object(m, "check_layout"),
+            patch.object(m.os, "open", return_value=42) as opened,
+            patch.object(m.os, "close") as closed,
+        ):
+            with self.assertRaises(ValueError):
+                m.run("idle")
+            opened.assert_called_once_with(
+                m.REGMAP / "registers", m.os.O_RDONLY | m.os.O_CLOEXEC
+            )
+            closed.assert_called_once_with(42)
+
+
+class CountTest(unittest.TestCase):
+    def test_counts(self):
+        with patch.object(Path, "read_bytes") as read:
+            for bad in ([b"1\n"], [b"0\n", b"2\n"], [b"0\n", b""]):
+                read.side_effect = bad
+                with self.assertRaises(ValueError):
+                    m.active()
+            for cnt in (0, 1):
+                read.side_effect = [b"0\n", f"{cnt}\n".encode()]
+                self.assertEqual(m.active(), bool(cnt))
+
+
+if __name__ == "__main__":
+    unittest.main()

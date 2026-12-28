@@ -1,0 +1,164 @@
+"""Read-only PM8150 diagnostics for the verified OnePlus 8 Linux 7.3.7 layout.
+
+No module loading or NFC traffic. A separate operator controls any BB3 vote.
+"""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from time import monotonic_ns, sleep
+
+SPMI = Path("/sys/bus/spmi/devices/0-00")
+REGMAP = Path("/sys/kernel/debug/regmap/0-00")
+CLOCKS = Path("/sys/kernel/debug/clk")
+BB3_FLAGS = (0x5346, 0x5308)  # Software enable, settled
+IDENTITY = {
+    0x0104: 0x51,
+    0x0105: 0x1E,
+    0x5104: 6,
+    0x5105: 8,
+    0x5204: 6,
+    0x5205: 8,
+    0x5304: 6,
+    0x5305: 8,
+    0x5404: 6,
+    0x5405: 9,
+}
+GPIO3 = (0xC204, 0xC205, 0xC246, 0xC240, 0xC244)
+
+
+def check(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def check_layout():
+    # debugfs text offsets are kernel and regmap specific.
+    node = SPMI / "of_node"
+    gpio = node / "gpio@c000"
+    check(os.uname().release == "7.3.7", "Unverified kernel")
+    check(
+        Path("/sys/firmware/devicetree/base/compatible").read_bytes()
+        == b"oneplus,instantnoodle\0qcom,kona\0qcom,sm8250\0",
+        "Unexpected board",
+    )
+    check(
+        str(SPMI.resolve(strict=True))
+        == "/sys/devices/platform/soc@0/c440000.spmi/spmi-0/0-00"
+        and str((SPMI / "driver").resolve(strict=True))
+        == "/sys/bus/spmi/drivers/pmic-spmi"
+        and str(node.resolve(strict=True))
+        == "/sys/firmware/devicetree/base/soc@0/spmi@c440000/pmic@0"
+        and (node / "compatible").read_bytes() == b"qcom,pm8150\0qcom,spmi-pmic\0"
+        and (node / "reg").read_bytes() == bytes(8)
+        and (gpio / "compatible").read_bytes() == b"qcom,pm8150-gpio\0qcom,spmi-gpio\0"
+        and (gpio / "reg").read_bytes() == bytes.fromhex("0000c000"),
+        "Unexpected PM8150 or GPIO provider",
+    )
+    check(
+        (REGMAP / "name").read_bytes() == b"pmic-spmi\n"
+        and (REGMAP / "range").read_bytes() == b"0-ffff\n",
+        "Unexpected regmap layout",
+    )
+
+
+def read_register(fd, addr):
+    check(addr in IDENTITY or addr in BB3_FLAGS or addr in GPIO3, "Unknown register")
+    # One complete "aaaa: vv\n" line. Never retry with a wider read.
+    raw = os.pread(fd, 9, 9 * addr)
+    check(
+        re.fullmatch(rb"[0-9a-f]{4}: [0-9a-f]{2}\n", raw) and int(raw[:4], 16) == addr,
+        f"Unavailable or misaligned register {addr:04x}",
+    )
+    return int(raw[6:8], 16)
+
+
+def identify(fd):
+    for addr, expected in IDENTITY.items():
+        check(read_register(fd, addr) == expected, f"Unexpected identity at {addr:04x}")
+
+
+def gpio3_mode(fd):
+    # Physical pin 3 is offset 2. Only decode the verified LV layout.
+    check(read_register(fd, 0xC204) == 0x10, "Unexpected GPIO block")
+    check(read_register(fd, 0xC205) == 0x10, "Unexpected GPIO subtype")
+    return {
+        "enabled": read_register(fd, 0xC246) >> 7,
+        "direction": read_register(fd, 0xC240) & 3,
+        "source": read_register(fd, 0xC244) & 15,
+    }
+
+
+def active():
+    check(
+        (CLOCKS / "ln_bb_clk3/clk_enable_count").read_bytes() == b"0\n",
+        "Regular clock in use",
+    )
+    raw = (CLOCKS / "ln_bb_clk3_ao/clk_enable_count").read_bytes()
+    check(raw in (b"0\n", b"1\n"), "Unexpected active-only count")
+    return raw == b"1\n"
+
+
+def wait_for(expected):
+    deadline = monotonic_ns() + 1_500_000_000
+    while True:
+        state = active()
+        check(monotonic_ns() < deadline, "Missed clock transition")
+        if state == expected:
+            return
+        sleep(0.001)
+
+
+def sample(fd, phase, expected):
+    start = monotonic_ns()
+    check(active() == expected, "Outside vote window")
+    enable, settled = (read_register(fd, a) >> 7 for a in BB3_FLAGS)
+    check(active() == expected, "Vote changed during sample")
+    elapsed = monotonic_ns() - start
+    check(elapsed < 20_000_000, "Slow status sample")
+    check(enable == settled == expected, f"Unexpected BB3 flags during {phase}")
+    return {"phase": phase, "enable": enable, "settled": settled, "us": elapsed // 1000}
+
+
+def observe(fd, ready):
+    samples = [sample(fd, "idle", False)]
+    ready()
+    wait_for(True)
+    sleep(0.010)
+    samples.append(sample(fd, "requested", True))
+    sleep(0.030)
+    samples.append(sample(fd, "held", True))
+    wait_for(False)
+    sleep(0.050)
+    samples.append(sample(fd, "released", False))
+    sleep(0.150)
+    samples.append(sample(fd, "idle-again", False))
+    return samples
+
+
+def run(mode):
+    check_layout()
+    fd = os.open(REGMAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        identify(fd)
+        if mode == "gpio3":
+            result = gpio3_mode(fd)
+        elif mode == "observe-bb3":
+            result = observe(fd, lambda: print("ready", flush=True))
+        else:
+            result = sample(fd, "idle", False)
+    finally:
+        os.close(fd)
+    check_layout()
+    return result
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in (["idle"], ["gpio3"], ["observe-bb3"]):
+        sys.exit("Expected idle, gpio3 or observe-bb3")
+    try:
+        print(json.dumps(run(sys.argv[1])))
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

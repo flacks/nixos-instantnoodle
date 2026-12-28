@@ -22,7 +22,10 @@ RSC = "/soc@0/rsc@18200000"
 RPMH = RSC + "/clock-controller"
 XO = "/clocks/xo-board"
 BB3 = {4, 5}  # Linux SM8250 RPMH_LN_BB_CLK3 and RPMH_LN_BB_CLK3_A
-NFC_PINS = {7, 83, 110, 111}
+SPMI = "/soc@0/spmi@c440000"
+PM8150 = SPMI + "/pmic@0"
+PM_GPIO = PM8150 + "/gpio@c000"
+NFC_PINS = {TLMM: {7, 83, 110, 111}, PM_GPIO: {3}}
 # These vendor GPIO lists lack the standard -gpios suffix. Check even
 # when a consumer is registered outside the expected I²C controller.
 NQ_GPIOS = {"qcom,nq-" + k for k in ("ven", "esepwr", "firm", "irq", "clkreq")}
@@ -47,12 +50,35 @@ def enabled(tree, node):
     )
 
 
+def interrupt_parent(tree, owners, node):
+    # An implicit parent with #interrupt-cells (e.g. SPMI) takes precedence
+    # over a more distant interrupt-parent, even without its own phandle.
+    seen = set()
+    while node:
+        require(node not in seen, "Circular interrupt parent")
+        seen.add(node)
+        parent = tree.get((node, "interrupt-parent"))
+        if parent is None:
+            if node == "/":
+                return None
+            node = node.rsplit("/", 1)[0] or "/"
+        else:
+            require(len(parent) == 4, "Invalid interrupt parent")
+            node = owners.get(cells(parent)[0])
+            require(node is not None, "Unknown interrupt parent")
+        if (node, "#interrupt-cells") in tree:
+            return node
+
+
 def check_consumers(tree):
     # A pin definition by itself does not claim a line. Follow every state
     # of enabled consumers, including grouped subnodes and sleep states.
     owners = {}
     states = set()
-    names = {f"gpio{pin}".encode() for pin in NFC_PINS}
+    names = {
+        provider: {f"gpio{pin}".encode() for pin in pins}
+        for provider, pins in NFC_PINS.items()
+    }
     for (node, key), value in tree.items():
         if key == "linux,phandle":
             require(tree.get((node, "phandle")) == value, "Unexpected legacy handle")
@@ -64,13 +90,17 @@ def check_consumers(tree):
             handle = cells(value)[0]
             require(handle not in owners, "Ambiguous handle")
             owners[handle] = node
-        if (
-            key in ("pins", "groups")
-            and node.startswith(TLMM + "/")
-            and names.intersection(value.split(b"\0"))
-        ):
-            states.update(ancestors(node))
+        if key in ("pins", "groups"):
+            for provider, pins in names.items():
+                if node.startswith(provider + "/") and pins.intersection(
+                    value.split(b"\0")
+                ):
+                    states.update(ancestors(node))
 
+    require(
+        interrupt_parent(tree, owners, PM_GPIO) == SPMI,
+        "Unexpected PM8150 interrupt parent",
+    )
     for (node, key), value in tree.items():
         if not enabled(tree, node):
             continue
@@ -80,12 +110,15 @@ def check_consumers(tree):
                     handle in owners and owners[handle] not in states,
                     "Conflicting pinctrl state",
                 )
-        elif key == "gpio-reserved-ranges" and node == TLMM:
+        elif key == "gpio-reserved-ranges" and node in NFC_PINS:
             ranges = cells(value)
             require(len(ranges) % 2 == 0, "Malformed reserved ranges")
+            # PMIC pin specifiers start at one, reserved offsets at zero.
+            base = 1 if node == PM_GPIO else 0
             for first, count in zip(ranges[::2], ranges[1::2]):
+                reserved = range(first, first + count)
                 require(
-                    all(pin not in range(first, first + count) for pin in NFC_PINS),
+                    all(pin - base not in reserved for pin in NFC_PINS[node]),
                     "Reserved NFC pin",
                 )
         elif key in ("clocks", "assigned-clocks", "assigned-clock-parents"):
@@ -93,32 +126,36 @@ def check_consumers(tree):
         elif key == "protected-clocks" and node == RPMH:
             require(BB3.isdisjoint(cells(value)), "BB3 protected by firmware")
         elif key == "interrupts":
-            parent = next(
-                (
-                    tree[path, "interrupt-parent"]
-                    for path in ancestors(node)
-                    if (path, "interrupt-parent") in tree
-                ),
-                None,
-            )
-            if parent == tree[TLMM, "phandle"]:
-                check_local_pins(value)
+            parent = interrupt_parent(tree, owners, node)
+            if parent in NFC_PINS or parent == SPMI:
+                check_local_pins(parent, value)
         elif key == "interrupts-extended":
             check_references(tree, owners, value, "#interrupt-cells")
         elif key in NQ_GPIOS:
             check_references(tree, owners, value, "#gpio-cells")
         elif key in ("gpios", "gpio") or key.endswith(("-gpios", "-gpio")):
             if (node, "gpio-hog") in tree:
-                if node.rsplit("/", 1)[0] == TLMM:
-                    check_local_pins(value)
+                parent = node.rsplit("/", 1)[0]
+                if parent in NFC_PINS:
+                    check_local_pins(parent, value)
             else:
                 check_references(tree, owners, value, "#gpio-cells")
 
 
-def check_local_pins(value):
+def check_pin(provider, args):
+    if provider == SPMI:
+        # PM8150 SID 0, peripheral 0xc000 >> 8 plus GPIO3's offset 2.
+        require(args[:2] != (0, 0xC2), "PM8150 GPIO3 interrupt already claimed")
+    elif provider in NFC_PINS:
+        require(args[0] not in NFC_PINS[provider], f"Pin already claimed on {provider}")
+
+
+def check_local_pins(provider, value):
     pins = cells(value)
-    require(len(pins) % 2 == 0, "Malformed TLMM pin list")
-    require(NFC_PINS.isdisjoint(pins[::2]), "TLMM pin already claimed")
+    width = 4 if provider == SPMI else 2
+    require(len(pins) % width == 0, "Malformed pin list")
+    for i in range(0, len(pins), width):
+        check_pin(provider, pins[i : i + width])
 
 
 def check_references(tree, owners, value, count_key, allow_skip=False):
@@ -141,8 +178,7 @@ def check_references(tree, owners, value, count_key, allow_skip=False):
                 require(data[pos + 1] not in BB3, "BB3 already referenced")
         else:
             require(size[0] > 0, "Invalid pin reference")
-            if provider == TLMM:
-                require(data[pos + 1] not in NFC_PINS, "TLMM pin already claimed")
+            check_pin(provider, data[pos + 1 : pos + 1 + size[0]])
         pos += 1 + size[0]
 
 
@@ -152,9 +188,9 @@ def check_tree(tree):
 
     expect("/", "compatible", b"oneplus,instantnoodle\0qcom,kona\0qcom,sm8250\0")
     expect("/aliases", "i2c1", BUS.encode() + b"\0")
-    for node in (SLIDER, SUPPLY, TLMM, I2C_STATE, RPMH, XO):
+    for node in (SLIDER, SUPPLY, TLMM, PM_GPIO, I2C_STATE, RPMH, XO):
         require(enabled(tree, node), f"Disabled {node} or parent")
-    for node in (I2C_STATE, SUPPLY, TLMM, RPMH, XO):
+    for node in (I2C_STATE, SUPPLY, TLMM, PM_GPIO, RPMH, XO):
         require((node, "phandle") in tree, f"Missing handle on {node}")
     expect(BUS.rsplit("/", 1)[0], "compatible", b"qcom,geni-se-qup\0")
     expect(BUS, "compatible", b"qcom,geni-i2c\0")
@@ -170,10 +206,25 @@ def check_tree(tree):
     expect(I2C_STATE, "drive-strength", struct.pack(">I", 2))
     expect(I2C_STATE, "bias-disable", b"")
     expect(TLMM, "compatible", b"qcom,sm8250-pinctrl\0")
-    for key in ("#gpio-cells", "#interrupt-cells"):
-        expect(TLMM, key, struct.pack(">I", 2))
-    for key in ("gpio-controller", "interrupt-controller"):
-        expect(TLMM, key, b"")
+    expect(SPMI, "compatible", b"qcom,spmi-pmic-arb\0")
+    expect(SPMI, "#address-cells", struct.pack(">I", 2))
+    expect(SPMI, "#size-cells", bytes(4))
+    expect(SPMI, "interrupt-controller", b"")
+    expect(SPMI, "#interrupt-cells", struct.pack(">I", 4))
+    expect(PM8150, "compatible", b"qcom,pm8150\0qcom,spmi-pmic\0")
+    expect(PM8150, "reg", struct.pack(">II", 0, 0))
+    expect(PM8150, "#address-cells", struct.pack(">I", 1))
+    expect(PM8150, "#size-cells", bytes(4))
+    expect(PM_GPIO, "compatible", b"qcom,pm8150-gpio\0qcom,spmi-gpio\0")
+    expect(PM_GPIO, "reg", struct.pack(">I", 0xC000))
+    expect(
+        PM_GPIO, "gpio-ranges", tree[PM_GPIO, "phandle"] + struct.pack(">III", 0, 0, 10)
+    )
+    for node in NFC_PINS:
+        for key in ("#gpio-cells", "#interrupt-cells"):
+            expect(node, key, struct.pack(">I", 2))
+        for key in ("gpio-controller", "interrupt-controller"):
+            expect(node, key, b"")
     # Reject even a disabled extra client. The second slider address has no
     # separate DT child and must remain reserved.
     children = {node for node, _ in tree if node.startswith(BUS + "/")}
