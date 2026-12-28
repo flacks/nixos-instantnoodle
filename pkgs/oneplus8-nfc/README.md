@@ -550,6 +550,16 @@ ODM's `/etc/nfc/nfc_fw_ref` assigns firmware labels `01_10_53` and
 `01_10_57` to 19821 and 19855 respectively. Neither label establishes
 what is installed or which firmware answered.
 
+Both project profiles name `libsn100u_fw.so` but set `NXP_FW_TYPE` to 2.
+In the archived 64-bit NXP HAL, type 2 selects the binary loader.
+The SN100T feature path builds `/data/vendor/nfc/sn100u.bin`. The
+loader reads the minor and major version at offsets 4 and 5. The
+two matching ODM binaries give hexadecimal versions 10.53 and 10.57.
+The library contains a different download sequence (10.34). Type 1
+selects the library path and is the initial default before configuration.
+No observation here establishes which file was staged, read or applied.
+Keep these files out of the Linux startup path.
+
 For a conservative offline comparison, both models accept only NCI 2.x
 reset notifications with a retained configuration, manufacturer 0x04,
 four or five manufacturer bytes, one of the two chip values and ROM
