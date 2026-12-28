@@ -170,6 +170,48 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(result["off_completion_us"], 100)
         self.assertEqual(window(pair(0)[2:] + GOOD + pair(1_010_000)[:1]), result)
 
+    def test_supply_trace(self):
+        trace = [HEADER, *ON, *OFF]
+        self.assertEqual(
+            analyze(trace, supply=True),
+            {
+                "request_gap_us": 500000,
+                "on_completion_us": 100,
+                "off_completion_us": 100,
+            },
+        )
+        for bad in (
+            [HEADER, *GOOD],
+            [HEADER, *ON, *vote(350_000, "0"), *OFF],
+            [HEADER, *ON, OFF[0]],
+            [HEADER, *ON, OFF[1], OFF[0]],
+            [HEADER, *ON, *vote(350_000, "0")],
+            *[
+                [line.replace(old, new) for line in trace]
+                for old, new in (
+                    ("24 total", "21 total"),
+                    ("total 0", "total 1"),
+                    ("tcs-m: 3", "tcs-m: 1"),
+                    ("0x42904", "0x42304"),
+                    ("1.100100", "1.100000"),
+                )
+            ],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad, supply=True)
+        with self.assertRaises(ValueError):
+            analyze(trace)
+
+    def test_request_headers(self):
+        for old, new in (
+            ("0x10108", "0x10008"),
+            ("0x10008", "0x10108"),
+            ("complete: 0", "complete: 1"),
+            ("cmd(n): 0", "cmd(n): 1"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                window([line.replace(old, new) for line in GOOD])
+
     def test_need_all_phases(self):
         for start in (0, 6, 12, 16):
             with self.assertRaises(ValueError):

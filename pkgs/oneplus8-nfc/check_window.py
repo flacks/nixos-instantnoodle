@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Check a stopped, filtered ftrace instance. Emit counts and times only."""
 
+import argparse
 import itertools
 import json
 import re
@@ -10,10 +11,12 @@ EVENT = re.compile(
     r"(?:^|\s)(\d+)\.(\d{6}): (rpmh_send_msg|rpmh_tx_done|i2c_read|i2c_result): (.*)"
 )
 SEND = re.compile(
-    r"apps_rsc: tcs\(m\): (\d+) \[active\] cmd\(n\): \d+ msgid: 0x[0-9a-f]+ "
-    r"addr: 0x42904 data: (0x1|0x0|0) complete: [01]"
+    r"apps_rsc: tcs\(m\): (?P<channel>\d+) \[active\] cmd\(n\): 0 msgid: (?P<msgid>0x10108|0x10008) "
+    r"addr: 0x42904 data: (?P<data>0x1|0x0|0) complete: 0"
 )
-ACK = re.compile(r"apps_rsc: ack: tcs-m: (\d+) addr: 0x42904 data: (0x1|0x0|0)")
+ACK = re.compile(
+    r"apps_rsc: ack: tcs-m: (?P<channel>\d+) addr: 0x42904 data: (?P<data>0x1|0x0|0)"
+)
 READ = re.compile(r"i2c-1 #1 a=(018|019) f=0001 l=3")
 
 # Capture review limits based on the 10 Hz sensors and 200 ms polling.
@@ -27,10 +30,16 @@ def check(ok, reason):
         raise ValueError(reason)
 
 
-def events(lines):
+def events(lines, *, supply=False):
     lines = iter(lines)
+    header = next(lines, "").strip()
+    if supply:
+        # Overrun, commit overrun and dropped events on all eight CPUs.
+        check(
+            header == "# drop counters 24 total 0", "Incomplete supply trace counters"
+        )
     check(
-        re.fullmatch(r"# drop counters [1-9][0-9]* total 0", next(lines, "").strip()),
+        re.fullmatch(r"# drop counters [1-9][0-9]* total 0", header),
         "Missing, malformed or nonzero trace loss counters",
     )
     for line in lines:
@@ -58,13 +67,13 @@ def pair_timing(pairs):
     }
 
 
-def analyze(lines):
+def analyze(lines, *, supply=False):
     clocks = []
     pairs = []
     pending = down = None
     last = -1
     first_result = first_read = True
-    for line in events(lines):
+    for line in events(lines, supply=supply):
         m = EVENT.search(line)
         check(m, "Unexpected event in filtered trace")
         seconds, micros, event, body = m.groups()
@@ -75,11 +84,21 @@ def analyze(lines):
             i = len(clocks)
             check(i < 4 and (event == "rpmh_send_msg") == (i % 2 == 0), "Clock order")
             msg = (ACK if i % 2 else SEND).fullmatch(body)
-            check(msg and int(msg[2], 0) == int(i < 2), "Clock request or status")
-            if i % 2:
-                check(msg[1] == clocks[-1][1], "Clock channel changed")
-            clocks.append((now, msg[1]))
+            check(
+                msg and int(msg["data"], 0) == int(i < 2),
+                "Clock request or status",
+            )
+            if not i % 2:
+                # One write. Only the active on request asks for a response.
+                check(
+                    msg["msgid"] == ("0x10108" if i == 0 else "0x10008"),
+                    "Clock message ID",
+                )
+            else:
+                check(msg["channel"] == clocks[-1][1], "Clock channel changed")
+            clocks.append((now, msg["channel"]))
             continue
+        check(not supply, "Expected only the BB3 transfers in the supply trace")
         if event == "i2c_read":
             read = READ.fullmatch(body)
             check(read and pending is None, "Unexpected read or missing result")
@@ -113,6 +132,14 @@ def analyze(lines):
     check(len(clocks) == 4, "Incomplete clock vote")
     on, ready, off, done = [t for t, _ in clocks]
     check(490_000 <= off - on < 1_000_000, "Unexpected vote duration")
+    timing = {
+        "request_gap_us": off - on,
+        "on_completion_us": ready - on,
+        "off_completion_us": done - off,
+    }
+    if supply:
+        check(on < ready < off < done, "Ambiguous clock completion timing")
+        return timing
     before = sum(end < on for _, end in pairs)
     during = sum(start > ready and end < off for start, end in pairs)
     after = sum(start > done for start, _ in pairs)
@@ -126,16 +153,20 @@ def analyze(lines):
         check(last - down < PAIR_LIMIT_US, "Partial slider pair took at least 100 ms")
         check(down - pairs[-1][0] < START_GAP_LIMIT_US, "Late partial slider poll")
     return {
-        "request_gap_us": off - on,
-        "on_completion_us": ready - on,
-        "off_completion_us": done - off,
+        **timing,
         "slider_pairs": [before, during, after],
         **pair_timing(pairs),
     }
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--supply",
+        action="store_true",
+        help="expect only BB3 traffic with BB3 and L12A enable addresses traced",
+    )
     try:
-        print(json.dumps(analyze(sys.stdin)))
+        print(json.dumps(analyze(sys.stdin, supply=parser.parse_args().supply)))
     except ValueError as error:
         sys.exit(str(error))

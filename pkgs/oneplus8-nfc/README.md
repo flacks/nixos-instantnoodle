@@ -957,6 +957,35 @@ experiment and arrange a normal reboot. Never retry the decrement,
 force the supply off or force module removal. The host tests cover
 both failure paths without injecting faults into a phone.
 
+For a supply-only check, filter the apps RSC events described
+[below](#address-reservation-with-a-clock-request) to **both** 0x42904
+and 0x42304. Omit the I²C events. Run `python3 -B check_window.py --supply`
+on the stopped trace with its loss header. This mode expects 24 counters
+on the eight-core target. It rejects extra transfers, including L12A
+enable or disable requests. Confirm the filters separately, since a
+trace cannot show which events were excluded. Both 500 ms checks expect
+single-command BB3 writes with message IDs 0x10108 on and 0x10008 off.
+
+On project 19821 with Linux 7.3.7 and USB active, the five samples
+showed L12A user counts **1, 2, 2, 1, 1**. The USB link remained
+present. Both BB3 flags were **0, 1, 1, 0, 0**. L12A stayed enabled
+and ready at each sample. The software requests were 505.172 ms apart.
+The corresponding transmit completions followed by 489 µs and 196 µs,
+with zero trace losses and no active L12A enable-address traffic.
+The module released its reference and unloaded. Both clocks, USB
+bindings, four pins and the slider axis matched the baseline afterward.
+
+Keep the USB hold in this diagnostic. Linux 7.3.7 sends the last BB3
+off request asynchronously and `clk_rpmh_unprepare` has no error return.
+The RPMh driver checks pending requests by resource. BB3 and L12A have
+different VRM addresses, so the last regulator release can be submitted
+before the clock transfer completes. This was possible in an offline
+replay of the driver functions with a delayed clock completion. The
+live test kept the supply in use throughout. Its timing is no bound on
+future completions or evidence of electrical ordering. Before testing
+a last-user release, require confirmed clock shutdown, handle concurrent
+clock users and retain the supply on an ambiguous result.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux
