@@ -202,3 +202,75 @@ mirror Linux `include/net/nfc/nci_core.h`. Packet layouts follow
 follow the [NXP NCI 2.0 example in UM11495](https://www.mouser.com/pdfDocs/UM11495.pdf#page=52).
 That manual describes the PN7160. The actual response, shared line
 ownership and clock behavior on this board remain unverified.
+
+## Linux address check
+
+From this directory, `pkgs.callPackage ./transport { inherit kernel; }`
+takes the exact phone kernel as its build input.
+It is separate from the phone configuration. It rebuilds the module kit
+using that kernel's flags and checks the configuration, exported symbols,
+module version and undefined ELF symbols. It installs only the observer
+and build evidence in its Nix output. It does not install or start a
+service on the phone.
+
+The observer refuses insertion unless explicitly armed. On the expected
+GENI adapter it checks that the slider owns 0x18 and has its companion
+dummy client at 0x19. It registers a temporary dummy client at 0x28,
+checks all three, unregisters it and checks the slider clients again
+before returning. A successful insertion exposes `completed=Y` until
+unload. Registration may wake the adapter or emit device events. These
+checks take snapshots of Linux ownership. They cannot exclude raw I²C
+access or a concurrent administrative rebind. Use an idle system with
+those other users excluded.
+
+On one project 19821 phone running Linux 7.3.7 the reservation and
+release succeeded. The driver links, slider input axis, pin ownership,
+four pin readings and kernel taint were unchanged after unload. All
+three slider positions still worked. The observer sent no NFC traffic.
+Reserving an address cannot establish that a chip acknowledges it.
+
+## Startup transport under test
+
+The archived IN2017 OxygenOS 13.1 kernel and the matching normal-mode
+write path in OnePlus `drivers/nfc/nq-nci.c` at `1d2678a3548f` send a
+separate **single zero byte** before each command. The kernel attempts
+that wake write up to five times on negative errors with a 5–5.1 ms
+sleep after each failure. It can proceed to the payload after exhausting
+the wake attempts. A successful payload write gets a 1–1.1 ms pause.
+Earlier source at `cad09e061ef6` lacks this preface. The archived Android
+HAL reads a three-byte NCI header and then the length specified in its
+third byte. The stock kernel checks a level-high read interrupt. These
+are software call sequences, not measured electrical timings.
+
+`exchange.h` implements the reset and initialization exchange with
+injected callbacks. It checks the interrupt before **both** writes,
+samples it again before each header and payload, and rejects impossible
+lengths before the second read. The HAL issues two reads and the
+stock kernel checks the line on each read. A continuously asserted level
+can cover the response and notification. No second edge is required.
+Any failed wake, short transfer or readiness loss stops the attempt.
+There is no implicit retry, extra command on error, configuration write
+or RF discovery.
+
+`i2c-start.c` adapts that exchange to synchronous Linux I²C transfers.
+Kbuild compiles it separately as an object without a module entry point.
+It is never linked into the observer. Its caller would have to own the
+validated client and exclude other users, changes to adapter retries,
+power transitions and suspend throughout. The deadlines bound polling
+and reject late results. They cannot cancel a blocked kernel call.
+An owner must also account for underlying controller timeouts and define
+how to leave the device on every failure path.
+
+A board-specific owner remains missing. None of the 12 merged stock
+trees assigns a direct clock or supply to the NFC node. The kernel's
+optional clock and supply lookups depend on properties absent from
+these trees. Several Linux clock sources report 19.2 MHz. No evidence
+here identifies which source reaches the controller. Do not infer
+readiness from a frequency match, a high enable input or an empty
+address.
+
+Run the host checks from the repository root with
+`nix build --no-link .#checks.x86_64-linux.nfc-preflight`. This includes
+the actual observer against kernel doubles, the packet exchange and the
+Linux adapter against a simulated bus. The ARM development package also
+runs the C tests natively before producing the observer.
