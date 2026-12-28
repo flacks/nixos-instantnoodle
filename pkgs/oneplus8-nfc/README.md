@@ -23,6 +23,8 @@ overlap occurs in the second range. TLMM pins 28–31 must stay reserved.
 The checker also follows the UFS and USB PHY supply references back
 to the expected 1.8 V regulators S4A and L12A. It checks the always-on
 S5A parent and the single enabled L12A consumer in this Linux baseline.
+The replay expects asynchronous L12A disable, so the preflight also
+rejects `qcom,always-wait-for-ack` and regulator coupling on L12A.
 See [the BB3 supply](#supply-for-the-bb3-output-driver) for the stock comparison.
 
 The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
@@ -915,6 +917,71 @@ use the low nibble for enable selection and the high nibble for mode.
 Do not count bit 7 of 0x4b47 as an enable vote. This check cannot
 confirm physical clock delivery at H6 or resolve the shared VEN pin.
 
+### USB as the last Linux user of L12A
+
+On project 19821 with Linux 7.3.7, unplugging the cable dropped the
+USB runtime usage count from two to one. The device role stayed active
+with power control set to `on`. The USB PHY kept one L12A user even
+after several minutes on battery. Cable presence alone cannot tell a
+driver whether it owns the last request.
+
+With the port empty, a separate temporary USB runtime suspend lasted
+943 ms. The phone stayed awake. The USB driver logged
+`HS-PHY not in L2` once. The controller returned to active with its
+original policy. This test leaves that warning unresolved.
+
+| Sample | USB state | L12A users | PMIC software enable | PMIC ready |
+| --- | --- | ---: | ---: | ---: |
+| Before | Active | 1 | 1 | 1 |
+| Suspended | Suspended | 0 | 0 | 1 |
+| Held | Suspended | 0 | 0 | 1 |
+| Resumed | Active | 1 | 1 | 1 |
+| After | Active | 1 | 1 | 1 |
+
+The disable request at 0x42304 used message ID 0x10008. The regulator
+completion event came 5 µs after submission and the local transmit
+completion came 9 µs later. There was no response request on disable.
+Enable used 0x10108 and its transmit completion followed after 67 µs.
+In `drivers/regulator/qcom-rpmh-regulator.c`, the driver caches its
+enable request. The PMIC readings came separately from SID 1. The two
+suspended samples began about 197 and 923 ms after the disable transmit
+completion. The pin setting remained 0x80 and both BB3 flags stayed low
+in all five samples. No active BB3 writes appeared.
+
+The two ready readings cannot establish the rail voltage, or whether
+it fell and recovered between readings. Linux relinquished its last
+request. A future NFC consumer still needs its own reference and must
+confirm BB3 shutdown before releasing it. Keep the existing USB hold
+for clock tests. This measurement exercised USB alone.
+
+#### Replay the USB measurement offline
+
+From this directory, run the following on a stopped capture.
+
+```sh
+python3 -B test_usb_rail.py
+python3 -B check_usb_rail.py --samples usb.json < usb.trace
+```
+
+Use the two header lines from the [clock sample check](#align-the-independent-samples-with-both-clock-replies)
+and one `seconds.microseconds: event: fields` line per event, omitting
+process and CPU prefixes. Verify the filters separately. Include
+`rpm_suspend` and `rpm_resume` for `a600000.usb`, the start and
+completion events for regulator disable and enable on `vreg_l12a_1p8`,
+and the apps RSC active sends and transmit completions for both 0x42304
+and 0x42904. Require all 24 loss counters to be zero.
+
+The [synthetic fixture](test_usb_rail.py) shows the five JSON objects
+in capture order. Bracket the PMIC reader with matching USB and
+regulator states and monotonic timestamps. Each full interval must fit
+inside its phase, including the sysfs reads outside the reader's own
+20 ms limit. This replay accepts either ready
+bit while suspended and reports both values. It rejects an unfinished
+asynchronous suspend, extra clock traffic, and a missing or mismatched
+transmit completion. The sign of `disable_complete_minus_tx_done_us`
+indicates which trace event came first. A negative value means the
+regulator completion event came first.
+
 ### Independent L12A request around BB3
 
 The development package also builds `oneplus8_nfc_supply.ko` for the
@@ -1207,8 +1274,10 @@ then low twice. L12A stayed enabled and ready with 1, 2, 2, 1 and
 to their initial values. The worker retained no dependencies.
 
 This verifies one complete clock cycle at the PMIC with an existing
-USB supply user. Clock delivery at H6, release of the final L12A user
-and NFC controller startup remain unverified.
+USB supply user. The [separate USB measurement](#usb-as-the-last-linux-user-of-l12a)
+observed last-user release with BB3 idle. Clock delivery at H6, an NFC
+consumer releasing the final L12A request after a clock cycle and NFC
+controller startup remain unverified.
 
 ### Separate sleep clock candidate
 

@@ -354,6 +354,10 @@ def check_tree(tree):
     expect(S5A, "regulator-always-on", b"")
     for key in ("regulator-always-on", "regulator-boot-on"):
         require((L12A, key) not in tree, "Unexpected L12A enable constraint")
+    require((L12A, "regulator-coupled-with") not in tree, "Coupled L12A supply")
+    require(
+        (L12A, "qcom,always-wait-for-ack") not in tree, "Changed L12A completion policy"
+    )
     for (node, key), value in tree.items():
         require(
             not node.startswith(L12A + "/regulator-state-"), "L12A suspend override"

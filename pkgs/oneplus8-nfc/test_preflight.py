@@ -277,6 +277,8 @@ class Preflight(unittest.TestCase):
                 check_tree(tree)
         for key in ("regulator-always-on", "regulator-boot-on"):
             self.reject({(L12A, key): b""})
+        self.reject({(L12A, "qcom,always-wait-for-ack"): b""})
+        self.reject({(L12A, "regulator-coupled-with"): self.tree[S5A, "phandle"]})
         self.reject({(L12A + "/regulator-state-mem", "regulator-on-in-suspend"): b""})
         for raw in (handle, handle + u32(0), u32(0) + handle, handle[:3]):
             self.reject({("/other", "vdd-supply"): raw})
