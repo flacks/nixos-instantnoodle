@@ -29,6 +29,7 @@ kernel.overrideAttrs (old: {
     srcRoot="$(realpath "$buildRoot/..")"
     test -s "$srcRoot/drivers/clk/qcom/clk-rpmh.c"
     python3 -B ${./.}/test_transport.py "$srcRoot"
+    python3 -B ${./.}/test_handoff.py "$srcRoot"
     for check in test_pmic test_board test_lifetime test_trigger; do
       cc -pthread -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -UNDEBUG \
         ${./.}/"$check.c" -o "$check"
@@ -42,11 +43,20 @@ kernel.overrideAttrs (old: {
     cp ${./trigger.h} "$srcRoot/drivers/clk/qcom/trigger.h"
     cp ${./owner.h} "$srcRoot/drivers/clk/qcom/owner.h"
     cp ${./pmic.h} "$srcRoot/drivers/clk/qcom/pmic.h"
+    # Separate compile-only handoff. Never link it to the BB3 experiment.
+    cp ${./handoff.h} "$srcRoot/drivers/regulator/op8-handoff.h"
+    echo '#include "op8-handoff.h"' >> "$srcRoot/drivers/regulator/core.c"
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" KCFLAGS=-Werror \
-      drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/rpmh.o drivers/soc/qcom/rpmh-rsc.o
+      drivers/regulator/core.o drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/rpmh.o drivers/soc/qcom/rpmh-rsc.o
     cmp "$buildRoot/.config" ${kernel}/build.config
     cd "$buildRoot"
     ld -r -o release.o drivers/clk/qcom/clk-rpmh.o drivers/soc/qcom/{rpmh,rpmh-rsc}.o
+    cp drivers/regulator/core.o handoff.o
+    nm handoff.o > handoff-symbols
+    grep -E ' t op8_handoff_step$' handoff-symbols
+    if grep -E ' [A-Z] op8_|__ksymtab_op8_' handoff-symbols; then
+      exit 1
+    fi
     nm release.o > symbols
     for localfn in op8_run_once op8_submit op8_status op8_pulse_worker op8_control_init; do
       grep -E " t $localfn$" symbols
@@ -66,10 +76,10 @@ kernel.overrideAttrs (old: {
   installPhase = ''
     cd "$buildRoot"
     mkdir -p "$out"
-    cp release.o symbols "$out/"
+    cp release.o symbols handoff.o handoff-symbols "$out/"
     cp .config "$out/build.config"
     printf '%s\n' '${kernel}' > "$out/baseline-kernel"
-    (cd "$out"; sha256sum baseline-kernel build.config release.o symbols > SHA256SUMS)
+    (cd "$out"; sha256sum baseline-kernel build.config release.o symbols handoff.o handoff-symbols > SHA256SUMS)
   '';
   dontPatchELF = true;
   dontStrip = true;

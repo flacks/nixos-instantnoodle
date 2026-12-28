@@ -982,6 +982,54 @@ transmit completion. The sign of `disable_complete_minus_tx_done_us`
 indicates which trace event came first. A negative value means the
 regulator completion event came first.
 
+### Holding L12A while USB sleeps
+
+The [offline handoff](release/handoff.h) tests whether a separate
+regulator consumer can keep L12A requested while the USB controller
+sleeps. The table shows the expected sequence in a simulation. The
+[USB measurements](#usb-as-the-last-linux-user-of-l12a) and
+[clock test](#independent-l12a-request-around-bb3) ran separately
+on hardware.
+
+| Stage | Runtime USB | PHY references | NFC references | L12A users |
+| --- | --- | ---: | ---: | ---: |
+| Before | Active | 1 | 0 | 1 |
+| Take the shared reference | Active | 1 | 1 | 2 |
+| Observe the sole reference | Suspended | 0 | 1 | 1 |
+| USB returns | Active | 1 | 1 | 2 |
+| Return the shared reference | Active | 1 | 0 | 1 |
+
+Both transitions require the original USB power policy, a temporary
+runtime PM reference and the actual enabled PHY consumer. The middle
+sample requires quiet runtime suspension with zero USB users. Each step
+checks the two consumer handles and their counts under the regulator
+mutex. An unrelated user, additional load, deferred disable or coupled
+rail invalidates the result. No lock or USB runtime reference spans the
+wait for a power policy change.
+
+In this pinned regulator core the two count changes cannot reach the
+provider or a parent. A late final disable could otherwise leave Linux
+counting a user after the rail went off. There is no independent first
+enable or last disable here. Hardware voltage remains unknown.
+
+The caller must pin the validated devices, keep a single private handle,
+serialize the steps, prove BB3 idle independently and always attempt
+cleanup. The deadline bounds admission and observation. Cleanup can
+still return a shared reference after expiry, with the test marked
+incomplete. If USB is still absent or BB3 shutdown is uncertain on the
+final attempt, retain the references until reboot. No live caller,
+timer or power policy change is included. Keep the existing USB hold
+for every BB3 clock test.
+
+Run the [replay](release/test_handoff.py) from the repository root with
+the Linux 7.3.7 kernel source. It compiles the regulator count functions
+and runtime PM eligibility checks from that tree. USB state, locking
+and timing are simulated. Any provider call aborts the test.
+
+```sh
+python3 -B pkgs/oneplus8-nfc/release/test_handoff.py "$kernel_source"
+```
+
 ### Independent L12A request around BB3
 
 The development package also builds `oneplus8_nfc_supply.ko` for the
@@ -1189,8 +1237,10 @@ as the [independent supply test](#independent-l12a-request-around-bb3)
 and call `pkgs.callPackage ./pkgs/oneplus8-nfc/release { inherit kernel; }`.
 The derivation verifies the kernel configuration, links the three
 modified objects and checks the trigger, worker and transport symbols.
-It produces a relocatable ARM64 object for inspection. A boot image
-requires a separate build and review.
+The ARM64 output keeps the clock experiment in `release.o` and the
+regulator core with its local handoff helper in a separate `handoff.o`.
+Neither object provides a running handoff test. A boot image requires
+a separate build and review.
 
 #### Align the independent samples with both clock replies
 
