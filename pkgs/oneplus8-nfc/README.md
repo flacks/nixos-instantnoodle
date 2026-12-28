@@ -286,6 +286,13 @@ The library has several other paths to distinguish:
   can take type 11 through the common reset path, which requests retained
   configuration and can attempt up to three sends before transport shutdown.
 
+NXP's [parameter map](https://github.com/NXPNFCProject/nfcandroid_nfc_hidlimpl/blob/e6769bc7d459abc6482c0e0f612b0ca0094bd289/snxxx/halimpl/hal/phNxpNciHal_ext.cc#L1255-L1268)
+distinguishes VEN configuration (`A007`) from phone-off card emulation
+(`A08E`). It lists [GPIO configuration and value](https://github.com/NXPNFCProject/nfcandroid_nfc_hidlimpl/blob/e6769bc7d459abc6482c0e0f612b0ca0094bd289/snxxx/halimpl/hal/phNxpNciHal_ext.cc#L1322-L1337)
+separately as `A10F` and `A165`. Neither archived SN100 profile sets those
+parameters explicitly. The [GPIO3 output example](https://github.com/NXPNFCProject/nfcandroid_nfc_hidlimpl/blob/e6769bc7d459abc6482c0e0f612b0ca0094bd289/snxxx/halimpl/conf/SN220/gen-config-files/libnfc-nxp-SN220U_example.conf#L556-L573)
+is for a different controller. G5's state on the SN100T remains unknown.
+
 Opening the transport has its own `ENABLE_VEN_TOGGLE` check. With the
 option set, it can request `NFC_SET_PWR` 0, wait 10 ms and request 1
 before chip identification. Type 11 can skip the power sequence in
@@ -380,6 +387,37 @@ samples cannot distinguish a pull-up from an external driver, establish
 the supply voltage or show whether another device depends on VEN.
 R2411 in the [board drawing](#board-drawing-and-shared-supplies) is
 one possible source of this level in addition to the TLMM pull-up.
+
+### Comparing firmware declarations with Linux samples
+
+The [SM8250 reference](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/8250/Settings/TLMM/loader/TLMMChipset.xml#L7-L195)
+lists 180 low-power settings. Both slots of both archived OnePlus phones
+declare just 38 in the early XBL `tlmm_sleep` property. The first word
+is 37, the last index. Of the four NFC pins only GPIO 7 has an entry.
+Its [flags](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/Include/GPIODevCfg.h#L41-L50)
+are 0x45, an input with a pull-down and bit 8 clear. The [reference
+driver](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/Library/TLMMHWLib/GPIOSvcDevice.c#L166-L229)
+records an inactive setting. It also requests active configuration if
+bit 8 is set and the pin is free. GPIO 7 agrees with the observed bias,
+but that agreement cannot tell us which stage set it.
+
+For an offline comparison, supply only the little-endian uint32 sequence
+of the verified `tlmm_sleep` property for DAL device 0x02000020. Include
+the first word and exactly the declared entries. For the two archived
+layouts the sequence occupies 156 bytes at file offset 0x67d34. Verify
+the image against your own manifest and confirm the property and length
+before using that offset. Keep the sequence and firmware private.
+
+```sh
+python3 -B pkgs/oneplus8-nfc/early/handoff.py "$sequence" "$records"
+```
+
+The tool validates every word, then reports only GPIOs 7, 83, 110 and 111
+alongside the two samples from one Linux boot. A null `sleep` means the
+sequence has no declaration for that pin. Leave it unknown. Do not
+substitute entries from the reference table. In particular, the table
+does not explain the high level on VEN or tell us whether G5 drives it.
+The `ready` field refers to Linux GPIO registration only.
 
 ## Stock blank tag check
 
@@ -654,6 +692,15 @@ direct pin control at 0x534a and the Linux software vote at 0x5346.
 The word matches alone cannot establish instruction semantics, execution,
 retention after handoff or a waveform at H6. Keep `clock_ready` false
 until delivery is independently established.
+
+There is also evidence of a shared clock dependency. In the
+[adjacent sequences](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/target/sdm8250_pm855_pm855b/psi/pm_config_target_pbs_ram.c#L507-L581),
+three paths use masks 1, 2 and 4 with the same address patterns for
+SID 0 at 0xb0be and SID 6 at 0x5749. The middle path is consistent with
+bit 0 at 0x0967 selecting 0xc0 or 0x00 at 0x5349. This interpretation
+is provisional. The [clock register map](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/drivers/clk/src/pm_clk_driver.h#L49-L60)
+does not define offset 0x49. Avoid direct writes that could interfere
+with another clock user.
 
 ### Separate sleep clock candidate
 

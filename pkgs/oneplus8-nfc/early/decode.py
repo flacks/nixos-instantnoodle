@@ -56,15 +56,19 @@ def decode(text):
     return result
 
 
+def read_records(path):
+    with path.open("rb") as stream:
+        data = stream.read(513)
+    if len(data) > 512:
+        raise ValueError("Expected only the filtered samples")
+    return decode(data.decode("ascii"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", type=Path)
     args = parser.parse_args()
     try:
-        with args.records.open("rb") as stream:
-            data = stream.read(513)
-        if len(data) > 512:
-            raise ValueError("Expected only the filtered samples")
-        print(json.dumps(decode(data.decode("ascii")), indent=2))
+        print(json.dumps(read_records(args.records), indent=2))
     except (ValueError, OSError) as error:
         parser.error(str(error))
