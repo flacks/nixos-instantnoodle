@@ -11,6 +11,12 @@ SPMI = "/soc@0/spmi@c440000"
 PMIC = SPMI + "/pmic@0"
 GPIO = PMIC + "/gpio@c000"
 
+S4A = "/regulator-vreg-s4a-1p8"
+L12A = "/soc@0/rsc@18200000/regulators-0/ldo12"
+UFS = "/soc@0/ufshc@1d84000"
+USB_PHY = "/soc@0/phy@88e3000"
+QUP = "/soc@0/geniqup@9c0000"
+
 DTS = b"""/dts-v1/;
 / {
     compatible = "oneplus,instantnoodle", "qcom,kona", "qcom,sm8250";
@@ -19,7 +25,20 @@ DTS = b"""/dts-v1/;
         compatible = "fixed-clock"; #clock-cells = <0>;
         clock-frequency = <38400000>; clock-output-names = "xo_board";
     }; };
+    s4a: regulator-vreg-s4a-1p8 {
+        compatible = "regulator-fixed"; regulator-name = "vreg_s4a_1p8";
+        regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
+        regulator-always-on;
+    };
     soc@0 {
+        ufshc@1d84000 {
+            compatible = "qcom,sm8250-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+            vccq2-supply = <&s4a>;
+        };
+        phy@88e3000 {
+            compatible = "qcom,sm8250-usb-hs-phy", "qcom,usb-snps-hs-7nm-phy";
+            vdda18-supply = <&l12a>;
+        };
         spmi@c440000 {
             compatible = "qcom,spmi-pmic-arb";
             #address-cells = <2>; #size-cells = <0>;
@@ -41,12 +60,27 @@ DTS = b"""/dts-v1/;
             compatible = "qcom,sm8250-pinctrl";
             gpio-controller; #gpio-cells = <2>;
             interrupt-controller; #interrupt-cells = <2>;
+            gpio-reserved-ranges = <28 4>, <40 4>;
             phandle = <1>;
+            spi: spi-state { pins = "gpio28", "gpio29", "gpio30", "gpio31"; };
             bus: qup-i2c1-default-state { pins = "gpio4", "gpio5"; function = "qup1"; drive-strength = <2>; bias-disable; };
             pci: pcie1-default-state { clkreq-pins { pins = "gpio83"; }; };
         };
         geniqup@9c0000 {
             compatible = "qcom,geni-se-qup";
+            #address-cells = <2>; #size-cells = <2>; ranges;
+            spi@980000 {
+                compatible = "qcom,geni-spi"; reg = <0 0x980000 0 0x4000>;
+                status = "disabled"; pinctrl-0 = <&spi>;
+            };
+            i2c@980000 {
+                compatible = "qcom,geni-i2c"; reg = <0 0x980000 0 0x4000>;
+                status = "disabled";
+            };
+            spi@984000 {
+                compatible = "qcom,geni-spi"; reg = <0 0x984000 0 0x4000>;
+                status = "disabled";
+            };
             shared: i2c@984000 {
                 compatible = "qcom,geni-i2c";
                 reg = <0 0x984000 0 0x4000>;
@@ -63,6 +97,13 @@ DTS = b"""/dts-v1/;
             rpmh: clock-controller {
                 compatible = "qcom,sm8250-rpmh-clk"; #clock-cells = <1>;
                 clocks = <&xo>; clock-names = "xo";
+            };
+            regulators-0 {
+                compatible = "qcom,pm8150-rpmh-regulators"; qcom,pmic-id = "a";
+                l12a: ldo12 {
+                    regulator-name = "vreg_l12a_1p8";
+                    regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>;
+                };
             };
             regulators-1 { vdd: ldo10 {
                 regulator-name = "vreg_l10c_3p0";
@@ -179,6 +220,63 @@ class Preflight(unittest.TestCase):
         for malformed in (rpmh, xo + rpmh, u32(999), u32(0), b"bad"):
             self.reject({("/x", "clocks"): malformed})
 
+    def test_shared_rails(self):
+        for rail in (S4A, L12A):
+            for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
+                self.reject({(rail, key): u32(1900000)})
+            self.reject({(rail, "regulator-name"): b"unrelated\0"})
+        for node in (S4A, L12A, UFS, USB_PHY):
+            self.reject({(node, "status"): b"disabled\0"})
+        self.reject({(S4A, "compatible"): b"regulator-fixed-clock\0"})
+        for node in (UFS, USB_PHY):
+            self.reject({(node, "compatible"): b"unrelated\0"})
+        self.reject({(S4A, "regulator-always-on"): u32(0)})
+        for prop in ("gpio", "gpios"):
+            self.reject({(S4A, prop): u32(1, 16, 0)})
+        self.reject({(L12A.rsplit("/", 1)[0], "qcom,pmic-id"): b"c\0"})
+        self.reject({(UFS, "vccq2-supply"): self.tree[L12A, "phandle"]})
+        self.reject({(USB_PHY, "vdda18-supply"): self.tree[S4A, "phandle"]})
+        for key in ((S4A, "regulator-always-on"), (L12A, "phandle")):
+            tree = self.tree.copy()
+            del tree[key]
+            with self.assertRaises(ValueError):
+                check_tree(tree)
+
+    def test_reserved_spi_lines(self):
+        self.reject({(TLMM, "gpios"): u32(1, 1, 28)})
+        key = TLMM, "gpio-reserved-ranges"
+        check_tree(self.tree | {key: u32(28, 2, 30, 2, 40, 4)})
+        self.reject({key: u32(28, 3, 40, 4)})
+        self.reject({key: u32(29, 3, 40, 4)})
+        check_tree(self.tree | {key: u32(28, 4, 180, 1)})
+        self.reject({key: u32(28, 4, 180, 2)})
+        check_tree(self.tree | {(GPIO, "gpio-reserved-ranges"): u32(9, 1)})
+        self.reject({(GPIO, "gpio-reserved-ranges"): u32(9, 2)})
+        self.reject({key: u32(28, 4, 40, 0)})
+        tree = self.tree.copy()
+        del tree[key]
+        with self.assertRaises(ValueError):
+            check_tree(tree)
+        self.reject({("/x", "pinctrl-0"): self.tree[TLMM + "/spi-state", "phandle"]})
+        for pin in range(28, 32):
+            self.reject({("/x", "reset-gpios"): u32(1, pin, 0)})
+            self.reject({("/x", "interrupts-extended"): u32(1, pin, 4)})
+
+    def test_serial_engine_modes(self):
+        for node in ("spi@980000", "i2c@980000", "spi@984000"):
+            self.reject({(QUP + "/" + node, "status"): b"okay\0"})
+        for start in (0x980000, 0x984000, 0x97FF00, 0x987F00):
+            self.reject({(QUP + "/uart", "reg"): u32(0, start, 0, 0x4000)})
+        other = u32(0, 0x988000, 0, 0x4000)
+        check_tree(self.tree | {(QUP + "/uart", "reg"): other})
+        self.reject({(QUP + "/uart", "reg"): other + u32(0, 0x980000, 0, 4)})
+        self.reject({(QUP + "/uart", "reg"): other[:-4]})
+        self.reject({(QUP + "/uart", "reg"): u32(0, 0x988000, 0, 0)})
+        self.reject({(QUP + "/uart", "reg"): u32(0xFFFFFFFF, 0xFFFFFFFE, 0, 4)})
+        self.reject({(QUP, "#address-cells"): u32(1)})
+        self.reject({(QUP, "#size-cells"): u32(1)})
+        self.reject({(QUP, "ranges"): u32(0, 0x980000, 0, 0x888000, 0, 0x4000)})
+
     def test_vendor_pin_consumers(self):
         for suffix, pin in [
             ("ven", 83),
@@ -264,7 +362,7 @@ class Preflight(unittest.TestCase):
         # The disabled PCIe ancestor and audio-controller pin 7 are valid.
         check_tree(self.tree)
         self.reject({("/soc@0/pcie", "status"): b"okay\0"})
-        self.reject({(TLMM, "gpio-reserved-ranges"): u32(80, 5)})
+        self.reject({(TLMM, "gpio-reserved-ranges"): u32(28, 4, 80, 5)})
         self.reject(
             {(TLMM + "/hog", "gpio-hog"): b"", (TLMM + "/hog", "gpios"): u32(7, 0)}
         )

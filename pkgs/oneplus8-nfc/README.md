@@ -16,6 +16,12 @@ and NFC absent. I²C 1 at 0x984000 must still have only the slider client
 at 0x18 and its second address at 0x19. The Linux GENI driver defaults to
 100 kHz when `clock-frequency` is absent. The preflight rejects both
 `clock-frequency` and `qcom,clk-freq-out` to preserve this baseline.
+On the same QUP wrapper, both modes of serial engine 0 and the SPI
+mode of engine 1 must stay disabled. Additional direct children with
+register ranges overlapping either engine fail the check, even if the
+overlap occurs in the second range. TLMM pins 28–31 must stay reserved.
+The checker also follows the UFS and USB PHY supply references back
+to the expected 1.8 V regulators S4A and L12A.
 
 The check follows enabled pinctrl consumers, GPIO references and hogs, TLMM
 reserved ranges, direct interrupts with inherited interrupt parents, and
@@ -103,6 +109,32 @@ votes in this driver. Suspend arms IRQ wake only if wakeup is permitted
 and the IRQ is enabled. Its `OPLUS_BUG_STABILITY` path asserts
 firmware select in `nfcc_hw_check` and assigns `NFCC_SN100_B` in probe
 even after a failed check. That assignment cannot verify a physical part.
+
+### Board drawing and shared supplies
+
+The OnePlus 8 2EE105-0 schematic, PDF pages 14, 30–31 and 39–41,
+shows U2401 as an SN100T. The companion placement drawing identifies
+project 19821. The IN2017 internal photographs (FCC exhibit 4653634,
+Sporton EP9N2025-01, printed page 37) show an NXP package marked
+`100T` in the corresponding area. The drawings and photographs cover
+different board revisions. Treat these as design evidence. A fitted
+link, exact chip revision or pin direction on a particular handset
+still needs independent confirmation.
+
+| Path in the drawing | Implication for Linux |
+| --- | --- |
+| TLMM 83 → `NFC_EN` → U2401 C4 (VEN) **and** G5 (`NFC_GPIO3_AO`). R2411 pulls this net up to S4A through 15 kΩ. | A high level with the application processor configured as input is plausible. The schematic does not establish the mode of G5. Preserve the existing direction and level. |
+| S4A → VDDIO, VDDIO_SE and VDDCIN. VPH_PWR → VBAT and VBATPWR. | S4A is always on in the Linux tree and supplies UFS VCCQ2. It must stay up independently of NFC. |
+| TLMM 4/5 → HIF3/HIF4, with R4707 and R4708 pulling the bus up to S4A. | The slider shares the bus. Its L10C sensor supply is distinct from the I²C pull-up supply. |
+| PMIC pad 60 → `NFC_CLK3` → R2401 (0 Ω) → H6 (XTAL1). L12A supplies the baseband clock driver. | The drawing specifies 19.2 MHz. L12A also supplies the USB PHY in Linux. Preserve both shared rails. |
+| H8 (CLKREQ) → TP2418 and TLMM 7. G3 (CLK_32K) is grounded. | The request has a separate path from the reference clock. The drawing shows no connection to PMIC GPIO 3. That PMIC pin is distinct from G5 on U2401. |
+| U2401 secure-element SPI → TLMM 28–31 on serial engine 0. | Keep these pins and this engine outside the I²C work on serial engine 1. |
+
+The PMIC symbol in the drawing says PM8250. Linux identifies PM8150.
+The common pad assignment and the earlier PMIC readback support the
+BB3 route, but neither establishes a signal at H6. Check the mode of
+G5 and the stock handoff before considering a change to VEN. Cycling
+a regulator to provoke a response would also affect unrelated devices.
 
 ## Controller clock profiles
 
@@ -196,12 +228,29 @@ configured as an input. We found no read of it on the normal paths.
 These observations narrow the set of potential Linux users. They
 cannot establish electrical ownership at handoff.
 
+Even the stock `ESE_GET_PWR` query can affect the next power decision.
+For SN100 the vendor driver calls `sn100_ese_pwr` with argument 3.
+In the stability path it reads VEN and copies the result into
+`spi_ven_enabled`. The archived kernel contains that update as well.
+Exclude this query from passive comparisons.
+
 The matching OxygenOS ODM library `/lib64/nfc_nci.nqx.default.hw.so`
 adds a step before file release. On the normal close path, cleanup can
 issue a power-off request depending on the runtime type, successful
 configuration lookup and `ENABLE_VEN_TOGGLE`. We have no trace showing
 which branch ran. Kernel file release alone cannot stand in for the
 whole shutdown sequence.
+
+The HAL also requests controller settings independently of the kernel
+GPIO. Both project profiles set vendor parameters `A007` and `A08E` to
+1 in `NXP_CORE_CONF_EXTN`. The archived HAL's initialization path
+labels its `A007` value 1 as VEN enable. Its `configDiscShutdown` path
+can request value 3 for the same parameter and labels it VEN pull-down
+enable. The `close(false)` path can request value 0 for `A08E` and
+labels that VEN disable. The GPIO save/restore helper has direct
+callers around firmware download. None of these labels identifies the
+electrical mode of G5. Keep these settings intact. The image check is
+offline and the startup model never sends these requests.
 
 **Binding can already change the hardware.** In Linux 7.3.7,
 `nxp_nci_i2c_probe` requests enable and optional firmware select with
@@ -276,7 +325,8 @@ The low latch was inactive because output was disabled. The levels and
 biases agree with the later readings after the unplugged start. These
 samples cannot distinguish a pull-up from an external driver, establish
 the supply voltage or show whether another device depends on VEN.
-Keep the pin as found until the board's power connections are known.
+R2411 in the [board drawing](#board-drawing-and-shared-supplies) is
+one possible source of this level in addition to the TLMM pull-up.
 
 ## Before a hardware trial
 
@@ -353,8 +403,9 @@ Reserving an address cannot establish that a chip acknowledges it.
 
 [Qualcomm’s PM8150 and PM8250 pin table](https://static6.arrow.com/aropdfconversion/1553f37b2d172b7f7dc67f2cd33df2ccc7b9508e/prb-5165.pdf#page=11)
 lists pad 60 as `LN_BB_CLK3` for NFC. It lists a separate NFC sleep clock on
-GPIO 03. These are PMIC assignments. The OnePlus board wiring, any gating
-by CLKREQ and the signal reaching the controller remain unverified.
+GPIO 03. The [board drawing](#board-drawing-and-shared-supplies) uses
+pad 60 and grounds the controller's 32 kHz input. Any gating by CLKREQ
+and delivery of the reference clock at the controller remain unverified.
 
 The Linux 7.3.7 SM8250 clock table in `drivers/clk/qcom/clk-rpmh.c`
 maps the two BB3 consumers to `lnbclka3` at half the XO rate. On the
@@ -497,8 +548,8 @@ how to leave the device on every failure path.
 A board-specific owner remains missing. None of the 12 merged stock
 trees assigns a direct clock or supply to the NFC node. The kernel's
 optional clock and supply lookups depend on properties absent from
-these trees. Several Linux clock sources report 19.2 MHz. No evidence
-here identifies which source reaches the controller. Do not infer
+these trees. The board drawing identifies BB3 as the intended 19.2 MHz
+source. Delivery at the controller is still unmeasured. Do not infer
 readiness from a frequency match, a high enable input or an empty
 address.
 

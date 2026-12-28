@@ -25,7 +25,15 @@ BB3 = {4, 5}  # Linux SM8250 RPMH_LN_BB_CLK3 and RPMH_LN_BB_CLK3_A
 SPMI = "/soc@0/spmi@c440000"
 PM8150 = SPMI + "/pmic@0"
 PM_GPIO = PM8150 + "/gpio@c000"
+S4A = "/regulator-vreg-s4a-1p8"
+L12A = RSC + "/regulators-0/ldo12"
+UFS = "/soc@0/ufshc@1d84000"
+USB_PHY = "/soc@0/phy@88e3000"
+# Keep the separate secure-element SPI pins reserved. They are never
+# candidates for observation or control through the NFC I²C transport.
+ESE_SPI = {28, 29, 30, 31}
 NFC_PINS = {TLMM: {7, 83, 110, 111}, PM_GPIO: {3}}
+WATCHED_PINS = {**NFC_PINS, TLMM: NFC_PINS[TLMM] | ESE_SPI}
 # These vendor GPIO lists lack the standard -gpios suffix. Check even
 # when a consumer is registered outside the expected I²C controller.
 NQ_GPIOS = {"qcom,nq-" + k for k in ("ven", "esepwr", "firm", "irq", "clkreq")}
@@ -77,7 +85,7 @@ def check_consumers(tree):
     states = set()
     names = {
         provider: {f"gpio{pin}".encode() for pin in pins}
-        for provider, pins in NFC_PINS.items()
+        for provider, pins in WATCHED_PINS.items()
     }
     for (node, key), value in tree.items():
         if key == "linux,phandle":
@@ -101,6 +109,7 @@ def check_consumers(tree):
         interrupt_parent(tree, owners, PM_GPIO) == SPMI,
         "Unexpected PM8150 interrupt parent",
     )
+    missing = ESE_SPI.copy()
     for (node, key), value in tree.items():
         if not enabled(tree, node):
             continue
@@ -114,9 +123,12 @@ def check_consumers(tree):
             ranges = cells(value)
             require(len(ranges) % 2 == 0, "Malformed reserved ranges")
             # PMIC pin specifiers start at one, reserved offsets at zero.
-            base = 1 if node == PM_GPIO else 0
+            base, limit = (1, 10) if node == PM_GPIO else (0, 181)
             for first, count in zip(ranges[::2], ranges[1::2]):
+                require(count and first + count <= limit, "Invalid GPIO reservation")
                 reserved = range(first, first + count)
+                if node == TLMM:
+                    missing = {pin for pin in missing if pin not in reserved}
                 require(
                     all(pin - base not in reserved for pin in NFC_PINS[node]),
                     "Reserved NFC pin",
@@ -140,6 +152,7 @@ def check_consumers(tree):
                     check_local_pins(parent, value)
             else:
                 check_references(tree, owners, value, "#gpio-cells")
+    require(not missing, "Missing secure-element SPI pin reservation")
 
 
 def check_pin(provider, args):
@@ -147,7 +160,9 @@ def check_pin(provider, args):
         # PM8150 SID 0, peripheral 0xc000 >> 8 plus GPIO3's offset 2.
         require(args[:2] != (0, 0xC2), "PM8150 GPIO3 interrupt already claimed")
     elif provider in NFC_PINS:
-        require(args[0] not in NFC_PINS[provider], f"Pin already claimed on {provider}")
+        require(
+            args[0] not in WATCHED_PINS[provider], f"Pin already claimed on {provider}"
+        )
 
 
 def check_local_pins(provider, value):
@@ -188,11 +203,52 @@ def check_tree(tree):
 
     expect("/", "compatible", b"oneplus,instantnoodle\0qcom,kona\0qcom,sm8250\0")
     expect("/aliases", "i2c1", BUS.encode() + b"\0")
-    for node in (SLIDER, SUPPLY, TLMM, PM_GPIO, I2C_STATE, RPMH, XO):
+    for node in (
+        SLIDER,
+        SUPPLY,
+        TLMM,
+        PM_GPIO,
+        I2C_STATE,
+        RPMH,
+        XO,
+        S4A,
+        L12A,
+        UFS,
+        USB_PHY,
+    ):
         require(enabled(tree, node), f"Disabled {node} or parent")
-    for node in (I2C_STATE, SUPPLY, TLMM, PM_GPIO, RPMH, XO):
+    for node in (I2C_STATE, SUPPLY, TLMM, PM_GPIO, RPMH, XO, S4A, L12A):
         require((node, "phandle") in tree, f"Missing handle on {node}")
-    expect(BUS.rsplit("/", 1)[0], "compatible", b"qcom,geni-se-qup\0")
+    qup = BUS.rsplit("/", 1)[0]
+    expect(qup, "compatible", b"qcom,geni-se-qup\0")
+    expect(qup, "#address-cells", struct.pack(">I", 2))
+    expect(qup, "#size-cells", struct.pack(">I", 2))
+    expect(qup, "ranges", b"")
+    # SE0 stays unused. Only the alert slider's I²C mode can own SE1.
+    aliases = {
+        qup + "/spi@980000": 0x980000,
+        qup + "/i2c@980000": 0x980000,
+        qup + "/spi@984000": 0x984000,
+    }
+    for node, address in aliases.items():
+        expect(node, "reg", struct.pack(">QQ", address, 0x4000))
+        expect(node, "status", b"disabled\0")
+    for (node, key), value in tree.items():
+        if (
+            key != "reg"
+            or node.rsplit("/", 1)[0] != qup
+            or node == BUS
+            or node in aliases
+        ):
+            continue
+        require(value and len(value) % 16 == 0, "Malformed QUP register range")
+        for first, size in struct.iter_unpack(">QQ", value):
+            require(
+                size
+                and first + size <= 1 << 64
+                and (first >= 0x988000 or first + size <= 0x980000),
+                "Unexpected SE0 or SE1 register range",
+            )
     expect(BUS, "compatible", b"qcom,geni-i2c\0")
     expect(BUS, "reg", struct.pack(">QQ", 0x984000, 0x4000))
     expect(BUS, "#address-cells", struct.pack(">I", 1))
@@ -206,6 +262,9 @@ def check_tree(tree):
     expect(I2C_STATE, "drive-strength", struct.pack(">I", 2))
     expect(I2C_STATE, "bias-disable", b"")
     expect(TLMM, "compatible", b"qcom,sm8250-pinctrl\0")
+    # pinctrl-msm can rebuild the valid mask from this controller property
+    # after gpiolib has applied gpio-reserved-ranges.
+    require((TLMM, "gpios") not in tree, "Unexpected TLMM valid GPIO list")
     expect(SPMI, "compatible", b"qcom,spmi-pmic-arb\0")
     expect(SPMI, "#address-cells", struct.pack(">I", 2))
     expect(SPMI, "#size-cells", bytes(4))
@@ -236,6 +295,23 @@ def check_tree(tree):
     expect(SUPPLY, "regulator-name", b"vreg_l10c_3p0\0")
     expect(SUPPLY, "regulator-min-microvolt", struct.pack(">I", 3000000))
     expect(SUPPLY, "regulator-max-microvolt", struct.pack(">I", 3312000))
+    # S4A supplies UFS and L12A supplies the USB PHY. Their descriptions
+    # must remain intact even though the NFC client is absent.
+    expect(S4A, "compatible", b"regulator-fixed\0")
+    expect(S4A, "regulator-always-on", b"")
+    for key in ("gpio", "gpios"):
+        require((S4A, key) not in tree, "Unexpected S4A enable GPIO")
+    bank = L12A.rsplit("/", 1)[0]
+    expect(bank, "compatible", b"qcom,pm8150-rpmh-regulators\0")
+    expect(bank, "qcom,pmic-id", b"a\0")
+    for node, name in ((S4A, b"vreg_s4a_1p8\0"), (L12A, b"vreg_l12a_1p8\0")):
+        expect(node, "regulator-name", name)
+        for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
+            expect(node, key, struct.pack(">I", 1800000))
+    expect(UFS, "compatible", b"qcom,sm8250-ufshc\0qcom,ufshc\0jedec,ufs-2.0\0")
+    expect(UFS, "vccq2-supply", tree[S4A, "phandle"])
+    expect(USB_PHY, "compatible", b"qcom,sm8250-usb-hs-phy\0qcom,usb-snps-hs-7nm-phy\0")
+    expect(USB_PHY, "vdda18-supply", tree[L12A, "phandle"])
     expect(RSC, "compatible", b"qcom,rpmh-rsc\0")
     expect(RPMH, "compatible", b"qcom,sm8250-rpmh-clk\0")
     expect(RPMH, "#clock-cells", struct.pack(">I", 1))
