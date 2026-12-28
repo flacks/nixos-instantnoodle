@@ -48,12 +48,14 @@ class Startup:
         self.state = "new"
         self.deadline = None
         self.last = None
+        self.identity = None
 
     def close(self):
         # Discard the handoff. Software teardown never permits a new attempt.
         self.state = "closed"
         self.deadline = None
         self.last = None
+        self.identity = None
 
     def start(self, now, **sample):
         if self.state != "new":
@@ -113,17 +115,23 @@ class Startup:
             ):
                 # Only a reply to our reset with configuration retained.
                 if (
-                    len(data) < 5
+                    len(data) not in (9, 10)
                     or data[:2] != b"\x02\x00"
                     or data[2] >> 4 != 2
+                    or data[3] != 0x04
                     or data[4] != len(data) - 5
+                    or data[-4] not in (0xA3, 0xA4)
+                    or data[-3] != 0x01
                 ):
-                    raise ValueError("Unconfirmed configuration or version")
+                    raise ValueError("Unconfirmed configuration or SN100 identity")
                 require_idle(after)
                 if finishing:
+                    if data != self.identity:
+                        raise ValueError("Controller identity changed")
                     self.state = "reset_confirmed"
                     self.deadline = None
                     return None
+                self.identity = data
                 self.state = "init"
                 self.deadline = now + MAX_WAIT_MS
                 return INIT

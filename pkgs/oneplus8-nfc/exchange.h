@@ -5,8 +5,10 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/string.h>
 #else
 #include <errno.h>
+#include <string.h>
 #endif
 
 /*
@@ -56,6 +58,23 @@ static inline int op8_ready(struct op8_nci_window *w)
 	return op8_time_check(w);
 }
 
+/* A single sample, also usable immediately before dispatch with the bus
+ * segment locked. Sampling must never poll or sleep under the lock.
+ */
+static inline int op8_sample(struct op8_nci_window *w, int *high)
+{
+	int ret = op8_ready(w);
+
+	if (ret)
+		return ret;
+	*high = w->io->irq_high(w->io->ctx);
+	if (*high < 0)
+		return *high;
+	if (*high > 1)
+		return -EIO;
+	return op8_time_check(w);
+}
+
 /* A pending frame before a command must not be attributed to our request.
  * Consecutive reply frames may share one continuously asserted level.
  */
@@ -66,15 +85,7 @@ static inline int op8_level(struct op8_nci_window *w, int receive)
 	int high, ret;
 
 	for (;;) {
-		ret = op8_ready(w);
-		if (ret)
-			return ret;
-		high = io->irq_high(io->ctx);
-		if (high < 0)
-			return high;
-		if (high > 1)
-			return -EIO;
-		ret = op8_time_check(w);
+		ret = op8_sample(w, &high);
 		if (ret || high == receive)
 			return ret;
 		if (!receive)
@@ -137,7 +148,7 @@ static inline int op8_reply(struct op8_nci_window *w, unsigned char type,
 		return ret;
 	if (header[0] != type || header[1] != opcode)
 		return -EPROTO;
-	if ((type == 0x60 && header[2] < 5) ||
+	if ((type == 0x60 && header[2] != 9 && header[2] != 10) ||
 	    (type == 0x40 && opcode == 0 && header[2] != 1) ||
 	    (type == 0x40 && opcode == 1 && header[2] < 16))
 		return -EPROTO;
@@ -166,10 +177,20 @@ static inline int op8_interfaces(const unsigned char *data, int len)
 	return pos == len ? 0 : -EPROTO;
 }
 
+/* Accept only the candidate NXP SN100 reset formats. The disabled OnePlus
+ * reference parser counts chip and ROM from the end. Preserve the whole
+ * notification so a different valid variant cannot confirm the finish.
+ */
+struct op8_identity {
+	unsigned char len;
+	unsigned char body[10];
+};
+
 /* The same KEEP_CONFIG exchange is used for startup and for a separately
  * requested protocol reset after initialization. No retries on failure.
  */
-static inline int op8_reset_keep(struct op8_nci_window *w)
+static inline int op8_reset_keep(struct op8_nci_window *w,
+				 struct op8_identity *id, int finish)
 {
 	static const unsigned char keep[] = { 0x20, 0, 1, 0 };
 	unsigned char data[255];
@@ -186,32 +207,40 @@ static inline int op8_reset_keep(struct op8_nci_window *w)
 	ret = op8_reply(w, 0x60, 0, data);
 	if (ret < 0)
 		return ret;
-	if (ret < 5 || data[0] != 2 || data[1] || (data[2] >> 4) != 2 ||
-	    data[4] != ret - 5)
+	if ((ret != 9 && ret != 10) || data[0] != 2 || data[1] ||
+	    (data[2] >> 4) != 2 || data[3] != 0x04 || data[4] != ret - 5 ||
+	    (data[ret - 4] != 0xa3 && data[ret - 4] != 0xa4) || data[ret - 3] != 1)
 		return -EPROTO;
+	if (finish) {
+		if (id->len != ret || memcmp(id->body, data, ret))
+			return -EPROTO;
+	} else {
+		id->len = ret;
+		memcpy(id->body, data, ret);
+	}
 
 	return 0;
 }
 
-static inline int op8_nci_start(const struct op8_nci_io *io)
+static inline int op8_nci_start(struct op8_nci_window *w, struct op8_identity *id)
 {
 	static const unsigned char init[] = { 0x20, 1, 2, 0, 0 };
-	struct op8_nci_window w = { .io = io };
+	const struct op8_nci_io *io = w ? w->io : NULL;
 	unsigned char data[255];
 	int ret;
 
-	if (!io || !io->now_ms || !io->ready || !io->irq_high ||
+	if (!id || !io || !io->now_ms || !io->ready || !io->irq_high ||
 	    !io->wait_ms || !io->wake || !io->send || !io->recv)
 		return -EINVAL;
-	w.start = w.last = io->now_ms(io->ctx);
-	ret = op8_reset_keep(&w);
+	w->start = w->last = io->now_ms(io->ctx);
+	ret = op8_reset_keep(w, id, 0);
 	if (ret)
 		return ret;
-	w.start = w.last;
-	ret = op8_command(&w, init, sizeof(init));
+	w->start = w->last;
+	ret = op8_command(w, init, sizeof(init));
 	if (ret)
 		return ret;
-	ret = op8_reply(&w, 0x40, 1, data);
+	ret = op8_reply(w, 0x40, 1, data);
 	if (ret < 0)
 		return ret;
 	ret = op8_interfaces(data, ret);
@@ -220,6 +249,6 @@ static inline int op8_nci_start(const struct op8_nci_io *io)
 	/* Recheck readiness and require idle IRQ within the INIT window.
 	 * Leave any unexpected pending frame untouched.
 	 */
-	return op8_level(&w, 0);
+	return op8_level(w, 0);
 }
 #endif

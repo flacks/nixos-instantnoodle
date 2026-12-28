@@ -63,7 +63,12 @@ kernel.overrideAttrs (old: {
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \
       KCFLAGS=-Werror M="$PWD/packets" i2c-start.o
     nm -u packets/i2c-start.o > imports
-    grep -q ' U i2c_transfer_buffer_flags$' imports
+    grep -q ' U __i2c_transfer$' imports
+    grep -qw __i2c_transfer Module.symvers
+    if grep -Eq ' U (i2c_transfer|i2c_transfer_buffer_flags)$' imports; then
+      echo "Unexpected second bus lock in packet transport" >&2
+      exit 1
+    fi
     nm packets/i2c-start.o > symbols
     if grep -E ' (init_module|cleanup_module)$' symbols; then
       echo "Unexpected module entry point in packet transport" >&2

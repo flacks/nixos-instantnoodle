@@ -29,11 +29,13 @@ struct op8_session {
 	int (*qualified)(void *ctx);
 	int (*level)(void *ctx);
 	enum op8_state state;
+	struct op8_identity identity;
 	bool closed;
 };
 
 struct op8_bus {
 	struct op8_session *session;
+	struct op8_nci_window window;
 	unsigned char buf[255];
 };
 
@@ -71,13 +73,56 @@ static int op8_irq_level(void *ctx)
 	return s->level(s->ctx);
 }
 
+/* A slider poll can outlast the time or IRQ sample taken before the
+ * transfer. Only contend for one message at a time. Recheck after taking
+ * the lock. The owner's qualification and level callbacks must be local,
+ * nonblocking observations that cannot access this adapter.
+ */
+static int op8_transfer(struct op8_bus *bus, unsigned int len, bool read)
+{
+	struct op8_session *s = bus->session;
+	struct i2c_adapter *adapter = s->client->adapter;
+	struct op8_nci_window *w = &bus->window;
+	struct i2c_msg msg = {
+		.addr = s->client->addr, .flags = read ? I2C_M_RD : 0,
+		.len = len, .buf = bus->buf,
+	};
+	int high, ret;
+
+	while (!i2c_trylock_bus(adapter, I2C_LOCK_SEGMENT)) {
+		unsigned long long before = w->last;
+
+		usleep_range(1000, 1100);
+		ret = op8_time_check(w);
+		if (ret)
+			return ret;
+		if (w->last == before)
+			return -EIO;
+	}
+
+	ret = op8_sample(w, &high);
+	if (ret)
+		goto out;
+	if (high != read) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!read)
+		s->state = len == 1 ? OP8_WAKE_ATTEMPTED : OP8_COMMAND_ATTEMPTED;
+	ret = __i2c_transfer(adapter, &msg, 1);
+	if (ret >= 0)
+		ret = ret == 1 ? (int)len : -EIO;
+out:
+	i2c_unlock_bus(adapter, I2C_LOCK_SEGMENT);
+	return ret;
+}
+
 static int op8_wake(void *ctx)
 {
 	struct op8_bus *bus = ctx;
 
-	bus->session->state = OP8_WAKE_ATTEMPTED;
 	bus->buf[0] = 0;
-	return i2c_master_send(bus->session->client, bus->buf, 1);
+	return op8_transfer(bus, 1, false);
 }
 
 static int op8_send(void *ctx, const unsigned char *data, unsigned int len)
@@ -88,8 +133,7 @@ static int op8_send(void *ctx, const unsigned char *data, unsigned int len)
 	if (!len || len > sizeof(bus->buf))
 		return -EINVAL;
 	memcpy(bus->buf, data, len);
-	bus->session->state = OP8_COMMAND_ATTEMPTED;
-	ret = i2c_master_send(bus->session->client, bus->buf, len);
+	ret = op8_transfer(bus, len, false);
 	if (ret == (int)len)
 		usleep_range(1000, 1100);
 	return ret;
@@ -102,7 +146,7 @@ static int op8_recv(void *ctx, unsigned char *data, unsigned int len)
 
 	if (!len || len > sizeof(bus->buf))
 		return -EINVAL;
-	ret = i2c_master_recv(bus->session->client, bus->buf, len);
+	ret = op8_transfer(bus, len, true);
 	if (ret == (int)len)
 		memcpy(data, bus->buf, len);
 	return ret;
@@ -138,15 +182,16 @@ static int op8_run_session(struct op8_session *s, bool finish)
 		return -ENOMEM;
 	bus->session = s;
 	io.ctx = bus;
+	bus->window.io = &io;
 	if (finish) {
-		struct op8_nci_window w = { .io = &io };
+		struct op8_nci_window *w = &bus->window;
 
-		w.start = w.last = io.now_ms(io.ctx);
-		ret = op8_reset_keep(&w);
+		w->start = w->last = io.now_ms(io.ctx);
+		ret = op8_reset_keep(w, &s->identity, 1);
 		if (!ret)
-			ret = op8_level(&w, 0);
+			ret = op8_level(w, 0);
 	} else {
-		ret = op8_nci_start(&io);
+		ret = op8_nci_start(&bus->window, &s->identity);
 	}
 	if (!ret)
 		s->state = finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED;

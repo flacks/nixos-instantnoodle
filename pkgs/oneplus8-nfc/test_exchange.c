@@ -38,7 +38,7 @@ static const struct trace good = {
 		[RESET_H] = {3, {0x40, 0, 1}},
 		[RESET_B] = {1, {0}},
 		[KEPT_H] = {3, {0x60, 0, 9}},
-		[KEPT_B] = {9, {2, 0, 0x20, 4, 4, 0, 0, 0, 0}},
+		[KEPT_B] = {9, {2, 0, 0x20, 4, 4, 0xa4, 1, 0x10, 0x22}},
 		[INIT_WAKE] = {1, {0}},
 		[INIT_TX] = {5, {0x20, 1, 2, 0, 0}},
 		[INIT_H] = {3, {0x40, 1, 19}},
@@ -137,7 +137,9 @@ static void check(struct trace *t, bool success, enum slot stop)
 		.ctx = t, .now_ms = clock_ms, .ready = confirm, .irq_high = level,
 		.wait_ms = tick, .wake = wake, .send = transmit, .recv = receive,
 	};
-	int rc = op8_nci_start(&io);
+	struct op8_nci_window window = { .io = &io };
+	struct op8_identity id = {0};
+	int rc = op8_nci_start(&window, &id);
 	assert(success ? rc == 0 : rc < 0);
 	assert(t->step == stop);
 }
@@ -206,8 +208,10 @@ static void failures(enum slot i)
 int main(void)
 {
 	check_adapter();
-	assert(op8_nci_start(NULL) < 0);
-	assert(op8_nci_start(&(struct op8_nci_io){0}) < 0);
+	struct op8_identity id = {0};
+	assert(op8_nci_start(NULL, &id) < 0);
+	assert(op8_nci_start(&(struct op8_nci_window){0}, &id) < 0);
+	assert(op8_nci_start(&(struct op8_nci_window){.io = &(struct op8_nci_io){0}}, &id) < 0);
 	struct trace t = good;
 	check(&t, true, END);
 	assert(!t.waits);
@@ -230,6 +234,7 @@ int main(void)
 	} malformed[] = {
 		{RESET_B, 0, 1},
 		{KEPT_B, 0, 1}, {KEPT_B, 1, 1}, {KEPT_B, 2, 0x10}, {KEPT_B, 4, 255},
+		{KEPT_B, 3, 0xff}, {KEPT_B, 5, 0x61}, {KEPT_B, 6, 0x12},
 		{INIT_B, 0, 1}, {INIT_B, 13, 0}, {INIT_B, 13, 1}, {INIT_B, 13, 3},
 		{INIT_B, 17, 6},
 	};
@@ -239,10 +244,12 @@ int main(void)
 		t.frame[i].bytes[malformed[n].pos] = malformed[n].value;
 		check(&t, false, i + 1);
 	}
-	/* Full-length manufacturer-specific data and final interface. */
+	/* Reject unknown reset sizes before the payload. Allow a full INIT. */
 	t = good;
 	t.frame[KEPT_H].bytes[2] = t.frame[KEPT_B].len = 255;
 	t.frame[KEPT_B].bytes[4] = 250;
+	check(&t, false, KEPT_B);
+	t = good;
 	t.frame[INIT_H].bytes[2] = t.frame[INIT_B].len = 255;
 	t.frame[INIT_B].bytes[17] = 237;
 	check(&t, true, END);

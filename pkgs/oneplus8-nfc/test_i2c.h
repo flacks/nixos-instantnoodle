@@ -6,11 +6,21 @@
 #define IS_ERR_OR_NULL(p) (!(p) || (uintptr_t)(p) >= (uintptr_t)-4095)
 #define GFP_KERNEL 0
 #define I2C_FUNC_I2C 1
+#define I2C_M_RD 1
+#define I2C_LOCK_SEGMENT 2
 #define __used
 #define READ_ONCE(x) (x)
 #define ktime_to_ms(x) (x)
 struct i2c_adapter { int nr, retries; bool raw; };
 struct i2c_client { struct i2c_adapter *adapter; int addr, flags; };
+
+struct i2c_msg { unsigned int addr, flags, len; unsigned char *buf; };
+static struct {
+	struct i2c_adapter *held;
+	enum slot at;
+	unsigned int busy, waits, delay;
+	bool waiting, lose_ready, flip_irq, retries, extra;
+} lock;
 
 static struct trace wire;
 static void *allocation;
@@ -25,7 +35,7 @@ static void *kmalloc(size_t size, int flags)
 
 static void kfree(void *p)
 {
-	assert(allocation && allocation == p);
+	assert(!lock.held && !lock.waiting && allocation && allocation == p);
 	allocation = NULL;
 	free(p);
 }
@@ -34,7 +44,12 @@ static unsigned long long ktime_get(void) { return wire.now; }
 static void usleep_range(int lo, int hi)
 {
 	assert(lo == 1000 && hi == 1100);
-	if (!wire.ready) {
+	assert(!lock.held);
+	if (lock.waiting) {
+		lock.waiting = false;
+		++lock.waits;
+		++wire.now;
+	} else if (!wire.ready) {
 		assert(wire.step == RESET_H || wire.step == INIT_H);
 		++settles;
 		++wire.now;
@@ -48,22 +63,57 @@ static bool i2c_check_functionality(struct i2c_adapter *a, unsigned int func)
 	return func == I2C_FUNC_I2C && a->raw;
 }
 
-static int i2c_master_send(const struct i2c_client *c,
-			   const unsigned char *data, unsigned int len)
+static bool i2c_trylock_bus(struct i2c_adapter *a, unsigned int flags)
 {
-	assert(c->addr == 0x28 && c->adapter->nr == 1);
-	if (len == 1) {
-		assert(!data[0]);
-		return wake(&wire);
+	assert(flags == I2C_LOCK_SEGMENT && !lock.held && !lock.waiting);
+	assert(wire.ready && wire.sampled && wire.step < END);
+	if (wire.step == lock.at) {
+		if (lock.busy) {
+			--lock.busy;
+			lock.waiting = true;
+			return false;
+		}
+		wire.now += lock.delay;
+		if (lock.flip_irq || lock.lose_ready) {
+			wire.at = wire.step;
+			wire.fault = lock.flip_irq ? IRQ_ERROR : NOT_READY;
+			wire.value = lock.flip_irq && tx(wire.step);
+		}
+		if (lock.retries)
+			a->retries = 1;
 	}
-	return transmit(&wire, data, len);
+	lock.held = a;
+	/* A dispatch must use fresh samples taken after the lock. */
+	wire.ready = wire.sampled = false;
+	return true;
 }
 
-static int i2c_master_recv(const struct i2c_client *c,
-			   unsigned char *data, unsigned int len)
+static void i2c_unlock_bus(struct i2c_adapter *a, unsigned int flags)
 {
-	assert(c->addr == 0x28 && c->adapter->nr == 1);
-	return receive(&wire, data, len);
+	assert(flags == I2C_LOCK_SEGMENT && lock.held == a);
+	lock.held = NULL;
+}
+
+static int __i2c_transfer(struct i2c_adapter *a, struct i2c_msg *m, int num)
+{
+	int ret;
+
+	assert(lock.held == a && a->nr == 1 && !a->retries && num == 1);
+	assert(m->addr == 0x28 && m->flags == (tx(wire.step) ? 0 : I2C_M_RD));
+	if (m->flags == I2C_M_RD)
+		ret = receive(&wire, m->buf, m->len);
+	else if (m->len == 1) {
+		assert(!m->buf[0]);
+		ret = wake(&wire);
+	} else {
+		ret = transmit(&wire, m->buf, m->len);
+	}
+	if (ret < 0)
+		return ret;
+	/* The I2C core reports complete messages rather than bytes. */
+	if (lock.extra && lock.at + 1 == wire.step)
+		return 2;
+	return ret == (int)m->len;
 }
 
 #include "i2c-start.c"
@@ -190,10 +240,62 @@ static void check_payloads(const struct op8_session *fresh)
 	for (unsigned int i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
 		unsigned int len = sizes[i];
 
-		for (unsigned int stage = 0; stage < 3; ++stage) {
-			bool finish = stage == 2;
-			enum slot body = stage == 1 ? INIT_B : KEPT_B;
+		/* Neither reset permits an oversized identity. Stop at the header. */
+		for (int finish = 0; finish <= 1; ++finish) {
+			struct op8_session s = *fresh;
+			int ret;
 
+			wire = good;
+			if (finish) {
+				assert(!op8_start_session(&s));
+				wire = good;
+				wire.finishing = true;
+			}
+			wire.frame[KEPT_H].bytes[2] = len;
+			ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
+			assert(ret == -EPROTO && wire.step == KEPT_B);
+			stopped(&s, OP8_COMMAND_ATTEMPTED);
+			cancel(&s);
+		}
+		for (unsigned int j = 0; j < sizeof(cases) / sizeof(*cases); ++j) {
+			struct op8_session s = *fresh;
+			int ret;
+
+			wire = good;
+			wire.frame[INIT_H].bytes[2] = len;
+			wire.frame[INIT_B].len = len;
+			wire.frame[INIT_B].bytes[17] = len - 18;
+			wire.at = INIT_B;
+			wire.fault = cases[j].fault;
+			wire.value = -ETIMEDOUT;
+			wire.delay[INIT_B] = cases[j].elapsed;
+			ret = op8_start_session(&s);
+			assert(ret == cases[j].result && wire.step == END);
+			stopped(&s, ret ? OP8_COMMAND_ATTEMPTED : OP8_INITIALIZED);
+			cancel(&s);
+		}
+	}
+	puts("Unsplit 31, 32 and 255 byte replies, short reads and deadlines passed");
+}
+
+static void check_dispatch(const struct op8_session *fresh)
+{
+	static const struct {
+		unsigned int busy, delay;
+		bool flip_irq, lose_ready, retries, extra;
+		int expected;
+	} cases[] = {
+		{ .busy = 5000, .expected = -ETIMEDOUT },
+		{ .busy = 2, .delay = 5000, .expected = -ETIMEDOUT },
+		{ .busy = 2, .flip_irq = true, .expected = -EBUSY },
+		{ .busy = 2, .lose_ready = true, .expected = -EBUSY },
+		{ .busy = 2, .retries = true, .expected = -ENODEV },
+		{ .busy = 2, .extra = true, .expected = -EIO },
+		{ .busy = 2, .expected = 0 },
+	};
+
+	for (int finish = 0; finish <= 1; ++finish) {
+		for (enum slot i = KEEP_WAKE; i < (finish ? INIT_WAKE : END); ++i) {
 			for (unsigned int j = 0; j < sizeof(cases) / sizeof(*cases); ++j) {
 				struct op8_session s = *fresh;
 				int ret;
@@ -204,26 +306,77 @@ static void check_payloads(const struct op8_session *fresh)
 					wire = good;
 					wire.finishing = true;
 				}
-				wire.frame[body - 1].bytes[2] = len;
-				wire.frame[body].len = len;
-				if (body == INIT_B)
-					wire.frame[body].bytes[17] = len - 18;
-				else
-					wire.frame[body].bytes[4] = len - 5;
-				wire.at = body;
-				wire.fault = cases[j].fault;
-				wire.value = -ETIMEDOUT;
-				wire.delay[body] = cases[j].elapsed;
+				lock.at = i;
+				lock.busy = cases[j].busy;
+				lock.delay = cases[j].delay;
+				lock.flip_irq = cases[j].flip_irq;
+				lock.lose_ready = cases[j].lose_ready;
+				lock.retries = cases[j].retries;
+				lock.extra = cases[j].extra;
 				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
-				assert(ret == cases[j].result);
-				assert(wire.step == (ret || finish ? body + 1 : END));
-				stopped(&s, ret ? OP8_COMMAND_ATTEMPTED :
-					finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED);
+				assert(!lock.held && !lock.waiting && !allocation);
+				s.client->adapter->retries = 0;
+				assert(ret == cases[j].expected);
+				/* One ms of the budget was spent settling before RX. */
+				if (cases[j].busy == 5000)
+					assert(lock.waits == 5000U - !tx(i));
+				else
+					assert(lock.waits == cases[j].busy);
+				if (!ret)
+					assert(wire.step == (finish ? INIT_WAKE : END));
+				else
+					assert(wire.step == i + cases[j].extra);
+				memset(&lock, 0, sizeof(lock));
+				if (!ret)
+					stopped(&s, finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED);
+				else if (wire.step == KEEP_WAKE && !finish)
+					assert(s.state == OP8_UNTOUCHED);
+				else if (wire.step == KEEP_WAKE)
+					stopped(&s, OP8_FINISH_BLOCKED);
+				else if (wire.step == KEEP_TX || wire.step == INIT_TX)
+					stopped(&s, OP8_WAKE_ATTEMPTED);
+				else
+					stopped(&s, OP8_COMMAND_ATTEMPTED);
 				cancel(&s);
 			}
 		}
 	}
-	puts("Unsplit 31, 32 and 255 byte replies, short reads and deadlines passed");
+	puts("112 segment contention, qualification and message count cases passed");
+}
+
+static void check_identity(const struct op8_session *fresh)
+{
+	for (unsigned int size = 9; size <= 10; ++size) {
+		for (unsigned int chip = 0xa3; chip <= 0xa4; ++chip) {
+			struct trace sample = good;
+			struct op8_session s = *fresh;
+			unsigned char *data = sample.frame[KEPT_B].bytes;
+
+			sample.frame[KEPT_H].bytes[2] = sample.frame[KEPT_B].len = size;
+			data[4] = size - 5;
+			if (size == 10) {
+				memmove(data + 6, data + 5, 4);
+				data[5] = 0;
+			}
+			data[size - 4] = chip;
+			wire = sample;
+			assert(!op8_start_session(&s));
+			for (unsigned int j = 0; j < size; ++j) {
+				struct op8_session changed = s;
+
+				wire = sample;
+				wire.finishing = true;
+				wire.frame[KEPT_B].bytes[j] ^= 1;
+				assert(op8_finish_session(&changed) == -EPROTO);
+				stopped(&changed, OP8_COMMAND_ATTEMPTED);
+			}
+			wire = sample;
+			wire.finishing = true;
+			assert(!op8_finish_session(&s));
+			cancel(&s);
+		}
+	}
+	puts("SN100 reset candidates and identity changes passed");
 }
 
 static void check_adapter(void)
@@ -341,5 +494,7 @@ static void check_adapter(void)
 		}
 	}
 	check_payloads(&fresh);
+	check_identity(&fresh);
+	check_dispatch(&fresh);
 	puts("I2C wake, exact transfers, bus guards and cleanup passed");
 }

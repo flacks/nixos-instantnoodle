@@ -143,6 +143,13 @@ BB3 route, but neither establishes a signal at H6. Check the mode of
 G5 and the stock handoff before considering a change to VEN. Cycling
 a regulator to provoke a response would also affect unrelated devices.
 
+The locations of R2401 and R2411 in the placement drawing line up with
+apparent components in both the 2EE105-0 board photograph and the IN2017
+FCC photograph. Fifteen neighboring components were used to align each
+photograph, excluding both target positions. This supports the proposed
+clock link and pull-up on those assemblies. A photograph cannot establish
+resistance, continuity or the fitted parts on a different unit.
+
 ## Controller clock profiles
 
 The archived OxygenOS ODM image contains separate SN100 profiles at
@@ -168,6 +175,15 @@ only. They cannot confirm which file the running HAL loaded, whether the
 reference clock is available, or whether Linux owns the enable pin.
 Keep the controller clock and the bus clock separate in any driver trial.
 Do not set `clock_ready` from the profile.
+
+Both profiles also include `A00A` value 0x20 in `NXP_CORE_CONF_EXTN`.
+The 19821 comment associates it with a 600 µs delay on the first PLL lock
+attempt. This describes controller configuration. It supplies no settling
+time for the host to use. In particular, the HAL separately compares the
+low five bits of a delay field in `A011` against the clock request setting
+on one PLL path. The 19821 extension encodes 0x16 in those bits, while
+the separate scalar is 0x1f. The effective delay is unknown. Verify PMIC
+settled status independently and do not replay either profile at startup.
 
 ## What happens to the enable pin
 
@@ -253,8 +269,10 @@ The library has several other paths to distinguish:
 
 - Both profiles set vendor parameters `A007` and `A08E` to 1 in
   `NXP_CORE_CONF_EXTN`. The initialization path labels `A007` value 1
-  as VEN enable. The GPIO save/restore helper has direct callers around
-  firmware download. The autonomous mode setting controls `A015`.
+  as VEN enable. Type 11 skips both direct calls to the legacy GPIO
+  helper around firmware download. The [Android implementation](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#426)
+  has a similar restriction. Neither call establishes G5's mode.
+  The autonomous mode setting controls `A015`.
 - In `configDiscShutdown`, type 11 skips the `A007` pull-down request
   and the local reset. It can reach an SRAM-to-flash operation and
   discovery configuration before `close(true)`. A zero return from
@@ -424,10 +442,37 @@ Each reset response and notification share a five-second deadline.
 INIT gets a separate five seconds. Call `expire` on a simulated timer even
 if no interrupt arrives. Invalid input ends the attempt. These deadlines
 mirror Linux `include/net/nfc/nci_core.h`. Packet layouts follow
-`include/net/nfc/nci.h` and `net/nfc/nci/rsp.c`. The example reset fields
-follow the [NXP NCI 2.0 example in UM11495](https://www.mouser.com/pdfDocs/UM11495.pdf#page=52).
-That manual describes the PN7160. The actual response, shared line
-ownership and clock behavior on this board remain unverified.
+`include/net/nfc/nci.h` and `net/nfc/nci/rsp.c`. The [NXP example in UM11495](https://www.mouser.com/pdfDocs/UM11495.pdf#page=53)
+identifies manufacturer 0x04 and describes four bytes of manufacturer
+information for the PN7160. It cannot specify the SN100 response.
+
+### Checking the reset notification
+
+The [OnePlus header](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/nfc/nq-nci.h#L42-L53)
+defines a 13-byte read and counts chip, ROM and firmware versions from
+the end. Its [variant list](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/nfc/nq-nci.h#L115-L123)
+names 0xa3 and 0xa4 for SN100. The reference parser in `nq-nci.c` is
+under `#if 0`. A read size alone cannot establish the actual length.
+
+The archived OxygenOS library has a separate path for a command-triggered
+reset notification. In `capability::processChipType` the NCI 2.x branch
+maps ROM 0x01 at the third byte from the end to type 11 (`sn100T`).
+The reset handler also attempts to publish the last three bytes as
+`vendor.oplus.nfc.fw.version`. This omits the hardware byte. The archived
+ODM's `/etc/nfc/nfc_fw_ref` assigns firmware labels `01_10_53` and
+`01_10_57` to 19821 and 19855 respectively. Neither label establishes
+what is installed or which firmware answered.
+
+For a conservative offline comparison, both models accept only NCI 2.x
+reset notifications with a retained configuration, manufacturer 0x04,
+four or five manufacturer bytes, one of the two chip values and ROM
+0x01. The optional leading byte is opaque. A different manufacturer,
+chip or ROM stops startup before the next wake and INIT. Confirmation
+of an explicit finish requires the same complete reset body, including
+the firmware bytes. These are candidate formats for simulation. A live
+reply could require revisiting them. Never infer a particular chip from
+the cached Android identifier, and never issue extra commands to resolve
+an unexpected reply.
 
 ## Linux address check
 
@@ -644,10 +689,11 @@ pair at either end invalidates this comparison.
 
 On this path the short messages use FIFO. A read of 32 bytes or more
 can use serial engine DMA. The simulated adapter tests exercise whole
-31, 32 and 255 byte payloads for the startup reset, INIT and explicit
-finish, including short reads and late completion. They do not exercise
-physical DMA. Preserve the header and payload boundaries. Splitting a
-payload to avoid DMA would change the bus transactions.
+31, 32 and 255 byte INIT payloads, including failed transfers and late
+completion. For both resets the same sizes stop at the header before
+a payload read. These tests do not exercise physical DMA. Preserve the
+header and payload boundaries. Splitting a payload to avoid DMA would
+change the bus transactions.
 
 ## Startup transport under test
 
@@ -698,6 +744,16 @@ quiet IRQ after confirmation. Never run it from error cleanup.
 `op8_close_session` invalidates the references without traffic and retains
 the last state. Call it after synchronous calls return and before releasing
 resources, including on cancellation.
+
+Each wake, command, header and payload takes the [I²C segment lock](https://www.kernel.org/doc/html/latest/driver-api/i2c.html)
+independently. A busy segment consumes the existing time budget. After
+acquisition the adapter rechecks time, readiness, zero retries and the
+IRQ level before dispatching a single message via `__i2c_transfer`.
+It requires exactly one completed message. The owner must supply local,
+nonblocking checks that cannot recurse into this bus. Release precedes
+IRQ polling or command settling. A trylock loop repeats only acquisition.
+Any failed transfer ends the attempt. Exclude concurrent changes to
+`I2C_RETRIES` through i2c-dev, which can bypass the segment lock.
 
 The deadlines bound polling and reject late results. They cannot cancel a
 blocked kernel call. An owner must still account for controller timeouts

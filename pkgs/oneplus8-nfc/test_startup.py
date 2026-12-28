@@ -11,7 +11,7 @@ def packet(header, payload):
 
 
 RESET_OK = bytes.fromhex("40 00 01 00")
-KEPT = packet("60 00", bytes.fromhex("02 00 20 04 04 00 00 00 00"))
+KEPT = packet("60 00", bytes.fromhex("02 00 20 04 04 a4 01 10 22"))
 INITIALIZED = packet(
     "40 01", bytes.fromhex("00 00 00 00 00 01 00 01 ff 40 01 00 01 02 01 00 02 01 80")
 )
@@ -47,6 +47,45 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(model.receive(2, KEPT, **READY), INIT)
         self.assertIsNone(model.receive(3, INITIALIZED, **READY))
         return model
+
+    def test_sn100_identity(self):
+        for chip in (0xA3, 0xA4):
+            for prefix in (b"", b"\x00"):
+                info = prefix + bytes([chip, 1, 0x10, 0x22])
+                reply = packet("60 00", KEPT[3:7] + bytes([len(info)]) + info)
+                model = Startup()
+                model.start(0, **READY)
+                model.receive(1, RESET_OK)
+                self.assertEqual(model.receive(2, reply, **READY), INIT)
+                model.receive(3, INITIALIZED, **READY)
+                model.finish(4, **READY)
+                model.receive(5, RESET_OK)
+                model.receive(6, reply, **READY)
+                self.assertEqual(model.state, "reset_confirmed")
+
+    def test_unknown_controller_stops_before_init(self):
+        for info in ("", "a4 01 10", "61 01 10 22", "a4 12 01 22", "00 00 a4 01 10 22"):
+            data = bytes.fromhex(info)
+            reply = packet("60 00", KEPT[3:7] + bytes([len(data)]) + data)
+            model = Startup()
+            model.start(0, **READY)
+            model.receive(1, RESET_OK)
+            with self.subTest(info=info), self.assertRaises(ValueError):
+                model.receive(2, reply, **READY)
+            self.assert_spent(model)
+
+    def test_different_valid_identity_cannot_confirm_finish(self):
+        for reply in (
+            KEPT[:-4] + b"\xa3" + KEPT[-3:],
+            KEPT[:-1] + b"\x23",
+            packet("60 00", KEPT[3:7] + b"\x05\x00" + KEPT[-4:]),
+        ):
+            model = self.initialized()
+            model.finish(4, **READY)
+            model.receive(5, RESET_OK)
+            with self.assertRaises(ValueError):
+                model.receive(6, reply, **READY)
+            self.assert_spent(model)
 
     def test_explicit_finish(self):
         model = self.initialized()
@@ -248,6 +287,7 @@ class StartupTest(unittest.TestCase):
                     change(KEPT, 4, 1),
                     change(KEPT, 5, 0x10),
                     change(KEPT, 7, 255),
+                    change(KEPT, 6, 0xFF),
                 ],
             ),
             (
