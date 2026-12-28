@@ -749,8 +749,14 @@ of times between poll starts. They reject a pair taking at least 100 ms
 or starts at least 400 ms apart. These review limits reflect the 10 Hz
 sensors and the 200 ms polling interval. A change needs two fresh samples
 in the [slider driver](../oneplus8-alert-slider/driver.c) and its
-[state machine](../oneplus8-alert-slider/core.h). A successful transfer
-cannot establish sample freshness. Verify the slider input separately.
+[state machine](../oneplus8-alert-slider/core.h). The driver times both
+reads together, including waits for the bus. A pair taking 100 ms or
+more, an error from either sensor or suspension clears the candidate
+while retaining the last confirmed profile. After a gap of at least
+400 ms, the next timely pair starts a new confirmation. This also applies
+to the first profile at probe. The driver uses whole milliseconds, so
+it may reject a pair just under a limit. Shorter delays can still span
+a switch movement. Verify the slider input separately.
 
 On project 19821 with Linux 7.3.7, the two requests were 508.448 ms
 apart. The on and off completions took 617 µs and 142 µs. Both PM8150

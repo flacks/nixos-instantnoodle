@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm.h>
@@ -21,7 +22,6 @@
 #define IST8801_REG_DID 0x09
 #define IST8801_REG_STATUS 0x10
 #define IST8801_OPF_10HZ 0x10
-#define SLIDER_POLL_MS 200
 #define SLIDER_VDD_MIN_UV 2856000
 #define SLIDER_VDD_MAX_UV 3104000
 
@@ -114,14 +114,18 @@ static int slider_measure(struct i2c_client *client, int *value)
 static int slider_sample(struct oneplus8_slider *slider)
 {
 	int down, up, previous = slider->state.profile;
+	long long start_ms = ktime_to_ms(ktime_get());
 	int ret = slider_measure(slider->down, &down);
 
-	if (ret)
+	if (!ret)
+		ret = slider_measure(slider->up, &up);
+	if (ret) {
+		slider_invalidate(&slider->state);
 		return ret;
-	ret = slider_measure(slider->up, &up);
-	if (ret)
-		return ret;
-	slider_consume(&slider->state, down, up, true);
+	}
+	if (!slider_consume(&slider->state, down, up, start_ms,
+			    ktime_to_ms(ktime_get())))
+		return -EAGAIN;
 	if (slider->registered && slider->state.profile != previous &&
 	    slider->state.profile != SLIDER_UNKNOWN) {
 		input_report_abs(slider->input, ABS_SND_PROFILE,
@@ -153,8 +157,6 @@ retry:
 	if (ret && ret != -EAGAIN)
 		dev_warn_ratelimited(&slider->down->dev,
 				     "Hall update failed (%d)\n", ret);
-	if (ret)
-		slider_consume(&slider->state, 0, 0, false);
 	schedule_delayed_work(&slider->work,
 			      msecs_to_jiffies(SLIDER_POLL_MS));
 }
@@ -315,6 +317,7 @@ static int __maybe_unused slider_suspend(struct device *dev)
 	int ret;
 
 	cancel_delayed_work_sync(&slider->work);
+	slider_invalidate(&slider->state);
 	ret = slider_quiesce(slider);
 	slider->running = false;
 
@@ -341,8 +344,6 @@ static int __maybe_unused slider_resume(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Hall restart deferred after resume (%d)\n", ret);
 	slider->running = !ret;
-	slider->state.candidate = SLIDER_UNKNOWN;
-	slider->state.count = 0;
 	schedule_delayed_work(&slider->work,
 			      msecs_to_jiffies(SLIDER_POLL_MS));
 	return 0;

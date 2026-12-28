@@ -4,19 +4,32 @@
   lib,
 }:
 
+let
+  # The voice kernel ships its exact exports. Base kernels still need the
+  # separately built symbol table and its configuration checks.
+  direct = (kernel.pname or "") == "linux-oneplus8-voice";
+  probe = "${qcomteeProbe}/share/qcomtee-probe";
+  exports = if direct then "${kernel}/Module.symvers" else "${probe}/Module.symvers";
+in
 assert lib.any (flag: lib.hasInfix "ccache-links-wrapper" flag) kernel.makeFlags;
 kernel.overrideAttrs (old: {
   pname = "oneplus8-alert-slider";
-  postConfigure = (old.postConfigure or "") + ''
+  # Only prepare this module against the final kernel. Its earlier build
+  # stages and their in-tree object checks have already run.
+  preBuild = "";
+  postConfigure = ''
     cmp "$buildRoot/.config" ${kernel}/build.config
-    cmp "$buildRoot/.config" ${qcomteeProbe}/share/qcomtee-probe/baseline.config
-    test "$(cat ${qcomteeProbe}/share/qcomtee-probe/baseline-kernel)" = '${kernel}'
+    ${lib.optionalString (!direct) ''
+      cmp "$buildRoot/.config" ${probe}/baseline.config
+      test "$(cat ${probe}/baseline-kernel)" = '${kernel}'
+    ''}
+    test -s ${exports}
     grep -qx '# CONFIG_TRIM_UNUSED_KSYMS is not set' "$buildRoot/.config"
     grep -qx '# CONFIG_MODVERSIONS is not set' "$buildRoot/.config"
   '';
   buildFlags = [ "modules_prepare" ];
   postBuild = ''
-    cp ${qcomteeProbe}/share/qcomtee-probe/Module.symvers "$buildRoot/Module.symvers"
+    cp ${exports} "$buildRoot/Module.symvers"
     mkdir "$buildRoot/oneplus8-slider"
     cp ${./driver.c} "$buildRoot/oneplus8-slider/driver.c"
     cp ${./core.h} "$buildRoot/oneplus8-slider/core.h"
@@ -25,6 +38,7 @@ kernel.overrideAttrs (old: {
       > "$buildRoot/oneplus8-slider/Makefile"
     make $makeFlags "''${makeFlagsArray[@]}" -j"$NIX_BUILD_CORES" \
       KCFLAGS=-Werror M="$buildRoot/oneplus8-slider" modules
+    cmp "$buildRoot/Module.symvers" ${exports}
     nm -u "$buildRoot/oneplus8-slider/oneplus8_alert_slider.ko" |
       awk '/ U / {print $2}' | sort -u > "$buildRoot/undefined-symbols"
     while read -r symbol; do

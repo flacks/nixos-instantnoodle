@@ -8,6 +8,11 @@
 #include <stdbool.h>
 #endif
 
+#define SLIDER_POLL_MS 200
+/* One 10 Hz conversion for a pair and two polling periods between starts. */
+#define SLIDER_PAIR_LIMIT_MS 100
+#define SLIDER_GAP_LIMIT_MS (2 * SLIDER_POLL_MS)
+
 enum slider_profile {
 	SLIDER_UNKNOWN = -1,
 	SLIDER_SILENT = 0,
@@ -18,13 +23,13 @@ enum slider_profile {
 struct slider_state {
 	int profile;
 	int candidate;
-	unsigned int count;
+	long long candidate_ms;
 };
 
 static inline struct slider_state slider_initial_state(void)
 {
 	return (struct slider_state) { .profile = SLIDER_UNKNOWN,
-		.candidate = SLIDER_UNKNOWN, .count = 0 };
+		.candidate = SLIDER_UNKNOWN };
 }
 
 /* The measured difference is about +100, +7, -95 at the three detents.
@@ -44,33 +49,36 @@ static inline int slider_classify(int difference, int profile)
 	return SLIDER_VIBRATE;
 }
 
-static inline int slider_consume(struct slider_state *state, int down, int up,
-				 bool valid)
+static inline void slider_invalidate(struct slider_state *state)
+{
+	state->candidate = SLIDER_UNKNOWN;
+}
+
+/* The Hall reads are separate transfers. Discard a slow pair entirely.
+ * A fresh pair after a missed poll can start, but cannot confirm, a change.
+ */
+static inline bool slider_consume(struct slider_state *state, int down, int up,
+				  long long start_ms, long long end_ms)
 {
 	int next;
 
-	if (!valid) {
-		state->candidate = SLIDER_UNKNOWN;
-		state->count = 0;
-		return state->profile;
+	if (start_ms < 0 || end_ms < start_ms ||
+	    end_ms - start_ms >= SLIDER_PAIR_LIMIT_MS) {
+		slider_invalidate(state);
+		return false;
 	}
 	next = slider_classify(up - down, state->profile);
 	if (next == state->profile) {
-		state->candidate = SLIDER_UNKNOWN;
-		state->count = 0;
-		return state->profile;
-	}
-	if (next != state->candidate) {
-		state->candidate = next;
-		state->count = 1;
-		return state->profile;
-	}
-	if (++state->count >= 2) {
+		slider_invalidate(state);
+	} else if (next == state->candidate && start_ms > state->candidate_ms &&
+		   start_ms - state->candidate_ms < SLIDER_GAP_LIMIT_MS) {
 		state->profile = next;
-		state->candidate = SLIDER_UNKNOWN;
-		state->count = 0;
+		slider_invalidate(state);
+	} else {
+		state->candidate = next;
+		state->candidate_ms = start_ms;
 	}
-	return state->profile;
+	return true;
 }
 
 #endif

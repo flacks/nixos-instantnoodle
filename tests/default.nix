@@ -101,6 +101,21 @@ in
     assert !(hasInfix "stage1_notice" (stage silent));
     assert hasInfix before (stage withoutLogger) && !(hasInfix after (stage withoutLogger));
     pkgs.writeText "oneplus8-early-boot-console" "pass\n";
+  alert-slider =
+    let
+      slider = ../pkgs/oneplus8-alert-slider;
+      module = import slider {
+        inherit (pkgs) lib;
+        kernel = c.mobile.boot.stage-1.kernel.package;
+        qcomteeProbe = "base-kernel-probe";
+      };
+    in
+    assert pkgs.lib.hasInfix "base-kernel-probe/share/qcomtee-probe/Module.symvers" module.postBuild;
+    pkgs.runCommand "oneplus8-alert-slider-test" { nativeBuildInputs = [ pkgs.stdenv.cc ]; } ''
+      cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG ${slider}/test_core.c -o test-slider
+      ./test-slider
+      touch "$out"
+    '';
   nfc-preflight =
     pkgs.runCommand "oneplus8-nfc-preflight"
       {
