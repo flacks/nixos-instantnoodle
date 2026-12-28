@@ -144,11 +144,13 @@ def wait_for(expected):
         sleep(0.001)
 
 
-def sample(fd, phase, expected):
+def sample(fd, phase, expected, *, private=False):
+    # The private RPMh request leaves both common clock counts at zero.
+    counted = False if private else expected
     start = monotonic_ns()
-    check(active() == expected, "Outside vote window")
+    check(active() == counted, "Outside vote window")
     enable, settled = (read_register(fd, a) >> 7 for a in BB3_FLAGS)
-    check(active() == expected, "Vote changed during sample")
+    check(active() == counted, "Vote changed during sample")
     elapsed = monotonic_ns() - start
     check(elapsed < 20_000_000, "Slow status sample")
     check(enable == settled == expected, f"Unexpected BB3 flags during {phase}")
@@ -189,11 +191,11 @@ def check_supply_layout():
     )
 
 
-def l12a(clock_fd, expected=False):
+def l12a(clock_fd, expected=False, *, private=False):
     # SID 1 is the regulator bank. No clock addresses on this descriptor.
     check_supply_layout()
     start = monotonic_ns()
-    sample(clock_fd, "before", expected)
+    sample(clock_fd, "before", expected, private=private)
     fd = os.open(SUPPLY_MAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
     try:
         check(_record(fd, 0x4B04) == 4, "Expected LDO")
@@ -210,7 +212,7 @@ def l12a(clock_fd, expected=False):
         check(flags() == result, "L12A flags changed")
     finally:
         os.close(fd)
-    sample(clock_fd, "after", expected)
+    sample(clock_fd, "after", expected, private=private)
     check(monotonic_ns() - start < 20_000_000, "Slow L12A sample")
     check_supply_layout()
     return result
@@ -218,6 +220,7 @@ def l12a(clock_fd, expected=False):
 
 USB_PHY = Path("/sys/devices/platform/soc@0/88e3000.phy")
 CONSUMER = Path("/sys/devices/op8-nfc-supply")
+RELEASE = Path("/sys/devices/op8-nfc-release")
 
 
 def find_l12a():
@@ -226,7 +229,8 @@ def find_l12a():
     return links[0].parent
 
 
-def check_users(expected):
+def check_users(expected, *, private=False):
+    consumer, other = (RELEASE, CONSUMER) if private else (CONSUMER, RELEASE)
     ldo = find_l12a()
     check((ldo / "name").read_bytes() == b"vreg_l12a_1p8\n", "Unexpected USB supply")
     check(
@@ -237,15 +241,20 @@ def check_users(expected):
         (ldo / "88e3000.phy-vdda18").resolve(strict=True) == USB_PHY,
         "Lost USB supply link",
     )
-    own = ldo / "op8-nfc-supply-vdda18"
+    check(
+        not os.path.lexists(other)
+        and not os.path.lexists(ldo / f"{other.name}-vdda18"),
+        "Unexpected second diagnostic consumer",
+    )
+    own = ldo / f"{consumer.name}-vdda18"
     if expected:
         check(
-            own.is_symlink() and own.resolve(strict=True) == CONSUMER,
+            own.is_symlink() and own.resolve(strict=True) == consumer,
             "Missing diagnostic link",
         )
     else:
         check(
-            not os.path.lexists(own) and not os.path.lexists(CONSUMER),
+            not os.path.lexists(own) and not os.path.lexists(consumer),
             "Diagnostic consumer still present",
         )
 
@@ -262,6 +271,60 @@ def supply_sample(fd, phase, expected):
     return result | {"l12a": flags, "users": 2 if expected else 1}
 
 
+def wait_release_flags(fd, expected):
+    # These reads only find a candidate window. Validate both flags again
+    # around each supply reading and compare timestamps with a stopped trace.
+    deadline = monotonic_ns() + 1_500_000_000
+    while True:
+        flags = tuple(read_register(fd, addr) >> 7 for addr in BB3_FLAGS)
+        check(monotonic_ns() < deadline, "Missed BB3 transition")
+        if flags == (expected, expected):
+            return
+        sleep(0.001)
+
+
+def release_sample(fd, phase, expected):
+    start = monotonic_ns()
+    check_users(expected, private=True)
+    flags = l12a(fd, expected, private=True)
+    check(
+        flags == {"software_enable": 1, "ready": 1, "follow_hwen": 128},
+        "L12A not ready or pin settings changed",
+    )
+    check_users(expected, private=True)
+    result = sample(fd, phase, expected, private=True)
+    end = monotonic_ns()
+    check(0 < end - start < 20_000_000, "Slow release sample")
+    return {
+        "phase": phase,
+        "enable": result["enable"],
+        "settled": result["settled"],
+        "users": 2 if expected else 1,
+        "l12a": flags,
+        "start_ns": start,
+        "end_ns": end,
+    }
+
+
+def observe_release(fd, ready):
+    check(
+        bb3_control(fd) == {"revision2": 5, "pin_control": 0}, "Unexpected BB3 control"
+    )
+    rows = [release_sample(fd, "idle", False)]
+    ready()
+    wait_release_flags(fd, True)
+    sleep(0.010)
+    rows.append(release_sample(fd, "requested", True))
+    sleep(0.030)
+    rows.append(release_sample(fd, "held", True))
+    wait_release_flags(fd, False)
+    sleep(0.050)
+    rows.append(release_sample(fd, "released", False))
+    sleep(0.150)
+    rows.append(release_sample(fd, "idle-again", False))
+    return rows
+
+
 def run(mode):
     check_layout()
     fd = os.open(REGMAP / "registers", os.O_RDONLY | os.O_CLOEXEC)
@@ -273,6 +336,8 @@ def run(mode):
             result = l12a(fd)
         elif mode == "bb3-control":
             result = bb3_control(fd)
+        elif mode == "observe-release":
+            result = observe_release(fd, lambda: print("ready", flush=True))
         elif mode == "observe-supply":
             result = observe(fd, lambda: print("ready", flush=True), supply_sample)
         elif mode == "observe-bb3":
@@ -295,9 +360,10 @@ if __name__ == "__main__":
         ["bb3-control"],
         ["observe-bb3"],
         ["observe-supply"],
+        ["observe-release"],
     ):
         sys.exit(
-            "Expected idle, l12a, gpio3, bb3-control, observe-bb3 or observe-supply"
+            "Expected idle, l12a, gpio3, bb3-control, observe-bb3, observe-supply or observe-release"
         )
     try:
         print(json.dumps(run(sys.argv[1])))

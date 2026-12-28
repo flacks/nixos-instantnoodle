@@ -30,7 +30,7 @@ def check(ok, reason):
         raise ValueError(reason)
 
 
-def events(lines, *, supply=False):
+def events(lines, *, supply=False, mono=False):
     lines = iter(lines)
     header = next(lines, "").strip()
     if supply:
@@ -42,9 +42,19 @@ def events(lines, *, supply=False):
         re.fullmatch(r"# drop counters [1-9][0-9]* total 0", header),
         "Missing, malformed or nonzero trace loss counters",
     )
+    if mono:
+        check(
+            next(lines, "").rstrip("\r\n") == "# trace_clock mono",
+            "Missing mono trace clock",
+        )
     for line in lines:
         line = line.strip()
         if line.startswith("#"):
+            if mono:
+                check(
+                    not re.match(r"#\s*trace_clock\b", line, re.IGNORECASE),
+                    "Repeated trace clock",
+                )
             check(
                 not re.match(r"#\s*drop", line, re.IGNORECASE),
                 "Repeated trace loss counters",
@@ -67,7 +77,64 @@ def pair_timing(pairs):
     }
 
 
-def analyze(lines, *, supply=False, confirmed_off=False):
+def unique_fields(pairs):
+    obj = dict(pairs)
+    check(len(obj) == len(pairs), "Duplicate PMIC sample field")
+    return obj
+
+
+def check_samples(samples, on, ready, off, done):
+    # The six-decimal mono clock uses ns2usecs() in kernel/trace/trace.c.
+    # Require every endpoint to round strictly outside each boundary tick.
+    phases = (
+        ("idle", 0, None, on),
+        ("requested", 1, ready, off),
+        ("held", 1, ready, off),
+        ("released", 0, done, None),
+        ("idle-again", 0, done, None),
+    )
+    check(
+        isinstance(samples, list) and len(samples) == len(phases),
+        "Expected five PMIC samples",
+    )
+    previous = -1
+    for sample, (phase, active, after, before) in zip(samples, phases):
+        expected = {"enable": active, "settled": active, "users": 1 + active}
+        fields = {"phase", "start_ns", "end_ns", "l12a", *expected}
+        check(
+            isinstance(sample, dict) and sample.keys() == fields,
+            "Unexpected sample fields",
+        )
+        check(sample["phase"] == phase, "Unexpected PMIC phase")
+        start, end = sample["start_ns"], sample["end_ns"]
+        check(
+            type(start) is int
+            and type(end) is int
+            and previous < start
+            and 0 < end - start < 20_000_000,
+            f"Invalid {phase} sample interval",
+        )
+        previous = end
+        if after is not None:
+            check((start + 500) // 1000 > after, f"Early {phase} sample")
+        if before is not None:
+            check((end + 500) // 1000 < before, f"Late {phase} sample")
+        rail = {"software_enable": 1, "ready": 1, "follow_hwen": 128}
+        l12a = sample["l12a"]
+        check(
+            isinstance(l12a, dict) and l12a.keys() == rail.keys(),
+            "Unexpected L12A fields",
+        )
+        for obj, fields in ((sample, expected), (l12a, rail)):
+            for key, value in fields.items():
+                check(
+                    type(obj[key]) is int and obj[key] == value,
+                    f"Unexpected {phase} {key}",
+                )
+
+
+def analyze(lines, *, supply=False, confirmed_off=False, samples=None):
+    check(samples is None or confirmed_off, "PMIC samples require --confirmed-off")
     check(not (confirmed_off and supply), "Conflicting trace modes")
     clock_only = supply or confirmed_off
     clocks = []
@@ -75,7 +142,7 @@ def analyze(lines, *, supply=False, confirmed_off=False):
     pending = down = None
     last = -1
     first_result = first_read = True
-    for line in events(lines, supply=clock_only):
+    for line in events(lines, supply=clock_only, mono=samples is not None):
         m = EVENT.search(line)
         check(m, "Unexpected event in filtered trace")
         seconds, micros, event, body = m.groups()
@@ -151,6 +218,8 @@ def analyze(lines, *, supply=False, confirmed_off=False):
     }
     if clock_only:
         check(on < ready < off < done, "Ambiguous clock completion timing")
+        if samples is not None:
+            check_samples(samples, on, ready, off, done)
         return timing
     before = sum(end < on for _, end in pairs)
     during = sum(start > ready and end < off for start, end in pairs)
@@ -184,7 +253,18 @@ if __name__ == "__main__":
         action="store_true",
         help="expect the 100 ms experiment with response requests in both directions",
     )
+    parser.add_argument(
+        "--samples",
+        metavar="FILE",
+        help="check five monotonic PMIC samples against a mono --confirmed-off trace",
+    )
+    args = parser.parse_args()
     try:
-        print(json.dumps(analyze(sys.stdin, **vars(parser.parse_args()))))
-    except ValueError as error:
+        if args.samples is not None:
+            check(args.confirmed_off, "--samples requires --confirmed-off")
+            with open(args.samples, encoding="utf-8") as stream:
+                args.samples = json.load(stream, object_pairs_hook=unique_fields)
+            check(args.samples is not None, "Expected PMIC sample array")
+        print(json.dumps(analyze(sys.stdin, **vars(args))))
+    except (ValueError, OSError) as error:
         sys.exit(str(error))

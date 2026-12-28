@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Synthetic filtered traces, with no I2C payloads."""
 
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from check_adapter import analyze_adapter
 from check_window import analyze
@@ -156,6 +161,179 @@ class AdapterTest(unittest.TestCase):
                 analyze_adapter([line.replace(key, repl) for line in self.trace])
 
 
+def capture(ready=100, hold=100_000, done=100, on=0, off=1):
+    def request(t, value, channel, latency):
+        send, ack = vote(t, value)
+        send = send.replace("0x10008", "0x10108").replace(
+            "tcs(m): 3", f"tcs(m): {channel}"
+        )
+        ack = ack.replace("tcs-m: 3", f"tcs-m: {channel}")
+        return [send, ack.replace(stamp(t + 100), stamp(t + latency))]
+
+    return [
+        HEADER,
+        *request(0, "0x1", on, ready),
+        *request(ready + hold, "0", off, done),
+    ]
+
+
+def measured():
+    header, *events = capture()
+    return [header, "# trace_clock mono", *events]
+
+
+class SampleTest(unittest.TestCase):
+    def setUp(self):
+        self.samples = []
+        for phase, active, start in (
+            ("idle", 0, 990_000_000),
+            ("requested", 1, 1_001_000_000),
+            ("held", 1, 1_090_000_000),
+            ("released", 0, 1_101_000_000),
+            ("idle-again", 0, 1_150_000_000),
+        ):
+            self.samples.append(
+                {
+                    "phase": phase,
+                    "enable": active,
+                    "settled": active,
+                    "users": 1 + active,
+                    "l12a": {"software_enable": 1, "ready": 1, "follow_hwen": 128},
+                    "start_ns": start,
+                    "end_ns": start + 500_000,
+                }
+            )
+
+    def test_samples(self):
+        self.assertEqual(
+            analyze(measured(), confirmed_off=True, samples=self.samples),
+            analyze(measured(), confirmed_off=True),
+        )
+        with self.assertRaises(ValueError):
+            analyze([HEADER, *GOOD], samples=self.samples)
+        with self.assertRaises(ValueError):
+            analyze([HEADER, *ON, *OFF], supply=True, samples=self.samples)
+        for bad in (
+            {},
+            [],
+            self.samples[:-1],
+            self.samples + self.samples[:1],
+            list(reversed(self.samples)),
+            [None, *self.samples[1:]],
+        ):
+            with self.assertRaises(ValueError):
+                analyze(measured(), confirmed_off=True, samples=bad)
+
+    def test_clock(self):
+        header, clock, *events = measured()
+        for bad in (
+            [header, *events],
+            [header, "# trace_clock global", *events],
+            [header, "# tracer: nop", clock, *events],
+            [header, clock, *events, clock],
+            [header, clock, *events, "# trace_clock global"],
+            [header, clock, "# trace_clock: global", *events],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad, confirmed_off=True, samples=self.samples)
+
+    def test_sample_fields(self):
+        for i, original in enumerate(self.samples):
+            for k in original:
+                bad = original.copy()
+                del bad[k]
+                self.reject(i, bad)
+            for key in ("enable", "settled", "users"):
+                for value in (
+                    original[key] + 1,
+                    float(original[key]),
+                    bool(original[key]),
+                ):
+                    self.reject(i, original | {key: value})
+            self.reject(i, original | {"phase": "unexpected"})
+            self.reject(i, original | {"extra": 0})
+            self.reject(i, original | {"l12a": None})
+            for key in original["l12a"]:
+                for value in (0, True, float(original["l12a"][key])):
+                    self.reject(i, original | {"l12a": original["l12a"] | {key: value}})
+
+    def reject(self, i, bad):
+        samples = self.samples.copy()
+        samples[i] = bad
+        with self.subTest(i=i, sample=bad), self.assertRaises(ValueError):
+            analyze(measured(), confirmed_off=True, samples=samples)
+
+    def test_sample_times(self):
+        first, requested, held, released, last = self.samples
+        self.reject(0, first | {"start_ns": -1, "end_ns": 2})
+        self.reject(0, first | {"start_ns": False, "end_ns": 2})
+        self.reject(0, first | {"start_ns": 0, "end_ns": True})
+        self.reject(0, first | {"end_ns": 990_000_001.0})
+        self.reject(1, requested | {"start_ns": requested["end_ns"]})
+        self.reject(1, requested | {"end_ns": requested["start_ns"] - 1})
+        self.reject(
+            2,
+            held
+            | {"start_ns": requested["end_ns"] - 1, "end_ns": requested["end_ns"] + 1},
+        )
+        self.reject(
+            4, last | {"start_ns": released["end_ns"], "end_ns": released["end_ns"] + 1}
+        )
+        self.reject(4, last | {"end_ns": last["start_ns"] + 20_000_000})
+        # These endpoints are still in the event's rounded ftrace tick.
+        for i, key, edge, safe in (
+            (0, "end_ns", 1_000_000_000 - 500, -1),
+            (1, "start_ns", 1_000_100_000 + 499, 1),
+            (2, "end_ns", 1_100_100_000 - 500, -1),
+            (3, "start_ns", 1_100_200_000 + 499, 1),
+        ):
+            self.reject(i, self.samples[i] | {key: edge})
+            self.samples[i][key] = edge + safe
+        last["end_ns"] = last["start_ns"] + 19_999_999
+        analyze(measured(), confirmed_off=True, samples=self.samples)
+
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.json"
+
+            def run(text, *options):
+                path.write_text(text)
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(Path(__file__).with_name("check_window.py")),
+                        *options,
+                        "--samples",
+                        str(path),
+                    ],
+                    check=False,
+                    input="\n".join(measured()),
+                    text=True,
+                    capture_output=True,
+                )
+
+            data = json.dumps(self.samples)
+            good = run(data, "--confirmed-off")
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(
+                json.loads(good.stdout), analyze(measured(), confirmed_off=True)
+            )
+            for result in (
+                run(data),
+                run(data, "--supply"),
+                run("null", "--confirmed-off"),
+                run("not JSON", "--confirmed-off"),
+                run(
+                    data.replace('"ready": 1', '"ready": 0, "ready": 1'),
+                    "--confirmed-off",
+                ),
+            ):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+
+
 class WindowTest(unittest.TestCase):
     def test_success(self):
         result = window(GOOD)
@@ -203,21 +381,6 @@ class WindowTest(unittest.TestCase):
             analyze(trace)
 
     def test_confirmed_off(self):
-        def capture(ready=100, hold=100_000, done=100, on=0, off=1):
-            def request(t, value, channel, latency):
-                send, ack = vote(t, value)
-                send = send.replace("0x10008", "0x10108").replace(
-                    "tcs(m): 3", f"tcs(m): {channel}"
-                )
-                ack = ack.replace("tcs-m: 3", f"tcs-m: {channel}")
-                return [send, ack.replace(stamp(t + 100), stamp(t + latency))]
-
-            return [
-                HEADER,
-                *request(0, "0x1", on, ready),
-                *request(ready + hold, "0", off, done),
-            ]
-
         valid = capture()
         self.assertEqual(
             analyze(valid, confirmed_off=True),

@@ -1083,14 +1083,51 @@ sample L12A enable and ready, the USB consumer and a 1 → 2 → 1 user
 count. Check both BB3 flags and the filtered trace timing. Allow
 queued idle work to settle before comparing runtime usage counts.
 Defer removal of the last supply user.
-Use `check_window.py --confirmed-off` on a stopped capture with both
-enable addresses filtered as in the supply check. Expect only BB3
-traffic on active channels 0 or 1, both replies under 20 ms and
-100 ms to under one second between the on completion and off request.
-These are traffic checks only. Check the PMIC samples and the
-regulator release result separately. The earlier `--supply` mode
-still requires an asynchronous off write and a longer pulse.
-Leave the NFC pins and controller untouched.
+#### Align the independent samples with both clock replies
+
+The release experiment requests BB3 directly. Both common clock
+enable counts must stay at zero. The older `observe-supply` reader
+uses an enable count to find the active window and would miss this
+vote. The separate read-only `pm8150.py observe-release` mode waits
+for the PMIC enable and settled bits instead. It checks revision 5
+and the idle pin control setting before printing `ready`. It never
+triggers a vote. Run it only with the verified diagnostic kernel.
+
+Use the same isolated trace filters for both enable addresses as in
+the supply check. Select and verify the **mono** trace clock before
+capture. Start the reader first and wait for its ready line before
+the separate trigger. Save the subsequent JSON array alone as
+`samples.json`. Stop tracing before collecting per-CPU loss counters.
+The trace file must begin with these two lines, derived from the
+actual counters and selected clock in that instance.
+
+```text
+# drop counters 24 total 0
+# trace_clock mono
+```
+
+```sh
+python3 -B pkgs/oneplus8-nfc/check_window.py --confirmed-off --samples samples.json < capture.trace
+```
+
+Use samples and events from the same run. Expect only BB3 traffic on
+active channels 0 or 1, both replies under 20 ms and 100 ms to under
+one second between the on completion and off request. The checker
+requires five ordered intervals on the monotonic clock. One must
+finish before the first request, two must fit wholly between the
+first reply and the second request, and two must start after the
+second reply. Each interval must be shorter than 20 ms. An endpoint
+that rounds to the same microsecond as a bounding event is ambiguous.
+Reject incomplete samples and retain failure evidence.
+
+Each interval brackets L12A readings with BB3 checks and verifies
+the USB link and supply user count twice. Only the two active
+samples may include the `op8-nfc-release` consumer. These snapshots
+cannot rule out transients. Check the driver's own return status
+and retained resources separately. Without `--samples` the checker
+validates traffic alone. The earlier `--supply` mode still requires
+an asynchronous off write and a longer pulse. Leave the NFC pins and
+controller untouched.
 
 ### Separate sleep clock candidate
 

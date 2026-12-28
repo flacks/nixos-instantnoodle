@@ -99,7 +99,7 @@ class ClockTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as name:
             base = Path(name)
-            phy, consumer, ldo = base / "phy", base / "consumer", base / "ldo"
+            phy, consumer, ldo = base / "phy", base / "op8-nfc-supply", base / "ldo"
             phy.mkdir()
             ldo.mkdir()
             (ldo / "name").write_text("vreg_l12a_1p8\n")
@@ -313,7 +313,7 @@ class SupplyTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "Unexpected BB3"):
                 m.l12a(42, True)
-            sample.assert_called_once_with(42, "before", True)
+            sample.assert_called_once_with(42, "before", True, private=False)
         with (
             patch.object(m, "active", side_effect=[True, True, True, False]),
             patch.object(
@@ -369,6 +369,206 @@ class SupplyTest(unittest.TestCase):
         ):
             m.l12a(42)
         self.assertEqual(self.closed.call_count, 2)
+
+
+class ReleaseTest(unittest.TestCase):
+    """A direct vote bypasses the common clock counts, even during the hold."""
+
+    def setUp(self):
+        import tempfile
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.ldo = root / "regulator.1"
+        self.ldo.mkdir()
+        self.usb = root / "usb"
+        self.usb.mkdir()
+        self.own = root / "op8-nfc-release"
+        self.link = self.ldo / "op8-nfc-release-vdda18"
+        self.org = root / "op8-nfc-supply"
+        self.users = self.ldo / "num_users"
+        self.users.write_bytes(b"1\n")
+        (self.ldo / "name").write_bytes(b"vreg_l12a_1p8\n")
+        (self.ldo / "88e3000.phy-vdda18").symlink_to(self.usb)
+        self.now = 0
+        self.stuck = False
+        self.lose = False
+        self.late = False
+        self.regs = IDS | {
+            0x5301: 5,
+            0x534A: 0,
+            0x4B04: 4,
+            0x4B05: 0x72,
+            0x4B46: 128,
+            0x4B47: 128,
+            0x4B08: 128,
+        }
+        for obj, key, fake in (
+            (m, "USB_PHY", self.usb),
+            (m, "CONSUMER", self.org),
+            (m, "RELEASE", self.own),
+            (m, "find_l12a", lambda: self.ldo),
+            (m, "check_layout", Mock()),
+            (m, "check_supply_layout", Mock()),
+            (m, "monotonic_ns", lambda: self.now),
+            (m, "sleep", self.pause),
+            (m.os, "pread", self.read),
+        ):
+            self.enterContext(patch.object(obj, key, fake))
+        self.count = self.enterContext(patch.object(m, "active", return_value=False))
+        self.ready = Mock()
+
+    def pause(self, secs):
+        self.now += round(secs * 1e9)
+        if self.on() and not self.own.exists():
+            self.own.mkdir()
+            self.link.symlink_to(self.own)
+            self.users.write_bytes(b"2\n")
+        if not self.on() and self.own.exists() and not self.stuck:
+            self.link.unlink()
+            self.own.rmdir()
+            self.users.write_bytes(b"1\n")
+
+    def on(self):
+        return 5_000_000 <= self.now < 105_000_000
+
+    def read(self, fd, size, offset):
+        addr = offset // 9
+        self.assertEqual((size, offset % 9), (9, 0))
+        self.assertEqual(fd, 43 if addr >> 8 == 0x4B else 42)
+        self.now += 10_000
+        value = 128 * self.on() if addr in (0x5346, 0x5308) else self.regs[addr]
+        if self.on() and addr == 0x4B08:
+            if self.lose:
+                value = 0
+            if self.late:
+                self.now += 10_000_000
+        return f"{addr:04x}: {value:02x}\n".encode()
+
+    def observe(self):
+        with (
+            patch.object(m.os, "open", return_value=43) as opened,
+            patch.object(m.os, "close") as close,
+        ):
+            result = m.observe_release(42, self.ready)
+            self.assertEqual(opened.call_count, 5)
+            for args in opened.call_args_list:
+                self.assertEqual(
+                    args.args,
+                    (m.SUPPLY_MAP / "registers", m.os.O_RDONLY | m.os.O_CLOEXEC),
+                )
+            self.assertEqual(close.call_count, 5)
+            for args in close.call_args_list:
+                self.assertEqual(args.args, (43,))
+            return result
+
+    def test_measured_trace(self):
+        from check_window import analyze
+        from test_window import measured
+
+        # The synthetic trace begins at 1 s. Our clock started 5 ms before it.
+        samples = self.observe()
+        for row in samples:
+            for field in ("start_ns", "end_ns"):
+                row[field] += 995_000_000
+        self.assertEqual(
+            analyze(measured(), confirmed_off=True, samples=samples),
+            analyze(measured(), confirmed_off=True),
+        )
+        samples[1]["end_ns"] = samples[1]["start_ns"]
+        with self.assertRaises(ValueError):
+            analyze(measured(), confirmed_off=True, samples=samples)
+
+    def test_rail_identity_lost_during_hold(self):
+        original = self.pause
+
+        def disconnect(seconds):
+            original(seconds)
+            if self.on():
+                (self.ldo / "88e3000.phy-vdda18").unlink()
+                (self.ldo / "88e3000.phy-vdda18").symlink_to(self.own)
+
+        with (
+            patch.object(m, "sleep", disconnect),
+            self.assertRaisesRegex(ValueError, "USB supply link"),
+        ):
+            self.observe()
+
+    def test_clock_changes_during_rail_read(self):
+        def drop(fd, size, offset):
+            data = self.read(fd, size, offset)
+            if self.on() and offset == 9 * 0x4B04:
+                self.now = 106_000_000
+            return data
+
+        with (
+            patch.object(m.os, "pread", drop),
+            self.assertRaisesRegex(ValueError, "BB3 flags"),
+        ):
+            self.observe()
+
+    def test_private_vote(self):
+        rows = self.observe()
+        self.ready.assert_called_once_with()
+        self.assertEqual(
+            [r["phase"] for r in rows],
+            ["idle", "requested", "held", "released", "idle-again"],
+        )
+        self.assertEqual([r["users"] for r in rows], [1, 2, 2, 1, 1])
+        for row, v in zip(rows, [0, 1, 1, 0, 0], strict=True):
+            self.assertEqual((row["enable"], row["settled"]), (v, v))
+            self.assertEqual(
+                row["l12a"], {"ready": 1, "software_enable": 1, "follow_hwen": 128}
+            )
+            self.assertTrue(0 < row["end_ns"] - row["start_ns"] < 20_000_000)
+            self.assertEqual(
+                5_000_000 <= row["start_ns"] <= row["end_ns"] < 105_000_000, bool(v)
+            )
+
+    def test_residue(self):
+        self.stuck = True
+        with self.assertRaises(ValueError):
+            self.observe()
+
+    def test_lost_rail(self):
+        self.lose = True
+        with self.assertRaisesRegex(ValueError, "L12A"):
+            self.observe()
+
+    def test_late(self):
+        self.late = True
+        with self.assertRaisesRegex(ValueError, "Slow"):
+            self.observe()
+
+    def test_wrong_owner(self):
+        self.org.mkdir()
+        with self.assertRaises(ValueError):
+            self.observe()
+        self.ready.assert_not_called()
+
+    def test_no_ccf_vote_allowed(self):
+        self.count.side_effect = self.on
+        with self.assertRaises(ValueError):
+            self.observe()
+
+    def test_transition_missing(self):
+        with (
+            patch.object(self, "on", return_value=False),
+            self.assertRaisesRegex(ValueError, "transition"),
+        ):
+            self.observe()
+        self.assertLess(self.now, 1_510_000_000)
+
+    def test_wrong_pmic(self):
+        self.regs[0x5301] = 4
+        with self.assertRaises(ValueError):
+            self.observe()
+        self.ready.assert_not_called()
+
+    def test_non_idle(self):
+        self.now = 25_000_000
+        with self.assertRaises(ValueError):
+            self.observe()
+        self.ready.assert_not_called()
 
 
 class CountTest(unittest.TestCase):
