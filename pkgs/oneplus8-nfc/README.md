@@ -35,7 +35,9 @@ The check includes the five
 standard properties in this board tree. It also verifies the SM8250
 RPMh provider and its 38.4 MHz parent. A reference to either BB3 clock
 in an enabled node's clock or clock assignment lists, or protection
-of that clock by firmware in the tree, fails the check.
+of that clock by firmware in the tree, fails the check. It also rejects
+a second enabled RPMh clock provider and indices absent from the
+SM8250 provider table, including holes in the table.
 It cannot resolve arbitrary interrupt maps, private bindings, firmware
 ownership, dynamically registered clients or actual electrical state.
 
@@ -69,10 +71,23 @@ with its reviewed digest. A new payload needs independent review. The
 reported index identifies a candidate for offline application with
 `fdtoverlay`. It cannot identify the tree selected by a live bootloader.
 
-Applying the slot A overlays to six matching base trees from each boot
-slot confirmed the shared bus rate property, slider addresses and
-enable pin. Applying the slot B overlays to the six slot B trees gave
-byte-identical results. The 18 applications produced six distinct trees.
+For each base index, applying either slot's matching overlay to either
+slot's base produced byte-identical results with dtc 1.8.1. The 24
+applications produced six distinct trees. Keep the digest of each
+merged DTB with the verified source image digests and tool version.
+
+```sh
+python3 -B pkgs/oneplus8-nfc/test_stock_tree.py
+python3 -B pkgs/oneplus8-nfc/stock_tree.py "$merged_dtb" \
+  --sha256 "$merged_sha256" --project 19821
+```
+
+The merged-tree check follows the resolved GPIO, pin state and clock
+references. Each of the six trees has 21 explicit RPMh references from
+enabled nodes. The primary display references BB2 once. None references
+BB3 or CLKD4. This count covers clock lists, assignments, parent
+assignments and firmware reservations in the tree. It excludes implicit
+firmware requests and dynamic consumers.
 
 Both overlays identify the board option as SN100T and describe
 `qcom,nq-nci` at 0x28. The project trees use GPIO 83 for enable.
@@ -101,6 +116,14 @@ pins in `nfc_active`. In `nfc_suspend` only the interrupt retains its
 pull-up. The other three pins have bias disabled. The stock driver does
 not explicitly select these named states. Check the applied state
 separately. A pull-up alone cannot establish the level of a driven pin.
+
+Only the NFC client references those six pin groups in the enabled
+nodes. The I²C controller has its own `default` and `sleep` states.
+The [stock pinctrl binding path](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/base/pinctrl.c#L39-L57)
+looks up `default` first. Both archived kernels do the same.
+Neither a failed lookup nor an empty dummy state selects the NFC
+groups. Neither NFC state name appears as a literal in either kernel.
+The NFC suspend and resume callbacks manage IRQ wake.
 
 In OnePlus kernel `1d2678a3548f`, `drivers/nfc/nq-nci.c` requests the
 clock input and interrupt in probe. The NFC nodes omit `qcom,clk-src`
@@ -233,7 +256,15 @@ The OnePlus driver changes the same line at several points.
 
 - `nfc_parse_dt` assigns VEN to `disable_ctrl`. At probe, `nqx_probe`
   drives VEN low and then configures firmware select low.
-- All 12 archived combinations omit `qcom,nq-esepwr` on the NFC node.
+- In both archived kernels, the error and nonnegative read
+  paths of the inlined firmware check converge on the same
+  [cleanup](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/nfc/nq-nci.c#L1593-L1598).
+  It requests FIRM low and then VEN low before storing 0xa4 and
+  registering the reboot notifier. A separate
+  [build option](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/nfc/nq-nci.c#L1969-L2004)
+  in the source can reassert VEN. The two paths must be distinguished
+  when comparing other builds.
+- All six distinct trees omit `qcom,nq-esepwr` on the NFC node.
   In the `OPLUS_BUG_STABILITY` power-off path, when this separate
   secure element power GPIO is unavailable, an active SPI vote leaves
   VEN unchanged. This is a possible dependency in the driver. The
@@ -243,7 +274,7 @@ The OnePlus driver changes the same line at several points.
   no shutdown callback. The bootloader runs before Linux, so the later
   high input cannot be attributed to the notifier alone.
 
-In all 12 reconstructed OxygenOS trees, the 20 GENI SPI masters were
+In all six distinct OxygenOS trees, the 20 GENI SPI masters were
 disabled. The only TLMM reference to pin 83 in the GPIO lists was
 `qcom,nq-ven`. The matching stock kernel keeps the SPI vote in software.
 It initializes that vote after driving VEN low in probe. Its ordinary
@@ -282,6 +313,8 @@ The library has several other paths to distinguish:
 - For an open session, only `close(false)` can request `A08E` value 0,
   labeled VEN disable in this library. The [NXP Android HAL](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#2279)
   names the same command for card emulation while the phone is off.
+  An [earlier NXP change](https://github.com/NXPNFCProject/nfcandroid_nfc_hidlimpl/commit/970eed31b5efd4b5391230ce4e55beeef5f34a8f)
+  replaced the ordinary close request for `A007` with `A08E`.
   Neither label specifies the electrical direction of G5. Either argument
   can take type 11 through the common reset path, which requests retained
   configuration and can attempt up to three sends before transport shutdown.
@@ -704,6 +737,42 @@ is provisional. The [clock register map](https://github.com/fwonly123/BOOT.XF.3.
 does not define offset 0x49. Avoid direct writes that could interfere
 with another clock user.
 
+### Upstream reference clock
+
+The board drawing, pages 51 and 39, connects U6802 (PMK8002) pad 9
+through `PM_CLK_IN` to U5601 pad 1 (`XTAL_IN_1`). The
+[PMK8002 pin table](https://static6.arrow.com/aropdfconversion/3e8f3b006869ed0fc76182322ea1a67ede5d4929/pmk-8002.pdf#page=7)
+allows pad 9 to serve as a 38.4 MHz RFCLK4 output or as an enable
+input. Pad 10 has a separate 19.2 MHz output. The drawing routes
+that output to SDX55M. Follow U5601 pad 60 for the NFC reference.
+
+The [Kona arbiter table](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/SocPkg/8250/Settings/PMIC/pm_spmi_config.c#L348-L352)
+identifies SID 6 block 0x57 as RF_CLK4. This makes an upstream clock
+request a plausible explanation for the shared 0x5749 sequence.
+The archived initialization records for the two clock blocks touch
+0x574c and 0x534c. They do not define the meaning of offset 0x49.
+
+The [OnePlus Kona clock provider](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/drivers/clk/qcom/clk-rpmh.c#L251-L276)
+and its [binding indices](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250/blob/1d2678a3548f4825447f17b25a5cc1754c4cd1ae/include/dt-bindings/clock/qcom%2Crpmh.h#L8-L26)
+agree with both archived kernels. Resolve each pair in its own
+provider. The second entry in each pair is active-only.
+
+| Resource | OxygenOS Kona indices | Linux 7.3.7 SM8250 indices |
+| --- | --- | --- |
+| BB2 | 4, 5 | 2, 3 |
+| BB3 | 6, 7 | 4, 5 |
+| RF1 | 8, 9 | 6, 7 |
+| CLKD4 | 16, 17 | Absent |
+
+The stock objects give BB3 and optional CLKD4 the same parent
+(`xo_board`), with dividers 2 and 1 respectively. The saved command
+databases list `lnbclka3` at 0x42900 and two identical `rfclkd4`
+entries at 0x40600. The stock objects use offset 4 for both. The
+earlier Linux trace filtered on 0x42904, so it cannot establish
+activity at 0x40604. The resource names and rates alone do not prove
+which pad a request controls. No evidence here justifies a second
+software vote or establishes delivery at H6.
+
 ### Separate sleep clock candidate
 
 PM8150 GPIO 3 was an enabled normal digital input in the idle Linux
@@ -917,7 +986,7 @@ readiness change or a failed write can still leave an isolated wake.
 The stock driver gives no maximum wake-to-command gap. Never infer a
 safe retry or hardware recovery from a software return value.
 
-A board-specific owner remains missing. None of the 12 merged stock
+A board-specific owner remains missing. None of the six distinct stock
 trees assigns a direct clock or supply to the NFC node. The kernel's
 optional clock and supply lookups depend on properties absent from
 these trees. The board drawing identifies BB3 as the intended 19.2 MHz

@@ -22,6 +22,10 @@ RSC = "/soc@0/rsc@18200000"
 RPMH = RSC + "/clock-controller"
 XO = "/clocks/xo-board"
 BB3 = {4, 5}  # Linux SM8250 RPMH_LN_BB_CLK3 and RPMH_LN_BB_CLK3_A
+# Populated entries in Linux 7.3.7 sm8250_rpmh_clocks, not the entire
+# binding header. The OxygenOS Kona provider has a different numbering.
+SM8250_CLOCKS = {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14}
+CLOCK_LISTS = {"clocks", "assigned-clocks", "assigned-clock-parents"}
 SPMI = "/soc@0/spmi@c440000"
 PM8150 = SPMI + "/pmic@0"
 PM_GPIO = PM8150 + "/gpio@c000"
@@ -78,15 +82,8 @@ def interrupt_parent(tree, owners, node):
             return node
 
 
-def check_consumers(tree):
-    # A pin definition by itself does not claim a line. Follow every state
-    # of enabled consumers, including grouped subnodes and sleep states.
+def phandles(tree):
     owners = {}
-    states = set()
-    names = {
-        provider: {f"gpio{pin}".encode() for pin in pins}
-        for provider, pins in WATCHED_PINS.items()
-    }
     for (node, key), value in tree.items():
         if key == "linux,phandle":
             require(tree.get((node, "phandle")) == value, "Unexpected legacy handle")
@@ -98,6 +95,47 @@ def check_consumers(tree):
             handle = cells(value)[0]
             require(handle not in owners, "Ambiguous handle")
             owners[handle] = node
+    return owners
+
+
+def rpmh_references(tree, owners, rpmh, supported):
+    """Yield enabled consumers' RPMh references, including firmware reservations."""
+    for (node, key), value in tree.items():
+        if key == "compatible":
+            if node != rpmh and enabled(tree, node):
+                require(
+                    not any(c.endswith(b"-rpmh-clk") for c in value.split(b"\0")),
+                    "Unexpected second RPMh clock provider",
+                )
+        elif key == "protected-clocks" and node == rpmh:
+            for index in cells(value):
+                require(index in supported, "Unsupported protected RPMh clock")
+                yield node, key, index
+        elif key in CLOCK_LISTS and enabled(tree, node):
+            for provider, args in references(
+                tree, owners, value, "#clock-cells", key != "clocks"
+            ):
+                if provider == rpmh:
+                    require(
+                        len(args) == 1 and args[0] in supported,
+                        "Unsupported RPMh clock",
+                    )
+                    yield node, key, args[0]
+
+
+def check_consumers(tree):
+    owners = phandles(tree)
+    for _, key, index in rpmh_references(tree, owners, RPMH, SM8250_CLOCKS):
+        require(index not in BB3, f"BB3 already referenced in {key}")
+
+    # A pin definition by itself does not claim a line. Follow every state
+    # of enabled consumers, including grouped subnodes and sleep states.
+    states = set()
+    names = {
+        provider: {f"gpio{pin}".encode() for pin in pins}
+        for provider, pins in WATCHED_PINS.items()
+    }
+    for (node, key), value in tree.items():
         if key in ("pins", "groups"):
             for provider, pins in names.items():
                 if node.startswith(provider + "/") and pins.intersection(
@@ -133,10 +171,6 @@ def check_consumers(tree):
                     all(pin - base not in reserved for pin in NFC_PINS[node]),
                     "Reserved NFC pin",
                 )
-        elif key in ("clocks", "assigned-clocks", "assigned-clock-parents"):
-            check_references(tree, owners, value, "#clock-cells", key != "clocks")
-        elif key == "protected-clocks" and node == RPMH:
-            require(BB3.isdisjoint(cells(value)), "BB3 protected by firmware")
         elif key == "interrupts":
             parent = interrupt_parent(tree, owners, node)
             if parent in NFC_PINS or parent == SPMI:
@@ -173,7 +207,7 @@ def check_local_pins(provider, value):
         check_pin(provider, pins[i : i + width])
 
 
-def check_references(tree, owners, value, count_key, allow_skip=False):
+def references(tree, owners, value, count_key, allow_skip=False):
     # IDs are local to the provider. Fixed clocks take no arguments and
     # assigned clock lists can have a null entry before a later reference.
     data = cells(value)
@@ -188,13 +222,14 @@ def check_references(tree, owners, value, count_key, allow_skip=False):
             len(size) == 1 and size[0] < len(data) - pos,
             f"Invalid reference for {count_key}",
         )
-        if count_key == "#clock-cells":
-            if provider == RPMH:
-                require(data[pos + 1] not in BB3, "BB3 already referenced")
-        else:
-            require(size[0] > 0, "Invalid pin reference")
-            check_pin(provider, data[pos + 1 : pos + 1 + size[0]])
+        yield provider, data[pos + 1 : pos + 1 + size[0]]
         pos += 1 + size[0]
+
+
+def check_references(tree, owners, value, count_key):
+    for provider, args in references(tree, owners, value, count_key):
+        require(args, "Invalid pin reference")
+        check_pin(provider, args)
 
 
 def check_tree(tree):

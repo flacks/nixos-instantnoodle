@@ -220,6 +220,19 @@ class Preflight(unittest.TestCase):
         for malformed in (rpmh, xo + rpmh, u32(999), u32(0), b"bad"):
             self.reject({("/x", "clocks"): malformed})
 
+    def test_rpmh_provider_table(self):
+        provider = "/soc@0/rsc@18200000/clock-controller"
+        rpmh = self.tree[provider, "phandle"]
+        # The vendor BB3 indices select RF1 on Linux. The SM8250 table
+        # lacks both the vendor CLKD4 indices and the generic RF4 pair.
+        check_tree(self.tree | {("/x", "clocks"): rpmh + u32(6) + rpmh + u32(7)})
+        for index in (8, 9, 16, 17, 19, 20):
+            for key in ("clocks", "assigned-clocks", "assigned-clock-parents"):
+                self.reject({("/x", key): rpmh + u32(index)})
+            self.reject({(provider, "protected-clocks"): u32(index)})
+        for name in (b"qcom,kona-rpmh-clk", b"qcom,sm8250-rpmh-clk"):
+            self.reject({("/other", "compatible"): b"vendor,other\0" + name + b"\0"})
+
     def test_shared_rails(self):
         for rail in (S4A, L12A):
             for key in ("regulator-min-microvolt", "regulator-max-microvolt"):
