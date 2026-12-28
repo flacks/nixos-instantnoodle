@@ -227,6 +227,40 @@ A pass only establishes a static baseline. The checker neither loads a
 driver nor probes the bus. Controller identity, power sequencing, interrupt
 behavior, slider coexistence and resume all need separate verification.
 
+### Early pin samples on Linux 7.3.7
+
+`early/sample.patch` is a diagnostic for a separate test kernel. The
+production build does not include it. It inserts two observations into
+`drivers/pinctrl/qcom/pinctrl-msm.c`. The first is immediately after
+resource mapping and before pinctrl registration, reset setup and the IRQ
+lookup. The second follows successful GPIO registration. If the wakeup
+parent defers probe, the first sample survives and the successful sample
+records its own attempt number. Both run after firmware. Neither requires
+an NFC client or a change to a GPIO, clock or power vote.
+
+The helper checks the machine and controller, the north tile resource
+and the four group layouts before reading CTL and IO. It uses the same
+read accessors as the GPIO debug listing. These are consecutive reads,
+so the lines can change between them. No pointer to an earlier probe is
+kept. Each record contains four CTL/IO pairs, in pin order 7, 83, 110,
+111. Keep the records from one boot in capture order, starting each line
+with `op8-nfc-v1` and omitting the kernel timestamp and device prefix.
+
+```sh
+python3 -B pkgs/oneplus8-nfc/early/test.py
+python3 -B pkgs/oneplus8-nfc/early/decode.py "$records"
+```
+
+The test compiles the actual helper from the patch on the host and
+simulates a deferred probe. The decoder uses CTL bits 5–2 for the full
+selector and reports the input sample separately from the output latch.
+It leaves `gpio_input` unknown for alternate functions, outputs and
+eGPIO handoff. In the handoff case the other fields describe the local
+TLMM register contents only. Reject incomplete, reordered or duplicate
+records. Compare timestamps against kernel events in the same log.
+A temporary USB boot takes a different firmware path from the unplugged
+power-button start.
+
 ## Before a hardware trial
 
 1. On stock, check only the live project and SoC revision, the shared bus

@@ -120,6 +120,7 @@ in
         python3 -B ${../pkgs/oneplus8-nfc}/test_stock_overlay.py
         python3 -B ${../pkgs/oneplus8-nfc}/transport/test.py
         python3 -B ${../pkgs/oneplus8-nfc}/clock/test.py
+        python3 -B ${../pkgs/oneplus8-nfc}/early/test.py
         cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG \
           ${../pkgs/oneplus8-nfc}/test_exchange.c -o test-exchange
         ./test-exchange
