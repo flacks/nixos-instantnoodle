@@ -74,7 +74,7 @@ class ClockTest(unittest.TestCase):
 
     def test_only_permitted_registers(self):
         with patch.object(m.os, "pread") as read:
-            for addr in (0x5004, 0x5208, 0x5347, 0x5408, 0xC208):
+            for addr in (0x5004, 0x5208, 0x5347, 0x5348, 0x534C, 0x5408, 0xC208):
                 with self.assertRaises(ValueError):
                     m.read_register(42, addr)
             read.assert_not_called()
@@ -82,6 +82,66 @@ class ClockTest(unittest.TestCase):
                 read.return_value = line
                 with self.assertRaises(ValueError):
                     m.read_register(42, 0x5308)
+
+    def test_pin_control_uses_revision_and_masks_low_bit(self):
+        for revision in (0, 3, 4, 5):
+            for enabled in (0, 1):
+                with self.subTest(revision=revision, enabled=enabled):
+                    self.log.clear()
+                    # Opposite values at the two possible control addresses.
+                    old = enabled if revision < 4 else 1 - enabled
+                    self.regs.update({0x5301: revision, 0x534A: 0xFE | (1 - old)})
+                    self.edit = lambda i, v, old=old: (v & ~1) | old
+                    with (
+                        patch.object(m, "check_layout"),
+                        patch.object(m.os, "open", return_value=42),
+                        patch.object(m.os, "close"),
+                    ):
+                        self.assertEqual(
+                            m.run("bb3-control"),
+                            {"revision2": revision, "pin_control": enabled},
+                        )
+                    expected = [0x5301, 0x5346, 0x5308]
+                    if revision >= 4:
+                        expected.append(0x534A)
+                    self.assertEqual(self.log, [*IDS, *expected, *expected])
+
+    def test_pin_control_rejects_change_or_active_clock(self):
+        for addr, mask in ((0x5301, 1), (0x534A, 1), (0x5346, 128), (0x5308, 128)):
+            with self.subTest(addr=addr):
+                self.log.clear()
+                self.regs.update({0x5301: 4, 0x534A: 1})
+                read = m.read_register
+
+                def changed(fd, reg, read=read, mask=mask, addr=addr):
+                    val = read(fd, reg)
+                    return (
+                        val ^ mask if self.log.count(reg) == 2 and reg == addr else val
+                    )
+
+                with (
+                    patch.object(m, "read_register", changed),
+                    self.assertRaises(ValueError),
+                ):
+                    m.bb3_control(42)
+        with (
+            patch.object(m, "active", return_value=True),
+            self.assertRaises(ValueError),
+        ):
+            m.bb3_control(42)
+
+    def test_control_checks_end_of_window(self):
+        self.regs.update({0x5301: 4, 0x534A: 0})
+        with (
+            patch.object(m, "active", side_effect=[False, False, True]),
+            self.assertRaisesRegex(ValueError, "Clock in use"),
+        ):
+            m.bb3_control(42)
+        with (
+            patch.object(m, "monotonic_ns", side_effect=[0, 20_000_000]),
+            self.assertRaisesRegex(ValueError, "Slow"),
+        ):
+            m.bb3_control(42)
 
     def test_gpio3_layout(self):
         self.assertEqual(m.gpio3_mode(42), {"enabled": 1, "direction": 0, "source": 0})

@@ -14,6 +14,8 @@ SPMI = Path("/sys/bus/spmi/devices/0-00")
 REGMAP = Path("/sys/kernel/debug/regmap/0-00")
 CLOCKS = Path("/sys/kernel/debug/clk")
 BB3_FLAGS = (0x5346, 0x5308)  # Software enable, settled
+BB3_REVISION2 = 0x5301
+BB3_PC_EN = 0x534A
 IDENTITY = {
     0x0104: 0x51,
     0x0105: 0x1E,
@@ -65,7 +67,13 @@ def check_layout():
 
 
 def read_register(fd, addr):
-    check(addr in IDENTITY or addr in BB3_FLAGS or addr in GPIO3, "Unknown register")
+    check(
+        addr in IDENTITY
+        or addr in BB3_FLAGS
+        or addr in (BB3_REVISION2, BB3_PC_EN)
+        or addr in GPIO3,
+        "Unknown register",
+    )
     # One complete "aaaa: vv\n" line. Never retry with a wider read.
     raw = os.pread(fd, 9, 9 * addr)
     check(
@@ -99,6 +107,26 @@ def active():
     raw = (CLOCKS / "ln_bb_clk3_ao/clk_enable_count").read_bytes()
     check(raw in (b"0\n", b"1\n"), "Unexpected active-only count")
     return raw == b"1\n"
+
+
+def bb3_control(fd):
+    # Match the OnePlus PmicDxe clock status path. Before revision 4 the
+    # control bit shares EN_CTL with the software vote. Only on newer blocks
+    # is it in PC_EN_CTL. This is a setting, not a signal measurement.
+    def read_idle():
+        check(not active(), "Clock in use")
+        revision = read_register(fd, BB3_REVISION2)
+        enable, status = (read_register(fd, addr) for addr in BB3_FLAGS)
+        check((enable | status) & 0x80 == 0, "BB3 is not idle")
+        control = read_register(fd, BB3_PC_EN) if revision >= 4 else enable
+        return {"revision2": revision, "pin_control": control & 1}
+
+    start = monotonic_ns()
+    result = read_idle()
+    check(read_idle() == result, "BB3 control changed")
+    check(not active(), "Clock in use")
+    check(monotonic_ns() - start < 20_000_000, "Slow control sample")
+    return result
 
 
 def wait_for(expected):
@@ -145,10 +173,14 @@ def run(mode):
         identify(fd)
         if mode == "gpio3":
             result = gpio3_mode(fd)
+        elif mode == "bb3-control":
+            result = bb3_control(fd)
         elif mode == "observe-bb3":
             result = observe(fd, lambda: print("ready", flush=True))
-        else:
+        elif mode == "idle":
             result = sample(fd, "idle", False)
+        else:
+            raise ValueError("Unknown mode")
     finally:
         os.close(fd)
     check_layout()
@@ -156,8 +188,8 @@ def run(mode):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["idle"], ["gpio3"], ["observe-bb3"]):
-        sys.exit("Expected idle, gpio3 or observe-bb3")
+    if sys.argv[1:] not in (["idle"], ["gpio3"], ["bb3-control"], ["observe-bb3"]):
+        sys.exit("Expected idle, gpio3, bb3-control or observe-bb3")
     try:
         print(json.dumps(run(sys.argv[1])))
     except (OSError, ValueError) as error:

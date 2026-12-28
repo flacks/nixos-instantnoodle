@@ -110,6 +110,13 @@ and the IRQ is enabled. Its `OPLUS_BUG_STABILITY` path asserts
 firmware select in `nfcc_hw_check` and assigns `NFCC_SN100_B` in probe
 even after a failed check. That assignment cannot verify a physical part.
 
+The archived OxygenOS utility `nqnfcinfo` opens `/dev/nq-nci` and
+uses the low byte of `NFCC_GET_INFO` to populate `vendor.qti.nfc.chipid`.
+The corresponding ioctl returns cached information. In the archived
+kernel the probe stores 0xa4 in that same byte. Seeing 0xa4 in Android
+would therefore supply no independent evidence of a controller reply.
+Opening the node also affects IRQ and firmware select. Leave it closed.
+
 ### Board drawing and shared supplies
 
 The OnePlus 8 2EE105-0 schematic, PDF pages 14, 30–31 and 39–41,
@@ -255,9 +262,11 @@ The library has several other paths to distinguish:
   See the [AOSP shutdown implementation](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#2493)
   for a related sequence.
 - For an open session, only `close(false)` can request `A08E` value 0,
-  labeled VEN disable. Either argument can take type 11 through the
-  common reset path, which requests retained configuration and can
-  attempt up to three sends before transport shutdown.
+  labeled VEN disable in this library. The [NXP Android HAL](https://android.googlesource.com/platform/hardware/nxp/nfc/%2B/5c4c40d081c4d36703fbaa72934f4150e1e47252/snxxx/halimpl/hal/phNxpNciHal.cc#2279)
+  names the same command for card emulation while the phone is off.
+  Neither label specifies the electrical direction of G5. Either argument
+  can take type 11 through the common reset path, which requests retained
+  configuration and can attempt up to three sends before transport shutdown.
 
 These are static paths. We have no runtime trace showing which ran,
 whether flash changed or which device drove G5. Keep the vendor
@@ -527,6 +536,8 @@ and `drivers/mfd/qcom-spmi-pmic.c` in that kernel. Verify the exact kernel
 and idle owners separately before relying on the layout.
 
 - `idle` requires both enable counts and status flags to be zero.
+- `bb3-control` reads the revision and pin-control setting twice while
+  idle. It rejects changes, active status and slow samples.
 - `gpio3` reports PM8150 GPIO 3's enable, direction and output source.
 - `observe-bb3` prints `ready` after the idle check, then waits up to
   1.5 seconds per transition for an independently controlled vote.
@@ -535,10 +546,26 @@ and idle owners separately before relying on the layout.
   identify the voter. Check the matching RPMh trace and release even if
   the observer fails. The reader never inserts or removes a module.
 
-The two single readings were verified on the same phone. The timed
-mode adds stricter checks to the original observer and has been tested
-with a simulated vote. Run `python3 -B pkgs/oneplus8-nfc/test_pm8150.py`
-on the host without any hardware.
+The three idle modes were checked on the same phone. The timed mode
+adds stricter checks to the original observer and has been tested with a
+simulated vote. Run `python3 -B pkgs/oneplus8-nfc/test_pm8150.py` on the
+host without any hardware.
+
+### BB3 pin control
+
+The archived OnePlus PMIC driver and Qualcomm's [clock status routine](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/drivers/clk/src/pm_clk.c#L261-L288)
+agree on the revision test. Use the BB3 peripheral's own revision at
+0x5301. For revisions below 4, bit 0 of 0x5346 reports pin control.
+For revision 4 or later the bit moves to 0x534a. Software enable
+remains bit 7 of 0x5346. See the [register layout](https://github.com/fwonly123/BOOT.XF.3.3/blob/14015190ef769fdbc84bc0929994a04aff48e63a/QcomPkg/Library/PmicLib/drivers/clk/src/pm_clk_driver.h#L46-L60)
+and [PM8150 clock outputs, section 3.11.3.1](https://static6.arrow.com/aropdfconversion/1553f37b2d172b7f7dc67f2cd33df2ccc7b9508e/prb-5165.pdf#page=47).
+
+On project 19821 with Linux 7.3.7 both samples gave revision 5 and pin
+control disabled. The clock counts, software enable and settled status
+were zero. This supports an internal enable path. The reading describes
+only the idle PMIC configuration. It cannot establish the state during
+a vote, a waveform at H6, or what the NFC controller does with CLKREQ.
+Do not change a GPIO or set `clock_ready` on this evidence alone.
 
 ### Separate sleep clock candidate
 
@@ -588,6 +615,39 @@ three after release, with no dropped events. Poll starts were 207–209 ms
 apart. The slider axis, four pin readings, driver bindings and kernel
 taint matched their original values after unload. The check sent no
 traffic to 0x28. Clock delivery at H6 and the role of G5 remain open.
+
+### Which transfer path does the slider use?
+
+On Linux 7.3.7 the `qcom,geni-i2c` driver at 0x984000 emits one
+`geni_i2c_bus_setup` event from its rate callback for every successful
+transfer. Its GPI path emits another in `geni_i2c_gpi_xfer`. See
+`drivers/i2c/busses/i2c-qcom-geni.c` and `drivers/i2c/i2c-core-base.c`.
+An extra event could also mean a retry. The checker accepts only one
+setup per successful slider transfer on this specific implementation.
+
+With BB3 idle, a 1.2 second trace on project 19821 captured six complete
+pairs of slider reads. All twelve transfers succeeded with one setup
+each. Each setup used the 100 kHz entry of the GENI 19.2 MHz table.
+This identifies the non-GPI path. The serial engine source is separate
+from the NFC reference. Each pair took 1.800–3.583 ms in this sample.
+
+To check an existing trace from the same driver, use a separate instance
+with the global trace clock. Filter `i2c_read` to adapter 1 and addresses
+0x18 and 0x19, `i2c_result` to adapter 1, and
+`qcom_geni_i2c:geni_i2c_bus_setup` to device name `984000.i2c`. Exclude
+write and reply events to avoid payloads. Stop before reading. Sum each
+CPU's overrun, commit overrun and dropped event counters. Supply a first
+line of the form `# drop counters 24 total 0` with the actual count and
+sum, then the events starting at the timestamp in seconds with six
+decimal places. Run `python3 -B check_adapter.py < trace` here. A partial
+pair at either end invalidates this comparison.
+
+On this path the short messages use FIFO. A read of 32 bytes or more
+can use serial engine DMA. The simulated adapter tests exercise whole
+31, 32 and 255 byte payloads for the startup reset, INIT and explicit
+finish, including short reads and late completion. They do not exercise
+physical DMA. Preserve the header and payload boundaries. Splitting a
+payload to avoid DMA would change the bus transactions.
 
 ## Startup transport under test
 

@@ -3,6 +3,7 @@
 
 import unittest
 
+from check_adapter import analyze_adapter
 from check_window import analyze
 
 
@@ -37,6 +38,55 @@ def vote(t, value):
 ON = vote(100_000, "0x1")
 OFF = vote(600_000, "0")
 GOOD = pair(10) + ON + pair(300_000) + OFF + pair(610_000)
+
+
+class AdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.trace = ["# drop counters 24 total 0"]
+        for n in range(4):
+            start = 100_000 * (n + 1)
+            for addr in ("018", "019"):
+                self.trace.extend(
+                    [
+                        f"1.{start}: i2c_read: i2c-1 #1 a={addr} f=0001 l=3",
+                        (
+                            f"1.{start + 20}: geni_i2c_bus_setup: 984000.i2c: "
+                            "clk_freq=100000 clk_div=7 t_high=10 t_low=12 t_cycle=26"
+                        ),
+                        f"1.{start + 700}: i2c_result: i2c-1 n=2 ret=2",
+                    ]
+                )
+                start += 710
+
+    def test_adapter_trace(self):
+        self.assertEqual(
+            analyze_adapter(self.trace),
+            {"slider_pairs": 4, "min_pair_us": 1410, "max_pair_us": 1410},
+        )
+
+    def test_missing_or_extra_event(self):
+        for i in range(len(self.trace)):
+            with self.subTest(index=i):
+                with self.assertRaises(ValueError):
+                    analyze_adapter(self.trace[:i] + self.trace[i + 1 :])
+                with self.assertRaises(ValueError):
+                    analyze_adapter(self.trace[: i + 1] + self.trace[i:])
+        with self.assertRaises(ValueError):
+            analyze_adapter(self.trace[:7])
+
+    def test_mismatched_setup_or_unreliable_trace(self):
+        for key, repl in (
+            ("total 0", "total 1"),
+            ("24 total", "0 total"),
+            ("984000", "980000"),
+            ("clk_freq=100000", "clk_freq=400000"),
+            ("clk_div=7", "clk_div=12"),
+            ("018", "019"),
+            ("ret=2", "ret=-5"),
+            ("1.100700", "1.100001"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                analyze_adapter([line.replace(key, repl) for line in self.trace])
 
 
 class WindowTest(unittest.TestCase):

@@ -171,6 +171,61 @@ static void check_finish(struct op8_session *s)
 	puts("Single KEEP_CONFIG finish, expiry, pending IRQ and no retry passed");
 }
 
+/* The non-GPI GENI path considers SE DMA at 32 bytes. Model the return
+ * values at that boundary through the Linux adapter, not just the parser.
+ * Never split an NCI payload to stay below the threshold. No DMA runs here.
+ */
+static void check_payloads(const struct op8_session *fresh)
+{
+	static const unsigned int sizes[] = {31, 32, 255};
+	static const struct {
+		enum fault fault;
+		int elapsed, result;
+	} cases[] = {
+		{NONE, 0, 0}, {SHORT, 0, -EIO}, {ERROR, 0, -ETIMEDOUT},
+		/* The successful command's settle already consumed one ms. */
+		{NONE, 4998, 0}, {NONE, 4999, -ETIMEDOUT},
+	};
+
+	for (unsigned int i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
+		unsigned int len = sizes[i];
+
+		for (unsigned int stage = 0; stage < 3; ++stage) {
+			bool finish = stage == 2;
+			enum slot body = stage == 1 ? INIT_B : KEPT_B;
+
+			for (unsigned int j = 0; j < sizeof(cases) / sizeof(*cases); ++j) {
+				struct op8_session s = *fresh;
+				int ret;
+
+				wire = good;
+				if (finish) {
+					assert(!op8_start_session(&s));
+					wire = good;
+					wire.finishing = true;
+				}
+				wire.frame[body - 1].bytes[2] = len;
+				wire.frame[body].len = len;
+				if (body == INIT_B)
+					wire.frame[body].bytes[17] = len - 18;
+				else
+					wire.frame[body].bytes[4] = len - 5;
+				wire.at = body;
+				wire.fault = cases[j].fault;
+				wire.value = -ETIMEDOUT;
+				wire.delay[body] = cases[j].elapsed;
+				ret = finish ? op8_finish_session(&s) : op8_start_session(&s);
+				assert(ret == cases[j].result);
+				assert(wire.step == (ret || finish ? body + 1 : END));
+				stopped(&s, ret ? OP8_COMMAND_ATTEMPTED :
+					finish ? OP8_RESET_CONFIRMED : OP8_INITIALIZED);
+				cancel(&s);
+			}
+		}
+	}
+	puts("Unsplit 31, 32 and 255 byte replies, short reads and deadlines passed");
+}
+
 static void check_adapter(void)
 {
 	struct i2c_adapter a = { .nr = 1, .raw = true };
@@ -285,5 +340,6 @@ static void check_adapter(void)
 			assert(wire.step == i + (f != NOT_READY));
 		}
 	}
+	check_payloads(&fresh);
 	puts("I2C wake, exact transfers, bus guards and cleanup passed");
 }
