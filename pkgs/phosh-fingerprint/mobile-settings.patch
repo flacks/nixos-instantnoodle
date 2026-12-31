@@ -1,0 +1,113 @@
+From: Jean Lucas <jean@4ray.co>
+Subject: [PATCH] lockscreen: expose the optional fingerprint attempt limit
+
+Keep the saved limit when unlimited attempts are enabled. Let settings
+policy independently lock either control and hide the group on devices
+without fingerprint unlock preferences.
+
+--- a/src/ms-lockscreen-panel.c
++++ b/src/ms-lockscreen-panel.c
+@@ -34,4 +34,8 @@
+   MsPanel          parent;
+ 
++  GtkWidget       *fingerprint_group;
++  AdwSwitchRow    *fingerprint_unlimited;
++  AdwSpinRow      *fingerprint_limit;
++
+   GSettings       *settings;
+   GSettings       *screensaver_settings;
+@@ -74,4 +78,40 @@
+ 
+ 
++static void
++update_fingerprint_limit (GSettings *settings, const char *key, GtkWidget *row)
++{
++  gtk_widget_set_sensitive (row, g_settings_is_writable (settings, "max-attempts") &&
++                                 !g_settings_get_boolean (settings, "unlimited-attempts"));
++}
++
++
++static void
++bind_fingerprint_settings (GtkWidget *group, AdwSwitchRow *unlimited, AdwSpinRow *limit)
++{
++  GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++  g_autoptr (GSettingsSchema) schema = NULL;
++  g_autoptr (GSettings) settings = NULL;
++
++  if (!source)
++    return;
++
++  schema = g_settings_schema_source_lookup (source, "mobi.phosh.fingerprint", TRUE);
++  if (!schema || !g_settings_schema_has_key (schema, "max-attempts") ||
++      !g_settings_schema_has_key (schema, "unlimited-attempts"))
++    return;
++
++  settings = g_settings_new_full (schema, NULL, NULL);
++  g_settings_bind (settings, "unlimited-attempts", unlimited, "active", G_SETTINGS_BIND_DEFAULT);
++  /* The limit depends on both its own writability and the unlimited switch. */
++  g_settings_bind (settings, "max-attempts", limit, "value", G_SETTINGS_BIND_NO_SENSITIVITY);
++  g_signal_connect_object (settings, "writable-changed::max-attempts",
++                           G_CALLBACK (update_fingerprint_limit), limit, 0);
++  g_signal_connect_object (settings, "changed::unlimited-attempts",
++                           G_CALLBACK (update_fingerprint_limit), limit, 0);
++  update_fingerprint_limit (settings, NULL, GTK_WIDGET (limit));
++  gtk_widget_set_visible (group, TRUE);
++}
++
++
+ static gboolean
+ uint32_to_double_get_mapping (GValue *out_value, GVariant *in_variant, gpointer user_data)
+@@ -119,4 +159,7 @@
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, require_unlock_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, shuffle_switch);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, fingerprint_group);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, fingerprint_unlimited);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, fingerprint_limit);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, toast_overlay);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, wallpaper_switch);
+@@ -132,4 +175,7 @@
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
++
++  bind_fingerprint_settings (self->fingerprint_group, self->fingerprint_unlimited,
++                             self->fingerprint_limit);
+ 
+   self->settings = g_settings_new (LOCKSCREEN_SCHEMA_ID);
+--- a/src/ui/ms-lockscreen-panel.ui
++++ b/src/ui/ms-lockscreen-panel.ui
+@@ -45,4 +45,35 @@
+                     </child>
+ 
++                  </object>
++                </child>
++
++                <child>
++                  <object class="AdwPreferencesGroup" id="fingerprint_group">
++                    <property name="visible">False</property>
++                    <property name="title" translatable="yes">Fingerprint unlock</property>
++                    <property name="description" translatable="yes">Changes apply the next time you lock the screen. You can always use your PIN.</property>
++                    <child>
++                      <object class="AdwSwitchRow" id="fingerprint_unlimited">
++                        <property name="title" translatable="yes">Unlimited attempts</property>
++                        <property name="subtitle" translatable="yes">Removes only the lock screen’s limit</property>
++                      </object>
++                    </child>
++                    <child>
++                      <object class="AdwSpinRow" id="fingerprint_limit">
++                        <property name="title" translatable="yes">Attempt limit</property>
++                        <property name="subtitle" translatable="yes">Scans before a PIN is required</property>
++                        <property name="numeric">True</property>
++                        <property name="snap-to-ticks">True</property>
++                        <property name="update-policy">if-valid</property>
++                        <property name="adjustment">
++                          <object class="GtkAdjustment">
++                            <property name="lower">1</property>
++                            <property name="upper">9999</property>
++                            <property name="step-increment">1</property>
++                            <property name="page-increment">10</property>
++                          </object>
++                        </property>
++                      </object>
++                    </child>
+                   </object>
+                 </child>

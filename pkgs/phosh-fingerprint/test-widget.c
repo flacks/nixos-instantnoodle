@@ -118,7 +118,7 @@ wait_for_helper_state (const char *path, const char *expected)
 static PhoshFingerprint *
 window (GtkWidget **toplevel)
 {
-  PhoshFingerprint *self = g_object_new (PHOSH_TYPE_FINGERPRINT, NULL);
+  PhoshFingerprint *self = new_reader (g_settings_schema_source_get_default ());
   *toplevel = gtk_window_new (GTK_WINDOW_TOPLEVEL);
   gtk_window_set_default_size (GTK_WINDOW (*toplevel), 127, 127);
   GtkWidget *overlay = gtk_overlay_new ();
@@ -172,8 +172,56 @@ bottom_edge (GtkWidget *widget, GtkWidget *overlay)
   return y + gtk_widget_get_allocated_height (widget);
 }
 
+/* The standalone widget test has no PhoshStyleManager. Supply the two
+ * palettes used by the shell and exercise a live theme change. */
 static void
-test_scaled_layout (void)
+set_palette (GtkCssProvider *palette, gboolean light)
+{
+  gtk_css_provider_load_from_data (palette, light ?
+    "@define-color phosh_button_bg_color #e0e0e0; @define-color phosh_fg_color black;" :
+    "@define-color phosh_button_bg_color #282828; @define-color phosh_fg_color white;",
+    -1, NULL);
+}
+
+static void
+assert_surface (GtkWidget *widget, gboolean light)
+{
+  int width = gtk_widget_get_allocated_width (widget);
+  int height = gtk_widget_get_allocated_height (widget);
+  cairo_surface_t *surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, width, height);
+  cairo_t *cr = cairo_create (surface);
+  guint32 *pixels;
+  int stride;
+  gboolean ink = FALSE;
+
+  /* White wallpaper behind the dark controls, black behind the light ones.
+   * Check the visible glyphs and their backing, including the clear inset. */
+  cairo_set_source_rgb (cr, !light, !light, !light);
+  cairo_paint (cr);
+  gtk_widget_draw (widget, cr);
+  cairo_surface_flush (surface);
+  pixels = (guint32 *) cairo_image_surface_get_data (surface);
+  stride = cairo_image_surface_get_stride (surface) / sizeof (*pixels);
+  if (GTK_IS_BUTTON (widget))
+    g_assert_cmphex (pixels[height / 2 * stride + 3], ==, light ? 0xff000000 : 0xffffffff);
+  int edge = GTK_IS_BUTTON (widget) ? 12 : 6;
+  int backing = pixels[height / 2 * stride + edge] & 0xff;
+  g_assert_true (light ? backing > 165 : backing < 95);
+  for (int y = height / 4; y < height * 3 / 4 && !ink; y++)
+    for (int x = width / 4; x < width * 3 / 4; x++) {
+      int value = pixels[y * stride + x] & 0xff;
+      if (light ? value < 40 : value > 215) {
+        ink = TRUE;
+        break;
+      }
+    }
+  g_assert_true (ink);
+  cairo_destroy (cr);
+  cairo_surface_destroy (surface);
+}
+
+static void
+test_scaled_layout (GtkCssProvider *palette)
 {
   const double scales[] = { 2, 2.5, 3 };
 
@@ -182,7 +230,7 @@ test_scaled_layout (void)
     int width = lround (1080 / scale), height = lround (2400 / scale);
     GtkWidget *top = gtk_window_new (GTK_WINDOW_TOPLEVEL);
     GtkWidget *overlay = gtk_overlay_new ();
-    PhoshFingerprint *self = g_object_new (PHOSH_TYPE_FINGERPRINT, NULL);
+    PhoshFingerprint *self = new_reader (g_settings_schema_source_get_default ());
     GtkAllocation position;
     PangoRectangle ink;
     int x, y, offset_x, offset_y;
@@ -246,11 +294,23 @@ test_scaled_layout (void)
     spin (100);
     g_assert_true (gtk_widget_get_mapped (self->label));
     g_assert_true (gtk_widget_translate_coordinates (self->label, overlay, 0, 0, &x, &y));
+    g_assert_cmpint (abs (2 * x + gtk_widget_get_allocated_width (self->label) - width), <=, 1);
+    assert_surface (GTK_WIDGET (self), FALSE);
+    assert_surface (self->label, FALSE);
     g_assert_cmpint (bottom_edge (GTK_WIDGET (sw), overlay), ==, bottom);
     g_assert_cmpint (bottom + 8, <=, y);
     g_assert_cmpint (gtk_widget_get_allocated_width (self->label), <, width - 32);
     g_autofree char *retry = g_strdup_printf ("lockscreen-retry-%.1f.png", scale);
     save_preview (overlay, retry);
+    if (i == 0) {
+      set_palette (palette, TRUE);
+      spin (300);
+      assert_surface (GTK_WIDGET (self), TRUE);
+      assert_surface (self->label, TRUE);
+      save_preview (overlay, "lockscreen-retry-high-contrast.png");
+      set_palette (palette, FALSE);
+      spin (300);
+    }
     gtk_label_get_layout_offsets (GTK_LABEL (self->label), &offset_x, &offset_y);
     pango_layout_get_pixel_extents (gtk_label_get_layout (GTK_LABEL (self->label)), &ink, NULL);
     g_assert_cmpint (offset_x + ink.x, >=, 0);
@@ -279,7 +339,7 @@ test_scaled_layout (void)
     g_assert_false (gtk_widget_get_visible (self->label));
     phosh_fingerprint_cancel (self);
     g_assert_false (gtk_widget_get_visible (self->label));
-    self->attempts = MAX_ATTEMPTS;
+    self->attempts = 10;
     update_feedback (self, TRUE);
     spin (100);
     g_assert_true (has_label (self->label, "Use PIN"));
@@ -315,7 +375,7 @@ test_overlay_resize (void)
 {
   GtkWidget *top = gtk_window_new (GTK_WINDOW_TOPLEVEL);
   GtkWidget *overlay = gtk_overlay_new ();
-  PhoshFingerprint *self = g_object_new (PHOSH_TYPE_FINGERPRINT, NULL);
+  PhoshFingerprint *self = new_reader (g_settings_schema_source_get_default ());
   int x, y;
 
   self->width = 540; self->height = 1200;
@@ -428,6 +488,10 @@ main (int argc, char **argv)
   }
   start_fingerprint_service ();
   gtk_init (&argc, &argv);
+  g_autoptr (GtkCssProvider) palette = gtk_css_provider_new ();
+  set_palette (palette, FALSE);
+  gtk_style_context_add_provider_for_screen (gdk_screen_get_default (), GTK_STYLE_PROVIDER (palette),
+                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   g_type_ensure (HDY_TYPE_CLAMP);
   g_object_set (gtk_settings_get_default (), "gtk-application-prefer-dark-theme", TRUE, NULL);
   g_assert_true (gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), "auth-fingerprint-symbolic"));
@@ -439,9 +503,10 @@ main (int argc, char **argv)
     g_assert_no_error (icon_error);
     g_assert_nonnull (icon);
   }
+  g_assert_null (new_reader (NULL));
   test_enrollment_visibility ();
   test_overlay_resize ();
-  test_scaled_layout ();
+  test_scaled_layout (palette);
   self = window (&top);
   g_assert_false (gtk_widget_get_visible (self->label));
   g_assert_cmpstr (atk_object_get_name (gtk_widget_get_accessible (GTK_WIDGET (self))),
@@ -569,7 +634,7 @@ main (int argc, char **argv)
   self = window (&top);
   g_setenv ("PHOSH_FINGERPRINT_TEST_CHILD", "reject", TRUE);
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
-  for (guint i = 0; i < MAX_ATTEMPTS; i++) {
+  for (guint i = 0; i < 10; i++) {
     self->retry_after = 0;
     g_signal_emit_by_name (self, "pressed");
     wait_for_scan_end (self);
@@ -578,14 +643,51 @@ main (int argc, char **argv)
   self->retry_after = 0;
   g_signal_emit_by_name (self, "pressed");
   g_assert_false (self->armed);
-  g_assert_cmpuint (self->attempts, ==, MAX_ATTEMPTS);
-  g_assert_cmpuint (rejected, ==, 1 + MAX_ATTEMPTS);
+  g_assert_cmpuint (self->attempts, ==, 10);
+  g_assert_cmpuint (rejected, ==, 1 + 10);
   g_assert_false (gtk_style_context_has_class (
     gtk_widget_get_style_context (gtk_bin_get_child (GTK_BIN (self))), "retry"));
   g_assert_true (has_label (self->label, "Use PIN"));
   save_preview (GTK_WIDGET (self), "oneplus8-fingerprint-polish-pin.png");
   g_assert_cmpuint (accepted, ==, 1);
   gtk_widget_destroy (top);
+  /* The preference is sampled once per lock. A change while locked must
+   * neither refresh the counter nor reopen authentication on this screen. */
+  g_autoptr (GSettings) settings = g_settings_new (FINGERPRINT_SCHEMA);
+  g_assert_cmpuint (g_settings_get_uint (settings, "max-attempts"), ==, 10);
+  g_assert_false (g_settings_get_boolean (settings, "unlimited-attempts"));
+  g_assert_true (g_settings_set_uint (settings, "max-attempts", 1));
+  self = window (&top);
+  g_assert_cmpuint (self->attempt_limit, ==, 1);
+  g_signal_emit_by_name (self, "pressed");
+  wait_for_scan_end (self);
+  g_assert_true (has_label (self->label, "Use PIN"));
+  g_assert_true (g_settings_set_boolean (settings, "unlimited-attempts", TRUE));
+  self->retry_after = 0;
+  g_signal_emit_by_name (self, "pressed");
+  g_assert_false (self->armed);
+  gtk_widget_destroy (top);
+
+  self = window (&top);
+  g_assert_cmpuint (self->attempt_limit, ==, 0);
+  guint before = rejected;
+  for (guint i = 0; i < 11; i++) {
+    self->retry_after = 0;
+    g_signal_emit_by_name (self, "pressed");
+    wait_for_scan_end (self);
+    g_assert_true (has_label (self->label, "Try again"));
+    g_assert_false (attempts_exhausted (self));
+  }
+  g_assert_cmpuint (rejected, ==, before + 11);
+  g_assert_cmpuint (accepted, ==, 1);
+  g_signal_emit_by_name (self, "pressed");
+  g_assert_false (self->armed); /* Even unlimited mode observes the cooldown. */
+  gtk_widget_destroy (top);
+  g_assert_true (g_settings_set_boolean (settings, "unlimited-attempts", FALSE));
+  self = window (&top);
+  g_assert_cmpuint (self->attempt_limit, ==, 1);
+  gtk_widget_destroy (top);
+  g_settings_reset (settings, "max-attempts");
   stop_fingerprint_service ();
   g_print ("Fingerprint widget authentication, geometry and cancellation checks passed\n");
   return 0;
