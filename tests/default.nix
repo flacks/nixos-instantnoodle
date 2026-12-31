@@ -232,6 +232,7 @@ in
     assert !contract.phoshRestartsOnSwitch;
     assert contract.declaredCellularIntent;
     pkgs.writeText "instantnoodle-module-contract.json" (builtins.toJSON contract);
+  waydroid-back-rotation = import ../pkgs/waydroid-back-rotation/check.nix { inherit pkgs; };
   waydroid-display-modes = import ../pkgs/waydroid-surfaceflinger/display-modes/check.nix {
     inherit pkgs;
   };

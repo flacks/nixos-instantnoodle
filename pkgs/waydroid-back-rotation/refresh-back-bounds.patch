@@ -1,0 +1,14 @@
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarController.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarController.java
+@@ -165,6 +165,11 @@
+         }
+ 
+         if (willApplyConfig) {
++            // A recreated view may already have the new configuration, so it
++            // never forwards the change to the shared handler (b/260220098).
++            if (mNavigationBars.contains(mContext.getDisplayId())) {
++                mNavBarHelper.getEdgeBackGestureHandler().onConfigurationChanged(newConfig);
++            }
+             for (int i = 0; i < mNavigationBars.size(); i++) {
+                 recreateNavigationBar(mNavigationBars.keyAt(i));
+             }
