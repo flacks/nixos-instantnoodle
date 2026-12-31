@@ -24,8 +24,10 @@ cancels the query, and stale replies cannot show the target. Lock/wake checks
 refresh enrollment instead of relying on device-wide configuration or another
 user's saved fingers. PAM still performs all authentication and account checks.
 
-The idle target places Adwaita's symbolic fingerprint on a dark circular
-surface with a light rim. It retains its accessible name and tooltip. After an
+The idle target places Adwaita's symbolic fingerprint on a smaller, rimless
+surface. The icon and prompt use Phosh's foreground and button colors, including
+the high contrast palette. The full sensor area accepts touches. The target
+retains its accessible name and tooltip. After an
 unsuccessful attempt the centered prompt shows “Try again” or “Use PIN” and
 stays visible when the finger lifts. With animations enabled, a short shake
 moves only the icon. Phosh requests one pulse after the final unlock checks
@@ -67,12 +69,31 @@ results from cancelled or destroyed views. It checks visibility and blanking
 again at Phosh's actual unlock signal. Nothing calls logind's unconditional
 session-unlock API.
 
-The PAM service allows one match attempt within five seconds. The helper has a
-ten-second process deadline, and the UI enforces a half-second cooldown and
-at most five started requests during one lock-screen instance. Releasing before
-the helper starts does not consume an attempt. Further authentication
-uses the existing PIN path. fprintd may request another capture on poor quality
-within the bounded PAM timeout; this is not an exactly-one-frame interface.
+## Attempt limit
+
+Mobile Settings → Lock Screen → Fingerprint unlock defaults to **10** scans.
+Set an attempt limit from 1 to 9,999 or select **Unlimited attempts**. Switching
+Unlimited off restores the saved number. The settings are stored in the
+`mobi.phosh.fingerprint` schema as `max-attempts` and `unlimited-attempts`.
+
+Phosh reads both settings when it creates the lock screen. Changing the
+preference, waking the screen or returning from the PIN page leaves the
+current allowance unchanged. A scan counts once the authentication helper
+starts, even if interrupted. Releasing before it starts consumes no attempt.
+When the limit is reached, Phosh prompts for the PIN. PIN entry stays available
+throughout. If the schema or either key is missing, Mobile Settings hides
+the group and the lock screen falls back to PIN entry.
+
+The schema is installed with Phosh's other schemas before Meson builds the
+installed cache. The install check reads both defaults from the packaged
+cache in isolation.
+
+Unlimited removes the lock screen count limit only. The half-second cooldown,
+one match attempt per PAM request, five-second PAM timeout and ten-second
+helper deadline still apply. Poor capture quality can cause fprintd to request
+another capture within a single PAM request.
+
+## Verification
 
 Focused tests compile the actual helper and widget. They cover denied or
 expired accounts, required password changes, a changed PAM user, failed PAM

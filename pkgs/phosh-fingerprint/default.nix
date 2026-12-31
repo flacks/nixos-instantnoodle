@@ -4,6 +4,7 @@
   xvfb-run,
   adwaita-icon-theme,
   gdk-pixbuf,
+  glib,
   librsvg,
   dbus,
   python3,
@@ -13,6 +14,11 @@ phosh.overrideAttrs (old: {
   # The focused checks below exercise the new authentication boundary directly.
   mesonFlags = (old.mesonFlags or [ ]) ++ [ "-Dtests=false" ];
   postPatch = (old.postPatch or "") + ''
+    # Meson compiles the installed schema directory before postInstall.
+    cp ${./mobi.phosh.fingerprint.gschema.xml} data/mobi.phosh.fingerprint.gschema.xml
+    substituteInPlace data/meson.build \
+      --replace-fail "schemas = ['mobi.phosh.shell.gschema.xml']" \
+        "schemas = ['mobi.phosh.shell.gschema.xml', 'mobi.phosh.fingerprint.gschema.xml']"
     cp ${./fingerprint.c} src/fingerprint.c
     cp ${./fingerprint.h} src/fingerprint.h
     substituteInPlace src/fingerprint.c \
@@ -45,6 +51,9 @@ phosh.overrideAttrs (old: {
     $CC -Wall -Wextra -Werror fingerprint-tests/test-widget.c \
       $(pkg-config --cflags --libs gtk+-3.0 gio-2.0 libhandy-1) -lm -o fingerprint-tests/widget
     mkdir fingerprint-tests/cache
+    cp ${./mobi.phosh.fingerprint.gschema.xml} fingerprint-tests/mobi.phosh.fingerprint.gschema.xml
+    ${glib.dev}/bin/glib-compile-schemas --strict fingerprint-tests
+    export GSETTINGS_SCHEMA_DIR="$PWD/fingerprint-tests"
     G_DEBUG=fatal-warnings GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 \
       XDG_CACHE_HOME="$PWD/fingerprint-tests/cache" \
       xvfb-run -a ./fingerprint-tests/widget
@@ -52,6 +61,14 @@ phosh.overrideAttrs (old: {
   '';
   postInstall = (old.postInstall or "") + ''
     install -Dm755 phosh-fingerprint-auth "$out/libexec/phosh-fingerprint-auth"
+  '';
+  doInstallCheck = true;
+  installCheckPhase = (old.installCheckPhase or "") + ''
+    unset GSETTINGS_SCHEMA_DIR
+    export GSETTINGS_BACKEND=memory
+    export XDG_DATA_DIRS="$out/share/gsettings-schemas/$name"
+    test "$(${glib.bin}/bin/gsettings get mobi.phosh.fingerprint max-attempts)" = 'uint32 10'
+    test "$(${glib.bin}/bin/gsettings get mobi.phosh.fingerprint unlimited-attempts)" = false
   '';
   preFixup = (old.preFixup or "") + ''
     gappsWrapperArgs+=(--prefix XDG_DATA_DIRS : "${adwaita-icon-theme}/share")

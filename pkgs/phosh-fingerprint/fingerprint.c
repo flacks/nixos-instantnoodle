@@ -8,7 +8,7 @@
 #ifndef FINGERPRINT_HELPER
 #define FINGERPRINT_HELPER "@FINGERPRINT_HELPER@"
 #endif
-#define MAX_ATTEMPTS 5
+#define FINGERPRINT_SCHEMA "mobi.phosh.fingerprint"
 #define COOLDOWN_USEC (G_USEC_PER_SEC / 2)
 
 struct _PhoshFingerprint {
@@ -25,6 +25,7 @@ struct _PhoshFingerprint {
   guint        start_timer;
   guint        show_idle;
   guint        attempts;
+  guint        attempt_limit;
   gint64       retry_after;
   gboolean     allowed;
   gboolean     enrolled;
@@ -197,10 +198,16 @@ update_mask (PhoshFingerprint *self)
   }
 }
 
+static gboolean
+attempts_exhausted (PhoshFingerprint *self)
+{
+  return self->attempt_limit != 0 && self->attempts >= self->attempt_limit;
+}
+
 static void
 update_feedback (PhoshFingerprint *self, gboolean rejected)
 {
-  const char *text = self->attempts >= MAX_ATTEMPTS ? _("Use PIN") :
+  const char *text = attempts_exhausted (self) ? _("Use PIN") :
     rejected ? _("Try again") : "";
   GtkWidget *icon;
 
@@ -278,7 +285,7 @@ helper_finished (GObject *source, GAsyncResult *result, gpointer data)
   } else if (!cancelled && can_authenticate (self)) {
     if (g_subprocess_get_if_exited (G_SUBPROCESS (source)))
       scan_rejected (self);
-    gtk_widget_set_tooltip_text (GTK_WIDGET (self), self->attempts >= MAX_ATTEMPTS ?
+    gtk_widget_set_tooltip_text (GTK_WIDGET (self), attempts_exhausted (self) ?
                                  "Use your PIN to unlock" :
                                  "Fingerprint not accepted; try again or use your PIN");
   }
@@ -309,7 +316,8 @@ start_authentication (gpointer data)
     g_warning ("Could not start fingerprint authentication: %s", error->message);
     return G_SOURCE_REMOVE;
   }
-  self->attempts++;
+  if (self->attempt_limit != 0)
+    self->attempts++;
   weak = g_new0 (GWeakRef, 1);
   g_weak_ref_init (weak, self);
   /* Never cancel this wait: always reap the helper, even after UI cancellation. */
@@ -323,7 +331,7 @@ pressed (GtkButton *button)
   PhoshFingerprint *self = PHOSH_FINGERPRINT (button);
 
   if (!can_authenticate (self) || self->child || self->start_timer ||
-      self->attempts >= MAX_ATTEMPTS || g_get_monotonic_time () < self->retry_after)
+      attempts_exhausted (self) || g_get_monotonic_time () < self->retry_after)
     return;
   self->armed = TRUE;
   self->painted = FALSE;
@@ -594,14 +602,17 @@ phosh_fingerprint_init (PhoshFingerprint *self)
   GtkWidget *icon = gtk_image_new_from_icon_name ("auth-fingerprint-symbolic",
                                                 GTK_ICON_SIZE_DIALOG);
 
+  /* Inset only the resting surface. Keep the full button sensitive and the
+   * optical mask independent of the shell palette and decoration. */
   gtk_css_provider_load_from_data (style,
-                                   "button { padding: 0; margin: 0; border: 0;"
+                                   "button { padding: 0; margin: 0; border: 8px solid transparent;"
                                    " min-width: 0; min-height: 0; border-radius: 50%;"
-                                   " background: rgba(20, 26, 34, 0.76); color: white;"
-                                   " box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.38); }"
-                                   "label { border-radius: 18px; padding: 4px 12px;"
-                                   " background: rgba(20, 26, 34, 0.88); color: white; font-weight: 600; }"
-                                   "image { color: white; -gtk-icon-shadow: none; }"
+                                   " background: alpha(@phosh_button_bg_color, 0.78);"
+                                   " background-clip: padding-box; box-shadow: none; }"
+                                   "label { border-radius: 12px; padding: 4px 12px;"
+                                   " background: alpha(@phosh_button_bg_color, 0.9);"
+                                   " color: @phosh_fg_color; font-weight: 500; text-shadow: none; }"
+                                   "image { color: @phosh_fg_color; -gtk-icon-shadow: none; }"
                                    "image.retry { animation: retry-shake 240ms ease-out; }"
                                    "@keyframes retry-shake {"
                                    " 0% { -gtk-icon-transform: translateX(0); }"
@@ -639,6 +650,30 @@ phosh_fingerprint_init (PhoshFingerprint *self)
   g_signal_connect_swapped (self, "notify::visible", G_CALLBACK (update_label_visibility), self);
 }
 
+/* A missing plugin schema must leave the ordinary PIN lock screen usable. */
+static PhoshFingerprint *
+new_reader (GSettingsSchemaSource *source)
+{
+  g_autoptr (GSettingsSchema) schema = NULL;
+  g_autoptr (GSettings) settings = NULL;
+  PhoshFingerprint *self;
+
+  if (!source)
+    return NULL;
+  schema = g_settings_schema_source_lookup (source, FINGERPRINT_SCHEMA, TRUE);
+  if (!schema || !g_settings_schema_has_key (schema, "max-attempts") ||
+      !g_settings_schema_has_key (schema, "unlimited-attempts"))
+    return NULL;
+
+  settings = g_settings_new_full (schema, NULL, NULL);
+  self = g_object_new (PHOSH_TYPE_FINGERPRINT, NULL);
+  /* Keep the policy fixed until this lock screen is destroyed. Waking or
+   * returning from the PIN page must not reset an exhausted allowance. */
+  self->attempt_limit = g_settings_get_boolean (settings, "unlimited-attempts")
+                        ? 0 : g_settings_get_uint (settings, "max-attempts");
+  return self;
+}
+
 GtkWidget *
 phosh_fingerprint_new (void)
 {
@@ -647,7 +682,10 @@ phosh_fingerprint_new (void)
 
   if (!g_key_file_load_from_file (config, "/etc/phosh/fingerprint.ini", G_KEY_FILE_NONE, NULL))
     return NULL;
-  self = g_object_ref_sink (g_object_new (PHOSH_TYPE_FINGERPRINT, NULL));
+  self = new_reader (g_settings_schema_source_get_default ());
+  if (!self)
+    return NULL;
+  g_object_ref_sink (self);
   self->width = g_key_file_get_integer (config, "Sensor", "Width", NULL);
   self->height = g_key_file_get_integer (config, "Sensor", "Height", NULL);
   self->x = g_key_file_get_integer (config, "Sensor", "X", NULL);
