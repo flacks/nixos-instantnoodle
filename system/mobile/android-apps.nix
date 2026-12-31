@@ -60,6 +60,15 @@ in
         read-only guest mounts. Other images keep their own display files.
       '';
     };
+    backRotationFix = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Refresh Android Back gesture bounds when System UI recreates the
+        navigation bar. Use a read-only System UI mount on the qualified
+        Waydroid Android 13 development image only.
+      '';
+    };
     legacyGpuAllocator = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -123,7 +132,10 @@ in
             ${pkgs.python3}/bin/python3 ${./tests/waydroid-notification-focus.py} tools/services/notification_manager.py
           ''
           + lib.optionalString cfg.displayReconnectFix (
-            import ../../pkgs/waydroid-surfaceflinger { inherit pkgs; }
+            import ../../pkgs/waydroid-surfaceflinger {
+              inherit pkgs;
+              backRotation = cfg.backRotationFix;
+            }
           );
       })
     );
@@ -131,6 +143,10 @@ in
     # Bionic's 32-bit recursive mutexes store the owner TID in 16 bits. The
     # namespace-local limit needs Linux 6.14; older kernels change the host too.
     assertions = [
+      {
+        assertion = !cfg.backRotationFix || cfg.displayReconnectFix;
+        message = "The Waydroid Back fix requires displayReconnectFix for image qualification.";
+      }
       {
         assertion = !cfg.displayReconnectFix || cfg.displayFocusFix;
         message = "The Waydroid reconnect fix requires displayFocusFix to verify the Android images.";

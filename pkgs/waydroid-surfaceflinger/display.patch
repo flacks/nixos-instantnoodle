@@ -1,10 +1,16 @@
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -469,1 +469,45 @@
+@@ -469,1 +469,81 @@
 +def display_mounts(args):
-+    """Use both display fixes only on the image pair qualified on the phone."""
++    """Qualify the compositor/framework pair before the optional Back fix."""
 +    import hashlib
 +    import json
++
++    def matches(path, digest):
++        if path.resolve(strict=True) != path or not path.is_file():
++            return False
++        with path.open("rb") as stream:
++            return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 +
 +    work = Path(tools.config.defaults["work"])
 +    root = Path(tools.config.defaults["rootfs"])
@@ -33,20 +39,50 @@
 +            ("system/framework/services.jar",
 +             "2634ae4c9f2d8fcb9e3cf269606bd8f0e99ae8b53dd04beaa409dde7842a72cb", "@framework@"),
 +        ):
-+            original = root / target
-+            if original.resolve(strict=True) != original or not original.is_file():
++            if not matches(root / target, digest):
 +                return []
-+            with original.open("rb") as stream:
-+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-+                    return []
 +            binds.extend(["-s", f"lxc.mount.entry={replacement} {target} none bind,ro 0 0"])
-+        return binds
-+    except (OSError, ValueError, KeyError, TypeError):
++    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
 +        return []
++
++    # Bind the whole directory to keep the old precompiled code out of
++    # the guest. Never hide an extra file or drop the two display fixes
++    # when System UI differs from the qualified package.
++    back = "@back@"
++    if not back:
++        return binds
++    target = "system/system_ext/priv-app/SystemUI"
++    original = root / target
++    candidate = Path(back)
++    try:
++        for folder, names in (
++            (original, {"SystemUI.apk", "oat"}),
++            (original / "oat", {"arm64"}),
++            (original / "oat/arm64", {"SystemUI.odex", "SystemUI.vdex"}),
++            (candidate, {"SystemUI.apk"}),
++        ):
++            if folder.resolve(strict=True) != folder or {p.name for p in folder.iterdir()} != names:
++                return binds
++        for path, digest in (
++            (original / "SystemUI.apk",
++             "cfd004cabd71e43930b584faf2f754cbbee9c1febe5ea3e0a142e3400537ea26"),
++            (original / "oat/arm64/SystemUI.odex",
++             "6fb6cb806f46dcbb35b2a90805bc3425f2c97d74d1bbf66d71422b862eb773d9"),
++            (original / "oat/arm64/SystemUI.vdex",
++             "17f9b8a9aa4cc35f005229882d180050cc9c02324cebc7f263de872b82102609"),
++            (candidate / "SystemUI.apk",
++             "737b73ccac5f9d8bc0734aafa1f4ad9fbda5c3db74b8dcb9af2e295a22b1e97c"),
++        ):
++            if not matches(path, digest):
++                return binds
++        binds.extend(["-s", f"lxc.mount.entry={candidate} {target} none bind,ro 0 0"])
++    except (OSError, ValueError, RuntimeError):
++        pass
++    return binds
 +
 +
  def start(args):
-@@ -474,2 +518,3 @@
+@@ -474,2 +554,3 @@
                 "-s", "lxc.mount.auto=cgroup:rw",
 +               *display_mounts(args),
                 "--", "/init"]
