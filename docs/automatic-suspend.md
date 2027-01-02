@@ -82,3 +82,30 @@ modem-readiness, restoration and cleanup checks passed, with the same Phosh
 process and modem generation. Original settings and the development blocker
 were restored, and all temporary test files were retired. This qualifies one
 normal-profile policy cycle; daily use and repeated cycles remain separate.
+
+## Cellular wake during suspend
+
+To expose **Mobile Settings → Experimental features → Wake for cellular activity**
+on a handset with the retained SDX55 link, set
+`mobile.oneplus8.modemWake.enable = true;`. Wake stays on unless the operator
+selects a different default with `mobile.oneplus8.modemWake.defaultEnabled`
+or the user changes the switch. The choice takes effect on the next systemd
+suspend. Changing this preference leaves the automatic suspend timer alone.
+
+**Use the off setting only on a test phone.** While it sleeps, calls may be
+missed and messages and mobile data may be delayed. The controller requests
+wake before the kernel can tell which service has work pending. Calls, SMS,
+data and other modem activity therefore share one setting. The switch leaves
+cellular service enabled. Other wake sources remain active, and sleep depth
+depends on the rest of the hardware.
+
+The suspend service reads the Phosh user's choice before sleep. A failed
+query leaves wake alone. A missing or unreadable user database can fall back
+to the operator's default. An effective off preference temporarily disables
+wake on the MHI controller under the embedded modem's PCI function. Its PCI
+parent, the Wi-Fi controller and channel children keep their policies. The
+service restores its own change on completion, including a failed attempt.
+It checks the controller's identity and reads the switch back both ways.
+The kernel recreates the controller's wake source on restore, so its per-source
+counters can reset. Use independent timing and memory residency measurements
+for power tests.

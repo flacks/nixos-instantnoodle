@@ -1,0 +1,13 @@
+<schemalist>
+  <schema id="mobi.phosh.modem-wake" path="/mobi/phosh/modem-wake/">
+    <key name="wake-on-modem" type="b">
+      <default>true</default>
+      <summary>Wake for cellular activity</summary>
+      <description>
+        Allow the modem to wake the phone from suspend. If disabled, incoming
+        calls may be missed and messages and mobile data may be delayed until
+        the phone wakes.
+      </description>
+    </key>
+  </schema>
+</schemalist>

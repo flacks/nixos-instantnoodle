@@ -29,6 +29,7 @@
     ./flash.nix
     ./alert-slider.nix
     ./touch-wake.nix
+    ./modem-wake.nix
     ./audio-pd.nix
     ./ims.nix
     ./voice-runtime.nix

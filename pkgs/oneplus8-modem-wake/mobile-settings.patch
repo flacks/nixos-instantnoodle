@@ -1,0 +1,54 @@
+--- a/src/ms-features-panel.c
++++ b/src/ms-features-panel.c
+@@ -19,6 +19,7 @@
+   GSettings     *phosh_settings;
+   GtkWidget     *emergency_calls_enabled_switch;
+   GtkWidget     *manual_suspend_switch;
++  GtkWidget     *modem_wake;
+ };
+ 
+ G_DEFINE_TYPE (MsFeaturesPanel, ms_features_panel, MS_TYPE_PANEL)
+@@ -52,12 +53,15 @@
+   gtk_widget_class_bind_template_child (widget_class,
+                                         MsFeaturesPanel,
+                                         manual_suspend_switch);
++  gtk_widget_class_bind_template_child (widget_class, MsFeaturesPanel, modem_wake);
+ }
+ 
+ 
+ static void
+ ms_features_panel_init (MsFeaturesPanel *self)
+ {
++  gboolean found;
++
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
+   self->emergency_calls_settings = g_settings_new ("sm.puri.phosh.emergency-calls");
+@@ -68,6 +72,11 @@
+   g_settings_bind (self->phosh_settings, "enable-suspend",
+                    self->manual_suspend_switch, "active",
+                    G_SETTINGS_BIND_DEFAULT);
++
++  found = ms_schema_bind_property ("mobi.phosh.modem-wake", "wake-on-modem",
++                                   G_OBJECT (self->modem_wake), "active",
++                                   G_SETTINGS_BIND_DEFAULT);
++  gtk_widget_set_visible (self->modem_wake, found);
+ }
+ 
+ 
+--- a/src/ui/ms-features-panel.ui
++++ b/src/ui/ms-features-panel.ui
+@@ -46,6 +46,13 @@
+                     </child>
+                   </object>
+                 </child>
++                <child>
++                  <object class="AdwSwitchRow" id="modem_wake">
++                    <property name="visible">False</property>
++                    <property name="title" translatable="yes">Wake for cellular activity</property>
++                    <property name="subtitle" translatable="yes">When off, you may miss calls while the phone sleeps. Messages and mobile data may be delayed.</property>
++                  </object>
++                </child>
+ 
+               </object>
+             </child>

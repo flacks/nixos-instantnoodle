@@ -20,6 +20,8 @@ expression = '''c: {
   builder = c.module.build-server.enable or false;
   kernelMatchesModules = c.mobile.boot.stage-1.kernel.package.drvPath == c.boot.kernelPackages.kernel.drvPath;
   inherit (c.mobile.phosh) wakeScreenOnResume backgroundResumeIdleTimeout;
+  modemPolicy = c.mobile.oneplus8.modemWake;
+  modemHook = builtins.match ".*oneplus8-modem-wake-prepare.*" (c.systemd.units."systemd-suspend.service".text or "") != null;
   shared = {
     compiler = c.mobile.boot.stage-1.kernel.package.makeFlags;
     bluetooth = c.hardware.bluetooth.enable;
@@ -54,8 +56,13 @@ for host, writable_alias in (args.builder, args.handset):
     # A dark-resume profile adds one dconf database. Check its two settings
     # against this phone's policy before comparing the common desktop defaults.
     common = []
+    modem_settings = []
     resume_settings = []
     for db in c["shared"]["dconf"]:
+        # The SDX55 preference and the display-on-resume preference are independent.
+        if "mobi/phosh/modem-wake" in db["settings"]:
+            modem_settings.append(db["settings"].pop("mobi/phosh/modem-wake"))
+            assert not db["locks"], host
         power = db["settings"].get("org/gnome/settings-daemon/plugins/power", {})
         if "wake-screen-on-resume" in power:
             resume_settings.append((power.pop("wake-screen-on-resume"), power.pop("background-resume-idle-timeout")))
@@ -65,6 +72,10 @@ for host, writable_alias in (args.builder, args.handset):
             common.append(db)
     expected_resume = [] if c["wakeScreenOnResume"] else [(False, f"@u {c['backgroundResumeIdleTimeout']}")]
     assert resume_settings == expected_resume, host
+    modem = c["modemPolicy"]
+    assert c["modemHook"] == modem["enable"], host
+    expected_modem = [{"wake-on-modem": modem["defaultEnabled"]}] if modem["enable"] else []
+    assert modem_settings == expected_modem, host
     c["shared"]["dconf"] = common
     alias = evaluate(args, writable_alias, "c: c.system.build.toplevel.drvPath")
     assert c["toplevel"] == alias, f"{host}: canonical and compatibility outputs diverged"
